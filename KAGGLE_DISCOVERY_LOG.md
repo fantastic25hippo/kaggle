@@ -1,6 +1,6 @@
 # Kaggle `T4 x2` & `TPU v5e-8` Discovery Log (`2026-12-23`)
 
-> **Status:** Preliminary baseline complete (`0` Colab CU spent; `0` files touched in `fantastic25hippo/colab`).  
+> **Status:** Preliminary baseline + Test 1/Test 3/Batch Control #1 complete (`0` Colab CU spent; `0` files touched in `fantastic25hippo/colab`).  
 > **Decision Gate:** 3-day reliability protocol active through **Sat 2026-12-26 05:30 IST** (`00:00 UTC` quota reset). No tooling or automation until `Q1 = GO`.
 
 ---
@@ -8,7 +8,7 @@
 ## 1. Account Quotas & Context
 - **Background:** Previously abandoned headless `kaggle kernels push` due to 11+ hr `T4 x2` queues. On `2026-12-23 ~23:00 IST`, an interactive browser Draft Session (`GPU T4 x2`) assigned almost immediately and stayed up without preemption.
 - **Quotas (ignoring Daily/Monthly AI Models):**
-  - `Kaggle GPU + Colab`: **45 hrs/week** (`30` base + `15` Colab Pro bonus)
+  - `Kaggle GPU`: **45 hrs/week** (`30` base + `15` Google AI Pro bonus)
   - `Kaggle TPU`: **20 hrs/week**
   - `Private Datasets`: **214.75 GB** (`1.05 MB` used)
   - `Private Models`: **214.75 GB** (`0 B` used — **429.5 GB** total private mountable storage)
@@ -87,13 +87,29 @@
 
 ---
 
-## 5. Remaining Probes & Reliability Ledger
-1. **Test 1 (Next fresh `T4 x2` session with a mounted `4–10 GiB` Private Model):** Measure cold `/kaggle/input` → pinned RAM → VRAM throughput (`>= 300 MB/s` = fast vault; `150–300 MB/s` = rate-limit shield only; `<= 150 MB/s` = kill speed thesis).
-2. **Test 2b (Optional):** Repeat Test 2 with a quantized `<= 14B` Milestone 2 I2V checkpoint (e.g., `Wan2.2-Animate-2-14B` INT4/FP16).
-3. **Test 3 (`Save & Run All` / CLI):** Run headless batch render + `egress_manifest.json` (`< 19.5 GiB`), pull locally via `kaggle kernels output`, verify `sha256`.
+## 5. Test 1 & Test 3 Results (`2026-12-24 00:30 IST`, `zainzulu/notebooka1c1cca70c` v1, headless `Save & Run All`, `GPU T4 x2`)
+
+- **Private Model upload (datacenter-to-datacenter, `0` laptop bytes, `0` Colab CU):** `4897.3 MiB` (`5.14 GB`) SDXL FP16 UNet shard (`diffusion_pytorch_model.fp16.safetensors`) to `zainzulu/sdxl-unet-fp16-bench/pyTorch/v1` in **`52.12 s` (`94.0 MB/s`)**.
+- **Headless Batch Control #1 (`1/3`, US-peak):** queued and assigned in **`~13 min` (`~780 s` < `900 s` cap)**; notebook execution completed cleanly in **`64.2 s`**.
+- **Test 1 — Cold `/kaggle/input` → pinned RAM → VRAM (`gpu_count: 2`, `Tesla T4`):**
+  - Target: `/kaggle/input/models/zainzulu/sdxl-unet-fp16-bench/pytorch/v1/1/diffusion_pytorch_model.fp16.safetensors` (`4897.26 MiB`)
+  - Elapsed **`28.89 s`** → **`169.52 MiB/s`** (`VmHWM: 0.637 GiB`)
+  - Verdict: **`RATE_LIMIT_SHIELD_ONLY (150–300 MB/s)`** — virtually tied with unauthenticated HF Xet (`173.39 MiB/s` in `28.24 s`).
+  - Takeaway: pull public HF weights directly via HF Xet (`HF_XET_HIGH_PERFORMANCE=1`); reserve Kaggle's `429.5 GB` Private Models/Datasets for custom quantized weights, LoRAs, and HF rate-limit / offline-run shielding.
+- **Test 3 — Egress manifest (`/kaggle/working`):** `working_used_gib: 0.0` / `19.518 GiB` (`pass_under_19_5_gib: true`); wrote `test1_receipt.json` (`323 B`, `sha256: 58eb5f0959807156c4b571766f1d94091797fb20f48a35d98938e37f6c10d55f`) and `egress_manifest.json`.
+  - **Local verification: `PASS (local sha256 verified)`** — `kaggle kernels output zainzulu/notebooka1c1cca70c` returned a matching `test1_receipt.json` hash.
+
+---
+
+## 6. Remaining Probes & Reliability Ledger
+1. ~~**Test 1**~~ — **DONE** (`RATE_LIMIT_SHIELD_ONLY`, see §5).
+2. ~~**Test 2**~~ — **DONE** (PASS, see §3.2). **Test 2b (Optional):** repeat Test 2 with a quantized `<= 14B` Milestone 2 I2V checkpoint (e.g., `Wan2.2-Animate-2-14B` INT4/FP16).
+3. ~~**Test 3**~~ — **DONE** (Kaggle-side and local sha256 verified).
+4. **Remaining sampling through Sat 2026-12-26 05:30 IST:** `8` interactive and `2` headless batch slots.
 
 ### `kaggle_reliability.csv`
 ```csv
 ts_ist,window,accel,mode,assign_sec,censored,alive_30m,notes
-2026-12-23T23:00:00+05:30,US-peak,T4x2,interactive,TBD,false,true,hw profile + HF Xet 335-745MB/s + SDXL Test 2 PASS (2.161x replicas, 0.003% split)
+2026-12-23T23:00:00+05:30,US-peak,T4x2,interactive,TBD,false,true,hw profile + HF Xet 335-745MB/s (173.39 MiB/s wall) + SDXL Test 2 PASS (2.161x replicas, 0.003% split)
+2026-12-24T00:16:00+05:30,US-peak,T4x2,batch_save_run_all,780,false,na,Test 1 cold /kaggle/input 169.52 MiB/s (28.89s, VmHWM 0.637 GiB, RATE_LIMIT_SHIELD_ONLY) + Test 3 manifest PASS
 ```
