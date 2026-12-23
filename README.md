@@ -1,0 +1,99 @@
+# Kaggle `T4 x2` & `TPU v5e-8` Discovery Log (`2026-12-23`)
+
+> **Status:** Preliminary baseline complete (`0` Colab CU spent; `0` files touched in `fantastic25hippo/colab`).  
+> **Decision Gate:** 3-day reliability protocol active through **Sat 2026-12-26 05:30 IST** (`00:00 UTC` quota reset). No tooling or automation until `Q1 = GO`.
+
+---
+
+## 1. Account Quotas & Context
+- **Background:** Previously abandoned headless `kaggle kernels push` due to 11+ hr `T4 x2` queues. On `2026-12-23 ~23:00 IST`, an interactive browser Draft Session (`GPU T4 x2`) assigned almost immediately and stayed up without preemption.
+- **Quotas (ignoring Daily/Monthly AI Models):**
+  - `Kaggle GPU + Colab`: **45 hrs/week** (`30` base + `15` Colab Pro bonus)
+  - `Kaggle TPU`: **20 hrs/week**
+  - `Private Datasets`: **214.75 GB** (`1.05 MB` used)
+  - `Private Models`: **214.75 GB** (`0 B` used — **429.5 GB** total private mountable storage)
+
+---
+
+## 2. Measured Kaggle `T4 x2` Hardware & Runtime Profile (`MEASURED`, 2026-12-23)
+
+| Metric | Measured Value | Notes |
+| --- | --- | --- |
+| **GPUs** | `2 × Tesla T4` (`2 × 15 GiB` VRAM, `sm_75`) | CUDA `13.0`, driver `580.178.04`, `torch 2.11.0+cu130` |
+| **Host CPU / RAM / Disk** | `4` vCPU, `31.346 GiB` RAM, `14.0 GiB` `/dev/shm` | `57.6 GiB` container disk, `19.502 GiB` `/kaggle/working`, `/tmp` write `0.22 GB/s` |
+| **Memory & Interconnect** | GPU0 D2D **`240.71 GB/s`**, pinned H2D **`12.34 GB/s`** | `GPU0 <-> GPU1` topology **`PHB`**, `p2p_0_to_1: true`, **`9.89 GB/s`** uni & aggregate bidir (half-duplex shared PCIe bridge) |
+| **One-Way `GPU0 -> GPU1` Handoff** | `16 MiB` = `1.73 ms`, `64 MiB` = `6.81 ms`, `256 MiB` = `27.18 ms` | `~0.2–2.7%` of a `~1.0 s` `S=8192` DiT step; coarse pipeline splits are effectively free |
+| **FP16 `4096^3` GEMM & Thermal** | **`25.06 TFLOPS`** solo → **`42.01`** dual peak → **`41.95 TFLOPS`** sustained 15 s | Both GPUs steady at `67°C`, `1320`/`1215 MHz`, `0x4` 70 W SW cap; zero mutual throttling |
+| **Video/DiT `sm_75` FP16 Roofline** | SDPA (`B=1, H=24, D=64`): `S=4096` `13.02 ms` (`7.91 TFLOPS`), `S=8192` `33.93 ms` (`12.15 TFLOPS`, `0.18 GiB`), `S=16384` `137.95 ms` (`11.96 TFLOPS`, `0.33 GiB`) | Zero NaN/Inf; 3D Conv VAE (`256->256, 16×64×64`): **`14.45 ms`** (`0.25 GiB`) |
+| **Profilers & Runtime** | `nsys` OK (`rc=0`), CUPTI OK (`2` events), CUDA Graphs OK (`0.161 ms`), VMM OK (`true`) | **`ncu` BLOCKED (`ERR_NVGPUCTRPERM`, `rc=1`)** |
+
+---
+
+## 3. Preliminary Live Probe Results (`2026-12-23`, Interactive `T4 x2` Draft)
+
+### 3.1 Network / Hugging Face Xet Pull
+- Single-stream HF pull baseline: **`95.81 MB/s`**.
+- Unauthenticated HF Xet pull (`5.14 GB` SDXL UNet fp16): **`335 MB/s`** wire download (`222 MB/s` reconstruction; **`173.39 MiB/s`** wall-clock over `28.24 s`).
+- Remaining SDXL repo shards (`1.97 GB`): **`745 MB/s`** download, **`1.56 GB/s`** reconstruction.
+- **Note:** `HF_HUB_ENABLE_HF_TRANSFER` is deprecated on Kaggle's `huggingface_hub`; use `HF_XET_HIGH_PERFORMANCE=1`.
+
+### 3.2 Test 2 — Real `sm_75` Milestone 1 Check (`stabilityai/stable-diffusion-xl-base-1.0`, FP16, 20 steps)
+
+| Check | Measured | Pre-Registered Gate | Verdict |
+| --- | --- | --- | --- |
+| **Solo 2-image baseline (`cuda:0`)** | `46.233 s` (`9.75 GiB` peak VRAM) | Baseline | — |
+| **2× Independent Replicas (`cuda:0` + `cuda:1`)** | `21.395 s` wall (`21.395 s` / `20.650 s`), **`2.161×` speedup** | `>= 1.5×` speedup | **PASS** |
+| **Bit-exact determinism (Solo vs. Replicas)** | `solo_0 == replica_0` (`d3972f40...`), `solo_1 == replica_1` (`84aa5ffc...`) | Identical SHA-256 | **PASS** |
+| **Coarse Stage Split (`TE+VAE` on `cuda:1`, `UNet` on `cuda:0`)** | `23.512 s` total; handoff `0.319 ms + 0.284 ms = 0.603 ms` (**`0.003%`**) | `< 5%` transfer share | **PASS** |
+| **Peak VRAM (max across all runs)** | **`10.104 GiB`** (`[10.104, 6.546]` split; `9.734` replicas) | `<= 13.5 GiB` / GPU | **PASS** |
+| **Peak Host RAM (`VmHWM`)** | `7.057 GiB` parent; **`11.59 GiB`** combined (`2 × 5.795 GiB`) | `<= 26.0 GiB` | **PASS** |
+| **Dtype & Numerical Audit** | All modules `torch.float16`, `has_bf16_params: false`, `output_finite_ok: true` | Zero silent BF16->FP32 | **PASS** |
+
+- **Critical `sm_75` Gotcha:** `torch.cuda.is_bf16_supported()` returns **`true`** on `torch 2.11.0+cu130` even though Turing `sm_75` has **no native BF16 Tensor Cores**. Never gate dtype selection on `is_bf16_supported()` on T4; always force `dtype=torch.float16` explicitly.
+
+---
+
+## 4. Converged 5-Lens Plan (`A1..A5`, 3 Rounds, `5/5 PASS`)
+
+### 4.1 3-Day Stratified Reliability Protocol (Kill Date: Sat 2026-12-26 05:30 IST)
+- **Day 0 Zero-Compute Pre-Gates (5 min):**
+  1. Confirm in Kaggle Account Settings whether **TPU v5e-8 identity verification** is complete and that Kaggle's `45 hr/wk` GPU pool does not deduct from Colab Pro's `200 CU/mo`.
+  2. Confirm at least one Milestone 1/2 target model has an **existing runnable JAX/`torch_xla` path**. If either fails, mark `TPU v5e-8` as **`DEFERRED`**.
+- **Sampling Matrix (Dec 24–26 IST, target `<= 1.5 hr` total GPU burn):**
+  - **`T4 x2` Interactive Draft (`n = 9`):** 3 windows/day — Off-peak (`08:00 IST`), EU-peak (`15:00 IST`), US-peak (`23:00 IST`). Right-censor at **`300 s` (5 min)**.
+  - **`T4 x2` Headless Control (`n = 3`):** 1 `Save & Run All` or `kaggle kernels push` per day in matched windows. Right-censor at **`900 s` (15 min)**.
+  - **`TPU v5e-8` (`n = 3`, only if Day 0 passes):** 1/day + `> 100 GiB` BF16 HBM allocation check.
+- **Pre-Registered Mutually Exclusive Gates (`T4 x2` Interactive, `n = 9`):**
+  - **GO:** `>= 7/9` (`<= 2` censored at `300 s`), `p50 <= 60 s`, `p90 <= 180 s`, `0` mid-run preemptions on 30-min smoke runs.
+  - **CONDITIONAL (manual/opportunistic only — zero tooling):** `5/9–6/9` assign within `300 s`, OR `>= 7/9` with `p50` `61–300 s` or `p90 > 180 s`.
+  - **NO-GO (Hard Kill Date: Sat 2026-12-26 05:30 IST):** `< 5/9` assign within `300 s` OR recurring mid-run preemption → log `external-ceiling` in `IMPOSSIBLE.md`.
+  - **TPU GO (if tested):** `>= 2/3` assign in `<= 180 s` AND `> 100 GiB` BF16 HBM allocation succeeds.
+
+### 4.2 Deterministic Hardware Role Split
+
+| Surface | Strictly Owns | Explicitly Banned |
+| --- | --- | --- |
+| **Colab Pro (`fantastic25hippo/colab` + `colrun`)** | `ncu` kernel profiling; automated SSH/REST/Pi loops; CPU/RAM/HF-ingress heavy work (`T4 High-RAM`: `8 vCPU` AVX-512, `50.99 GiB` RAM, `24.60 GiB` `/dev/shm`, `694.6 MiB/s` HF fetch) including verifying/quantizing and pushing weights once to Kaggle Private Models. | Burning `200 CU/mo` on embarrassingly-parallel batch renders once Kaggle passes `GO`. |
+| **Kaggle `T4 x2` (`45 hr/wk`, `2×15 GiB`, `sm_75`)** *(if `GO`)* | **2× independent workers** (1 seed/shot per T4, zero PHB traffic, `41.95 TFLOPS` sustained FP16); **coarse stage/layer-split FP16/INT4/NF4 pipelines** (`<= 13.5 GiB`/GPU VRAM, `<= 26 GiB` host RAM, `< 5%` transfer overhead). | Tensor Parallelism / per-layer NCCL all-reduce; `ncu`; unquantized BF16/FP8 `22B–30B` weights; host-RAM loads `> 26 GiB`. |
+| **Kaggle `TPU v5e-8` (`20 hr/wk`, `128 GiB` HBM)** *(if Day 0 + TPU `GO`)* | Unquantized BF16 `14B–30B` Milestone 2 models with a verified existing JAX/`torch_xla` path. | Custom CUDA diffusion pipelines or multi-week XLA porting spikes. |
+
+### 4.3 Architecture & ToS-Safety Boundary
+- **Hard Repo Boundary:** **`0` files changed in `fantastic25hippo/colab`.** Never port `colrun`, `setsid` daemons, or SSH/tunnel patterns into Kaggle.
+- **Dead-Drop Artifact Contract (Only Bridge):**
+  1. **Ingress:** Colab High-RAM pulls, SHA-256 verifies, quantizes/packs, and uploads once via `kagglehub`/Kaggle CLI to a Kaggle Private Model/Dataset (`429.5 GB` ceiling).
+  2. **Execution:** Pure Kaggle notebook reading `/kaggle/input` and writing compact media + JSON receipts to `/kaggle/working` (`<= 19.5 GiB` cap).
+  3. **Egress:** Local/Colab pulls outputs via official `kagglehub`/Kaggle CLI and verifies `sha256`.
+- **Static ToS Guard:** Fail any Kaggle workflow containing `ngrok`, `frp`, `bore`, `cloudflared`, `tmate`, `localtunnel`, `ssh -R`, inbound HTTP servers, or browser-automation clickers.
+
+---
+
+## 5. Remaining Probes & Reliability Ledger
+1. **Test 1 (Next fresh `T4 x2` session with a mounted `4–10 GiB` Private Model):** Measure cold `/kaggle/input` → pinned RAM → VRAM throughput (`>= 300 MB/s` = fast vault; `150–300 MB/s` = rate-limit shield only; `<= 150 MB/s` = kill speed thesis).
+2. **Test 2b (Optional):** Repeat Test 2 with a quantized `<= 14B` Milestone 2 I2V checkpoint (e.g., `Wan2.2-Animate-2-14B` INT4/FP16).
+3. **Test 3 (`Save & Run All` / CLI):** Run headless batch render + `egress_manifest.json` (`< 19.5 GiB`), pull locally via `kaggle kernels output`, verify `sha256`.
+
+### `kaggle_reliability.csv`
+```csv
+ts_ist,window,accel,mode,assign_sec,censored,alive_30m,notes
+2026-12-23T23:00:00+05:30,US-peak,T4x2,interactive,TBD,false,true,hw profile + HF Xet 335-745MB/s + SDXL Test 2 PASS (2.161x replicas, 0.003% split)
+```
