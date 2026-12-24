@@ -287,6 +287,140 @@ func TestEnsureHealthyFullBootstrapWS(t *testing.T) {
 	}
 }
 
+func TestEnsureHealthyReconfigureBypassesHealthAndForwardsEnv(t *testing.T) {
+	wantEnvCmd := "!curl -fsSL https://raw.githubusercontent.com/fantastic25hippo/kaggle/main/kaggle/bootstrap.sh | env KGRUN_MODEL=mellum KGRUN_CTX=131072 KGRUN_KV_TYPE=f16 bash"
+	cases := []struct {
+		name    string
+		opts    remoteboot.Options
+		wantCmd string
+	}{
+		{"model_ctx_kv_env_forwarded", remoteboot.Options{Model: "mellum", Ctx: 131072, KVType: "f16"}, wantEnvCmd},
+		{"reconfigure_only", remoteboot.Options{Reconfigure: true}, remoteboot.DefaultBootstrapCmd},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var wsCalls atomic.Int32
+			cmdCh := make(chan string, 1)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case strings.HasSuffix(r.URL.Path, "/proxy/8080/health"):
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(`{"status":"ok"}`))
+				case strings.HasSuffix(r.URL.Path, "/api/kernels"):
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`[{"id":"k-reconf"}]`))
+				case strings.Contains(r.URL.Path, "/api/kernels/k-reconf/channels"):
+					wsCalls.Add(1)
+					conn, rw := hijackUpgrade(t, w, r)
+					if conn == nil {
+						return
+					}
+					defer conn.Close()
+					_, reqPayload, err := srvReadMaskedFrame(rw.Reader)
+					if err != nil {
+						return
+					}
+					var msg struct {
+						Header struct {
+							MsgID string `json:"msg_id"`
+						} `json:"header"`
+						Content struct {
+							Code string `json:"code"`
+						} `json:"content"`
+					}
+					if err := json.Unmarshal(reqPayload, &msg); err != nil {
+						return
+					}
+					cmdCh <- msg.Content.Code
+					reply, _ := json.Marshal(map[string]any{
+						"header":        map[string]any{"msg_id": "r-reconf", "msg_type": "execute_reply"},
+						"parent_header": map[string]any{"msg_id": msg.Header.MsgID},
+						"content":       map[string]any{"status": "ok"},
+					})
+					_ = srvWriteFrame(rw.Writer, true, 0x1, reply)
+					_ = rw.Flush()
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+			rawURL := srv.URL + rbSentinelPath
+			sec, err := secreturl.Parse(rawURL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			opts := tc.opts
+			opts.Timeout = 5 * time.Second
+			opts.PollInterval = 10 * time.Millisecond
+			res, err := remoteboot.EnsureHealthy(context.Background(), sec, opts)
+			if err != nil {
+				rbNoLeak(t, rawURL, err)
+				t.Fatalf("EnsureHealthy error: %v", err)
+			}
+			if !res.Bootstrapped || res.KernelID != "k-reconf" {
+				t.Fatalf("expected Bootstrapped=true KernelID=k-reconf, got %+v (wsCalls=%d)", res, wsCalls.Load())
+			}
+			if wsCalls.Load() == 0 {
+				t.Fatalf("expected websocket bootstrap even though /proxy/8080/health was 200")
+			}
+			select {
+			case got := <-cmdCh:
+				if got != tc.wantCmd {
+					t.Fatalf("bootstrap cmd = %q, want %q", got, tc.wantCmd)
+				}
+				if strings.Contains(got, rbSentinelJWE) || strings.Contains(got, rbSentinelPath) {
+					t.Fatalf("secret leaked into bootstrap cmd: %q", got)
+				}
+			case <-time.After(time.Second):
+				t.Fatalf("bootstrap command was not captured")
+			}
+		})
+	}
+}
+
+func TestEnsureHealthyRejectsInvalidOptions(t *testing.T) {
+	cases := []struct {
+		name string
+		opts remoteboot.Options
+		want string
+	}{
+		{"kv_type_q8_0", remoteboot.Options{KVType: "q8_0"}, "unsupported kv_type: only f16 is supported on T4 sm_75"},
+		{"ctx_negative", remoteboot.Options{Ctx: -1}, "invalid context size"},
+		{"ctx_too_small", remoteboot.Options{Ctx: 128}, "invalid context size"},
+		{"model_bad_chars", remoteboot.Options{Model: "bad;rm -rf /"}, "invalid model id"},
+		{"model_parent_traversal", remoteboot.Options{Model: "../evil"}, "invalid model id"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer srv.Close()
+			rawURL := srv.URL + rbSentinelPath
+			sec, err := secreturl.Parse(rawURL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			opts := tc.opts
+			opts.Timeout = time.Second
+			_, err = remoteboot.EnsureHealthy(context.Background(), sec, opts)
+			if err == nil {
+				t.Fatalf("expected error containing %q", tc.want)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %q, want contains %q", err, tc.want)
+			}
+			rbNoLeak(t, rawURL, err)
+			if calls.Load() != 0 {
+				t.Fatalf("expected 0 HTTP calls for invalid options, got %d", calls.Load())
+			}
+		})
+	}
+}
+
 func TestEnsureHealthyExecuteReplyError(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {

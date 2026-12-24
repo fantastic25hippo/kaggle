@@ -617,6 +617,114 @@ func TestCLIUpStdinSkipAndFullBootstrap(t *testing.T) {
 	assertNoFileLeak(t, rawURL, pidfile, logfile)
 }
 
+func TestCLIUpReconfigureModelAndCtx(t *testing.T) {
+	bin := buildKgrun(t)
+	cmdCh := make(chan string, 1)
+	srv, rawURL := newMockCLIServer(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/proxy/8080/health"):
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		case strings.HasSuffix(r.URL.Path, "/api/kernels"):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[{"id":"k-up-rec"}]`))
+		case strings.Contains(r.URL.Path, "/api/kernels/k-up-rec/channels"):
+			conn, rw := hijackUpgrade(t, w, r)
+			if conn == nil {
+				return
+			}
+			defer conn.Close()
+			_, reqPayload, err := srvReadMaskedFrame(rw.Reader)
+			if err != nil {
+				return
+			}
+			var msg struct {
+				Header struct {
+					MsgID string `json:"msg_id"`
+				} `json:"header"`
+				Content struct {
+					Code string `json:"code"`
+				} `json:"content"`
+			}
+			if err := json.Unmarshal(reqPayload, &msg); err != nil {
+				return
+			}
+			cmdCh <- msg.Content.Code
+			reply, _ := json.Marshal(map[string]any{
+				"header":        map[string]any{"msg_id": "ru-rec", "msg_type": "execute_reply"},
+				"parent_header": map[string]any{"msg_id": msg.Header.MsgID},
+				"content":       map[string]any{"status": "ok"},
+			})
+			_ = srvWriteFrame(rw.Writer, true, 0x1, reply)
+			_ = rw.Flush()
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	_ = srv
+
+	tmp := t.TempDir()
+	pidfile := filepath.Join(tmp, "kgrun.pid")
+	logfile := filepath.Join(tmp, "kgrun.log")
+	addr := freeLoopbackAddr(t)
+	killPidfileOnCleanup(t, pidfile)
+
+	stdout, stderr, code := runKgrun(t, bin, baseEnvWithoutURL(), rawURL+"\n",
+		"up", "--model", "mellum", "--ctx", "65536", "--kv-type", "f16",
+		"--listen", addr, "--pidfile", pidfile, "--log", logfile, "--bootstrap-timeout", "10s")
+	if code != 0 {
+		t.Fatalf("kgrun up --model/--ctx/--kv-type failed exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	var out struct {
+		Ready        bool   `json:"ready"`
+		Listen       string `json:"listen"`
+		Bootstrapped bool   `json:"bootstrapped"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(stdout)), &out); err != nil {
+		t.Fatalf("invalid JSON %q: %v", stdout, err)
+	}
+	if !out.Ready || out.Listen != addr || !out.Bootstrapped {
+		t.Fatalf("unexpected up JSON: %+v", out)
+	}
+	wantCmd := "!curl -fsSL https://raw.githubusercontent.com/fantastic25hippo/kaggle/main/kaggle/bootstrap.sh | env KGRUN_MODEL=mellum KGRUN_CTX=65536 KGRUN_KV_TYPE=f16 bash"
+	select {
+	case got := <-cmdCh:
+		if got != wantCmd {
+			t.Fatalf("bootstrap cmd = %q, want %q", got, wantCmd)
+		}
+		if strings.Contains(got, testJWE) || strings.Contains(got, rawURL) {
+			t.Fatalf("secret leaked into bootstrap cmd: %q", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("expected remote WS bootstrap with forwarded env")
+	}
+	assertNoSecretLeak(t, rawURL, stdout, stderr)
+	assertNoFileLeak(t, rawURL, pidfile, logfile)
+}
+
+func TestCLIUpRejectsBadReconfigureFlags(t *testing.T) {
+	bin := buildKgrun(t)
+	rawURL := "http://127.0.0.1:1/k/123/" + testJWE + "/proxy"
+	env := append(baseEnvWithoutURL(), secreturl.EnvVar+"="+rawURL)
+	badArgs := [][]string{
+		{"up", "--kv-type", "q8_0"},
+		{"up", "--ctx", "100"},
+		{"up", "--ctx", "-1"},
+		{"up", "--model", "bad model"},
+		{"up", "--model", "../evil"},
+		{"up", "--skip-bootstrap", "--ctx", "65536"},
+		{"up", "--skip-bootstrap", "--reconfigure"},
+	}
+	for _, args := range badArgs {
+		stdout, stderr, code := runKgrun(t, bin, env, "", args...)
+		if code != 2 {
+			t.Fatalf("args=%v: expected exit 2, got %d (stdout=%q stderr=%q)", args, code, stdout, stderr)
+		}
+		assertNoSecretLeak(t, rawURL, stdout, stderr)
+	}
+}
+
 func TestCLIUpClipboardClearedAndForeignPIDPreserved(t *testing.T) {
 	bin := buildKgrun(t)
 	_, rawURL := newMockCLIServer(t, func(w http.ResponseWriter, r *http.Request) {
