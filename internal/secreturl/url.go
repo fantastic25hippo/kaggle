@@ -1,6 +1,7 @@
 package secreturl
 
 import (
+	"bufio"
 	"cmp"
 	"context"
 	"errors"
@@ -73,8 +74,10 @@ func Load(args []string, stdin io.Reader) (*SecretURL, error) {
 		return Parse(s)
 	}
 	if stdin != nil {
-		if b, err := io.ReadAll(io.LimitReader(stdin, 16<<10)); err == nil && strings.TrimSpace(string(b)) != "" {
-			return Parse(string(b))
+		for sc := bufio.NewScanner(io.LimitReader(stdin, 16<<10)); sc.Scan(); {
+			if s := strings.TrimSpace(sc.Text()); s != "" {
+				return Parse(s)
+			}
 		}
 	}
 	return nil, errors.New("missing " + EnvVar)
@@ -87,6 +90,22 @@ func ValidateLoopbackListen(addr string) error {
 }
 func IsSessionExpired(r *http.Response) bool {
 	return r == nil || r.StatusCode == 404 || (r.StatusCode >= 300 && r.StatusCode < 400) || strings.Contains(strings.ToLower(r.Header.Get("Content-Type")), "text/html")
+}
+func (u *SecretURL) WriteLine(w io.Writer) error {
+	_, err := io.WriteString(w, u.base+"\n")
+	return u.ScrubError(err)
+}
+func (u *SecretURL) WithTarget(sub string, fn func(scheme, host, reqURI string) error) error {
+	p, err := url.Parse(u.base)
+	if err != nil {
+		return u.ScrubError(err)
+	}
+	rel, q, hasQ := strings.Cut(sub, "?")
+	uri := strings.TrimRight(p.Path, "/") + "/" + strings.TrimPrefix(rel, "/")
+	if hasQ && q != "" {
+		uri += "?" + q
+	}
+	return u.ScrubError(fn(p.Scheme, p.Host, uri))
 }
 func (u *SecretURL) NewRequest(ctx context.Context, method, relPath, rawQuery string, body io.Reader) (*http.Request, error) {
 	req, err := http.NewRequestWithContext(ctx, method, u.base+"/"+strings.TrimPrefix(relPath, "/")+map[bool]string{true: "?" + rawQuery}[rawQuery != ""], body)
