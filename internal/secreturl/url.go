@@ -73,11 +73,9 @@ func Load(args []string, stdin io.Reader) (*SecretURL, error) {
 	if s := strings.TrimSpace(val); s != "" {
 		return Parse(s)
 	}
-	if stdin != nil {
-		for sc := bufio.NewScanner(io.LimitReader(stdin, 16<<10)); sc.Scan(); {
-			if s := strings.TrimSpace(sc.Text()); s != "" {
-				return Parse(s)
-			}
+	for sc := bufio.NewScanner(io.LimitReader(cmp.Or(stdin, io.Reader(strings.NewReader(""))), 16<<10)); sc.Scan(); {
+		if s := strings.TrimSpace(sc.Text()); s != "" {
+			return Parse(s)
 		}
 	}
 	return nil, errors.New("missing " + EnvVar)
@@ -96,16 +94,9 @@ func (u *SecretURL) WriteLine(w io.Writer) error {
 	return u.ScrubError(err)
 }
 func (u *SecretURL) WithTarget(sub string, fn func(scheme, host, reqURI string) error) error {
-	p, err := url.Parse(u.base)
-	if err != nil {
-		return u.ScrubError(err)
-	}
-	rel, q, hasQ := strings.Cut(sub, "?")
-	uri := strings.TrimRight(p.Path, "/") + "/" + strings.TrimPrefix(rel, "/")
-	if hasQ && q != "" {
-		uri += "?" + q
-	}
-	return u.ScrubError(fn(p.Scheme, p.Host, uri))
+	p, _ := url.Parse(u.base)
+	rel, q, _ := strings.Cut(sub, "?")
+	return u.ScrubError(fn(p.Scheme, p.Host, strings.TrimRight(p.Path, "/")+"/"+strings.TrimPrefix(rel, "/")+map[bool]string{true: "?" + q}[q != ""]))
 }
 func (u *SecretURL) NewRequest(ctx context.Context, method, relPath, rawQuery string, body io.Reader) (*http.Request, error) {
 	req, err := http.NewRequestWithContext(ctx, method, u.base+"/"+strings.TrimPrefix(relPath, "/")+map[bool]string{true: "?" + rawQuery}[rawQuery != ""], body)
