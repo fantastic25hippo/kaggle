@@ -39,16 +39,16 @@ Default `mellum` profile (`DOCUMENTED`): `65536` (`64K`) context window, `16384`
 | Pi model id | Manifest id | Context | Max tokens | KV | Split / GPUs | Status |
 | --- | --- | --- | --- | --- | --- | --- |
 | `kaggle/mellum` (default) | `mellum` | `64K` (`65536`) | `16384` | `f16` | `none` / `1x T4` (`0`) | `MEASURED` live |
-| `kaggle/qwen3.6-35b-a3b` | `qwen3.6-35b-a3b` | `128K` (`131072`) | `16384` | `f16` | `layer` / `2x T4` (`0,1`) | Manifest `DOCUMENTED`; dataset staging `MEASURED`; live inference `GAP` |
+| `kaggle/qwen3.6-35b-a3b` | `qwen3.6-35b-a3b` | `128K` (`131072`) | `16384` | `f16` | `layer` / `2x T4` (`0,1`) | Manifest `DOCUMENTED`; staging + dual-T4 live `MEASURED` (`2026-12-24`) |
 
-Optional `qwen3.6-35b-a3b` profile (`DOCUMENTED` manifest): `131072` (`128K`) context window, `16384` max tokens, FP16 (`f16`) KV cache, `reasoning: true`, `input: ["text"]`, `extra_args: ["--jinja", "-np", "1"]`, `split_mode: "layer"`, and `cuda_visible_devices: "0,1"`. It requires **dual T4 (`T4 x2`) with `--split-mode layer` and FP16 KV cache**; `default_model` remains `mellum`. Estimated dual-T4 `128K` FP16 KV VRAM footprint is `~25.6 GiB / 30.0 GiB` across `2x T4` (`ESTIMATE`, pending live verification); Qwen live inference is not measured (`GAP`).
+Optional `qwen3.6-35b-a3b` profile (`DOCUMENTED` manifest): `131072` (`128K`) context window, `16384` max tokens, FP16 (`f16`) KV cache, `reasoning: true`, `input: ["text"]`, `extra_args: ["--jinja", "-np", "1"]`, `split_mode: "layer"`, and `cuda_visible_devices: "0,1"`. It requires **dual T4 (`T4 x2`) with `--split-mode layer` and FP16 KV cache**; `default_model` remains `mellum`. Live `T4 x2` VRAM (`MEASURED`, `2026-12-24`): GPU 0 `12,645 MiB` + GPU 1 `12,097 MiB` = `24,742 / 30,720 MiB` (`24.16 GiB`, `5.84 GiB` headroom); model load `9.2 s` (`model_source=kaggle_input`).
 
 | Manifest key | Purpose | Label |
 | --- | --- | --- |
 | `schema_version` | Manifest schema version (`1`). | `DOCUMENTED` |
 | `default_model` | Model ID used when `--model` is omitted (default `mellum`). | `DOCUMENTED` |
-| `engine` | Engine archive `url`, `sha256`, and `kaggle_input_path` for local-first attachment lookup. | `DOCUMENTED` |
-| `models[]` | Declared models with `id`, `name`, `gguf_url`, `gguf_sha256`, `kaggle_input_path`, `cuda_visible_devices`, `split_mode`, `n_ctx`, `max_tokens`, `kv_type`, `reasoning`, optional `input`, and `extra_args`. | `DOCUMENTED` |
+| `engine` | Engine archive `url`, `sha256`, `kaggle_input_path` for local-first attachment lookup, and optional `kaggle_dataset` (`<owner>/<slug>`) for auto-mount fallback. | `DOCUMENTED` |
+| `models[]` | Declared models with `id`, `name`, `gguf_url`, `gguf_sha256`, `kaggle_input_path`, optional `kaggle_dataset` (`<owner>/<slug>`), `cuda_visible_devices`, `split_mode`, `n_ctx`, `max_tokens`, `kv_type`, `reasoning`, optional `input`, and `extra_args`. | `DOCUMENTED` |
 | `split_mode` | Allowlist `none` (single-GPU `1x T4`) or `layer` (multi-GPU `T4 x2`, i.e. `--split-mode layer`). Any other split mode is rejected. | `DOCUMENTED` |
 | `kv_type` | Must be `f16`; FP16 KV cache is mandatory on T4 `sm_75`. `q8_0` KV cache is rejected. | `DOCUMENTED` |
 
@@ -186,7 +186,7 @@ Then dispatch `delegate_task` with `{ providerInstanceId: "pi", model: "kaggle/<
 
 - **T4 `sm_75` FP16 KV invariant (`DOCUMENTED`)**: `kv_type` must be `f16` (`-ctk f16 -ctv f16`); the Go CLI and installers reject `q8_0` KV cache on T4 `sm_75`.
 - Manifest edits to `kaggle/models.json` apply to both `llama-server` (`-c <n_ctx>`, `-ctk f16 -ctv f16`) and Pi provider models (`contextWindow` / `maxTokens`) on the next sync and reconfigure (`DOCUMENTED`).
-- Use `"split_mode": "layer"` entries in `kaggle/models.json` for multi-GPU `T4 x2` models (`DOCUMENTED`); `qwen3.6-35b-a3b` uses `cuda_visible_devices: "0,1"` and `split_mode: "layer"` with FP16 (`f16`) KV cache. Estimated dual-T4 `128K` FP16 KV VRAM is `~25.6 GiB / 30.0 GiB` across `2x T4` (`ESTIMATE`, pending live verification); Qwen live inference remains `GAP`.
+- Use `"split_mode": "layer"` entries in `kaggle/models.json` for multi-GPU `T4 x2` models (`DOCUMENTED`); `qwen3.6-35b-a3b` uses `cuda_visible_devices: "0,1"` and `split_mode: "layer"` with FP16 (`f16`) KV cache. Live dual-T4 `128K` FP16 KV VRAM is `12,645 + 12,097 = 24,742 / 30,720 MiB` (`24.16 GiB`, `5.84 GiB` headroom), model load `9.2 s` (`model_source=kaggle_input`), prefill `1,661.33 tok/s` on a `24,504` tok Pi prompt, decode `64.01 tok/s` @ `0.5K` / `56.58 tok/s` @ `27.9K`, `f_keep=1.000`, graph reallocs `0/0`, Pi `kaggle/qwen3.6-35b-a3b` `~9 s` PASS (`MEASURED`, `2026-12-24`).
 
 ---
 
@@ -198,7 +198,7 @@ Exact dataset slugs and file paths matching `kaggle/models.json` `kaggle_input_p
 
 - **Engine** (`kgrun-engine-t4`): `kgrun-engine-t4/llama-server-t4-sm_75-cu130-7de1119f.tar.gz`
 - **Model** (`mellum2-1-12b-a2-5b-thinking-gguf`): `mellum2-1-12b-a2-5b-thinking-gguf/Mellum2.1-12B-A2.5B-Thinking-Q4_K_M.gguf`
-- **Model** (`qwen3.6-35b-a3b`; dataset `zainzulu/qwen3-6-35b-a3b-gguf`): `qwen3-6-35b-a3b-gguf/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf`
+- **Model** (`qwen3.6-35b-a3b`; dataset `zainzulu/qwen3-6-35b-a3b-gguf`): `datasets/zainzulu/qwen3-6-35b-a3b-gguf/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf` (mounts at `/kaggle/input/datasets/<owner>/<slug>/...`, i.e. `/kaggle/input/datasets/zainzulu/qwen3-6-35b-a3b-gguf/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf`; `DOCUMENTED`)
 
 ### Zero-Laptop-Egress HF -> Private Kaggle Dataset Staging (`MEASURED`, 2026-12-24)
 
@@ -245,21 +245,22 @@ kagglehub.dataset_upload("USERNAME/DATASET_SLUG", "/tmp/stage")
 ```
 
 - **Staging result (`MEASURED`, 2026-12-24):** `zainzulu/qwen3-6-35b-a3b-gguf` (`Qwen3.6-35B-A3B-UD-Q4_K_M.gguf`, `22.1 GB` / `21.1 GiB`): HF Xet `249 MB/s` download / `184 MB/s` reconstruction, SHA-256 `ac0e2c1189e055faa36eff361580e79c5bd6f8e76bffb4ce547f167d53e31a61` verified in place, `kagglehub.dataset_upload` `101 MB/s` (`03:39`), `0` laptop bytes, `0` GPU quota.
-- Qwen live inference on dual T4 is not yet measured (`GAP`); dual-T4 `128K` FP16 KV VRAM `~25.6 GiB / 30.0 GiB` across `2x T4` is `ESTIMATE` pending live verification.
+- **Qwen3.6-35B-A3B live dual-T4 result (`MEASURED`, `2026-12-24`):** `n_ctx=131072` FP16 KV (`--split-mode layer`, `cuda_visible_devices=0,1`); GPU 0 `12,645 MiB`, GPU 1 `12,097 MiB` (`24,742 / 30,720 MiB` = `24.16 GiB`, `5.84 GiB` headroom); `9.2 s` model load (`model_source=kaggle_input`); `1,661.33 tok/s` prefill on a `24,504` tok Pi prompt; `64.01 tok/s` decode @ `0.5K` / `56.58 tok/s` @ `27.9K`; `f_keep=1.000`; graph reallocs `0/0`; Pi `kaggle/qwen3.6-35b-a3b` `~9 s` PASS.
 
 One-time setup and daily use:
 
-1. Create/upload those private Kaggle Dataset(s) (or Private Model(s)) with the exact slugs/paths above so they mount under `/kaggle/input/<dataset-slug>/...` (`DOCUMENTED`). Datacenter-to-datacenter upload avoids laptop bandwidth (`MEASURED` in `KAGGLE_DISCOVERY_LOG.md` §5).
+1. Create/upload those private Kaggle Dataset(s) (or Private Model(s)) with the exact slugs/paths above so they mount under `/kaggle/input/datasets/<owner>/<slug>/...` (`DOCUMENTED`). Datacenter-to-datacenter upload avoids laptop bandwidth (`MEASURED` in `KAGGLE_DISCOVERY_LOG.md` §5).
 2. Attach the dataset(s) to the `T4 x2` notebook session.
 3. Start the session and run `kgrun up` as usual — **zero code changes required**.
 
 Resolution order for artifacts (`DOCUMENTED`):
 
-1. **Attached Kaggle Dataset/Model under `/kaggle/input`** — `kgrun` verifies the attached artifact's SHA-256 in place and passes the path directly to `llama-server -m`; logs report `engine_source=kaggle_input model_source=kaggle_input` (`DOCUMENTED`).
-2. **`/tmp/kgrun/` per-model session cache** — reused within the same Kaggle session (`DOCUMENTED`).
-3. **Anonymous Hugging Face fallback** — download and SHA-256 verify before use (`DOCUMENTED`).
+1. **Attached Kaggle Dataset/Model under `/kaggle/input`** — looks up `kaggle_input_path` at `/kaggle/input/datasets/<owner>/<slug>/...` with basename fallback, verifies the attached artifact's SHA-256 in place, and passes the path directly to `llama-server -m`; logs report `engine_source=kaggle_input model_source=kaggle_input` (`DOCUMENTED`).
+2. **Model-agnostic `kaggle_dataset` auto-mount fallback** — if the `/kaggle/input` lookup misses and the manifest entry has a non-empty optional `kaggle_dataset` (`<owner>/<slug>`, validated as `^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$` with no `..`) and `python3` is on `PATH`, `bootstrap.sh` runs the non-fatal `python3 -c 'import sys, kagglehub; print(kagglehub.dataset_download(sys.argv[1]))' "$handle"`; if the returned directory contains the target file (or a re-check finds it), `kgrun` verifies SHA-256 in place and uses it with source `kaggle_input`. The same generic handling applies to `engine.kaggle_dataset`; `bootstrap.sh` hardcodes no model ID, filename, or Kaggle username (`DOCUMENTED`).
+3. **`/tmp/kgrun/` per-model session cache** — reused within the same Kaggle session (`DOCUMENTED`).
+4. **Anonymous Hugging Face fallback** — if `kaggle_dataset` is unset or `kagglehub` auto-mount fails, download and SHA-256 verify before use without erroring (`DOCUMENTED`).
 
-Expected impact: cold Hugging Face streaming startup is `~86s` (`MEASURED`); with verified `/kaggle/input` attachments, cold startup drops to `~5-10s` (`ESTIMATE`, mostly `llama-server` weights load only).
+Expected impact: cold Hugging Face streaming startup is `~86s` (`MEASURED`); with verified `/kaggle/input` attachments, cold startup drops to `~5-10s` (`ESTIMATE`, mostly `llama-server` weights load only; Qwen3.6 `/kaggle/input` model load measured at `9.2 s`).
 
 ---
 
@@ -304,8 +305,8 @@ tail -n 60 /tmp/kgrun/llama-server.log
 | Live E2E smoke decode throughput (`2026-12-24 15:57 IST`) | `97.68 tok/s` | `MEASURED` |
 | Live E2E smoke prompt eval throughput (`2026-12-24 15:57 IST`) | `433.86 tok/s` | `MEASURED` |
 | Qwen3.6-35B-A3B (`22.1 GB` / `21.1 GiB`) HF Xet -> CPU Kaggle Notebook -> Private Dataset staging (`2026-12-24`) | `249 MB/s` download, `184 MB/s` reconstruction, `101 MB/s` upload (`03:39`), `0` laptop bytes, `0` GPU quota | `MEASURED` |
-| Qwen3.6-35B-A3B dual-T4 `128K` FP16 KV VRAM (`2x T4`) | `~25.6 GiB / 30.0 GiB` across `2x T4` | `ESTIMATE` (pending live verification) |
-| Qwen3.6-35B-A3B live Kaggle inference / `delegate_task` | Unverified | `GAP` |
+| Qwen3.6-35B-A3B live `T4 x2` `128K` (`131072`) FP16 KV memory/load (`2026-12-24`) | `--split-mode layer`, `cuda_visible_devices=0,1`; GPU 0 `12,645 MiB`, GPU 1 `12,097 MiB` = `24,742 / 30,720 MiB` (`24.16 GiB`, `5.84 GiB` headroom); model load `9.2 s` (`model_source=kaggle_input`) | `MEASURED` |
+| Qwen3.6-35B-A3B live `T4 x2` throughput + Pi turn (`2026-12-24`) | Prefill `1,661.33 tok/s` on `24,504` tok Pi prompt; decode `64.01 tok/s` @ `0.5K` / `56.58 tok/s` @ `27.9K`; `f_keep=1.000`; graph reallocs `0/0`; Pi `kaggle/qwen3.6-35b-a3b` `~9 s` PASS | `MEASURED` |
 
 - Live E2E smoke output contract (`MEASURED`, `2026-12-24 15:57 IST`): valid `reasoning_content`, `tool_calls` with `"index": 0`, `finish_reason: "tool_calls"`, `usage`, and `data: [DONE]`.
 - If a session expires (`~40 min` idle / HTTP `503` with `kaggle_session_expired`), start a fresh Kaggle `T4 x2` session and copy/paste the new `VSCode Compatible URL`.

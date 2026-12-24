@@ -32,9 +32,10 @@ const (
 	wantModelBURL       = "https://huggingface.co/avgrocketman/SecondTestModel-GGUF/resolve/0000000000000000000000000000000000000000/SecondTestModel-Q4_K_M.gguf"
 	wantModelBSHA256    = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 	wantModelBInputPath = "second-test-model-gguf/SecondTestModel-Q4_K_M.gguf"
-	wantQwenURL        = "https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF/resolve/4a3a39659678d382ccdb388bced90e5a711cd5ea/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf"
-	wantQwenSHA256     = "ac0e2c1189e055faa36eff361580e79c5bd6f8e76bffb4ce547f167d53e31a61"
-	wantQwenInputPath  = "qwen3-6-35b-a3b-gguf/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf"
+	wantQwenURL         = "https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF/resolve/4a3a39659678d382ccdb388bced90e5a711cd5ea/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf"
+	wantQwenSHA256      = "ac0e2c1189e055faa36eff361580e79c5bd6f8e76bffb4ce547f167d53e31a61"
+	wantQwenDataset     = "zainzulu/qwen3-6-35b-a3b-gguf"
+	wantQwenInputPath   = "datasets/zainzulu/qwen3-6-35b-a3b-gguf/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf"
 	wantManifestURL     = "https://raw.githubusercontent.com/fantastic25hippo/kaggle/main/kaggle/models.json"
 )
 
@@ -42,6 +43,7 @@ type manifestEngine struct {
 	URL             string `json:"url"`
 	SHA256          string `json:"sha256"`
 	KaggleInputPath string `json:"kaggle_input_path"`
+	KaggleDataset   string `json:"kaggle_dataset,omitempty"`
 }
 
 type manifestModel struct {
@@ -50,6 +52,7 @@ type manifestModel struct {
 	GGUFURL         string   `json:"gguf_url"`
 	GGUFSHA256      string   `json:"gguf_sha256"`
 	KaggleInputPath string   `json:"kaggle_input_path"`
+	KaggleDataset   string   `json:"kaggle_dataset,omitempty"`
 	CUDADevices     string   `json:"cuda_visible_devices"`
 	SplitMode       string   `json:"split_mode"`
 	NCtx            int      `json:"n_ctx"`
@@ -92,6 +95,7 @@ func qwenTestModel() manifestModel {
 		GGUFURL:         wantQwenURL,
 		GGUFSHA256:      wantQwenSHA256,
 		KaggleInputPath: wantQwenInputPath,
+		KaggleDataset:   wantQwenDataset,
 		CUDADevices:     "0,1",
 		SplitMode:       "layer",
 		NCtx:            131072,
@@ -191,6 +195,8 @@ func TestBootstrapStatic(t *testing.T) {
 		"-ctv",
 		"--split-mode layer",
 		"--host 127.0.0.1",
+		"python3",
+		"kagglehub.dataset_download",
 	}
 	for _, s := range mustContain {
 		if !strings.Contains(src, s) {
@@ -199,7 +205,8 @@ func TestBootstrapStatic(t *testing.T) {
 	}
 
 	mustNotContain := []*regexp.Regexp{
-		regexp.MustCompile(`(?i)\bpython[0-9.]*\b`),
+		regexp.MustCompile(`\bpython\b`),
+		regexp.MustCompile(`(?i)(zainzulu|qwen|mellum)`),
 		regexp.MustCompile(`\bjq\b`),
 		regexp.MustCompile(`\bnode\b`),
 		regexp.MustCompile(`/dev/shm`),
@@ -260,12 +267,13 @@ func TestBootstrapStatic(t *testing.T) {
 	if len(modelsArr) != 2 {
 		t.Fatalf("models.json models has %d entries, want 2", len(modelsArr))
 	}
-	for i, modelObj := range modelsArr {
-		assertJSONKeys(t, fmt.Sprintf("models.json models[%d]", i), modelObj,
-			"id", "name", "gguf_url", "gguf_sha256", "kaggle_input_path",
-			"cuda_visible_devices", "split_mode", "n_ctx", "max_tokens",
-			"kv_type", "reasoning", "input", "extra_args")
+	baseModelKeys := []string{
+		"id", "name", "gguf_url", "gguf_sha256", "kaggle_input_path",
+		"cuda_visible_devices", "split_mode", "n_ctx", "max_tokens",
+		"kv_type", "reasoning", "input", "extra_args",
 	}
+	assertJSONKeys(t, "models.json models[0]", modelsArr[0], baseModelKeys...)
+	assertJSONKeys(t, "models.json models[1]", modelsArr[1], append(baseModelKeys, "kaggle_dataset")...)
 }
 
 func assertJSONKeys(t *testing.T, label string, obj map[string]json.RawMessage, keys ...string) {
@@ -1916,4 +1924,225 @@ func TestBootstrapQwenRepoManifestLocalFirst(t *testing.T) {
 		"model_source=kaggle_input",
 	)
 	assertNoSecretsInLog(t, logText)
+}
+
+func installMockPython3(t *testing.T, h *bootstrapHarness) (string, string) {
+	t.Helper()
+	engineDir := filepath.Join(h.root, "kagglehub-engine")
+	modelDir := filepath.Join(h.root, "kagglehub-model")
+	for _, d := range []string{engineDir, modelDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	engineBytes, err := os.ReadFile(filepath.Join(h.fixtureDir, "engine.tar.gz"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	modelBytes, err := os.ReadFile(filepath.Join(h.fixtureDir, "model.gguf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	engineDest := filepath.Join(engineDir, filepath.Base(wantEngineInputPath))
+	if err := os.WriteFile(engineDest, engineBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	modelDest := filepath.Join(modelDir, filepath.Base(wantModelInputPath))
+	if err := os.WriteFile(modelDest, modelBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	script := `#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" >> "$STATE_DIR/python3.log"
+handle="${@: -1}"
+printf '%s\n' "$handle" >> "$STATE_DIR/python3.handles"
+case "$handle" in
+  owner/engine) printf '%s\n' "` + engineDir + `" ;;
+  owner/model) printf '%s\n' "` + modelDir + `" ;;
+  owner/fail) exit 1 ;;
+  *) exit 2 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(h.binDir, "python3"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return engineDir, modelDir
+}
+
+func TestBootstrapKaggleDatasetAutomount(t *testing.T) {
+	t.Run("empty_input_model_and_engine_automount", func(t *testing.T) {
+		h := newBootstrapHarness(t)
+		_, modelDir := installMockPython3(t, h)
+		manifest := writeModifiedManifest(t, func(m *manifestSpec) {
+			m.Engine.KaggleDataset = "owner/engine"
+			m.Models[0].KaggleDataset = "owner/model"
+		})
+		inputDir := filepath.Join(h.root, "empty-kaggle-input")
+		if err := os.MkdirAll(inputDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		out, err := h.runEnv("KGRUN_MANIFEST_FILE="+manifest, "KAGGLE_INPUT_DIR="+inputDir)
+		if err != nil {
+			t.Fatalf("automount run failed: %v\noutput:\n%s", err, out)
+		}
+		assertNoNonHealthCurls(t, h)
+		if hashes := h.hashes(); len(hashes) != 2 {
+			t.Fatalf("expected 2 sha256sum calls (engine+model), got %d", len(hashes))
+		}
+		pythonCalls := readLines(t, filepath.Join(h.stateDir, "python3.log"))
+		if len(pythonCalls) != 2 {
+			t.Fatalf("expected 2 python3 dataset_download calls, got %v", pythonCalls)
+		}
+		for _, call := range pythonCalls {
+			if !strings.Contains(call, "kagglehub.dataset_download") {
+				t.Fatalf("python3 call missing kagglehub.dataset_download: %s", call)
+			}
+		}
+		handles := readLines(t, filepath.Join(h.stateDir, "python3.handles"))
+		if len(handles) != 2 || handles[0] != "owner/engine" || handles[1] != "owner/model" {
+			t.Fatalf("unexpected python3 handles: %v", handles)
+		}
+
+		modelPath := filepath.Join(modelDir, filepath.Base(wantModelInputPath))
+		argsStr := h.serverArgs()
+		if !strings.Contains(argsStr, "-m "+modelPath) {
+			t.Fatalf("expected server -m %q, got: %s", modelPath, argsStr)
+		}
+		cacheModel := filepath.Join(h.kgrunDir, "models", "mellum", "model.gguf")
+		if _, err := os.Stat(cacheModel); !os.IsNotExist(err) {
+			t.Fatalf("expected NO copy of model into cache %s", cacheModel)
+		}
+		logText := readServerLog(t, h)
+		startup := findLogLineByEvent(t, logText, "startup", "")
+		assertLogContainsFields(t, startup,
+			"engine_source=kaggle_input",
+			"model_source=kaggle_input",
+		)
+		assertNoSecretsInLog(t, logText)
+	})
+
+	t.Run("model_automount_without_engine_dataset", func(t *testing.T) {
+		h := newBootstrapHarness(t)
+		_, modelDir := installMockPython3(t, h)
+		manifest := writeModifiedManifest(t, func(m *manifestSpec) {
+			m.Models[0].KaggleDataset = "owner/model"
+		})
+		inputDir := filepath.Join(h.root, "empty-kaggle-input")
+		if err := os.MkdirAll(inputDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		out, err := h.runEnv("KGRUN_MANIFEST_FILE="+manifest, "KAGGLE_INPUT_DIR="+inputDir)
+		if err != nil {
+			t.Fatalf("model automount run failed: %v\noutput:\n%s", err, out)
+		}
+		downloads := h.downloads()
+		if len(downloads) != 1 || downloads[0] != "engine" {
+			t.Fatalf("expected only engine HF download, got %v", downloads)
+		}
+		modelPath := filepath.Join(modelDir, filepath.Base(wantModelInputPath))
+		if argsStr := h.serverArgs(); !strings.Contains(argsStr, "-m "+modelPath) {
+			t.Fatalf("expected server -m %q, got: %s", modelPath, argsStr)
+		}
+		calls := readLines(t, filepath.Join(h.stateDir, "python3.log"))
+		if len(calls) != 1 || !strings.Contains(calls[0], "kagglehub.dataset_download") {
+			t.Fatalf("expected 1 python3 kagglehub.dataset_download call, got %v", calls)
+		}
+		if handles := readLines(t, filepath.Join(h.stateDir, "python3.handles")); len(handles) != 1 || handles[0] != "owner/model" {
+			t.Fatalf("unexpected python3 handles: %v", handles)
+		}
+		logText := readServerLog(t, h)
+		startup := findLogLineByEvent(t, logText, "startup", "")
+		assertLogContainsFields(t, startup,
+			"engine_source=hf",
+			"model_source=kaggle_input",
+		)
+	})
+
+	t.Run("kagglehub_failure_falls_back_to_hf", func(t *testing.T) {
+		h := newBootstrapHarness(t)
+		installMockPython3(t, h)
+		manifest := writeModifiedManifest(t, func(m *manifestSpec) {
+			m.Models[0].KaggleDataset = "owner/fail"
+		})
+		inputDir := filepath.Join(h.root, "empty-kaggle-input")
+		if err := os.MkdirAll(inputDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		out, err := h.runEnv("KGRUN_MANIFEST_FILE="+manifest, "KAGGLE_INPUT_DIR="+inputDir)
+		if err != nil {
+			t.Fatalf("kagglehub failure fallback run failed: %v\noutput:\n%s", err, out)
+		}
+		downloads := h.downloads()
+		if len(downloads) != 2 || downloads[0] != "engine" || downloads[1] != "model" {
+			t.Fatalf("expected HF fallback downloads engine,model, got %v", downloads)
+		}
+		if handles := readLines(t, filepath.Join(h.stateDir, "python3.handles")); len(handles) != 1 || handles[0] != "owner/fail" {
+			t.Fatalf("unexpected python3 handles: %v", handles)
+		}
+		cacheModel := filepath.Join(h.kgrunDir, "models", "mellum", "model.gguf")
+		if data, err := os.ReadFile(cacheModel); err != nil || !bytes.Equal(data, h.modelBytes) {
+			t.Fatalf("expected HF fallback cache model at %s (err=%v)", cacheModel, err)
+		}
+		logText := readServerLog(t, h)
+		startup := findLogLineByEvent(t, logText, "startup", "")
+		assertLogContainsFields(t, startup,
+			"engine_source=hf",
+			"model_source=hf",
+		)
+	})
+
+	t.Run("omitted_kaggle_dataset_skips_python3", func(t *testing.T) {
+		h := newBootstrapHarness(t)
+		installMockPython3(t, h)
+		inputDir := filepath.Join(h.root, "empty-kaggle-input")
+		if err := os.MkdirAll(inputDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		out, err := h.runEnv("KAGGLE_INPUT_DIR=" + inputDir)
+		if err != nil {
+			t.Fatalf("omitted dataset run failed: %v\noutput:\n%s", err, out)
+		}
+		if _, err := os.Stat(filepath.Join(h.stateDir, "python3.log")); !os.IsNotExist(err) {
+			t.Fatalf("python3 must not be invoked when kaggle_dataset is omitted")
+		}
+		downloads := h.downloads()
+		if len(downloads) != 2 || downloads[0] != "engine" || downloads[1] != "model" {
+			t.Fatalf("expected HF downloads engine,model, got %v", downloads)
+		}
+		logText := readServerLog(t, h)
+		startup := findLogLineByEvent(t, logText, "startup", "")
+		assertLogContainsFields(t, startup,
+			"engine_source=hf",
+			"model_source=hf",
+		)
+	})
+
+	t.Run("invalid_kaggle_dataset_handle_skips_python3", func(t *testing.T) {
+		h := newBootstrapHarness(t)
+		installMockPython3(t, h)
+		manifest := writeModifiedManifest(t, func(m *manifestSpec) {
+			m.Models[0].KaggleDataset = "../owner/model"
+		})
+		inputDir := filepath.Join(h.root, "empty-kaggle-input")
+		if err := os.MkdirAll(inputDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		out, err := h.runEnv("KGRUN_MANIFEST_FILE="+manifest, "KAGGLE_INPUT_DIR="+inputDir)
+		if err != nil {
+			t.Fatalf("invalid handle fallback run failed: %v\noutput:\n%s", err, out)
+		}
+		if _, err := os.Stat(filepath.Join(h.stateDir, "python3.log")); !os.IsNotExist(err) {
+			t.Fatalf("python3 must not be invoked for an invalid dataset handle")
+		}
+		downloads := h.downloads()
+		if len(downloads) != 2 || downloads[0] != "engine" || downloads[1] != "model" {
+			t.Fatalf("expected HF downloads engine,model, got %v", downloads)
+		}
+	})
 }
