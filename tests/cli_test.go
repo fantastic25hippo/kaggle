@@ -388,3 +388,298 @@ func TestCLIServeEndToEndPathBSSE(t *testing.T) {
 	}
 	assertNoSecretLeak(t, rawURL, stdout.String()+body, stderrBuf.String())
 }
+
+func killPidfileOnCleanup(t *testing.T, pidfile string) {
+	t.Helper()
+	t.Cleanup(func() {
+		b, err := os.ReadFile(pidfile)
+		if err != nil {
+			return
+		}
+		var pid int
+		if err := json.Unmarshal(bytes.TrimSpace(b), &pid); err != nil || pid <= 0 {
+			return
+		}
+		if p, err := os.FindProcess(pid); err == nil {
+			_ = p.Signal(syscall.SIGTERM)
+			time.Sleep(150 * time.Millisecond)
+			_ = p.Kill()
+		}
+	})
+}
+
+func freeLoopbackAddr(t *testing.T) string {
+	t.Helper()
+	ln, err := (&http.Server{Addr: "127.0.0.1:0"}).Addr, error(nil)
+	_ = ln
+	_ = err
+	s := httptest.NewUnstartedServer(http.NotFoundHandler())
+	addr := s.Listener.Addr().String()
+	s.Close()
+	return addr
+}
+
+func readPidfile(t *testing.T, pidfile string) int {
+	t.Helper()
+	b, err := os.ReadFile(pidfile)
+	if err != nil {
+		t.Fatalf("read pidfile: %v", err)
+	}
+	var pid int
+	if err := json.Unmarshal(bytes.TrimSpace(b), &pid); err != nil || pid <= 0 {
+		t.Fatalf("invalid pidfile %q: %v", string(b), err)
+	}
+	return pid
+}
+
+func assertNoFileLeak(t *testing.T, rawURL string, paths ...string) {
+	t.Helper()
+	for _, p := range paths {
+		b, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		assertNoSecretLeak(t, rawURL, string(b), "")
+	}
+}
+
+func TestCLIServeSingleLineOpenPipe(t *testing.T) {
+	bin := buildKgrun(t)
+	_, rawURL := newMockCLIServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, "serve", "--listen", "127.0.0.1:0")
+	cmd.Env = baseEnvWithoutURL()
+	stdinPipe, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stdinPipe.Close()
+	stderrPipe, err := cmd.StderrPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	lineCh := make(chan string, 1)
+	go func() {
+		sc := bufio.NewScanner(stderrPipe)
+		if sc.Scan() {
+			lineCh <- sc.Text()
+			return
+		}
+		lineCh <- ""
+	}()
+	// Write single line and intentionally keep stdinPipe OPEN (no EOF).
+	if _, err := stdinPipe.Write([]byte(rawURL + "\n")); err != nil {
+		_ = cmd.Process.Kill()
+		t.Fatal(err)
+	}
+	var addr string
+	select {
+	case line := <-lineCh:
+		if !strings.HasPrefix(line, "kgrun listening on 127.0.0.1:") {
+			_ = cmd.Process.Kill()
+			t.Fatalf("expected startup without EOF, got: %q", line)
+		}
+		addr = strings.TrimPrefix(line, "kgrun listening on ")
+	case <-time.After(3 * time.Second):
+		_ = cmd.Process.Kill()
+		t.Fatal("kgrun serve blocked waiting for EOF on stdin")
+	}
+	resp, err := http.Get("http://" + addr + "/health")
+	if err != nil {
+		_ = cmd.Process.Kill()
+		t.Fatalf("health GET failed: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		_ = cmd.Process.Kill()
+		t.Fatalf("expected 200 /health, got %d", resp.StatusCode)
+	}
+	_ = cmd.Process.Signal(syscall.SIGTERM)
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("clean shutdown failed: %v", err)
+	}
+}
+
+func TestCLIUpStdinSkipAndFullBootstrap(t *testing.T) {
+	bin := buildKgrun(t)
+	var healthHits int
+	srv, rawURL := newMockCLIServer(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/proxy/8080/health"):
+			healthHits++
+			w.Header().Set("Content-Type", "application/json")
+			if healthHits == 1 {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		case strings.HasSuffix(r.URL.Path, "/api/kernels"):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[{"id":"k-up-1"}]`))
+		case strings.Contains(r.URL.Path, "/api/kernels/k-up-1/channels"):
+			conn, rw := hijackUpgrade(t, w, r)
+			if conn == nil {
+				return
+			}
+			defer conn.Close()
+			_, reqPayload, err := srvReadMaskedFrame(rw.Reader)
+			if err != nil {
+				return
+			}
+			var msg struct {
+				Header struct {
+					MsgID string `json:"msg_id"`
+				} `json:"header"`
+			}
+			_ = json.Unmarshal(reqPayload, &msg)
+			reply, _ := json.Marshal(map[string]any{
+				"header":        map[string]any{"msg_id": "ru1", "msg_type": "execute_reply"},
+				"parent_header": map[string]any{"msg_id": msg.Header.MsgID},
+				"content":       map[string]any{"status": "ok"},
+			})
+			_ = srvWriteFrame(rw.Writer, true, 0x1, reply)
+			_ = rw.Flush()
+		case strings.HasSuffix(r.URL.Path, "/proxy/8080/v1/chat/completions"):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"ok","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"hi"}}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	_ = srv
+
+	tmp := t.TempDir()
+	pidfile := filepath.Join(tmp, "kgrun.pid")
+	logfile := filepath.Join(tmp, "kgrun.log")
+	addr := freeLoopbackAddr(t)
+	killPidfileOnCleanup(t, pidfile)
+
+	// 1) Full bootstrap via stdin pipe
+	stdout, stderr, code := runKgrun(t, bin, baseEnvWithoutURL(), rawURL+"\n",
+		"up", "--listen", addr, "--pidfile", pidfile, "--log", logfile, "--bootstrap-timeout", "10s")
+	if code != 0 {
+		t.Fatalf("kgrun up failed exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	var out struct {
+		Ready        bool   `json:"ready"`
+		Listen       string `json:"listen"`
+		Bootstrapped bool   `json:"bootstrapped"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(stdout)), &out); err != nil {
+		t.Fatalf("invalid JSON %q: %v", stdout, err)
+	}
+	if !out.Ready || out.Listen != addr || !out.Bootstrapped {
+		t.Fatalf("unexpected up JSON: %+v", out)
+	}
+	assertNoSecretLeak(t, rawURL, stdout, stderr)
+	assertNoFileLeak(t, rawURL, pidfile, logfile)
+	firstPID := readPidfile(t, pidfile)
+
+	// Proxy serves /health and /v1/chat/completions
+	resp, err := http.Get("http://" + addr + "/health")
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("proxy /health failed: resp=%v err=%v", resp, err)
+	}
+	resp.Body.Close()
+
+	// 2) Second kgrun up with --skip-bootstrap replaces old kgrun PID
+	stdout, stderr, code = runKgrun(t, bin, baseEnvWithoutURL(), rawURL+"\n",
+		"up", "--skip-bootstrap", "--listen", addr, "--pidfile", pidfile, "--log", logfile)
+	if code != 0 {
+		t.Fatalf("second kgrun up failed exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	out = struct {
+		Ready        bool   `json:"ready"`
+		Listen       string `json:"listen"`
+		Bootstrapped bool   `json:"bootstrapped"`
+	}{}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(stdout)), &out); err != nil || !out.Ready || out.Bootstrapped {
+		t.Fatalf("unexpected second up JSON %q err=%v", stdout, err)
+	}
+	secondPID := readPidfile(t, pidfile)
+	if secondPID == firstPID {
+		t.Fatalf("expected new PID to replace old PID %d", firstPID)
+	}
+	// Old PID should be dead
+	if p, err := os.FindProcess(firstPID); err == nil {
+		if err := p.Signal(syscall.Signal(0)); err == nil {
+			t.Fatalf("expected old kgrun PID %d to be stopped", firstPID)
+		}
+	}
+	assertNoSecretLeak(t, rawURL, stdout, stderr)
+	assertNoFileLeak(t, rawURL, pidfile, logfile)
+}
+
+func TestCLIUpClipboardClearedAndForeignPIDPreserved(t *testing.T) {
+	bin := buildKgrun(t)
+	_, rawURL := newMockCLIServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	tmp := t.TempDir()
+	clipState := filepath.Join(tmp, "clip.txt")
+	if err := os.WriteFile(clipState, []byte(rawURL), 0600); err != nil {
+		t.Fatal(err)
+	}
+	mockBin := filepath.Join(tmp, "bin")
+	if err := os.MkdirAll(mockBin, 0755); err != nil {
+		t.Fatal(err)
+	}
+	xclipScript := "#!/bin/sh\nif [ \"$1\" = \"-o\" ]; then\n  cat \"" + clipState + "\"\nelse\n  cat > \"" + clipState + "\"\nfi\n"
+	if err := os.WriteFile(filepath.Join(mockBin, "xclip"), []byte(xclipScript), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Start a foreign non-kgrun process (sleep) and put its PID in pidfile.
+	sleeper := exec.Command("sleep", "30")
+	if err := sleeper.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sleeper.Process.Kill(); _ = sleeper.Wait() }()
+
+	pidfile := filepath.Join(tmp, "kgrun.pid")
+	logfile := filepath.Join(tmp, "kgrun.log")
+	if err := os.WriteFile(pidfile, []byte(strings.TrimSpace(string(mustJSON(sleeper.Process.Pid)))+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	addr := freeLoopbackAddr(t)
+	killPidfileOnCleanup(t, pidfile)
+
+	var env []string
+	for _, kv := range baseEnvWithoutURL() {
+		if strings.HasPrefix(kv, "PATH=") {
+			env = append(env, "PATH="+mockBin+":"+strings.TrimPrefix(kv, "PATH="))
+		} else if !strings.HasPrefix(kv, "WAYLAND_DISPLAY=") {
+			env = append(env, kv)
+		}
+	}
+	stdout, stderr, code := runKgrun(t, bin, env, "",
+		"up", "--from-clipboard", "--skip-bootstrap", "--listen", addr, "--pidfile", pidfile, "--log", logfile)
+	if code != 0 {
+		t.Fatalf("kgrun up --from-clipboard failed exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	// Clipboard MUST be cleared immediately.
+	afterClip, err := os.ReadFile(clipState)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(strings.TrimSpace(string(afterClip))) != 0 {
+		t.Fatalf("expected clipboard cleared, got non-empty (%d bytes)", len(afterClip))
+	}
+	// Foreign sleep process MUST still be alive.
+	if err := sleeper.Process.Signal(syscall.Signal(0)); err != nil {
+		t.Fatalf("foreign non-kgrun PID %d was killed: %v", sleeper.Process.Pid, err)
+	}
+	assertNoSecretLeak(t, rawURL, stdout, stderr)
+	assertNoFileLeak(t, rawURL, pidfile, logfile)
+}
+
+func mustJSON(v any) []byte {
+	b, _ := json.Marshal(v)
+	return b
+}
