@@ -4,7 +4,8 @@
   "engine": {
     "url": "https://huggingface.co/avgrocketman/colab-compile-cache/resolve/165e20b760de22163de47254fe7f63515e57f23e/cpp/llamacpp/7de1119f/t4-sm_75-cu130/llama-server-t4-sm_75-cu130-7de1119f.tar.gz",
     "sha256": "83d7c9d3e5573cdd4f9f95fb008a881c49b95aa0fa4741fc21f40d68a8850867",
-    "kaggle_input_path": "kgrun-engine-t4/llama-server-t4-sm_75-cu130-7de1119f.tar.gz"
+    "kaggle_input_path": "datasets/zainzulu/kgrun-engine-t4/llama-server-t4-sm_75-cu130-7de1119f.tar.gz",
+    "kaggle_dataset": "zainzulu/kgrun-engine-t4"
   },
   "models": [
     {

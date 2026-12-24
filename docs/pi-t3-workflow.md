@@ -196,7 +196,7 @@ Kaggle includes **`429.5 GB`** total private mountable storage (`214.75 GB` Priv
 
 Exact dataset slugs and file paths matching `kaggle/models.json` `kaggle_input_path` entries (`DOCUMENTED`):
 
-- **Engine** (`kgrun-engine-t4`): `kgrun-engine-t4/llama-server-t4-sm_75-cu130-7de1119f.tar.gz`
+- **Engine** (dataset `zainzulu/kgrun-engine-t4`; `engine.kaggle_dataset: zainzulu/kgrun-engine-t4`; `kaggle_input_path`: `datasets/zainzulu/kgrun-engine-t4/llama-server-t4-sm_75-cu130-7de1119f.tar.gz`; mounts at `/kaggle/input/datasets/zainzulu/kgrun-engine-t4/llama-server-t4-sm_75-cu130-7de1119f.tar.gz`; `MEASURED`, `2026-12-25`: `66.1 MB` uploaded in `<1 s` at `109 MB/s`, `0` laptop bytes, `0` GPU hours, enabling zero-HF-pull cold boots for both engine and model)
 - **Model** (`mellum2-1-12b-a2-5b-thinking-gguf`): `mellum2-1-12b-a2-5b-thinking-gguf/Mellum2.1-12B-A2.5B-Thinking-Q4_K_M.gguf`
 - **Model** (`qwen3.6-35b-a3b`; dataset `zainzulu/qwen3-6-35b-a3b-gguf`): `datasets/zainzulu/qwen3-6-35b-a3b-gguf/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf` (mounts at `/kaggle/input/datasets/<owner>/<slug>/...`, i.e. `/kaggle/input/datasets/zainzulu/qwen3-6-35b-a3b-gguf/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf`; `DOCUMENTED`)
 

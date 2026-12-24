@@ -25,7 +25,8 @@ import (
 const (
 	wantEngineURL       = "https://huggingface.co/avgrocketman/colab-compile-cache/resolve/165e20b760de22163de47254fe7f63515e57f23e/cpp/llamacpp/7de1119f/t4-sm_75-cu130/llama-server-t4-sm_75-cu130-7de1119f.tar.gz"
 	wantEngineSHA256    = "83d7c9d3e5573cdd4f9f95fb008a881c49b95aa0fa4741fc21f40d68a8850867"
-	wantEngineInputPath = "kgrun-engine-t4/llama-server-t4-sm_75-cu130-7de1119f.tar.gz"
+	wantEngineDataset   = "zainzulu/kgrun-engine-t4"
+	wantEngineInputPath = "datasets/zainzulu/kgrun-engine-t4/llama-server-t4-sm_75-cu130-7de1119f.tar.gz"
 	wantModelURL        = "https://huggingface.co/avgrocketman/Mellum2.1-12B-A2.5B-Thinking-GGUF/resolve/c5575f4ff6969b858a1c1c80b78a32c987aa99d9/Mellum2.1-12B-A2.5B-Thinking-Q4_K_M.gguf"
 	wantModelSHA256     = "ecc4d5b8107fc219e23c494b2d107552137637b6c6002ee713e0ba8af7fa2755"
 	wantModelInputPath  = "mellum2-1-12b-a2-5b-thinking-gguf/Mellum2.1-12B-A2.5B-Thinking-Q4_K_M.gguf"
@@ -243,6 +244,7 @@ func TestBootstrapStatic(t *testing.T) {
 			URL:             wantEngineURL,
 			SHA256:          wantEngineSHA256,
 			KaggleInputPath: wantEngineInputPath,
+			KaggleDataset:   wantEngineDataset,
 		},
 		Models: []manifestModel{defaultTestModel(), qwenTestModel()},
 	}
@@ -259,7 +261,7 @@ func TestBootstrapStatic(t *testing.T) {
 	if err := json.Unmarshal(rootObj["engine"], &engineObj); err != nil {
 		t.Fatal(err)
 	}
-	assertJSONKeys(t, "models.json engine", engineObj, "url", "sha256", "kaggle_input_path")
+	assertJSONKeys(t, "models.json engine", engineObj, "url", "sha256", "kaggle_input_path", "kaggle_dataset")
 	var modelsArr []map[string]json.RawMessage
 	if err := json.Unmarshal(rootObj["models"], &modelsArr); err != nil {
 		t.Fatal(err)

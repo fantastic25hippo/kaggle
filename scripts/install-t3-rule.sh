@@ -74,6 +74,8 @@ const BLOCK = [
   '- If the user pasted a Kaggle URL, pipe it via `stdin`: `printf \'%s\\n\' \'<URL>\' | kgrun up`.',
   '- If the user said `"Kaggle GPU is up"` (URL on clipboard), run `kgrun up --from-clipboard` (reads & immediately clears clipboard, auto-bootstraps Kaggle if needed, starts detached proxy on `127.0.0.1:18080`).',
   '- Default `mellum` runs use `64K` (`65536`) context, `16384` max tokens, and FP16 (`f16`) KV cache on `1x T4`; never use `q8_0` KV cache on T4 `sm_75`.',
+  '- Opt-in manifest models: `kaggle/mellum` (`64K` / `65536` on `1x T4`) and `kaggle/qwen3.6-35b-a3b` (`128K` / `131072` on `T4 x2` with `--split-mode layer` and `cuda_visible_devices` `"0,1"`).',
+  '- To boot Qwen3.6-35B-A3B on dual T4: first sync Pi via `./scripts/install-pi-provider.sh --model qwen3.6-35b-a3b --ctx 131072`, then run `kgrun up --from-clipboard --model qwen3.6-35b-a3b`.',
   '- Once JSON `{"ready":true,"listen":"127.0.0.1:18080",...}` is returned, call `orchestrator_capabilities({ refresh: true })`.',
   '- Inside T3 Code, dispatch the Pi subagent via `delegate_task` with `{ providerInstanceId: "pi", model: "kaggle/<id>", options: { thinking: "off" } }` (default `model: "kaggle/mellum"`) and send follow-ups with `t3_thread_send`.',
   '- Outside T3 Code only (fallback), dispatch raw CLI: `pi --provider kaggle --model <id> --no-session -p "<prompt>"` (default `id` is `mellum`: `pi --provider kaggle --model mellum --no-session -p "<prompt>"`).',
