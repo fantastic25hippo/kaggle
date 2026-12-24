@@ -989,7 +989,7 @@ func TestInstallPiProviderDefaultRepoManifest(t *testing.T) {
 	script := installScriptPath(t)
 	repoManifest := filepath.Join(repoRoot(t), "kaggle", "models.json")
 	if _, err := os.Stat(repoManifest); err != nil {
-		t.Skip("kaggle/models.json lives in parallel Worktree A; verified after merge")
+		t.Fatalf("missing kaggle/models.json: %v", err)
 	}
 
 	tmp := t.TempDir()
