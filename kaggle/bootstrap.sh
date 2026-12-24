@@ -297,6 +297,44 @@ health_ok() {
   curl -fsS --max-time 2 "$HEALTH_URL" >/dev/null 2>&1
 }
 
+utc_now() {
+  date -u '+%Y-%m-%dT%H:%M:%SZ'
+}
+
+log_vram_snapshot() {
+  local stage="$1"
+  local ts cuda raw idx name used total driver
+  ts="$(utc_now)"
+
+  if ! command -v nvidia-smi >/dev/null 2>&1; then
+    printf '[kgrun-bootstrap] ts=%s event=vram_snapshot stage=%s status=skipped reason=nvidia_smi_absent\n' "$ts" "$stage" >> "$LOG_FILE"
+    return 0
+  fi
+
+  cuda="$(nvidia-smi 2>/dev/null | awk '/CUDA Version:/ {for (i=1;i<=NF;i++) if ($i=="Version:" && $(i-1)=="CUDA") {print $(i+1); exit}}' || true)"
+  if [[ -z "$cuda" ]]; then
+    cuda="unknown"
+  fi
+
+  raw="$(nvidia-smi --query-gpu=index,name,memory.used,memory.total,driver_version --format=csv,noheader,nounits 2>/dev/null || true)"
+  if [[ -z "$raw" ]]; then
+    printf '[kgrun-bootstrap] ts=%s event=vram_snapshot stage=%s status=unavailable\n' "$ts" "$stage" >> "$LOG_FILE"
+    return 0
+  fi
+
+  while IFS=$'\037' read -r idx name used total driver; do
+    [[ -n "${idx}${name}${used}${total}${driver}" ]] || continue
+    printf '[kgrun-bootstrap] ts=%s event=vram_snapshot stage=%s gpu=%s name="%s" vram_used_mib=%s vram_total_mib=%s driver=%s cuda=%s\n' \
+      "$ts" "$stage" "$idx" "$name" "$used" "$total" "$driver" "$cuda" >> "$LOG_FILE"
+  done < <(printf '%s\n' "$raw" | awk -F ',' '
+    /^[[:space:]]*$/ { next }
+    NF >= 5 {
+      for (i = 1; i <= 5; i++) gsub(/^[[:space:]]+|[[:space:]]+$/, "", $i)
+      printf "%s\037%s\037%s\037%s\037%s\n", $1, $2, $3, $4, $5
+    }')
+  return 0
+}
+
 is_llama_pid() {
   local pid="$1" cmdline comm
   [[ "$pid" =~ ^[0-9]+$ ]] || return 1
@@ -395,16 +433,20 @@ fi
 
 mkdir -p "$KGRUN_DIR"
 
+LAST_FETCH_SOURCE=""
+
 fetch_verified() {
   local url="$1"
   local dest="$2"
   local expected_sha="$3"
   local marker="$4"
+  LAST_FETCH_SOURCE=""
 
   if [[ -f "$marker" && -f "$dest" ]]; then
     local cached_sha
     cached_sha="$(awk 'NR==1 {print $1}' "$marker")"
     if [[ "$cached_sha" == "$expected_sha" ]]; then
+      LAST_FETCH_SOURCE="cache"
       return 0
     fi
   fi
@@ -445,6 +487,7 @@ fetch_verified() {
   mv -f "$tmp_dest" "$dest"
   printf '%s\n' "$expected_sha" > "$marker"
   rm -rf "$tmp_dir"
+  LAST_FETCH_SOURCE="hf"
 }
 
 find_kaggle_input() {
@@ -496,12 +539,14 @@ MODEL_CACHE_PATH="${MODEL_CACHE_DIR}/model.gguf"
 MODEL_FETCH_MARKER="${MODEL_CACHE_DIR}/model.gguf.sha256"
 MODEL_INPUT_MARKER="${MODEL_CACHE_DIR}/input.verified"
 
+ENGINE_SOURCE=""
 need_unpack=1
 if [[ -f "$UNPACK_MARKER" && -d "$BIN_DIR" ]]; then
   unpacked_sha="$(awk 'NR==1 {print $1}' "$UNPACK_MARKER")"
   existing_bin="$(find "$BIN_DIR" -type f -name llama-server | awk 'NR==1')"
   if [[ "$unpacked_sha" == "$ENGINE_SHA256" && -n "$existing_bin" ]]; then
     need_unpack=0
+    ENGINE_SOURCE="cache"
   fi
 fi
 
@@ -512,9 +557,11 @@ if [[ $need_unpack -eq 1 ]]; then
     mkdir -p "$KGRUN_DIR"
     verify_local_file "$local_engine" "$ENGINE_SHA256" "${KGRUN_DIR}/engine.local.verified"
     ENGINE_TAR_SRC="$local_engine"
+    ENGINE_SOURCE="kaggle_input"
   else
     fetch_verified "$ENGINE_URL" "$ENGINE_TAR" "$ENGINE_SHA256" "$ENGINE_MARKER"
     ENGINE_TAR_SRC="$ENGINE_TAR"
+    ENGINE_SOURCE="$LAST_FETCH_SOURCE"
   fi
   rm -rf "$BIN_DIR"
   mkdir -p "$BIN_DIR"
@@ -530,13 +577,16 @@ fi
 chmod +x "$LLAMA_BIN"
 
 mkdir -p "$MODEL_CACHE_DIR"
+MODEL_SOURCE=""
 local_model="$(find_kaggle_input "$MODEL_INPUT_PATH" "$MODEL_URL" || true)"
 if [[ -n "$local_model" ]]; then
   verify_local_file "$local_model" "$MODEL_SHA256" "$MODEL_INPUT_MARKER"
   MODEL_PATH="$local_model"
+  MODEL_SOURCE="kaggle_input"
 else
   fetch_verified "$MODEL_URL" "$MODEL_CACHE_PATH" "$MODEL_SHA256" "$MODEL_FETCH_MARKER"
   MODEL_PATH="$MODEL_CACHE_PATH"
+  MODEL_SOURCE="$LAST_FETCH_SOURCE"
 fi
 
 export LD_LIBRARY_PATH="$(dirname "$LLAMA_BIN")${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
@@ -559,7 +609,12 @@ if (( ${#EXTRA_ARGS[@]} > 0 )); then
   done
 fi
 
-nohup env CUDA_VISIBLE_DEVICES="$CUDA_DEVS" "$LLAMA_BIN" "${SERVER_ARGS[@]}" </dev/null > "$LOG_FILE" 2>&1 &
+: > "$LOG_FILE"
+printf '[kgrun-bootstrap] ts=%s event=startup model=%s n_ctx=%s kv_type=%s cuda_visible_devices=%s split_mode=%s engine_source=%s model_source=%s\n' \
+  "$(utc_now)" "$MODEL_ID" "$EFFECTIVE_CTX" "$EFFECTIVE_KV" "$CUDA_DEVS" "$SPLIT_MODE" "$ENGINE_SOURCE" "$MODEL_SOURCE" >> "$LOG_FILE"
+log_vram_snapshot pre_launch
+
+nohup env CUDA_VISIBLE_DEVICES="$CUDA_DEVS" "$LLAMA_BIN" "${SERVER_ARGS[@]}" </dev/null >> "$LOG_FILE" 2>&1 &
 SERVER_PID=$!
 
 write_active() {
@@ -588,6 +643,9 @@ while [[ $elapsed -lt $KGRUN_HEALTH_WAIT_SECS ]]; do
   fi
   if health_ok; then
     write_active "$SERVER_PID"
+    log_vram_snapshot post_health
+    printf '[kgrun-bootstrap] ts=%s event=ready model=%s n_ctx=%s kv_type=%s engine_source=%s model_source=%s\n' \
+      "$(utc_now)" "$MODEL_ID" "$EFFECTIVE_CTX" "$EFFECTIVE_KV" "$ENGINE_SOURCE" "$MODEL_SOURCE" >> "$LOG_FILE"
     exit 0
   fi
   sleep 1
