@@ -40,8 +40,7 @@ func run(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	if args[1] == "probe" {
-		rep := probe.Run(ctx, secret, nil)
-		if json.NewEncoder(os.Stdout).Encode(rep) != nil || !rep.OK {
+		if rep := probe.Run(ctx, secret, nil); json.NewEncoder(os.Stdout).Encode(rep) != nil || !rep.OK {
 			return 1
 		}
 		return 0

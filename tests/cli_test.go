@@ -75,7 +75,7 @@ func assertNoSecretLeak(t *testing.T, rawURL, stdout, stderr string) {
 	}
 }
 
-func newMockKaggle(t *testing.T, handler http.HandlerFunc) (*httptest.Server, string) {
+func newMockCLIServer(t *testing.T, handler http.HandlerFunc) (*httptest.Server, string) {
 	t.Helper()
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
@@ -83,7 +83,7 @@ func newMockKaggle(t *testing.T, handler http.HandlerFunc) (*httptest.Server, st
 }
 
 func TestProbeRunHealthyAndUnreachable(t *testing.T) {
-	_, rawURL := newMockKaggle(t, func(w http.ResponseWriter, r *http.Request) {
+	_, rawURL := newMockCLIServer(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("User-Agent") != secreturl.UserAgent {
 			http.Error(w, "missing UA", http.StatusForbidden)
 			return
@@ -104,7 +104,7 @@ func TestProbeRunHealthyAndUnreachable(t *testing.T) {
 		t.Fatalf("expected healthy report, got %+v", rep)
 	}
 
-	dead, deadURL := newMockKaggle(t, func(http.ResponseWriter, *http.Request) {})
+	dead, deadURL := newMockCLIServer(t, func(http.ResponseWriter, *http.Request) {})
 	dead.Close()
 	deadSec, err := secreturl.Parse(deadURL)
 	if err != nil {
@@ -122,7 +122,7 @@ func TestProbeRunHealthyAndUnreachable(t *testing.T) {
 
 func TestCLIProbeEnvAndStdin(t *testing.T) {
 	bin := buildKgrun(t)
-	_, rawURL := newMockKaggle(t, func(w http.ResponseWriter, r *http.Request) {
+	_, rawURL := newMockCLIServer(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("User-Agent") != secreturl.UserAgent {
 			http.Error(w, "missing UA", http.StatusForbidden)
 			return
@@ -179,7 +179,7 @@ func TestCLIProbeExpiredCases(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			srv, rawURL := newMockKaggle(t, tc.handler)
+			srv, rawURL := newMockCLIServer(t, tc.handler)
 			if tc.close {
 				srv.Close()
 			}
@@ -227,7 +227,7 @@ func TestCLIArgAndListenValidation(t *testing.T) {
 
 func TestCLIServeStartAndGracefulShutdown(t *testing.T) {
 	bin := buildKgrun(t)
-	_, rawURL := newMockKaggle(t, func(w http.ResponseWriter, r *http.Request) {
+	_, rawURL := newMockCLIServer(t, func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
 	for _, sig := range []os.Signal{syscall.SIGTERM, syscall.SIGINT} {
@@ -280,4 +280,111 @@ func TestCLIServeStartAndGracefulShutdown(t *testing.T) {
 			assertNoSecretLeak(t, rawURL, stdout.String(), stderrBuf.String())
 		})
 	}
+}
+
+func TestCLIServeEndToEndPathBSSE(t *testing.T) {
+	bin := buildKgrun(t)
+	var gotStream any
+	var gotHasStreamOpts bool
+	_, rawURL := newMockCLIServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("User-Agent") != secreturl.UserAgent {
+			http.Error(w, "missing UA", http.StatusForbidden)
+			return
+		}
+		if r.Method != http.MethodPost || !strings.HasSuffix(r.URL.Path, "/proxy/8080/v1/chat/completions") {
+			http.NotFound(w, r)
+			return
+		}
+		var reqBody map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&reqBody); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		gotStream = reqBody["stream"]
+		_, gotHasStreamOpts = reqBody["stream_options"]
+		time.Sleep(80 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"chatcmpl-e2e","created":1,"model":"m","system_fingerprint":"fp","choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","reasoning_content":"think","content":"hi","tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}]}}],"usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}}`))
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, "serve", "--listen", "127.0.0.1:0", "--keepalive-comment-interval", "20ms")
+	cmd.Env = append(baseEnvWithoutURL(), secreturl.EnvVar+"="+rawURL)
+	var stdout bytes.Buffer
+	cmd.Stdout = &stdout
+	stderrPipe, err := cmd.StderrPipe()
+	if err != nil {
+		t.Fatalf("stderr pipe: %v", err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	lineCh := make(chan string, 1)
+	var stderrBuf bytes.Buffer
+	go func() {
+		sc := bufio.NewScanner(stderrPipe)
+		first := true
+		for sc.Scan() {
+			line := sc.Text()
+			stderrBuf.WriteString(line + "\n")
+			if first {
+				first = false
+				lineCh <- line
+			}
+		}
+		if first {
+			lineCh <- ""
+		}
+	}()
+	var addr string
+	select {
+	case line := <-lineCh:
+		if !strings.HasPrefix(line, "kgrun listening on 127.0.0.1:") {
+			_ = cmd.Process.Kill()
+			t.Fatalf("unexpected startup line: %q", line)
+		}
+		addr = strings.TrimPrefix(line, "kgrun listening on ")
+	case <-time.After(5 * time.Second):
+		_ = cmd.Process.Kill()
+		t.Fatal("timed out waiting for startup line")
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+addr+"/v1/chat/completions",
+		strings.NewReader(`{"model":"m","stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"go"}]}`))
+	if err != nil {
+		_ = cmd.Process.Kill()
+		t.Fatalf("new req: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		_ = cmd.Process.Kill()
+		t.Fatalf("post: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
+		_ = cmd.Process.Kill()
+		t.Fatalf("unexpected response status=%d ct=%q", resp.StatusCode, resp.Header.Get("Content-Type"))
+	}
+	var rawSSE bytes.Buffer
+	_, _ = rawSSE.ReadFrom(resp.Body)
+	body := rawSSE.String()
+
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatalf("sigterm: %v", err)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("expected exit 0 on SIGTERM, got %v stderr=%q", err, stderrBuf.String())
+	}
+
+	if gotStream != false || gotHasStreamOpts {
+		t.Fatalf("upstream request not rewritten: stream=%v has_stream_options=%v", gotStream, gotHasStreamOpts)
+	}
+	for _, want := range []string{": keep-alive", `"reasoning_content":"think"`, `"content":"hi"`, `"index":0`, `"finish_reason":"tool_calls"`, `"usage":`, "data: [DONE]"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("SSE output missing %q: %s", want, body)
+		}
+	}
+	assertNoSecretLeak(t, rawURL, stdout.String()+body, stderrBuf.String())
 }

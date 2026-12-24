@@ -2,23 +2,18 @@ package proxy
 
 import (
 	"bytes"
-	"context"
+	"cmp"
 	"encoding/json"
-	"errors"
 	"fmt"
+	"github.com/fantastic25hippo/kaggle/internal/secreturl"
 	"io"
 	"log/slog"
 	"net/http"
 	"strings"
 	"time"
-
-	"github.com/fantastic25hippo/kaggle/internal/secreturl"
 )
 
-const (
-	DefaultKeepAliveCommentInterval = 5 * time.Second
-	DefaultUpstreamTimeout          = 5 * time.Minute
-)
+const DefaultKeepAliveCommentInterval, DefaultUpstreamTimeout = 5 * time.Second, 5 * time.Minute
 
 type Config struct {
 	Secret                   *secreturl.SecretURL
@@ -28,7 +23,6 @@ type Config struct {
 	OnActivity               func()
 	Logger                   *slog.Logger
 }
-
 type Handler struct {
 	s   *secreturl.SecretURL
 	c   *http.Client
@@ -37,70 +31,39 @@ type Handler struct {
 	log *slog.Logger
 }
 
-type upRes struct {
-	st   int
-	ct   string
-	body []byte
-	exp  bool
-	err  error
-}
-
-type compJSON struct {
-	ID, Model         string
-	SystemFingerprint string `json:"system_fingerprint"`
-	Created           any
-	Usage             any
-	Choices           []struct {
-		Index        int
-		FinishReason any `json:"finish_reason"`
-		Message      struct {
-			Role             string
-			ReasoningContent *string          `json:"reasoning_content"`
-			Content          any              `json:"content"`
-			ToolCalls        []map[string]any `json:"tool_calls"`
-		}
-	}
-}
-
 func New(cfg Config) (*Handler, error) {
 	if cfg.Secret == nil {
-		return nil, errors.New("proxy requires non-nil SecretURL")
+		return nil, fmt.Errorf("nil SecretURL")
 	}
-	if cfg.KeepAliveCommentInterval <= 0 {
-		cfg.KeepAliveCommentInterval = DefaultKeepAliveCommentInterval
-	}
-	if cfg.UpstreamTimeout <= 0 {
-		cfg.UpstreamTimeout = DefaultUpstreamTimeout
-	}
-	if cfg.Client == nil {
-		cfg.Client = cfg.Secret.HTTPClient(nil, cfg.UpstreamTimeout)
-	}
-	if cfg.Logger == nil {
-		cfg.Logger = slog.Default()
-	}
-	return &Handler{cfg.Secret, cfg.Client, cfg.KeepAliveCommentInterval, cfg.OnActivity, cfg.Logger}, nil
+	return &Handler{cfg.Secret, cmp.Or(cfg.Client, cfg.Secret.HTTPClient(nil, cmp.Or(max(0, cfg.UpstreamTimeout), DefaultUpstreamTimeout))), cmp.Or(max(0, cfg.KeepAliveCommentInterval), DefaultKeepAliveCommentInterval), cfg.OnActivity, cmp.Or(cfg.Logger, slog.Default())}, nil
 }
-
 func writeJSON(w http.ResponseWriter, code int, body string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
 	_, _ = io.WriteString(w, body)
 }
-
-func writeSSE(w http.ResponseWriter, fl http.Flusher, payload string) {
-	_, _ = io.WriteString(w, payload)
-	if fl != nil {
-		fl.Flush()
+func (h *Handler) doUpstream(r *http.Request, body []byte) (int, string, []byte, bool, error) {
+	var resp *http.Response
+	req, err := h.s.NewRequest(r.Context(), r.Method, "/proxy/8080"+r.URL.Path, r.URL.RawQuery, bytes.NewReader(body))
+	if err == nil {
+		req.Header.Set("Content-Type", r.Header.Get("Content-Type"))
+		req.Header.Set("Accept", r.Header.Get("Accept"))
+		resp, err = h.c.Do(req)
 	}
+	if err != nil {
+		return 0, "", nil, false, h.s.ScrubError(err)
+	}
+	defer resp.Body.Close()
+	b, re := io.ReadAll(resp.Body)
+	return resp.StatusCode, resp.Header.Get("Content-Type"), b, secreturl.IsSessionExpired(resp), h.s.ScrubError(re)
 }
-
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	wrote := false
 	defer func() {
 		if rec := recover(); rec != nil {
 			h.log.Error("proxy panic", "err", h.s.Scrub(fmt.Sprint(rec)))
 			if !wrote {
-				writeJSON(w, http.StatusInternalServerError, `{"error":{"code":"internal_error","message":"internal proxy error"}}`)
+				writeJSON(w, 500, `{"error":{"code":"internal_error","message":"internal proxy error"}}`)
 			}
 		}
 	}()
@@ -109,136 +72,101 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		defer h.act()
 	}
 	if strings.Contains(r.URL.Path, "..") || (r.URL.Path != "/health" && !strings.HasPrefix(r.URL.Path, "/v1/")) {
-		writeJSON(w, http.StatusNotFound, `{"error":{"code":"not_found","message":"route not allowed"}}`)
+		writeJSON(w, 404, `{"error":{"code":"not_found","message":"route not allowed"}}`)
 		return
 	}
 	body, _ := io.ReadAll(r.Body)
-	if r.Method == http.MethodPost && r.URL.Path == "/v1/chat/completions" {
-		var p map[string]any
-		if json.Unmarshal(body, &p) == nil && p["stream"] == true {
-			p["stream"] = false
-			delete(p, "stream_options")
-			rw, _ := json.Marshal(p)
-			h.serveSSE(w, r, rw, &wrote)
-			return
-		}
-	}
-	res := h.doUpstream(r.Context(), r.Method, "/proxy/8080"+r.URL.Path, r.URL.RawQuery, body, r.Header)
-	if res.err != nil || res.exp {
-		writeJSON(w, http.StatusServiceUnavailable, secreturl.SessionExpiredJSON)
+	var p map[string]any
+	if r.Method == "POST" && r.URL.Path == "/v1/chat/completions" && json.Unmarshal(body, &p) == nil && p["stream"] == true {
+		p["stream"] = false
+		delete(p, "stream_options")
+		rw, _ := json.Marshal(p)
+		h.serveSSE(w, r, rw, &wrote)
 		return
 	}
-	h.writeRes(w, res, &wrote)
+	if st, ct, b, exp, err := h.doUpstream(r, body); err != nil || exp {
+		writeJSON(w, 503, secreturl.SessionExpiredJSON)
+	} else {
+		w.Header().Set("Content-Type", ct)
+		wrote = true
+		w.WriteHeader(st)
+		_, _ = io.WriteString(w, h.s.Scrub(string(b)))
+	}
 }
-
-func (h *Handler) writeRes(w http.ResponseWriter, res upRes, wrote *bool) {
-	if res.ct != "" {
-		w.Header().Set("Content-Type", res.ct)
-	}
-	*wrote = true
-	w.WriteHeader(res.st)
-	_, _ = io.WriteString(w, h.s.Scrub(string(res.body)))
-}
-
-func (h *Handler) doUpstream(ctx context.Context, method, relPath, rawQuery string, body []byte, srcHdr http.Header) upRes {
-	req, err := h.s.NewRequest(ctx, method, relPath, rawQuery, bytes.NewReader(body))
-	if err != nil {
-		return upRes{err: err}
-	}
-	for _, k := range []string{"Content-Type", "Accept"} {
-		if v := srcHdr.Get(k); v != "" {
-			req.Header.Set(k, v)
-		}
-	}
-	resp, err := h.c.Do(req)
-	if err != nil {
-		return upRes{err: h.s.ScrubError(err)}
-	}
-	defer resp.Body.Close()
-	b, re := io.ReadAll(resp.Body)
-	return upRes{resp.StatusCode, resp.Header.Get("Content-Type"), b, secreturl.IsSessionExpired(resp), h.s.ScrubError(re)}
-}
-
 func (h *Handler) serveSSE(w http.ResponseWriter, r *http.Request, body []byte, wrote *bool) {
-	ch := make(chan upRes, 1)
-	go func() {
-		ch <- h.doUpstream(r.Context(), r.Method, "/proxy/8080"+r.URL.Path, r.URL.RawQuery, body, r.Header)
-	}()
-	fl, _ := w.(http.Flusher)
-	start := func() {
-		if !*wrote {
-			w.Header().Set("Content-Type", "text/event-stream")
-			w.Header().Set("Cache-Control", "no-cache")
-			w.WriteHeader(http.StatusOK)
-			*wrote = true
-		}
-	}
-	fail := func() {
-		if !*wrote {
-			writeJSON(w, http.StatusServiceUnavailable, secreturl.SessionExpiredJSON)
-			return
-		}
-		writeSSE(w, fl, "data: "+secreturl.SessionExpiredJSON+"\n\n")
-	}
-	tk := time.NewTicker(h.iv)
+	done, tk := make(chan struct{}), time.NewTicker(h.iv)
+	st, ct, b, exp, err, msg := 0, "", []byte(nil), false, error(nil), ""
 	defer tk.Stop()
+	go func() { st, ct, b, exp, err = h.doUpstream(r, body); close(done) }()
 	for {
 		select {
-		case res := <-ch:
-			if res.err != nil || res.exp {
-				fail()
+		case <-done:
+			if st != 200 && !exp && err == nil && !*wrote {
+				w.Header().Set("Content-Type", ct)
+				*wrote = true
+				w.WriteHeader(st)
+				_, _ = io.WriteString(w, h.s.Scrub(string(b)))
 				return
 			}
-			if res.st != http.StatusOK && !*wrote {
-				h.writeRes(w, res, wrote)
-				return
+			db, fb, ce := buildChunks(b)
+			msg = fmt.Sprintf("data: %s\n\ndata: %s\n\ndata: [DONE]\n\n", h.s.Scrub(string(db)), h.s.Scrub(string(fb)))
+			if err != nil || exp || st != 200 || ce != nil {
+				if !*wrote {
+					writeJSON(w, 503, secreturl.SessionExpiredJSON)
+					return
+				}
+				msg = "data: " + secreturl.SessionExpiredJSON + "\n\n"
 			}
-			db, fb, err := buildChunks(res.body)
-			if res.st != http.StatusOK || err != nil {
-				fail()
-				return
-			}
-			start()
-			writeSSE(w, fl, fmt.Sprintf("data: %s\n\ndata: %s\n\ndata: [DONE]\n\n", h.s.Scrub(string(db)), h.s.Scrub(string(fb))))
-			return
 		case <-tk.C:
-			start()
-			writeSSE(w, fl, ": keep-alive\n\n")
+			msg = ": keep-alive\n\n"
 		case <-r.Context().Done():
 			return
 		}
+		if !*wrote {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.Header().Set("Cache-Control", "no-cache")
+			w.WriteHeader(200)
+			*wrote = true
+		}
+		_, _ = io.WriteString(w, msg)
+		_ = http.NewResponseController(w).Flush()
+		if msg != ": keep-alive\n\n" {
+			return
+		}
 	}
 }
-
 func buildChunks(raw []byte) ([]byte, []byte, error) {
-	var c compJSON
+	var c map[string]any
 	if err := json.Unmarshal(raw, &c); err != nil {
 		return nil, nil, err
 	}
-	dcs, fcs := make([]any, 0, len(c.Choices)), make([]any, 0, len(c.Choices))
-	for _, ch := range c.Choices {
-		d := map[string]any{"role": ch.Message.Role}
-		if ch.Message.ReasoningContent != nil {
-			d["reasoning_content"] = *ch.Message.ReasoningContent
-		}
-		if ch.Message.Content != nil {
-			d["content"] = ch.Message.Content
-		}
-		if len(ch.Message.ToolCalls) > 0 {
-			for i := range ch.Message.ToolCalls {
-				ch.Message.ToolCalls[i]["index"] = i
+	choices, _ := c["choices"].([]any)
+	dcs, fcs := make([]any, 0, len(choices)), make([]any, 0, len(choices))
+	for _, rc := range choices {
+		ch, _ := rc.(map[string]any)
+		msg, _ := ch["message"].(map[string]any)
+		d := map[string]any{"role": msg["role"]}
+		for _, k := range []string{"reasoning_content", "content"} {
+			if msg[k] != nil {
+				d[k] = msg[k]
 			}
-			d["tool_calls"] = ch.Message.ToolCalls
 		}
-		dcs = append(dcs, map[string]any{"index": ch.Index, "delta": d, "finish_reason": nil})
-		fcs = append(fcs, map[string]any{"index": ch.Index, "delta": map[string]any{}, "finish_reason": ch.FinishReason})
+		if tcs, _ := msg["tool_calls"].([]any); len(tcs) > 0 {
+			for i, rt := range tcs {
+				rt.(map[string]any)["index"] = i
+			}
+			d["tool_calls"] = tcs
+		}
+		dcs, fcs = append(dcs, map[string]any{"index": ch["index"], "delta": d, "finish_reason": nil}), append(fcs, map[string]any{"index": ch["index"], "delta": map[string]any{}, "finish_reason": ch["finish_reason"]})
 	}
-	dc := map[string]any{"object": "chat.completion.chunk", "id": c.ID, "created": c.Created, "model": c.Model, "system_fingerprint": c.SystemFingerprint, "choices": dcs}
-	fc := map[string]any{"object": "chat.completion.chunk", "id": c.ID, "created": c.Created, "model": c.Model, "system_fingerprint": c.SystemFingerprint, "choices": fcs}
-	if c.Usage != nil {
-		fc["usage"] = c.Usage
+	c["object"], c["choices"] = "chat.completion.chunk", dcs
+	usage := c["usage"]
+	delete(c, "usage")
+	db, e1 := json.Marshal(c)
+	c["choices"] = fcs
+	if usage != nil {
+		c["usage"] = usage
 	}
-	db, e1 := json.Marshal(dc)
-	fb, e2 := json.Marshal(fc)
-	return db, fb, errors.Join(e1, e2)
+	fb, e2 := json.Marshal(c)
+	return db, fb, cmp.Or(e1, e2)
 }
