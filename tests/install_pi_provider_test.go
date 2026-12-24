@@ -1003,29 +1003,29 @@ func TestInstallPiProviderDefaultRepoManifest(t *testing.T) {
 		t.Fatalf("default repo manifest install failed: %v\n%s", err, out)
 	}
 
-	provider, _ := readKaggleProvider(t, modelsFile)
-	pmap, ok := provider.(map[string]any)
-	if !ok {
-		t.Fatalf("providers.kaggle is not an object: %#v", provider)
+	provider, doc := readKaggleProvider(t, modelsFile)
+	mellum := expectedModel("mellum", "Mellum2.1-12B-A2.5B-Thinking", true, []any{"text"}, 65536, 16384)
+	qwen := expectedModel("qwen3.6-35b-a3b", "Qwen3.6-35B-A3B-UD-Q4_K_M", true, []any{"text"}, 131072, 16384)
+	wantProvider := buildExpectedProvider(t, mellum, qwen)
+	if !reflect.DeepEqual(provider, wantProvider) {
+		t.Fatalf("default repo manifest providers.kaggle mismatch:\ngot:  %#v\nwant: %#v", provider, wantProvider)
 	}
-	models, ok := pmap["models"].([]any)
-	if !ok || len(models) == 0 {
-		t.Fatalf("providers.kaggle.models missing or empty: %#v", pmap["models"])
+	if _, hasDefaultModel := doc["defaultModel"]; hasDefaultModel {
+		t.Fatalf("default repo manifest install must not add Pi defaultModel: %#v", doc)
 	}
-	foundMellum := false
-	for _, m := range models {
-		mm, ok := m.(map[string]any)
-		if !ok {
-			continue
-		}
-		if mm["id"] == "mellum" {
-			foundMellum = true
-			if mm["contextWindow"] != float64(65536) || mm["maxTokens"] != float64(16384) {
-				t.Fatalf("default repo manifest mellum contextWindow/maxTokens mismatch: contextWindow=%#v maxTokens=%#v", mm["contextWindow"], mm["maxTokens"])
-			}
-		}
+	if _, hasDefaultProvider := doc["defaultProvider"]; hasDefaultProvider {
+		t.Fatalf("default repo manifest install must not add Pi defaultProvider: %#v", doc)
 	}
-	if !foundMellum {
-		t.Fatalf("default repo manifest did not register kaggle/mellum: %#v", models)
+
+	manifestRaw, err := os.ReadFile(repoManifest)
+	if err != nil {
+		t.Fatalf("read repo manifest: %v", err)
+	}
+	var manifestDoc map[string]any
+	if err := json.Unmarshal(manifestRaw, &manifestDoc); err != nil {
+		t.Fatalf("parse repo manifest: %v", err)
+	}
+	if manifestDoc["default_model"] != "mellum" {
+		t.Fatalf("repo manifest default_model = %#v, want mellum", manifestDoc["default_model"])
 	}
 }

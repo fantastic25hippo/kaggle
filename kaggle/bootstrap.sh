@@ -254,6 +254,7 @@ MODEL_NAME="$(manifest_get "models.${TARGET_IDX}.name")"
 MODEL_URL="$(manifest_get "models.${TARGET_IDX}.gguf_url")"
 MODEL_SHA256="$(manifest_get "models.${TARGET_IDX}.gguf_sha256")"
 MODEL_INPUT_PATH="$(manifest_get "models.${TARGET_IDX}.kaggle_input_path")"
+MODEL_KAGGLE_DATASET="$(manifest_get "models.${TARGET_IDX}.kaggle_dataset")"
 CUDA_DEVS="$(manifest_get "models.${TARGET_IDX}.cuda_visible_devices")"
 SPLIT_MODE="$(manifest_get "models.${TARGET_IDX}.split_mode")"
 MANIFEST_CTX="$(manifest_get "models.${TARGET_IDX}.n_ctx")"
@@ -262,6 +263,7 @@ MANIFEST_KV_TYPE="$(manifest_get "models.${TARGET_IDX}.kv_type")"
 ENGINE_URL="$(manifest_get engine.url)"
 ENGINE_SHA256="$(manifest_get engine.sha256)"
 ENGINE_INPUT_PATH="$(manifest_get engine.kaggle_input_path)"
+ENGINE_KAGGLE_DATASET="$(manifest_get engine.kaggle_dataset)"
 
 EXTRA_ARGS=()
 extra_idx=0
@@ -490,12 +492,30 @@ fetch_verified() {
   LAST_FETCH_SOURCE="hf"
 }
 
-find_kaggle_input() {
-  local rel_path="$1" url="$2" fname="" raw="" found=""
-  [[ -d "$KAGGLE_INPUT_DIR" ]] || return 1
+valid_kaggle_handle() {
+  local handle="$1"
+  [[ "$handle" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || return 1
+  [[ "$handle" != *".."* ]] || return 1
+  return 0
+}
+
+automount_kaggle_dataset() {
+  local handle="$1" dl_dir=""
+  valid_kaggle_handle "$handle" || return 1
+  command -v python3 >/dev/null 2>&1 || return 1
+  dl_dir="$(python3 -c 'import sys, kagglehub; print(kagglehub.dataset_download(sys.argv[1]))' "$handle" 2>/dev/null || true)"
+  if [[ -z "$dl_dir" || ! -d "$dl_dir" ]]; then
+    return 1
+  fi
+  printf '%s\n' "$dl_dir"
+}
+
+find_file_under() {
+  local root_dir="$1" rel_path="$2" url="$3" fname="" raw="" found=""
+  [[ -d "$root_dir" ]] || return 1
   if [[ -n "$rel_path" && "$rel_path" != /* && "$rel_path" != *..* ]]; then
-    if [[ -f "${KAGGLE_INPUT_DIR}/${rel_path}" ]]; then
-      printf '%s\n' "${KAGGLE_INPUT_DIR}/${rel_path}"
+    if [[ -f "${root_dir}/${rel_path}" ]]; then
+      printf '%s\n' "${root_dir}/${rel_path}"
       return 0
     fi
   fi
@@ -507,10 +527,39 @@ find_kaggle_input() {
     fname="${raw%%[?#]*}"
   fi
   [[ -n "$fname" ]] || return 1
-  found="$(find "$KAGGLE_INPUT_DIR" -maxdepth 6 -type f -name "$fname" 2>/dev/null | awk 'NR==1')"
+  found="$(find "$root_dir" -maxdepth 6 -type f -name "$fname" 2>/dev/null | awk 'NR==1')"
   if [[ -n "$found" ]]; then
     printf '%s\n' "$found"
     return 0
+  fi
+  return 1
+}
+
+find_kaggle_input() {
+  find_file_under "$KAGGLE_INPUT_DIR" "$1" "$2"
+}
+
+resolve_local_input() {
+  local rel_path="$1" url="$2" dataset="$3" found="" mounted=""
+  found="$(find_kaggle_input "$rel_path" "$url" || true)"
+  if [[ -n "$found" ]]; then
+    printf '%s\n' "$found"
+    return 0
+  fi
+  if [[ -n "$dataset" ]]; then
+    mounted="$(automount_kaggle_dataset "$dataset" || true)"
+    if [[ -n "$mounted" ]]; then
+      found="$(find_file_under "$mounted" "$rel_path" "$url" || true)"
+      if [[ -n "$found" ]]; then
+        printf '%s\n' "$found"
+        return 0
+      fi
+    fi
+    found="$(find_kaggle_input "$rel_path" "$url" || true)"
+    if [[ -n "$found" ]]; then
+      printf '%s\n' "$found"
+      return 0
+    fi
   fi
   return 1
 }
@@ -552,7 +601,7 @@ fi
 
 if [[ $need_unpack -eq 1 ]]; then
   ENGINE_TAR_SRC=""
-  local_engine="$(find_kaggle_input "$ENGINE_INPUT_PATH" "$ENGINE_URL" || true)"
+  local_engine="$(resolve_local_input "$ENGINE_INPUT_PATH" "$ENGINE_URL" "$ENGINE_KAGGLE_DATASET" || true)"
   if [[ -n "$local_engine" ]]; then
     mkdir -p "$KGRUN_DIR"
     verify_local_file "$local_engine" "$ENGINE_SHA256" "${KGRUN_DIR}/engine.local.verified"
@@ -578,7 +627,7 @@ chmod +x "$LLAMA_BIN"
 
 mkdir -p "$MODEL_CACHE_DIR"
 MODEL_SOURCE=""
-local_model="$(find_kaggle_input "$MODEL_INPUT_PATH" "$MODEL_URL" || true)"
+local_model="$(resolve_local_input "$MODEL_INPUT_PATH" "$MODEL_URL" "$MODEL_KAGGLE_DATASET" || true)"
 if [[ -n "$local_model" ]]; then
   verify_local_file "$local_model" "$MODEL_SHA256" "$MODEL_INPUT_MARKER"
   MODEL_PATH="$local_model"
