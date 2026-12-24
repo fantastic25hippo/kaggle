@@ -73,7 +73,9 @@ const BLOCK = [
   '- Never pass Kaggle URLs or tokens in CLI argv, files, logs, or commits.',
   '- If the user pasted a Kaggle URL, pipe it via `stdin`: `printf \'%s\\n\' \'<URL>\' | kgrun up`.',
   '- If the user said `"Kaggle GPU is up"` (URL on clipboard), run `kgrun up --from-clipboard` (reads & immediately clears clipboard, auto-bootstraps Kaggle if needed, starts detached proxy on `127.0.0.1:18080`).',
-  '- Once JSON `{"ready":true,"listen":"127.0.0.1:18080",...}` is returned, dispatch `pi --provider kaggle --model mellum --no-session -p "<prompt>"`.',
+  '- Once JSON `{"ready":true,"listen":"127.0.0.1:18080",...}` is returned, call `orchestrator_capabilities({ refresh: true })`.',
+  '- Inside T3 Code, dispatch the Pi subagent via `delegate_task` with `{ providerInstanceId: "pi", model: "kaggle/mellum", options: { thinking: "off" } }` and send follow-ups with `t3_thread_send`.',
+  '- Outside T3 Code only (fallback), dispatch raw CLI: `pi --provider kaggle --model mellum --no-session -p "<prompt>"`.',
   '- If the session expires (`~40 min` idle / HTTP `503`), ask the user to start a fresh Kaggle `T4 x2` session and copy/paste the new `VSCode Compatible URL`.',
   END,
 ].join('\n');
