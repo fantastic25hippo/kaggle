@@ -6,6 +6,9 @@ import (
 	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
+	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,6 +17,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 const (
@@ -59,7 +63,8 @@ func TestBootstrapStatic(t *testing.T) {
 		"/tmp/kgrun",
 		"awk 'NR==1",
 		"LD_LIBRARY_PATH",
-		"CUDA_VISIBLE_DEVICES=0",
+		"nohup env CUDA_VISIBLE_DEVICES=0",
+		"</dev/null",
 		"-ngl 99",
 		"-c 8192",
 		"--jinja",
@@ -417,5 +422,196 @@ func TestBootstrapSHA256Mismatch(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func makeFakeHTTPServerTarball(t *testing.T) []byte {
+	t.Helper()
+	srcDir := t.TempDir()
+	srcPath := filepath.Join(srcDir, "main.go")
+	binPath := filepath.Join(srcDir, "llama-server")
+	src := `package main
+
+import (
+	"fmt"
+	"net/http"
+	"os"
+)
+
+func main() {
+	port := "8080"
+	args := os.Args[1:]
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == "--port" {
+			port = args[i+1]
+		}
+	}
+	if sd := os.Getenv("STATE_DIR"); sd != "" {
+		_ = os.WriteFile(sd+"/server.pid", []byte(fmt.Sprintf("%d\n", os.Getpid())), 0o644)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("{\"status\":\"ok\"}"))
+	})
+	_ = http.ListenAndServe("127.0.0.1:"+port, mux)
+}
+`
+	if err := os.WriteFile(srcPath, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	buildCmd := exec.Command("go", "build", "-o", binPath, srcPath)
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("build fake llama-server: %v\n%s", err, out)
+	}
+	binBytes, err := os.ReadFile(binPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	gzw := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gzw)
+	hdr := &tar.Header{
+		Name: "pkg/llama-server",
+		Mode: 0o755,
+		Size: int64(len(binBytes)),
+	}
+	if err := tw.WriteHeader(hdr); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write(binBytes); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gzw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestBootstrapSurvivesSIGHUPAndClosedStdin(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("pick free port: %v", err)
+	}
+	port := strconv.Itoa(ln.Addr().(*net.TCPAddr).Port)
+	_ = ln.Close()
+
+	h := newBootstrapHarness(t)
+	h.kgrunPort = port
+
+	engineBytes := makeFakeHTTPServerTarball(t)
+	if err := os.WriteFile(filepath.Join(h.fixtureDir, "engine.tar.gz"), engineBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	engineRealHex := sha256Hex(engineBytes)
+	mockSHA := `#!/usr/bin/env bash
+set -euo pipefail
+actual="$("$REAL_SHA256SUM" | awk 'NR==1 {print $1}')"
+if [[ "$actual" == "` + engineRealHex + `" ]]; then
+  printf '` + wantEngineSHA256 + `  -\n'
+elif [[ "$actual" == "` + sha256Hex(h.modelBytes) + `" ]]; then
+  printf '` + wantModelSHA256 + `  -\n'
+else
+  printf '0000000000000000000000000000000000000000000000000000000000000000  -\n'
+fi
+`
+	if err := os.WriteFile(filepath.Join(h.binDir, "sha256sum"), []byte(mockSHA), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	realCurl, err := exec.LookPath("curl")
+	if err != nil {
+		t.Fatalf("locate real curl: %v", err)
+	}
+	mockCurl := `#!/usr/bin/env bash
+set -euo pipefail
+url=""
+for arg in "$@"; do
+  case "$arg" in
+    http://*|https://*) url="$arg" ;;
+  esac
+done
+case "$url" in
+  */health)
+    exec "` + realCurl + `" "$@"
+    ;;
+  "` + wantEngineURL + `")
+    cat "$FIXTURE_DIR/engine.tar.gz"
+    ;;
+  "` + wantModelURL + `")
+    cat "$FIXTURE_DIR/model.gguf"
+    ;;
+  *)
+    printf 'unexpected curl url: %s\n' "$url" >&2
+    exit 99
+    ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(h.binDir, "curl"), []byte(mockCurl), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate `!curl ... | bash`: script bytes fed over stdin pipe which closes at EOF.
+	scriptBytes, err := os.ReadFile(h.scriptPath)
+	if err != nil {
+		t.Fatalf("read bootstrap script: %v", err)
+	}
+
+	// Reset SIGHUP to SIG_DFL so the test is not masked if the parent runner ignores SIGHUP.
+	cmd := exec.Command("env", "--default-signal=HUP", "bash")
+	cmd.Stdin = bytes.NewReader(scriptBytes)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Env = append(os.Environ(),
+		"PATH="+h.binDir+":"+os.Getenv("PATH"),
+		"KGRUN_DIR="+h.kgrunDir,
+		"KGRUN_PORT="+h.kgrunPort,
+		"KGRUN_HEALTH_WAIT_SECS=5",
+		"STATE_DIR="+h.stateDir,
+		"FIXTURE_DIR="+h.fixtureDir,
+		"REAL_SHA256SUM="+h.realSHA256,
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("piped bootstrap run failed: %v\noutput:\n%s", err, out)
+	}
+
+	pidData, err := os.ReadFile(filepath.Join(h.stateDir, "server.pid"))
+	if err != nil {
+		t.Fatalf("read server.pid: %v", err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(pidData)))
+	if err != nil || pid <= 0 {
+		t.Fatalf("invalid server.pid %q: %v", string(pidData), err)
+	}
+
+	// Deliver SIGHUP to the launched server (simulating shell/cell hangup).
+	if err := syscall.Kill(pid, syscall.SIGHUP); err != nil {
+		t.Fatalf("send SIGHUP to pid %d: %v", pid, err)
+	}
+	time.Sleep(250 * time.Millisecond)
+
+	if err := syscall.Kill(pid, 0); err != nil {
+		t.Fatalf("fake server (pid=%d) did not survive SIGHUP: %v", pid, err)
+	}
+
+	stdinTarget, err := os.Readlink(fmt.Sprintf("/proc/%d/fd/0", pid))
+	if err != nil {
+		t.Fatalf("readlink /proc/%d/fd/0: %v", pid, err)
+	}
+	if stdinTarget != "/dev/null" {
+		t.Fatalf("expected server stdin redirected to /dev/null, got %q", stdinTarget)
+	}
+
+	client := &http.Client{Timeout: 2 * time.Second}
+	resp, err := client.Get("http://127.0.0.1:" + port + "/health")
+	if err != nil {
+		t.Fatalf("GET /health failed after SIGHUP: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected HTTP 200 on /health after SIGHUP, got %d", resp.StatusCode)
 	}
 }
