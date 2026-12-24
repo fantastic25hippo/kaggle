@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -52,6 +53,124 @@ func TestInstallT3RuleStatic(t *testing.T) {
 	if !strings.Contains(content, t3RuleStartMarker) || !strings.Contains(content, t3RuleEndMarker) {
 		t.Fatalf("script must contain sentinel markers %q and %q", t3RuleStartMarker, t3RuleEndMarker)
 	}
+}
+
+func TestInstallT3RuleExplicitCwdAndReadOnlyOptMem(t *testing.T) {
+	script := installT3RuleScriptPath(t)
+
+	t.Run("rendered_rule_contracts", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "opencode")
+		ruleFile := filepath.Join(dir, "AGENTS.md")
+
+		if out, err := runInstallScript(t, script, []string{"--rule-file", ruleFile}); err != nil {
+			t.Fatalf("install fresh failed: %v\n%s", err, out)
+		}
+		raw, err := os.ReadFile(ruleFile)
+		if err != nil {
+			t.Fatalf("read created AGENTS.md: %v", err)
+		}
+		text := string(raw)
+
+		// Explicit target working directory contract.
+		for _, want := range []string{
+			"t3_project_list",
+			"target.projectId",
+			`"No project" thread lands Pi in ` + "`/home/sahil/.t3/scratch`",
+			`"start this Kaggle Pi subagent inside`,
+			"Working directory (cwd):",
+			"verify `pwd` / `cd <TARGET_DIR>`",
+			`isolation: "shared"`,
+			`cd "$TARGET_DIR" && OPTMEM_RO=1 OPTMEM_SUBAGENT=1 pi --provider kaggle --model <id> --thinking off --no-session`,
+		} {
+			if !strings.Contains(text, want) {
+				t.Fatalf("rendered rule missing explicit cwd contract %q:\n%s", want, text)
+			}
+		}
+
+		// Read-only OptMem contract inside Kaggle-backed Pi subagents.
+		for _, want := range []string{
+			"OPTMEM_RO=1 OPTMEM_SUBAGENT=1 optmem --read-only --cwd <TARGET_DIR> wake",
+			"recall <regex>",
+			"zoom <lo-hi>",
+			"WAKE.md",
+			"NEVER run `optmem note`, `optmem nap`, `optmem sync`, or `optmem forget`",
+			"never pass `--help` after a subcommand",
+			"Report durable facts back to the parent orchestrator",
+			"Preserve existing Pi profile extensions (`colrun-provider.js`), `opendesign`, and all defaults untouched.",
+		} {
+			if !strings.Contains(text, want) {
+				t.Fatalf("rendered rule missing read-only OptMem contract %q:\n%s", want, text)
+			}
+		}
+
+		for _, banned := range []string{"settings.json", "opencode.jsonc"} {
+			if strings.Contains(text, banned) {
+				t.Fatalf("rendered rule must not reference %q:\n%s", banned, text)
+			}
+		}
+		if _, err := os.Stat(filepath.Join(dir, "settings.json")); !os.IsNotExist(err) {
+			t.Fatalf("settings.json must not be created")
+		}
+		if _, err := os.Stat(filepath.Join(dir, "opencode.jsonc")); !os.IsNotExist(err) {
+			t.Fatalf("opencode.jsonc must not be created")
+		}
+
+		// Fresh install has no backup; re-run is idempotent byte-for-byte.
+		baksFresh, _ := filepath.Glob(ruleFile + ".bak.*")
+		if len(baksFresh) != 0 {
+			t.Fatalf("expected 0 backup files on fresh create, got %v", baksFresh)
+		}
+		if out, err := runInstallScript(t, script, []string{"--rule-file", ruleFile}); err != nil {
+			t.Fatalf("idempotent rerun failed: %v\n%s", err, out)
+		}
+		after, err := os.ReadFile(ruleFile)
+		if err != nil {
+			t.Fatalf("read AGENTS.md after rerun: %v", err)
+		}
+		if !bytes.Equal(raw, after) {
+			t.Fatalf("idempotent rerun modified AGENTS.md")
+		}
+		baksAfter, _ := filepath.Glob(ruleFile + ".bak.*")
+		if len(baksAfter) != 0 {
+			t.Fatalf("expected still 0 backup files after idempotent rerun, got %v", baksAfter)
+		}
+	})
+
+	t.Run("existing_update_preserves_utc_backup", func(t *testing.T) {
+		dir := t.TempDir()
+		ruleFile := filepath.Join(dir, "AGENTS.md")
+		existing := "# Existing Rules\n\nKeep this line.\n"
+		if err := os.WriteFile(ruleFile, []byte(existing), 0o640); err != nil {
+			t.Fatalf("write existing AGENTS.md: %v", err)
+		}
+
+		out, err := runInstallScript(t, script, []string{"--rule-file", ruleFile})
+		if err != nil {
+			t.Fatalf("install update failed: %v\n%s", err, out)
+		}
+		baks, err := filepath.Glob(ruleFile + ".bak.*")
+		if err != nil || len(baks) != 1 {
+			t.Fatalf("expected 1 backup file, got %v (err=%v)", baks, err)
+		}
+		utcBackup := regexp.MustCompile(`\.bak\.\d{8}T\d{6}Z$`)
+		if !utcBackup.MatchString(baks[0]) {
+			t.Fatalf("backup filename is not UTC timestamp format: %s", baks[0])
+		}
+		bakBytes, err := os.ReadFile(baks[0])
+		if err != nil {
+			t.Fatalf("read backup: %v", err)
+		}
+		if string(bakBytes) != existing {
+			t.Fatalf("backup content mismatch: got %q, want %q", string(bakBytes), existing)
+		}
+		info, err := os.Stat(ruleFile)
+		if err != nil {
+			t.Fatalf("stat rule file: %v", err)
+		}
+		if info.Mode().Perm() != 0o640 {
+			t.Fatalf("expected preserved mode 0640, got %04o", info.Mode().Perm())
+		}
+	})
 }
 
 func TestInstallT3RuleFreshAndIdempotent(t *testing.T) {
@@ -104,6 +223,33 @@ func TestInstallT3RuleFreshAndIdempotent(t *testing.T) {
 			"--model <id> --ctx <n_ctx>",
 			"kgrun up --from-clipboard --model <id> --ctx <n_ctx>",
 			"503",
+			// Explicit cwd contract
+			"`cwd`",
+			"t3_project_list",
+			"target.projectId",
+			"/home/sahil/.t3/scratch",
+			"Working directory (cwd):",
+			`"start this Kaggle Pi subagent inside`,
+			`cd "$TARGET_DIR"`,
+			`isolation: "shared"`,
+			"verify `pwd`",
+			"--thinking off",
+			// Read-only OptMem contract
+			"OPTMEM_RO=1",
+			"OPTMEM_SUBAGENT=1",
+			"--read-only",
+			"optmem --read-only --cwd",
+			"wake",
+			"recall",
+			"status",
+			"zoom",
+			"WAKE.md",
+			"optmem note",
+			"optmem nap",
+			"optmem sync",
+			"optmem forget",
+			"colrun-provider.js",
+			"opendesign",
 		} {
 			if !strings.Contains(text, want) {
 				t.Fatalf("created AGENTS.md missing %q:\n%s", want, text)
