@@ -32,6 +32,9 @@ const (
 	wantModelBURL       = "https://huggingface.co/avgrocketman/SecondTestModel-GGUF/resolve/0000000000000000000000000000000000000000/SecondTestModel-Q4_K_M.gguf"
 	wantModelBSHA256    = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 	wantModelBInputPath = "second-test-model-gguf/SecondTestModel-Q4_K_M.gguf"
+	wantQwenURL        = "https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF/resolve/4a3a39659678d382ccdb388bced90e5a711cd5ea/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf"
+	wantQwenSHA256     = "ac0e2c1189e055faa36eff361580e79c5bd6f8e76bffb4ce547f167d53e31a61"
+	wantQwenInputPath  = "qwen3-6-35b-a3b-gguf/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf"
 	wantManifestURL     = "https://raw.githubusercontent.com/fantastic25hippo/kaggle/main/kaggle/models.json"
 )
 
@@ -79,6 +82,24 @@ func defaultTestModel() manifestModel {
 		Reasoning:       true,
 		Input:           []string{"text"},
 		ExtraArgs:       []string{"--jinja"},
+	}
+}
+
+func qwenTestModel() manifestModel {
+	return manifestModel{
+		ID:              "qwen3.6-35b-a3b",
+		Name:            "Qwen3.6-35B-A3B-UD-Q4_K_M",
+		GGUFURL:         wantQwenURL,
+		GGUFSHA256:      wantQwenSHA256,
+		KaggleInputPath: wantQwenInputPath,
+		CUDADevices:     "0,1",
+		SplitMode:       "layer",
+		NCtx:            131072,
+		MaxTokens:       16384,
+		KVType:          "f16",
+		Reasoning:       true,
+		Input:           []string{"text"},
+		ExtraArgs:       []string{"--jinja", "-np", "1"},
 	}
 }
 
@@ -216,7 +237,7 @@ func TestBootstrapStatic(t *testing.T) {
 			SHA256:          wantEngineSHA256,
 			KaggleInputPath: wantEngineInputPath,
 		},
-		Models: []manifestModel{defaultTestModel()},
+		Models: []manifestModel{defaultTestModel(), qwenTestModel()},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("models.json mismatch:\n got: %#v\nwant: %#v", got, want)
@@ -232,6 +253,19 @@ func TestBootstrapStatic(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertJSONKeys(t, "models.json engine", engineObj, "url", "sha256", "kaggle_input_path")
+	var modelsArr []map[string]json.RawMessage
+	if err := json.Unmarshal(rootObj["models"], &modelsArr); err != nil {
+		t.Fatal(err)
+	}
+	if len(modelsArr) != 2 {
+		t.Fatalf("models.json models has %d entries, want 2", len(modelsArr))
+	}
+	for i, modelObj := range modelsArr {
+		assertJSONKeys(t, fmt.Sprintf("models.json models[%d]", i), modelObj,
+			"id", "name", "gguf_url", "gguf_sha256", "kaggle_input_path",
+			"cuda_visible_devices", "split_mode", "n_ctx", "max_tokens",
+			"kv_type", "reasoning", "input", "extra_args")
+	}
 }
 
 func assertJSONKeys(t *testing.T, label string, obj map[string]json.RawMessage, keys ...string) {
@@ -260,6 +294,7 @@ type bootstrapHarness struct {
 	engineBytes      []byte
 	modelBytes       []byte
 	secondModelBytes []byte
+	qwenModelBytes   []byte
 }
 
 func freePort(t *testing.T) string {
@@ -295,6 +330,7 @@ func newBootstrapHarness(t *testing.T) *bootstrapHarness {
 	engineBytes := makeFakeEngineTarball(t)
 	modelBytes := []byte("fake-gguf-model-payload-v1")
 	secondModelBytes := []byte("fake-gguf-model-payload-second-v1")
+	qwenModelBytes := []byte("fake-gguf-model-payload-qwen-v1")
 
 	if err := os.WriteFile(filepath.Join(fixtureDir, "engine.tar.gz"), engineBytes, 0o644); err != nil {
 		t.Fatal(err)
@@ -303,6 +339,9 @@ func newBootstrapHarness(t *testing.T) *bootstrapHarness {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(fixtureDir, "second-model.gguf"), secondModelBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(fixtureDir, "qwen.gguf"), qwenModelBytes, 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -325,6 +364,7 @@ func newBootstrapHarness(t *testing.T) *bootstrapHarness {
 	engineRealHex := sha256Hex(engineBytes)
 	modelRealHex := sha256Hex(modelBytes)
 	secondModelRealHex := sha256Hex(secondModelBytes)
+	qwenModelRealHex := sha256Hex(qwenModelBytes)
 
 	mockCurl := `#!/usr/bin/env bash
 set -euo pipefail
@@ -387,6 +427,10 @@ case "$url" in
     printf 'model-b\n' >> "$STATE_DIR/downloads.log"
     emit_fixture "$FIXTURE_DIR/second-model.gguf"
     ;;
+  "` + wantQwenURL + `")
+    printf 'model-qwen\n' >> "$STATE_DIR/downloads.log"
+    emit_fixture "$FIXTURE_DIR/qwen.gguf"
+    ;;
   *)
     printf 'unexpected curl url: %s\n' "$url" >&2
     exit 99
@@ -403,6 +447,8 @@ elif [[ "$actual" == "` + modelRealHex + `" ]]; then
   printf '` + wantModelSHA256 + `  -\n'
 elif [[ "$actual" == "` + secondModelRealHex + `" ]]; then
   printf '` + wantModelBSHA256 + `  -\n'
+elif [[ "$actual" == "` + qwenModelRealHex + `" ]]; then
+  printf '` + wantQwenSHA256 + `  -\n'
 else
   printf '0000000000000000000000000000000000000000000000000000000000000000  -\n'
 fi
@@ -428,6 +474,7 @@ fi
 		engineBytes:      engineBytes,
 		modelBytes:       modelBytes,
 		secondModelBytes: secondModelBytes,
+		qwenModelBytes:   qwenModelBytes,
 	}
 	t.Cleanup(h.killFakeServer)
 	return h
@@ -1796,4 +1843,77 @@ func TestBootstrapVRAMTelemetrySkipsWhenNvidiaSmiAbsent(t *testing.T) {
 	if launches := h.launches(); len(launches) != 1 {
 		t.Fatalf("expected 1 server launch, got %d", len(launches))
 	}
+}
+
+func TestBootstrapQwenRepoManifestLocalFirst(t *testing.T) {
+	h := newBootstrapHarness(t)
+	inputDir := filepath.Join(h.root, "kaggle-input-qwen")
+	writeKaggleInputFile(t, inputDir, wantEngineInputPath, h.engineBytes)
+	qwenPath := writeKaggleInputFile(t, inputDir, wantQwenInputPath, h.qwenModelBytes)
+
+	out, err := h.runEnv(
+		"KGRUN_MANIFEST_FILE="+bootstrapManifestPath(t),
+		"KGRUN_MODEL=qwen3.6-35b-a3b",
+		"KAGGLE_INPUT_DIR="+inputDir,
+	)
+	if err != nil {
+		t.Fatalf("qwen repo manifest run failed: %v\noutput:\n%s", err, out)
+	}
+	assertNoNonHealthCurls(t, h)
+	if hashes := h.hashes(); len(hashes) != 2 {
+		t.Fatalf("expected 2 local sha256sum calls (engine+qwen), got %d", len(hashes))
+	}
+	if launches := h.launches(); len(launches) != 1 {
+		t.Fatalf("expected 1 launch, got %d", len(launches))
+	}
+
+	argsStr := h.serverArgs()
+	for _, flag := range []string{
+		"-m " + qwenPath,
+		"-c 131072",
+		"-ctk f16",
+		"-ctv f16",
+		"--split-mode layer",
+		"--jinja",
+		"-np 1",
+		"--host 127.0.0.1",
+	} {
+		if !strings.Contains(argsStr, flag) {
+			t.Fatalf("expected qwen server args to contain %q, got: %s", flag, argsStr)
+		}
+	}
+	if envStr := h.serverEnv(); !strings.Contains(envStr, "CUDA_VISIBLE_DEVICES=0,1") {
+		t.Fatalf("expected CUDA_VISIBLE_DEVICES=0,1 in server.env, got:\n%s", envStr)
+	}
+	cacheQwen := filepath.Join(h.kgrunDir, "models", "qwen3.6-35b-a3b", "model.gguf")
+	if _, err := os.Stat(cacheQwen); !os.IsNotExist(err) {
+		t.Fatalf("expected NO copy of qwen GGUF into %s", cacheQwen)
+	}
+
+	act := activeEnv(t, h)
+	for k, want := range map[string]string{
+		"MODEL":                "qwen3.6-35b-a3b",
+		"CTX":                  "131072",
+		"KV_TYPE":              "f16",
+		"SPLIT_MODE":           "layer",
+		"CUDA_VISIBLE_DEVICES": "0,1",
+		"MODEL_SHA256":         wantQwenSHA256,
+	} {
+		if act[k] != want {
+			t.Fatalf("active.env[%s] = %q, want %q (active=%v)", k, act[k], want, act)
+		}
+	}
+
+	logText := readServerLog(t, h)
+	startup := findLogLineByEvent(t, logText, "startup", "")
+	assertLogContainsFields(t, startup,
+		"model=qwen3.6-35b-a3b",
+		"n_ctx=131072",
+		"kv_type=f16",
+		"cuda_visible_devices=0,1",
+		"split_mode=layer",
+		"engine_source=kaggle_input",
+		"model_source=kaggle_input",
+	)
+	assertNoSecretsInLog(t, logText)
 }

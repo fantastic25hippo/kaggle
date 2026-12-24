@@ -20,7 +20,7 @@ make install && make install-pi-provider && make install-t3-rule
 ```
 
 - `make install` builds `kgrun` into `${PREFIX:-$HOME/.local}/bin/kgrun`, ensures mode `0755`, and runs a lightweight binary smoke check.
-- `make install-pi-provider` runs `./scripts/install-pi-provider.sh` (zero Python, zero `jq`; uses `node`) to read `kaggle/models.json` (override with `--manifest <path>` or `KGRUN_MANIFEST_FILE`) and merge the opt-in `providers.kaggle` entry into `~/.pi/agent/models.json`, creating a `.bak.<UTC>` backup when updating an existing file. It also reads `${T3_SETTINGS_FILE:-$HOME/.t3/userdata/settings.json}` (read-only, never modified) for any Pi provider `PI_CODING_AGENT_DIR` environment entry and merges the exact same opt-in `providers.kaggle` entry into `{PI_CODING_AGENT_DIR}/models.json` with its own `.bak.<UTC>` backup, preserving existing providers (such as `opendesign`), extensions (such as `colrun-provider.js`), settings, and all other keys.
+- `make install-pi-provider` runs `./scripts/install-pi-provider.sh` (zero Python, zero `jq`; uses `node`) to read `kaggle/models.json` (override with `--manifest <path>` or `KGRUN_MANIFEST_FILE`) and merge the opt-in `providers.kaggle` entry into `~/.pi/agent/models.json`, creating a `.bak.<UTC>` backup when updating an existing file. It registers both manifest models in order—`kaggle/mellum` (`64K` / `65536` context window) and `kaggle/qwen3.6-35b-a3b` (`128K` / `131072` context window)—without changing any default provider/model (`DOCUMENTED`). It also reads `${T3_SETTINGS_FILE:-$HOME/.t3/userdata/settings.json}` (read-only, never modified) for any Pi provider `PI_CODING_AGENT_DIR` environment entry and merges the exact same opt-in `providers.kaggle` entry into `{PI_CODING_AGENT_DIR}/models.json` with its own `.bak.<UTC>` backup, preserving existing providers (such as `opendesign`), extensions (such as `colrun-provider.js`), settings, and all other keys.
   - Override target(s) with `--models-file <path>` or `PI_MODELS_FILE` (disables T3 profile auto-registration).
   - Override manifest path with `--manifest <path>` or `KGRUN_MANIFEST_FILE`; per-model overrides use `--model <id>`, `--ctx <n_ctx>`, `--max-tokens <n>`, and `--kv-type f16` (all flags accept both `--flag value` and `--flag=value`).
   - `--ctx <n>` clamps `maxTokens` to `Math.min(model.max_tokens, ctx)` unless `--max-tokens` is given explicitly; unknown model IDs and non-`f16` `--kv-type` values fail cleanly without modifying existing files.
@@ -34,7 +34,14 @@ A single declarative manifest, `kaggle/models.json`, drives **both** sides of th
 - **Kaggle runtime (`llama-server`)**: engine and model URLs/SHA-256 checksums, `n_ctx` mapped to `llama-server -c <n_ctx>`, `kv_type` mapped to `-ctk f16 -ctv f16`, `extra_args` (such as `--jinja`), `cuda_visible_devices`, and `split_mode`.
 - **Pi provider models**: each manifest model becomes a `providers.kaggle.models[]` entry with `contextWindow` = effective `n_ctx` and `maxTokens` = effective `max_tokens`.
 
-Default `mellum` profile (`DOCUMENTED`): `65536` (`64K`) context window, `16384` max tokens, FP16 (`f16`) KV cache on `1x T4`, `reasoning: true`, `input: ["text"]`, `extra_args: ["--jinja"]`.
+Default `mellum` profile (`DOCUMENTED`): `65536` (`64K`) context window, `16384` max tokens, FP16 (`f16`) KV cache on `1x T4`, `reasoning: true`, `input: ["text"]`, `extra_args: ["--jinja"]`. The manifest `default_model` remains `mellum` (`DOCUMENTED`).
+
+| Pi model id | Manifest id | Context | Max tokens | KV | Split / GPUs | Status |
+| --- | --- | --- | --- | --- | --- | --- |
+| `kaggle/mellum` (default) | `mellum` | `64K` (`65536`) | `16384` | `f16` | `none` / `1x T4` (`0`) | `MEASURED` live |
+| `kaggle/qwen3.6-35b-a3b` | `qwen3.6-35b-a3b` | `128K` (`131072`) | `16384` | `f16` | `layer` / `2x T4` (`0,1`) | Manifest `DOCUMENTED`; dataset staging `MEASURED`; live inference `GAP` |
+
+Optional `qwen3.6-35b-a3b` profile (`DOCUMENTED` manifest): `131072` (`128K`) context window, `16384` max tokens, FP16 (`f16`) KV cache, `reasoning: true`, `input: ["text"]`, `extra_args: ["--jinja", "-np", "1"]`, `split_mode: "layer"`, and `cuda_visible_devices: "0,1"`. It requires **dual T4 (`T4 x2`) with `--split-mode layer` and FP16 KV cache**; `default_model` remains `mellum`. Estimated dual-T4 `128K` FP16 KV VRAM footprint is `~25.6 GiB / 30.0 GiB` across `2x T4` (`ESTIMATE`, pending live verification); Qwen live inference is not measured (`GAP`).
 
 | Manifest key | Purpose | Label |
 | --- | --- | --- |
@@ -61,6 +68,10 @@ Default `mellum` profile (`DOCUMENTED`): `65536` (`64K`) context window, `16384`
    - Clipboard flow (reads the URL and **immediately clears** the clipboard):
      ```bash
      kgrun up --from-clipboard
+     ```
+   - Select the dual-T4 Qwen manifest entry explicitly (omit `--model` for the default `mellum`):
+     ```bash
+     kgrun up --from-clipboard --model qwen3.6-35b-a3b
      ```
    - `kgrun up` auto-bootstraps Kaggle (`llama-server` on loopback) if needed, starts the detached loopback proxy on `127.0.0.1:18080`, and prints JSON (`DOCUMENTED`):
      ```json
@@ -117,7 +128,7 @@ When the user says *"start this Kaggle Pi subagent inside `TARGET_DIR`"* (or tar
 (cd "$TARGET_DIR" && OPTMEM_RO=1 OPTMEM_SUBAGENT=1 pi --provider kaggle --model <id> --thinking off --no-session -p "<prompt>")
 ```
 
-(Default `id` is `mellum`: `pi --provider kaggle --model mellum --no-session -p "<prompt>"`.)
+(Default `id` is `mellum`: `pi --provider kaggle --model mellum --no-session -p "<prompt>"`; for the dual-T4 manifest entry use `--model qwen3.6-35b-a3b`.)
 
 ---
 
@@ -156,14 +167,14 @@ Existing Pi profile extensions (`colrun-provider.js`), `opendesign`, and all def
 
 To switch to a model declared in `kaggle/models.json` or adjust its context window (default `64K` = `65536`; example `128K` = `131072`, `DOCUMENTED`), run these 3 steps in exact order (`DOCUMENTED`):
 
-1. **Sync Pi provider models** (keeps both `~/.pi/agent/models.json` and T3 `PI_CODING_AGENT_DIR/models.json` in sync with `.bak.<UTC>` backups):
+1. **Sync Pi provider models** (keeps both `~/.pi/agent/models.json` and T3 `PI_CODING_AGENT_DIR/models.json` in sync with `.bak.<UTC>` backups; without overrides this registers `kaggle/mellum` (`64K`) and `kaggle/qwen3.6-35b-a3b` (`128K`) while defaults remain untouched):
    ```bash
    ./scripts/install-pi-provider.sh --model <id> --ctx <n_ctx>
    ```
    Optional: add `--max-tokens <n>` (validated `<=` effective context window) or `--kv-type f16`.
-2. **Reconfigure Kaggle runtime**:
+2. **Reconfigure Kaggle runtime** — default `mellum` (`64K`) or dual-T4 Qwen (`128K`):
    ```bash
-   kgrun up --from-clipboard --model <id> --ctx <n_ctx>
+   kgrun up --from-clipboard --model qwen3.6-35b-a3b --ctx 131072
    ```
    (or pipe the URL via `stdin`: `printf '%s\n' '<URL>' | kgrun up --model <id> --ctx <n_ctx>`; add `--reconfigure` if an existing session/engine is already healthy).
 3. **Refresh T3 discovery**:
@@ -175,7 +186,7 @@ Then dispatch `delegate_task` with `{ providerInstanceId: "pi", model: "kaggle/<
 
 - **T4 `sm_75` FP16 KV invariant (`DOCUMENTED`)**: `kv_type` must be `f16` (`-ctk f16 -ctv f16`); the Go CLI and installers reject `q8_0` KV cache on T4 `sm_75`.
 - Manifest edits to `kaggle/models.json` apply to both `llama-server` (`-c <n_ctx>`, `-ctk f16 -ctv f16`) and Pi provider models (`contextWindow` / `maxTokens`) on the next sync and reconfigure (`DOCUMENTED`).
-- Use `"split_mode": "layer"` entries in `kaggle/models.json` for multi-GPU `T4 x2` models (`DOCUMENTED`); FP16 (`f16`) KV cache remains mandatory on T4 `sm_75`.
+- Use `"split_mode": "layer"` entries in `kaggle/models.json` for multi-GPU `T4 x2` models (`DOCUMENTED`); `qwen3.6-35b-a3b` uses `cuda_visible_devices: "0,1"` and `split_mode: "layer"` with FP16 (`f16`) KV cache. Estimated dual-T4 `128K` FP16 KV VRAM is `~25.6 GiB / 30.0 GiB` across `2x T4` (`ESTIMATE`, pending live verification); Qwen live inference remains `GAP`.
 
 ---
 
@@ -187,6 +198,54 @@ Exact dataset slugs and file paths matching `kaggle/models.json` `kaggle_input_p
 
 - **Engine** (`kgrun-engine-t4`): `kgrun-engine-t4/llama-server-t4-sm_75-cu130-7de1119f.tar.gz`
 - **Model** (`mellum2-1-12b-a2-5b-thinking-gguf`): `mellum2-1-12b-a2-5b-thinking-gguf/Mellum2.1-12B-A2.5B-Thinking-Q4_K_M.gguf`
+- **Model** (`qwen3.6-35b-a3b`; dataset `zainzulu/qwen3-6-35b-a3b-gguf`): `qwen3-6-35b-a3b-gguf/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf`
+
+### Zero-Laptop-Egress HF -> Private Kaggle Dataset Staging (`MEASURED`, 2026-12-24)
+
+Other Kaggle **Upload Data** tabs do not work for `20+ GiB` Hugging Face GGUFs:
+
+- **Link -> Remote URL**: fails on Hugging Face Xet/LFS redirects with `"Failed to access file"` (`MEASURED`, 2026-12-24).
+- **File**: banned (multi-GB laptop upload violates the zero-laptop-egress workflow).
+- **Notebook output**: `/kaggle/working` is capped at `19.5 GiB` (`MEASURED` in `KAGGLE_DISCOVERY_LOG.md` §2), so a `21.1 GiB` GGUF will not fit.
+
+Verified zero-laptop-egress workflow: run a **CPU-only Kaggle Notebook** (`Accelerator: None`, `Internet: On`, `0` GPU hours, `0` laptop bytes; `kagglehub` is authenticated by default inside Kaggle notebooks). Pull the pinned HF commit with `huggingface_hub.hf_hub_download(..., token=False)` and `HF_XET_HIGH_PERFORMANCE=1` into `/tmp/hf_dl` (container `/tmp` has `57.6 GiB`, bypassing the `/kaggle/working` `19.5 GiB` cap), verify the exact SHA-256 in place, `shutil.move` only the single `.gguf` file into `/tmp/stage/` (prevents `.cache/` clutter), and push directly with `kagglehub.dataset_upload` (`DOCUMENTED`):
+
+```python
+import hashlib
+import os
+import shutil
+
+os.environ["HF_XET_HIGH_PERFORMANCE"] = "1"
+import kagglehub
+from huggingface_hub import hf_hub_download
+
+REPO_ID = "unsloth/Qwen3.6-35B-A3B-GGUF"
+REVISION = "4a3a39659678d382ccdb388bced90e5a711cd5ea"
+FILENAME = "Qwen3.6-35B-A3B-UD-Q4_K_M.gguf"
+EXPECTED_SHA256 = "ac0e2c1189e055faa36eff361580e79c5bd6f8e76bffb4ce547f167d53e31a61"
+
+path = hf_hub_download(
+    repo_id=REPO_ID,
+    filename=FILENAME,
+    revision=REVISION,
+    token=False,
+    local_dir="/tmp/hf_dl",
+)
+
+digest = hashlib.sha256()
+with open(path, "rb") as f:
+    for chunk in iter(lambda: f.read(64 * 1024 * 1024), b""):
+        digest.update(chunk)
+actual = digest.hexdigest()
+assert actual == EXPECTED_SHA256, f"sha256 mismatch: {actual}"
+
+os.makedirs("/tmp/stage", exist_ok=True)
+shutil.move(path, os.path.join("/tmp/stage", FILENAME))
+kagglehub.dataset_upload("USERNAME/DATASET_SLUG", "/tmp/stage")
+```
+
+- **Staging result (`MEASURED`, 2026-12-24):** `zainzulu/qwen3-6-35b-a3b-gguf` (`Qwen3.6-35B-A3B-UD-Q4_K_M.gguf`, `22.1 GB` / `21.1 GiB`): HF Xet `249 MB/s` download / `184 MB/s` reconstruction, SHA-256 `ac0e2c1189e055faa36eff361580e79c5bd6f8e76bffb4ce547f167d53e31a61` verified in place, `kagglehub.dataset_upload` `101 MB/s` (`03:39`), `0` laptop bytes, `0` GPU quota.
+- Qwen live inference on dual T4 is not yet measured (`GAP`); dual-T4 `128K` FP16 KV VRAM `~25.6 GiB / 30.0 GiB` across `2x T4` is `ESTIMATE` pending live verification.
 
 One-time setup and daily use:
 
@@ -244,6 +303,9 @@ tail -n 60 /tmp/kgrun/llama-server.log
 | WS `execute_request` keep-alive soak | Unverified | `GAP` |
 | Live E2E smoke decode throughput (`2026-12-24 15:57 IST`) | `97.68 tok/s` | `MEASURED` |
 | Live E2E smoke prompt eval throughput (`2026-12-24 15:57 IST`) | `433.86 tok/s` | `MEASURED` |
+| Qwen3.6-35B-A3B (`22.1 GB` / `21.1 GiB`) HF Xet -> CPU Kaggle Notebook -> Private Dataset staging (`2026-12-24`) | `249 MB/s` download, `184 MB/s` reconstruction, `101 MB/s` upload (`03:39`), `0` laptop bytes, `0` GPU quota | `MEASURED` |
+| Qwen3.6-35B-A3B dual-T4 `128K` FP16 KV VRAM (`2x T4`) | `~25.6 GiB / 30.0 GiB` across `2x T4` | `ESTIMATE` (pending live verification) |
+| Qwen3.6-35B-A3B live Kaggle inference / `delegate_task` | Unverified | `GAP` |
 
 - Live E2E smoke output contract (`MEASURED`, `2026-12-24 15:57 IST`): valid `reasoning_content`, `tool_calls` with `"index": 0`, `finish_reason: "tool_calls"`, `usage`, and `data: [DONE]`.
 - If a session expires (`~40 min` idle / HTTP `503` with `kaggle_session_expired`), start a fresh Kaggle `T4 x2` session and copy/paste the new `VSCode Compatible URL`.
