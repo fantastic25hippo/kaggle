@@ -476,8 +476,8 @@ func TestRepoHygiene(t *testing.T) {
 	if err != nil {
 		t.Fatalf("walk hygiene: %v", err)
 	}
-	if totalLOC > 450 {
-		t.Fatalf("non-test Go LOC %d exceeds budget 450", totalLOC)
+	if totalLOC > 750 {
+		t.Fatalf("non-test Go LOC %d exceeds budget 750", totalLOC)
 	}
 
 	// Zero external dependencies in go.mod

@@ -23,8 +23,11 @@ func run(args []string) int {
 	if err := secreturl.RejectArgs(args); err != nil {
 		return die(2, err)
 	}
+	if len(args) >= 2 && args[1] == "up" {
+		return runUp(args[2:])
+	}
 	if len(args) < 2 || (args[1] != "serve" && args[1] != "probe") {
-		return die(2, "usage: kgrun <serve|probe> [flags]")
+		return die(2, "usage: kgrun <serve|probe|up> [flags]")
 	}
 	fs := flag.NewFlagSet(args[1], flag.ContinueOnError)
 	listen := fs.String("listen", "127.0.0.1:18080", "loopback listen address")
