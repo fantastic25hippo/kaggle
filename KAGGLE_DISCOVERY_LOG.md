@@ -1,7 +1,7 @@
 # Kaggle `T4 x2` & `TPU v5e-8` Discovery Log (`2026-12-23`)
 
 > **Status:** Preliminary baseline + Test 1/Test 3/Batch Control #1 complete (`0` Colab CU spent; `0` files touched in `fantastic25hippo/colab`).  
-> **Decision Gate:** 3-day reliability protocol active through **Sat 2026-12-26 05:30 IST** (`00:00 UTC` quota reset). No tooling or automation until `Q1 = GO`.
+> **Decision Gate:** 3-day reliability protocol active through **Sat 2026-12-26 05:30 IST** (`00:00 UTC` quota reset). Hermetic `kgrun` and the opt-in Pi `kaggle` provider are authorized pre-Q1; Pi/T3 default wiring and live automation remain gated behind `Q1 = GO`.
 
 ---
 
@@ -101,7 +101,24 @@
 
 ---
 
-## 6. Remaining Probes & Reliability Ledger
+## 6. `kgrun` & Official Kaggle Jupyter Server Grounding (`2026-12-24`, `MEASURED`)
+
+Detail log: [2026-12-24-discovery.md](2026-12-24-discovery.md). No JWE URLs, tokens, or secrets are recorded.
+
+- **Live E2E Smoke Test (`MEASURED`, `2026-12-24 15:57 IST`):**
+  - Local `kgrun probe` returned `{"ok":true,"kernels":{"ok":true,"status":200},"health":{"ok":true,"status":200}}`.
+  - `kgrun serve --listen 127.0.0.1:18080` streaming `POST /v1/chat/completions` (`stream: true`, `include_usage: true`, `tools: [get_weather]`) on `Mellum2.1-12B-A2.5B-Thinking` delivered `97.68 tok/s` decode (`138` tok in `1.40s`), `433.86 tok/s` prompt eval (`167` tok in `0.38s`), valid `reasoning_content`, `tool_calls` with `"index": 0` and `{"city": "Kolkata"}`, `finish_reason: "tool_calls"`, `usage`, and `data: [DONE]`.
+- **Bootstrap `SIGHUP` Bug & Fix (`MEASURED`):**
+  - Plain `&` in `kaggle/bootstrap.sh` caused IPython `!curl ... | bash` exit to kill `llama-server` (`health: 500`).
+  - Wrapping with `nohup env CUDA_VISIBLE_DEVICES=0 ... </dev/null` kept `PID 215` alive and healthy in `5s`.
+- **Revised `0d` Idle Cutoff (`MEASURED`):**
+  - Earlier `23-min` soak was a false positive. Kaggle's true idle cutoff is `~40 min` (`MEASURED`): `5-min` `GET /api/kernels` pings returned `HTTP 200` through `15:37:39 IST` and flipped to `HTTP 404` at `15:42:40 IST` (`~42 min` after the `15:00:45` cell) when Kaggle prompted `"continue editing?"`.
+  - `GET /api/kernels` does **NOT** reset the `~40-min` idle timer.
+  - Jupyter kernel WebSocket `execute_request` (`pass`) `45-min` soak remains `GAP` (deferred, out of scope for PR #3).
+
+---
+
+## 7. Remaining Probes & Reliability Ledger
 1. ~~**Test 1**~~ — **DONE** (`RATE_LIMIT_SHIELD_ONLY`, see §5).
 2. ~~**Test 2**~~ — **DONE** (PASS, see §3.2). **Test 2b (Optional):** repeat Test 2 with a quantized `<= 14B` Milestone 2 I2V checkpoint (e.g., `Wan2.2-Animate-2-14B` INT4/FP16).
 3. ~~**Test 3**~~ — **DONE** (Kaggle-side and local sha256 verified).
