@@ -84,7 +84,14 @@ func TestInstallT3RuleFreshAndIdempotent(t *testing.T) {
 			t3RuleEndMarker,
 			"kgrun up --from-clipboard",
 			"kgrun up",
+			`orchestrator_capabilities({ refresh: true })`,
+			"delegate_task",
+			`providerInstanceId: "pi"`,
+			`model: "kaggle/mellum"`,
+			`thinking: "off"`,
+			"t3_thread_send",
 			"pi --provider kaggle --model mellum --no-session",
+			"Outside T3 Code",
 			"127.0.0.1:18080",
 		} {
 			if !strings.Contains(text, want) {
@@ -210,7 +217,7 @@ func TestInstallT3RuleFreshAndIdempotent(t *testing.T) {
 		if strings.Contains(text, "OLD STALE RULE CONTENT") {
 			t.Fatalf("stale block content was not replaced:\n%s", text)
 		}
-		if !strings.Contains(text, "kgrun up --from-clipboard") {
+		if !strings.Contains(text, "kgrun up --from-clipboard") || !strings.Contains(text, "delegate_task") || !strings.Contains(text, "t3_thread_send") {
 			t.Fatalf("updated block missing canonical content:\n%s", text)
 		}
 		if strings.Count(text, t3RuleStartMarker) != 1 || strings.Count(text, t3RuleEndMarker) != 1 {

@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -74,32 +75,79 @@ func runUp(args []string) int {
 		return die(1, "cannot open log or executable")
 	}
 	defer lf.Close()
-	cmd := exec.Command(exe, "serve", "--listen", *listen)
-	cmd.Stdout, cmd.Stderr, cmd.SysProcAttr = lf, lf, &syscall.SysProcAttr{Setsid: true}
-	for _, kv := range os.Environ() {
-		if !strings.HasPrefix(kv, secreturl.EnvVar+"=") {
-			cmd.Env = append(cmd.Env, kv)
-		}
+	env := slices.DeleteFunc(os.Environ(), func(kv string) bool { return strings.HasPrefix(kv, secreturl.EnvVar+"=") })
+	useSD := os.Getenv("KGRUN_NO_SYSTEMD") != "1"
+	if _, e := exec.LookPath("systemd-run"); e != nil {
+		useSD = false
 	}
-	pw, err := cmd.StdinPipe()
-	if err != nil || cmd.Start() != nil {
-		return die(1, "failed to start kgrun serve")
+	if d := os.Getenv("XDG_RUNTIME_DIR"); useSD && os.Getenv("DBUS_SESSION_BUS_ADDRESS") == "" {
+		_, e := os.Stat(filepath.Join(d, "bus"))
+		useSD = d != "" && e == nil
 	}
-	_, _ = sec.WriteLine(pw), pw.Close()
-	_ = os.WriteFile(*pidPath, []byte(strconv.Itoa(cmd.Process.Pid)+"\n"), 0600)
-	exited, cli := make(chan error, 1), &http.Client{Timeout: time.Second}
-	go func() { exited <- cmd.Wait() }()
-	for dl := time.Now().Add(10 * time.Second); time.Now().Before(dl); time.Sleep(50 * time.Millisecond) {
-		select {
-		case err = <-exited:
-			return die(1, sec.ScrubError(fmt.Errorf("kgrun serve exited early: %v", err)))
-		default:
+	start := func(sd bool) (*exec.Cmd, chan error, error) {
+		var cmd *exec.Cmd
+		if sd {
+			cmd = exec.Command("systemd-run", "--user", "--scope", "--unit=kgrun-serve-"+strconv.Itoa(os.Getpid()), "--collect", "--", exe, "serve", "--listen", *listen)
+		} else {
+			cmd = exec.Command(exe, "serve", "--listen", *listen)
+			cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 		}
-		if r, e := cli.Get("http://" + *listen + "/health"); e == nil && r.Body.Close() == nil && r.StatusCode == 200 {
+		cmd.Stdout, cmd.Stderr, cmd.Env = lf, lf, env
+		pw, err := cmd.StdinPipe()
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := cmd.Start(); err != nil {
+			return nil, nil, err
+		}
+		_ = sec.WriteLine(pw)
+		_ = pw.Close()
+		exited := make(chan error, 1)
+		go func() { exited <- cmd.Wait() }()
+		return cmd, exited, nil
+	}
+	cli := &http.Client{Timeout: time.Second}
+	health := func() bool {
+		r, e := cli.Get("http://" + *listen + "/health")
+		return e == nil && r.Body.Close() == nil && r.StatusCode == 200
+	}
+	modes := []bool{useSD}
+	if useSD {
+		modes = append(modes, false)
+	}
+	for _, sd := range modes {
+		cmd, exited, err := start(sd)
+		if err != nil {
+			if sd {
+				continue
+			}
+			return die(1, "failed to start kgrun serve")
+		}
+		ready, early := false, false
+		for dl := time.Now().Add(10 * time.Second); time.Now().Before(dl); time.Sleep(50 * time.Millisecond) {
+			select {
+			case err = <-exited:
+				early = true
+			default:
+			}
+			if early || health() {
+				ready = !early
+				break
+			}
+		}
+		if ready {
+			_ = os.WriteFile(*pidPath, []byte(strconv.Itoa(cmd.Process.Pid)+"\n"), 0600)
 			fmt.Printf("{\"ready\":true,\"listen\":%q,\"bootstrapped\":%t}\n", *listen, bootstrapped)
 			return 0
 		}
+		_ = cmd.Process.Kill()
+		if sd {
+			continue
+		}
+		if early {
+			return die(1, sec.ScrubError(fmt.Errorf("kgrun serve exited early: %v", err)))
+		}
+		return die(1, "timed out waiting for local health")
 	}
-	_ = cmd.Process.Kill()
-	return die(1, "timed out waiting for local health")
+	return die(1, "failed to start kgrun serve")
 }

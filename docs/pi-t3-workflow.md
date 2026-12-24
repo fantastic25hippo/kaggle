@@ -11,8 +11,8 @@ make install && make install-pi-provider && make install-t3-rule
 ```
 
 - `make install` builds `kgrun` into `${PREFIX:-$HOME/.local}/bin/kgrun`, ensures mode `0755`, and runs a lightweight binary smoke check.
-- `make install-pi-provider` runs `./scripts/install-pi-provider.sh` (zero Python, zero `jq`; uses `node`) to merge the opt-in `providers.kaggle` entry into `${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/models.json`, creating a `.bak.<UTC>` backup when updating an existing file.
-  - Override target with `--models-file <path>` or `PI_MODELS_FILE`.
+- `make install-pi-provider` runs `./scripts/install-pi-provider.sh` (zero Python, zero `jq`; uses `node`) to merge the opt-in `providers.kaggle` entry into `~/.pi/agent/models.json`, creating a `.bak.<UTC>` backup when updating an existing file. It also reads `${T3_SETTINGS_FILE:-$HOME/.t3/userdata/settings.json}` (read-only, never modified) for any Pi provider `PI_CODING_AGENT_DIR` environment entry and merges the exact same opt-in `providers.kaggle` entry into `{PI_CODING_AGENT_DIR}/models.json` with its own `.bak.<UTC>` backup, preserving existing providers (such as `opendesign`), extensions (such as `colrun-provider.js`), settings, and all other keys.
+  - Override target(s) with `--models-file <path>` or `PI_MODELS_FILE` (disables T3 profile auto-registration).
 - `make install-t3-rule` runs `./scripts/install-t3-rule.sh` (zero Python; uses `node`) to idempotently insert or update the sentinel-fenced `<!-- kgrun-kaggle-rule:start -->` ... `<!-- kgrun-kaggle-rule:end -->` rule block in `${XDG_CONFIG_HOME:-$HOME/.config}/opencode/AGENTS.md`, creating a `.bak.<UTC>` backup and preserving existing lines and file mode when updating.
   - Override target with `--rule-file <path>` or `KGRUN_T3_RULE_FILE`.
 
@@ -26,7 +26,13 @@ make install && make install-pi-provider && make install-t3-rule
      ```json
      {"ready":true,"listen":"127.0.0.1:18080",...}
      ```
-   - Once ready, your agent dispatches:
+   - Once ready, your agent calls `orchestrator_capabilities({ refresh: true })`.
+   - Inside T3 Code, your agent dispatches the native Pi subagent via `delegate_task` with:
+     ```json
+     { "providerInstanceId": "pi", "model": "kaggle/mellum", "options": { "thinking": "off" } }
+     ```
+     and sends follow-ups with `t3_thread_send`.
+   - Outside T3 Code only (fallback), dispatch the raw CLI:
      ```bash
      pi --provider kaggle --model mellum --no-session -p "<prompt>"
      ```
@@ -44,6 +50,7 @@ make install && make install-pi-provider && make install-t3-rule
 
 - **Clipboard auto-clear (`DOCUMENTED`)**: When `--from-clipboard` is used, `kgrun up` overwrites/clears the clipboard immediately after reading the URL so the secret does not linger.
 - **Single-line `stdin` on `kgrun serve` (`DOCUMENTED`)**: `kgrun serve` stops reading `stdin` after the first non-empty line, so pressing `Enter` interactively or piping via an open pipe returns immediately without waiting for EOF.
+- **T3 cgroup escape with `systemd-run --user --scope` (`DOCUMENTED`)**: When launching `kgrun serve`, `kgrun up` uses `systemd-run --user --scope --unit=kgrun-serve-<pid> --collect -- <kgrun> serve --listen <addr>` if `systemd-run` is on `PATH` and an active user systemd bus is detected, placing the proxy in its own sibling transient `.scope` unit outside T3 per-agent `t3code-opencode-*.scope` units while still receiving the SecretURL only over a private `stdin` pipe (zero URL in argv/env/disk). If `systemd-run` is unavailable or fails to start, or `KGRUN_NO_SYSTEMD=1` is set, it falls back cleanly to a direct `setsid` launch.
 - **Manual fallback**: You can still bootstrap manually in a Kaggle notebook cell (`!curl -fsSL https://raw.githubusercontent.com/fantastic25hippo/kaggle/main/kaggle/bootstrap.sh | bash`) and run `kgrun serve` (or `kgrun up --skip-bootstrap`).
 
 ## Session Expiry & Keep-Alive Notes

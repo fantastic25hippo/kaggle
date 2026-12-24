@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -677,6 +678,195 @@ func TestCLIUpClipboardClearedAndForeignPIDPreserved(t *testing.T) {
 	}
 	assertNoSecretLeak(t, rawURL, stdout, stderr)
 	assertNoFileLeak(t, rawURL, pidfile, logfile)
+}
+
+func writeSystemdMock(t *testing.T, dir, script string) string {
+	t.Helper()
+	binDir := filepath.Join(dir, "mockbin")
+	if err := os.MkdirAll(binDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(binDir, "systemd-run"), []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	return binDir
+}
+
+func envForMockSystemd(t *testing.T, mockBin string, extra ...string) []string {
+	t.Helper()
+	var env []string
+	for _, kv := range baseEnvWithoutURL() {
+		switch {
+		case strings.HasPrefix(kv, "PATH="):
+			env = append(env, "PATH="+mockBin+":"+strings.TrimPrefix(kv, "PATH="))
+		case strings.HasPrefix(kv, "KGRUN_NO_SYSTEMD="),
+			strings.HasPrefix(kv, "DBUS_SESSION_BUS_ADDRESS="),
+			strings.HasPrefix(kv, "XDG_RUNTIME_DIR="):
+		default:
+			env = append(env, kv)
+		}
+	}
+	return append(env, extra...)
+}
+
+func TestCLIUpSystemdScopeEscapeAndFallback(t *testing.T) {
+	bin := buildKgrun(t)
+	_, rawURL := newMockCLIServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+
+	t.Run("systemd_run_scope_with_stdin_secret", func(t *testing.T) {
+		tmp := t.TempDir()
+		argsFile := filepath.Join(tmp, "sd-args")
+		envFile := filepath.Join(tmp, "sd-env")
+		mockBin := writeSystemdMock(t, tmp, fmt.Sprintf(`#!/bin/sh
+printf '%%s\n' "$@" > %q
+env > %q
+while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do shift; done
+[ "$1" = "--" ] || exit 97
+shift
+exec "$@"
+`, argsFile, envFile))
+		pidfile := filepath.Join(tmp, "kgrun.pid")
+		logfile := filepath.Join(tmp, "kgrun.log")
+		addr := freeLoopbackAddr(t)
+		killPidfileOnCleanup(t, pidfile)
+		env := envForMockSystemd(t, mockBin, "DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/kgrun-mock-bus")
+		stdout, stderr, code := runKgrun(t, bin, env, rawURL+"\n",
+			"up", "--skip-bootstrap", "--listen", addr, "--pidfile", pidfile, "--log", logfile)
+		if code != 0 {
+			t.Fatalf("kgrun up failed exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+		assertNoSecretLeak(t, rawURL, stdout, stderr)
+		assertNoFileLeak(t, rawURL, pidfile, logfile)
+
+		argsRaw, err := os.ReadFile(argsFile)
+		if err != nil {
+			t.Fatalf("mock systemd-run was not invoked: %v", err)
+		}
+		assertNoSecretLeak(t, rawURL, string(argsRaw), "")
+		args := strings.Split(strings.TrimRight(string(argsRaw), "\n"), "\n")
+		if len(args) != 9 || args[0] != "--user" || args[1] != "--scope" ||
+			!strings.HasPrefix(args[2], "--unit=kgrun-serve-") || args[3] != "--collect" || args[4] != "--" ||
+			!strings.HasSuffix(args[5], "kgrun") || args[6] != "serve" || args[7] != "--listen" || args[8] != addr {
+			t.Fatalf("unexpected systemd-run argv: %q", args)
+		}
+		if strings.TrimPrefix(args[2], "--unit=kgrun-serve-") == "" {
+			t.Fatalf("missing unit pid suffix in %q", args[2])
+		}
+
+		envRaw, err := os.ReadFile(envFile)
+		if err != nil {
+			t.Fatalf("read mock env: %v", err)
+		}
+		assertNoSecretLeak(t, rawURL, string(envRaw), "")
+		if strings.Contains(string(envRaw), secreturl.EnvVar+"=") {
+			t.Fatalf("kgrun serve environment must not contain %s", secreturl.EnvVar)
+		}
+
+		pid := readPidfile(t, pidfile)
+		p, err := os.FindProcess(pid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := p.Signal(syscall.Signal(0)); err != nil {
+			t.Fatalf("pidfile process %d is not alive: %v", pid, err)
+		}
+		cmdline, _ := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+		if !strings.Contains(string(cmdline), "serve") || !strings.Contains(string(cmdline), addr) {
+			t.Fatalf("pidfile process %d is not kgrun serve: %q", pid, string(cmdline))
+		}
+		assertNoSecretLeak(t, rawURL, string(cmdline), "")
+		_ = p.Signal(syscall.SIGTERM)
+	})
+
+	t.Run("no_systemd_env_falls_back_to_setsid", func(t *testing.T) {
+		tmp := t.TempDir()
+		argsFile := filepath.Join(tmp, "sd-args")
+		mockBin := writeSystemdMock(t, tmp, fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$@\" > %q\nexit 0\n", argsFile))
+		env := envForMockSystemd(t, mockBin, "DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/kgrun-mock-bus", "KGRUN_NO_SYSTEMD=1")
+		pidfile := filepath.Join(tmp, "kgrun.pid")
+		logfile := filepath.Join(tmp, "kgrun.log")
+		addr := freeLoopbackAddr(t)
+		killPidfileOnCleanup(t, pidfile)
+		stdout, stderr, code := runKgrun(t, bin, env, rawURL+"\n",
+			"up", "--skip-bootstrap", "--listen", addr, "--pidfile", pidfile, "--log", logfile)
+		if code != 0 {
+			t.Fatalf("kgrun up failed exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+		if _, err := os.Stat(argsFile); !os.IsNotExist(err) {
+			t.Fatalf("systemd-run must not be called when KGRUN_NO_SYSTEMD=1")
+		}
+		assertNoSecretLeak(t, rawURL, stdout, stderr)
+		assertNoFileLeak(t, rawURL, pidfile, logfile)
+		pid := readPidfile(t, pidfile)
+		if p, err := os.FindProcess(pid); err == nil {
+			if err := p.Signal(syscall.Signal(0)); err != nil {
+				t.Fatalf("fallback pid %d not alive: %v", pid, err)
+			}
+			_ = p.Signal(syscall.SIGTERM)
+		}
+	})
+
+	t.Run("failing_systemd_run_falls_back_to_setsid", func(t *testing.T) {
+		tmp := t.TempDir()
+		argsFile := filepath.Join(tmp, "sd-args")
+		mockBin := writeSystemdMock(t, tmp, fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$@\" > %q\nexit 1\n", argsFile))
+		env := envForMockSystemd(t, mockBin, "DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/kgrun-mock-bus")
+		pidfile := filepath.Join(tmp, "kgrun.pid")
+		logfile := filepath.Join(tmp, "kgrun.log")
+		addr := freeLoopbackAddr(t)
+		killPidfileOnCleanup(t, pidfile)
+		stdout, stderr, code := runKgrun(t, bin, env, rawURL+"\n",
+			"up", "--skip-bootstrap", "--listen", addr, "--pidfile", pidfile, "--log", logfile)
+		if code != 0 {
+			t.Fatalf("kgrun up fallback failed exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+		if _, err := os.Stat(argsFile); err != nil {
+			t.Fatalf("expected failing systemd-run attempt before fallback: %v", err)
+		}
+		assertNoSecretLeak(t, rawURL, stdout, stderr)
+		assertNoFileLeak(t, rawURL, pidfile, logfile)
+		pid := readPidfile(t, pidfile)
+		if p, err := os.FindProcess(pid); err == nil {
+			if err := p.Signal(syscall.Signal(0)); err != nil {
+				t.Fatalf("fallback pid %d not alive: %v", pid, err)
+			}
+			_ = p.Signal(syscall.SIGTERM)
+		}
+	})
+
+	t.Run("missing_systemd_run_falls_back_to_setsid", func(t *testing.T) {
+		tmp := t.TempDir()
+		emptyBin := filepath.Join(tmp, "emptybin")
+		if err := os.MkdirAll(emptyBin, 0755); err != nil {
+			t.Fatal(err)
+		}
+		env := envForMockSystemd(t, emptyBin, "DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/kgrun-mock-bus")
+		for i, kv := range env {
+			if strings.HasPrefix(kv, "PATH=") {
+				env[i] = "PATH=" + emptyBin
+			}
+		}
+		pidfile := filepath.Join(tmp, "kgrun.pid")
+		logfile := filepath.Join(tmp, "kgrun.log")
+		addr := freeLoopbackAddr(t)
+		killPidfileOnCleanup(t, pidfile)
+		stdout, stderr, code := runKgrun(t, bin, env, rawURL+"\n",
+			"up", "--skip-bootstrap", "--listen", addr, "--pidfile", pidfile, "--log", logfile)
+		if code != 0 {
+			t.Fatalf("kgrun up fallback failed exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+		assertNoSecretLeak(t, rawURL, stdout, stderr)
+		assertNoFileLeak(t, rawURL, pidfile, logfile)
+		pid := readPidfile(t, pidfile)
+		if p, err := os.FindProcess(pid); err == nil {
+			if err := p.Signal(syscall.Signal(0)); err != nil {
+				t.Fatalf("fallback pid %d not alive: %v", pid, err)
+			}
+			_ = p.Signal(syscall.SIGTERM)
+		}
+	})
 }
 
 func mustJSON(v any) []byte {
