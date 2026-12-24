@@ -9,6 +9,8 @@ import (
 	"github.com/fantastic25hippo/kaggle/internal/probe"
 	"github.com/fantastic25hippo/kaggle/internal/proxy"
 	"github.com/fantastic25hippo/kaggle/internal/secreturl"
+	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -17,8 +19,24 @@ import (
 	"time"
 )
 
-func main()                   { os.Exit(run(os.Args)) }
-func die(code int, v any) int { fmt.Fprintf(os.Stderr, "kgrun: %v\n", v); return code }
+var stderrLog = newLogger(os.Stderr)
+
+func newLogger(w io.Writer) *slog.Logger {
+	return slog.New(slog.NewTextHandler(w, &slog.HandlerOptions{ReplaceAttr: func(g []string, a slog.Attr) slog.Attr {
+		if len(g) == 0 && a.Key == slog.TimeKey {
+			if t, ok := a.Value.Any().(time.Time); ok {
+				return slog.String(slog.TimeKey, t.UTC().Format(time.RFC3339))
+			}
+		}
+		return a
+	}}))
+}
+
+func main() { os.Exit(run(os.Args)) }
+func die(code int, v any) int {
+	stderrLog.Error(fmt.Sprintf("kgrun: %v", v))
+	return code
+}
 func run(args []string) int {
 	if err := secreturl.RejectArgs(args); err != nil {
 		return die(2, err)
@@ -50,10 +68,11 @@ func run(args []string) int {
 	}
 	ln, err := net.Listen("tcp", *listen)
 	if err != nil {
+		stderrLog.Error("bind failed", "event", "bind_failed", "listen", *listen, "err", secret.ScrubError(err))
 		return die(1, "bind failed")
 	}
 	keeper := keepalive.New(secret, nil, *kaInt, nil)
-	h, err := proxy.New(proxy.Config{Secret: secret, KeepAliveCommentInterval: *cInt, OnActivity: keeper.Touch})
+	h, err := proxy.New(proxy.Config{Secret: secret, KeepAliveCommentInterval: *cInt, OnActivity: keeper.Touch, Logger: stderrLog})
 	if err != nil {
 		_ = ln.Close()
 		return die(1, secret.ScrubError(err))
@@ -66,7 +85,8 @@ func run(args []string) int {
 		defer cancel()
 		_ = srv.Shutdown(sctx)
 	}()
-	fmt.Fprintf(os.Stderr, "kgrun listening on %s\n", ln.Addr().String())
+	addr := ln.Addr().String()
+	stderrLog.Info("kgrun listening on "+addr, "event", "serve_listen", "listen", addr)
 	err = srv.Serve(ln)
 	stop()
 	<-kaDone

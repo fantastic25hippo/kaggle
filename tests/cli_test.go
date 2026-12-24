@@ -6,11 +6,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 	"testing"
@@ -74,6 +76,46 @@ func assertNoSecretLeak(t *testing.T, rawURL, stdout, stderr string) {
 			t.Fatalf("secret leaked in output (stdout=%q stderr=%q)", stdout, stderr)
 		}
 	}
+}
+
+var utcTimeRe = regexp.MustCompile(`(?:^| )time=\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z(?: |$)`)
+
+func assertUTCTimestamp(t *testing.T, label, line string) {
+	t.Helper()
+	if !utcTimeRe.MatchString(line) {
+		t.Fatalf("%s missing UTC RFC3339 timestamp: %q", label, line)
+	}
+}
+
+func serveAddrFromStartupLine(t *testing.T, line string) string {
+	t.Helper()
+	assertUTCTimestamp(t, "serve startup", line)
+	for _, want := range []string{"level=INFO", "event=serve_listen", "kgrun listening on 127.0.0.1:"} {
+		if !strings.Contains(line, want) {
+			t.Fatalf("startup line missing %q: %q", want, line)
+		}
+	}
+	var addr string
+	for _, f := range strings.Fields(line) {
+		if v, ok := strings.CutPrefix(f, "listen="); ok {
+			addr = v
+		}
+	}
+	if addr == "" || !strings.Contains(line, "kgrun listening on "+addr) {
+		t.Fatalf("startup line missing address/listen field: %q", line)
+	}
+	return addr
+}
+
+func findLogLine(t *testing.T, text, event string) string {
+	t.Helper()
+	for _, l := range strings.Split(text, "\n") {
+		if strings.Contains(l, "event="+event) {
+			return l
+		}
+	}
+	t.Fatalf("missing log event %s in:\n%s", event, text)
+	return ""
 }
 
 func newMockCLIServer(t *testing.T, handler http.HandlerFunc) (*httptest.Server, string) {
@@ -265,9 +307,7 @@ func TestCLIServeStartAndGracefulShutdown(t *testing.T) {
 			}()
 			select {
 			case line := <-lineCh:
-				if !strings.HasPrefix(line, "kgrun listening on 127.0.0.1:") {
-					t.Fatalf("unexpected startup line: %q", line)
-				}
+				_ = serveAddrFromStartupLine(t, line)
 			case <-time.After(5 * time.Second):
 				_ = cmd.Process.Kill()
 				t.Fatal("timed out waiting for startup line")
@@ -341,11 +381,7 @@ func TestCLIServeEndToEndPathBSSE(t *testing.T) {
 	var addr string
 	select {
 	case line := <-lineCh:
-		if !strings.HasPrefix(line, "kgrun listening on 127.0.0.1:") {
-			_ = cmd.Process.Kill()
-			t.Fatalf("unexpected startup line: %q", line)
-		}
-		addr = strings.TrimPrefix(line, "kgrun listening on ")
+		addr = serveAddrFromStartupLine(t, line)
 	case <-time.After(5 * time.Second):
 		_ = cmd.Process.Kill()
 		t.Fatal("timed out waiting for startup line")
@@ -482,11 +518,7 @@ func TestCLIServeSingleLineOpenPipe(t *testing.T) {
 	var addr string
 	select {
 	case line := <-lineCh:
-		if !strings.HasPrefix(line, "kgrun listening on 127.0.0.1:") {
-			_ = cmd.Process.Kill()
-			t.Fatalf("expected startup without EOF, got: %q", line)
-		}
-		addr = strings.TrimPrefix(line, "kgrun listening on ")
+		addr = serveAddrFromStartupLine(t, line)
 	case <-time.After(3 * time.Second):
 		_ = cmd.Process.Kill()
 		t.Fatal("kgrun serve blocked waiting for EOF on stdin")
@@ -975,6 +1007,130 @@ exec "$@"
 			_ = p.Signal(syscall.SIGTERM)
 		}
 	})
+}
+
+func TestCLIServeBindFailureStructuredUTC(t *testing.T) {
+	bin := buildKgrun(t)
+	_, rawURL := newMockCLIServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	busy := ln.Addr().String()
+	env := append(baseEnvWithoutURL(), secreturl.EnvVar+"="+rawURL)
+	stdout, stderr, code := runKgrun(t, bin, env, "", "serve", "--listen", busy)
+	if code != 1 {
+		t.Fatalf("expected exit 1 on bind failure, got %d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	assertNoSecretLeak(t, rawURL, stdout, stderr)
+	var bindLine string
+	for _, l := range strings.Split(stderr, "\n") {
+		if strings.Contains(l, "event=bind_failed") {
+			bindLine = l
+			break
+		}
+	}
+	if bindLine == "" {
+		t.Fatalf("missing structured bind_failed log line: %q", stderr)
+	}
+	assertUTCTimestamp(t, "bind_failed", bindLine)
+	for _, want := range []string{"level=ERROR", "event=bind_failed", "listen=" + busy, "bind failed", "err="} {
+		if !strings.Contains(bindLine, want) {
+			t.Fatalf("bind_failed line missing %q: %q", want, bindLine)
+		}
+	}
+	if !strings.Contains(bindLine, "address already in use") {
+		t.Fatalf("bind_failed line missing OS bind error reason: %q", bindLine)
+	}
+}
+
+func TestCLIUpStructuredUTCLogging(t *testing.T) {
+	bin := buildKgrun(t)
+	_, rawURL := newMockCLIServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	tmp := t.TempDir()
+	pidfile := filepath.Join(tmp, "kgrun.pid")
+	logfile := filepath.Join(tmp, "kgrun.log")
+	addr := freeLoopbackAddr(t)
+	killPidfileOnCleanup(t, pidfile)
+	env := append(baseEnvWithoutURL(), "KGRUN_NO_SYSTEMD=1")
+	stdout, stderr, code := runKgrun(t, bin, env, rawURL+"\n",
+		"up", "--skip-bootstrap", "--listen", addr, "--pidfile", pidfile, "--log", logfile)
+	if code != 0 {
+		t.Fatalf("kgrun up failed exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	var out map[string]any
+	if err := json.Unmarshal([]byte(strings.TrimSpace(stdout)), &out); err != nil {
+		t.Fatalf("stdout must be pure JSON: %q (%v)", stdout, err)
+	}
+	if out["ready"] != true || out["listen"] != addr {
+		t.Fatalf("unexpected up JSON: %q", stdout)
+	}
+	assertNoSecretLeak(t, rawURL, stdout, stderr)
+	assertNoFileLeak(t, rawURL, pidfile, logfile)
+	raw, err := os.ReadFile(logfile)
+	if err != nil {
+		t.Fatalf("read log: %v", err)
+	}
+	logText := string(raw)
+	startLine := findLogLine(t, logText, "up_start")
+	readyLine := findLogLine(t, logText, "up_ready")
+	assertUTCTimestamp(t, "up_start", startLine)
+	assertUTCTimestamp(t, "up_ready", readyLine)
+	for _, want := range []string{"level=INFO", "listen=" + addr, "model=", "ctx=", "kv_type=", "reconfigure=", "skip_bootstrap=true"} {
+		if !strings.Contains(startLine, want) {
+			t.Fatalf("up_start line missing %q: %q", want, startLine)
+		}
+	}
+	for _, want := range []string{"level=INFO", "listen=" + addr, "model=", "ctx=", "kv_type=", "bootstrapped=false", "launcher=setsid", "duration_ms="} {
+		if !strings.Contains(readyLine, want) {
+			t.Fatalf("up_ready line missing %q: %q", want, readyLine)
+		}
+	}
+	if !regexp.MustCompile(`duration_ms=\d+`).MatchString(readyLine) {
+		t.Fatalf("up_ready line missing numeric duration_ms: %q", readyLine)
+	}
+}
+
+func TestCLIUpBootstrapFailureLoggedAndScrubbed(t *testing.T) {
+	bin := buildKgrun(t)
+	_, rawURL := newMockCLIServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("<html>login</html>"))
+	})
+	tmp := t.TempDir()
+	pidfile := filepath.Join(tmp, "kgrun.pid")
+	logfile := filepath.Join(tmp, "kgrun.log")
+	addr := freeLoopbackAddr(t)
+	env := append(baseEnvWithoutURL(), "KGRUN_NO_SYSTEMD=1")
+	stdout, stderr, code := runKgrun(t, bin, env, rawURL+"\n",
+		"up", "--bootstrap-timeout", "2s", "--listen", addr, "--pidfile", pidfile, "--log", logfile)
+	if code != 1 {
+		t.Fatalf("expected exit 1 on bootstrap failure, got %d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	assertNoSecretLeak(t, rawURL, stdout, stderr)
+	assertNoFileLeak(t, rawURL, logfile)
+	raw, err := os.ReadFile(logfile)
+	if err != nil {
+		t.Fatalf("read log: %v", err)
+	}
+	logText := string(raw)
+	_ = findLogLine(t, logText, "up_start")
+	failLine := findLogLine(t, logText, "up_bootstrap_failed")
+	assertUTCTimestamp(t, "up_bootstrap_failed", failLine)
+	for _, want := range []string{"level=ERROR", "listen=" + addr, "model=", "duration_ms=", "err="} {
+		if !strings.Contains(failLine, want) {
+			t.Fatalf("up_bootstrap_failed line missing %q: %q", want, failLine)
+		}
+	}
+	if strings.Contains(failLine, `err=""`) {
+		t.Fatalf("up_bootstrap_failed err must be populated: %q", failLine)
+	}
 }
 
 func mustJSON(v any) []byte {

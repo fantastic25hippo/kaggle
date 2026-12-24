@@ -341,6 +341,121 @@ func TestSessionExpiredBeforeAndAfterHeaders(t *testing.T) {
 	assertNoLeak(t, "slow failure SSE", body)
 }
 
+func assertLogFields(t *testing.T, label, logText string, wants ...string) {
+	t.Helper()
+	if !strings.Contains(logText, "level=WARN") || !strings.Contains(logText, "msg=upstream_error") {
+		t.Fatalf("%s missing structured upstream_error line: %q", label, logText)
+	}
+	for _, want := range wants {
+		if !strings.Contains(logText, want) {
+			t.Fatalf("%s log missing %q: %q", label, want, logText)
+		}
+	}
+	assertNoLeak(t, label+" log", logText)
+}
+
+func TestUpstreamErrorStructuredLoggingAndScrub(t *testing.T) {
+	t.Run("non_stream_transport_error_scrubs_secret", func(t *testing.T) {
+		srv, u := newMockKaggle(t, func(w http.ResponseWriter, r *http.Request) {})
+		srv.Close()
+		var logBuf bytes.Buffer
+		h, err := proxy.New(proxy.Config{Secret: u, Logger: slog.New(slog.NewTextHandler(&logBuf, nil))})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/models", nil))
+		if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "kaggle_session_expired") {
+			t.Fatalf("expected 503 session expired, got %d: %s", rec.Code, rec.Body.String())
+		}
+		assertNoLeak(t, "non-stream error response", rec.Body.String())
+		logText := logBuf.String()
+		assertLogFields(t, "non_stream_transport_error", logText,
+			"status=503", "code=kaggle_session_expired", "stream=false", "path=/v1/models",
+			"upstream_status=0", "session_expired=false", "err=", "[REDACTED]")
+		if strings.Contains(logText, `err=""`) {
+			t.Fatalf("transport error must populate err: %q", logText)
+		}
+	})
+
+	t.Run("non_stream_upstream_400_logged", func(t *testing.T) {
+		_, u := newMockKaggle(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"message":"bad request"}}`))
+		})
+		var logBuf bytes.Buffer
+		h, err := proxy.New(proxy.Config{Secret: u, Logger: slog.New(slog.NewTextHandler(&logBuf, nil))})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"stream":false,"messages":[]}`)))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected passthrough 400, got %d: %s", rec.Code, rec.Body.String())
+		}
+		logText := logBuf.String()
+		assertLogFields(t, "non_stream_upstream_400", logText,
+			"status=400", "stream=false", "path=/v1/chat/completions",
+			"upstream_status=400", "session_expired=false")
+	})
+
+	t.Run("stream_sse_expired_logged", func(t *testing.T) {
+		_, u := newMockKaggle(t, func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusNotFound)
+		})
+		var logBuf bytes.Buffer
+		h, err := proxy.New(proxy.Config{
+			Secret:                   u,
+			KeepAliveCommentInterval: 80 * time.Millisecond,
+			Logger:                   slog.New(slog.NewTextHandler(&logBuf, nil)),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"stream":true,"messages":[]}`))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("expected 503, got %d: %s", rec.Code, rec.Body.String())
+		}
+		logText := logBuf.String()
+		assertLogFields(t, "stream_sse_expired", logText,
+			"status=503", "code=kaggle_session_expired", "stream=true", "path=/v1/chat/completions",
+			"upstream_status=404", "session_expired=true", "headers_sent=false", "err=")
+	})
+
+	t.Run("stream_sse_transport_error_scrubs_secret", func(t *testing.T) {
+		srv, u := newMockKaggle(t, func(w http.ResponseWriter, r *http.Request) {})
+		srv.Close()
+		var logBuf bytes.Buffer
+		h, err := proxy.New(proxy.Config{
+			Secret:                   u,
+			KeepAliveCommentInterval: 80 * time.Millisecond,
+			Logger:                   slog.New(slog.NewTextHandler(&logBuf, nil)),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"stream":true,"messages":[]}`))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("expected 503, got %d: %s", rec.Code, rec.Body.String())
+		}
+		assertNoLeak(t, "stream error response", rec.Body.String())
+		logText := logBuf.String()
+		assertLogFields(t, "stream_sse_transport_error", logText,
+			"status=503", "code=kaggle_session_expired", "stream=true", "path=/v1/chat/completions",
+			"upstream_status=0", "session_expired=false", "headers_sent=false", "err=", "[REDACTED]")
+		if strings.Contains(logText, `err=""`) {
+			t.Fatalf("transport error must populate err: %q", logText)
+		}
+	})
+}
+
 func TestPanicRecovery(t *testing.T) {
 	_, u := newMockKaggle(t, func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
