@@ -649,6 +649,8 @@ printf 'launch\n' >> "$STATE_DIR/server.launches"
 printf '%s\n' "$$" > "$STATE_DIR/server.pid"
 printf 'CUDA_VISIBLE_DEVICES=%s\nLD_LIBRARY_PATH=%s\n' "${CUDA_VISIBLE_DEVICES:-}" "${LD_LIBRARY_PATH:-}" > "$STATE_DIR/server.env"
 printf '%s\n' "$*" > "$STATE_DIR/server.args"
+printf 'fake-llama-server stdout boot line\n'
+printf 'fake-llama-server stderr boot line\n' >&2
 touch "$STATE_DIR/server.ready"
 exec -a llama-server sleep 300
 `
@@ -1540,5 +1542,258 @@ esac
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("expected HTTP 200 on /health after SIGHUP, got %d", resp.StatusCode)
+	}
+}
+
+func readServerLog(t *testing.T, h *bootstrapHarness) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(h.kgrunDir, "llama-server.log"))
+	if err != nil {
+		t.Fatalf("read llama-server.log: %v", err)
+	}
+	return string(data)
+}
+
+func findLogLineByEvent(t *testing.T, logText, event, stage string) string {
+	t.Helper()
+	for _, line := range strings.Split(logText, "\n") {
+		if !strings.HasPrefix(line, "[kgrun-bootstrap] ") {
+			continue
+		}
+		if !strings.Contains(line, " event="+event) && !strings.Contains(line, " event="+event+" ") {
+			continue
+		}
+		if stage != "" && !strings.Contains(line, " stage="+stage+" ") && !strings.HasSuffix(line, " stage="+stage) {
+			continue
+		}
+		return line
+	}
+	t.Fatalf("no log line for event=%s stage=%s in:\n%s", event, stage, logText)
+	return ""
+}
+
+func assertLogContainsFields(t *testing.T, line string, fields ...string) {
+	t.Helper()
+	for _, f := range fields {
+		if !strings.Contains(line, f) {
+			t.Errorf("log line missing %q: %s", f, line)
+		}
+	}
+}
+
+var utcTimestampRE = regexp.MustCompile(`^\[kgrun-bootstrap\] ts=\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z `)
+
+func assertNoSecretsInLog(t *testing.T, logText string) {
+	t.Helper()
+	for _, needle := range []string{"http://", "https://", "hf_", "Authorization", "token="} {
+		if strings.Contains(logText, needle) {
+			t.Fatalf("llama-server.log leaked %q:\n%s", needle, logText)
+		}
+	}
+}
+
+func TestBootstrapStartupHeaderAndArtifactSources(t *testing.T) {
+	t.Run("fresh_hf", func(t *testing.T) {
+		h := newBootstrapHarness(t)
+		out, err := h.run()
+		if err != nil {
+			t.Fatalf("fresh HF run failed: %v\noutput:\n%s", err, out)
+		}
+		logText := readServerLog(t, h)
+
+		startup := findLogLineByEvent(t, logText, "startup", "")
+		if !utcTimestampRE.MatchString(startup) {
+			t.Errorf("startup line missing UTC RFC3339 ts: %s", startup)
+		}
+		assertLogContainsFields(t, startup,
+			"model=mellum",
+			"n_ctx=65536",
+			"kv_type=f16",
+			"cuda_visible_devices=0",
+			"split_mode=none",
+			"engine_source=hf",
+			"model_source=hf",
+		)
+
+		ready := findLogLineByEvent(t, logText, "ready", "")
+		if !utcTimestampRE.MatchString(ready) {
+			t.Errorf("ready line missing UTC RFC3339 ts: %s", ready)
+		}
+		assertLogContainsFields(t, ready,
+			"model=mellum",
+			"n_ctx=65536",
+			"kv_type=f16",
+			"engine_source=hf",
+			"model_source=hf",
+		)
+
+		if !strings.Contains(logText, "fake-llama-server stdout boot line") {
+			t.Errorf("llama-server stdout line not preserved in log:\n%s", logText)
+		}
+		if !strings.Contains(logText, "fake-llama-server stderr boot line") {
+			t.Errorf("llama-server stderr line not preserved in log:\n%s", logText)
+		}
+		assertNoSecretsInLog(t, logText)
+	})
+
+	t.Run("restart_cache", func(t *testing.T) {
+		h := newBootstrapHarness(t)
+		if out, err := h.run(); err != nil {
+			t.Fatalf("fresh run failed: %v\noutput:\n%s", err, out)
+		}
+		h.killFakeServer()
+		_ = os.Remove(filepath.Join(h.stateDir, "server.ready"))
+		h.resetLogs()
+
+		out, err := h.run()
+		if err != nil {
+			t.Fatalf("cached restart run failed: %v\noutput:\n%s", err, out)
+		}
+		logText := readServerLog(t, h)
+		startup := findLogLineByEvent(t, logText, "startup", "")
+		assertLogContainsFields(t, startup,
+			"engine_source=cache",
+			"model_source=cache",
+		)
+		ready := findLogLineByEvent(t, logText, "ready", "")
+		assertLogContainsFields(t, ready,
+			"engine_source=cache",
+			"model_source=cache",
+		)
+		assertNoSecretsInLog(t, logText)
+	})
+
+	t.Run("kaggle_input_sources", func(t *testing.T) {
+		h := newBootstrapHarness(t)
+		inputDir := filepath.Join(h.root, "kaggle-input-sources")
+		writeKaggleInputFile(t, inputDir, wantEngineInputPath, h.engineBytes)
+		writeKaggleInputFile(t, inputDir, wantModelInputPath, h.modelBytes)
+
+		out, err := h.runEnv("KAGGLE_INPUT_DIR=" + inputDir)
+		if err != nil {
+			t.Fatalf("kaggle input run failed: %v\noutput:\n%s", err, out)
+		}
+		logText := readServerLog(t, h)
+		startup := findLogLineByEvent(t, logText, "startup", "")
+		assertLogContainsFields(t, startup,
+			"engine_source=kaggle_input",
+			"model_source=kaggle_input",
+		)
+		ready := findLogLineByEvent(t, logText, "ready", "")
+		assertLogContainsFields(t, ready,
+			"engine_source=kaggle_input",
+			"model_source=kaggle_input",
+		)
+		assertNoSecretsInLog(t, logText)
+	})
+}
+
+func TestBootstrapVRAMTelemetry(t *testing.T) {
+	h := newBootstrapHarness(t)
+	fakeSMI := `#!/usr/bin/env bash
+set -euo pipefail
+if [[ $# -eq 0 ]]; then
+  printf '| NVIDIA-SMI 570.124.06    Driver Version: 570.124.06    CUDA Version: 13.0 |\n'
+  exit 0
+fi
+case "$*" in
+  *--query-gpu*)
+    count_file="$STATE_DIR/vram.count"
+    n=0
+    if [[ -f "$count_file" ]]; then n="$(cat "$count_file")"; fi
+    n=$((n + 1))
+    printf '%s\n' "$n" > "$count_file"
+    if [[ "$n" -eq 1 ]]; then
+      printf '0, Tesla T4, 128, 15360, 570.124.06\n'
+    else
+      printf '0, Tesla T4, 11420, 15360, 570.124.06\n'
+    fi
+    ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(h.binDir, "nvidia-smi"), []byte(fakeSMI), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := h.run()
+	if err != nil {
+		t.Fatalf("run with fake nvidia-smi failed: %v\noutput:\n%s", err, out)
+	}
+	logText := readServerLog(t, h)
+
+	pre := findLogLineByEvent(t, logText, "vram_snapshot", "pre_launch")
+	assertLogContainsFields(t, pre,
+		"gpu=0",
+		`name="Tesla T4"`,
+		"vram_used_mib=128",
+		"vram_total_mib=15360",
+		"driver=570.124.06",
+		"cuda=13.0",
+	)
+	post := findLogLineByEvent(t, logText, "vram_snapshot", "post_health")
+	assertLogContainsFields(t, post,
+		"gpu=0",
+		`name="Tesla T4"`,
+		"vram_used_mib=11420",
+		"vram_total_mib=15360",
+		"driver=570.124.06",
+		"cuda=13.0",
+	)
+
+	startupIdx := strings.Index(logText, " event=startup ")
+	preIdx := strings.Index(logText, " stage=pre_launch ")
+	serverIdx := strings.Index(logText, "fake-llama-server stdout boot line")
+	postIdx := strings.Index(logText, " stage=post_health ")
+	readyIdx := strings.Index(logText, " event=ready ")
+	if !(startupIdx >= 0 && preIdx > startupIdx && serverIdx > preIdx && postIdx > serverIdx && readyIdx > postIdx) {
+		t.Fatalf("unexpected log ordering (startup=%d pre=%d server=%d post=%d ready=%d):\n%s",
+			startupIdx, preIdx, serverIdx, postIdx, readyIdx, logText)
+	}
+}
+
+func restrictedPathWithoutNvidiaSmi(t *testing.T, h *bootstrapHarness) string {
+	t.Helper()
+	dir := t.TempDir()
+	tools := []string{
+		"awk", "bash", "cat", "chmod", "date", "dirname", "env", "find",
+		"gzip", "mkdir", "mkfifo", "mktemp", "mv", "nohup", "rm", "sleep", "stat",
+		"tail", "tar", "tee", "touch", "tr",
+	}
+	for _, name := range tools {
+		p, err := exec.LookPath(name)
+		if err != nil {
+			t.Fatalf("locate %s: %v", name, err)
+		}
+		if err := os.Symlink(p, filepath.Join(dir, name)); err != nil {
+			t.Fatalf("symlink %s: %v", name, err)
+		}
+	}
+	for _, name := range []string{"curl", "sha256sum"} {
+		data, err := os.ReadFile(filepath.Join(h.binDir, name))
+		if err != nil {
+			t.Fatalf("read stub %s: %v", name, err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0o755); err != nil {
+			t.Fatalf("write stub %s: %v", name, err)
+		}
+	}
+	return dir
+}
+
+func TestBootstrapVRAMTelemetrySkipsWhenNvidiaSmiAbsent(t *testing.T) {
+	h := newBootstrapHarness(t)
+	restricted := restrictedPathWithoutNvidiaSmi(t, h)
+
+	out, err := h.runEnv("PATH=" + restricted)
+	if err != nil {
+		t.Fatalf("run without nvidia-smi failed: %v\noutput:\n%s", err, out)
+	}
+	logText := readServerLog(t, h)
+	pre := findLogLineByEvent(t, logText, "vram_snapshot", "pre_launch")
+	assertLogContainsFields(t, pre, "status=skipped", "reason=nvidia_smi_absent")
+	post := findLogLineByEvent(t, logText, "vram_snapshot", "post_health")
+	assertLogContainsFields(t, post, "status=skipped", "reason=nvidia_smi_absent")
+	if launches := h.launches(); len(launches) != 1 {
+		t.Fatalf("expected 1 server launch, got %d", len(launches))
 	}
 }

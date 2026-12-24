@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"flag"
 	"fmt"
@@ -48,10 +49,25 @@ func runUp(args []string) int {
 	} else {
 		sec, err = secreturl.Load(os.Args, os.Stdin)
 	}
+	if err != nil {
+		return die(1, err)
+	}
+	started := time.Now()
+	lf, e2 := os.OpenFile(*logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	if e2 != nil {
+		return die(1, "cannot open log or executable")
+	}
+	defer lf.Close()
+	flog := newLogger(lf)
+	modelVal, kvVal := cmp.Or(*model, "default"), cmp.Or(*kvType, "default")
+	flog.Info("up_start", "event", "up_start", "listen", *listen, "model", modelVal, "ctx", *ctxSize, "kv_type", kvVal, "reconfigure", *reconf || *model != "" || *ctxSize > 0 || *kvType != "", "skip_bootstrap", *skipBoot)
 	bootstrapped := false
-	if err == nil && !*skipBoot {
+	if !*skipBoot {
 		res, be := remoteboot.EnsureHealthy(context.Background(), sec, remoteboot.Options{Timeout: *bootTO, Model: *model, Ctx: *ctxSize, KVType: *kvType, Reconfigure: *reconf})
 		bootstrapped, err = res.Bootstrapped, be
+		if be != nil {
+			flog.Error("up_bootstrap_failed", "event", "up_bootstrap_failed", "listen", *listen, "model", modelVal, "duration_ms", time.Since(started).Milliseconds(), "err", sec.ScrubError(be))
+		}
 	}
 	if err != nil {
 		return die(1, err)
@@ -72,11 +88,9 @@ func runUp(args []string) int {
 		}
 	}
 	exe, e1 := os.Executable()
-	lf, e2 := os.OpenFile(*logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
-	if e1 != nil || e2 != nil {
+	if e1 != nil {
 		return die(1, "cannot open log or executable")
 	}
-	defer lf.Close()
 	env := slices.DeleteFunc(os.Environ(), func(kv string) bool { return strings.HasPrefix(kv, secreturl.EnvVar+"=") })
 	useSD := os.Getenv("KGRUN_NO_SYSTEMD") != "1"
 	if _, e := exec.LookPath("systemd-run"); e != nil {
@@ -118,11 +132,13 @@ func runUp(args []string) int {
 		modes = append(modes, false)
 	}
 	for _, sd := range modes {
+		launcher := map[bool]string{true: "systemd", false: "setsid"}[sd]
 		cmd, exited, err := start(sd)
 		if err != nil {
 			if sd {
 				continue
 			}
+			flog.Error("up_failed", "event", "up_failed", "listen", *listen, "launcher", launcher, "duration_ms", time.Since(started).Milliseconds(), "err", sec.ScrubError(err))
 			return die(1, "failed to start kgrun serve")
 		}
 		ready, early := false, false
@@ -139,6 +155,7 @@ func runUp(args []string) int {
 		}
 		if ready {
 			_ = os.WriteFile(*pidPath, []byte(strconv.Itoa(cmd.Process.Pid)+"\n"), 0600)
+			flog.Info("up_ready", "event", "up_ready", "listen", *listen, "model", modelVal, "ctx", *ctxSize, "kv_type", kvVal, "bootstrapped", bootstrapped, "launcher", launcher, "duration_ms", time.Since(started).Milliseconds())
 			fmt.Printf("{\"ready\":true,\"listen\":%q,\"bootstrapped\":%t}\n", *listen, bootstrapped)
 			return 0
 		}
@@ -147,14 +164,20 @@ func runUp(args []string) int {
 			continue
 		}
 		if early {
-			return die(1, sec.ScrubError(fmt.Errorf("kgrun serve exited early: %v", err)))
+			fe := fmt.Errorf("kgrun serve exited early: %v", err)
+			flog.Error("up_failed", "event", "up_failed", "listen", *listen, "launcher", launcher, "duration_ms", time.Since(started).Milliseconds(), "err", sec.ScrubError(fe))
+			return die(1, sec.ScrubError(fe))
 		}
+		te := fmt.Errorf("timed out waiting for local health")
+		flog.Error("up_failed", "event", "up_failed", "listen", *listen, "launcher", launcher, "duration_ms", time.Since(started).Milliseconds(), "err", sec.ScrubError(te))
 		return die(1, "timed out waiting for local health")
 	}
 	return die(1, "failed to start kgrun serve")
 }
 
 func validUp(model string, ctxSize int, kvType string, skipBoot, reconf bool) bool {
-	okModel := model == "" || strings.IndexFunc(model, func(r rune) bool { return !strings.ContainsRune("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-", r) }) < 0
+	okModel := model == "" || strings.IndexFunc(model, func(r rune) bool {
+		return !strings.ContainsRune("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-", r)
+	}) < 0
 	return okModel && !(ctxSize < 0 || ctxSize > 0 && ctxSize < 512) && !(kvType != "" && kvType != "f16") && !(skipBoot && (reconf || model != "" || ctxSize > 0 || kvType != ""))
 }

@@ -84,9 +84,18 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.serveSSE(w, r, rw, &wrote)
 		return
 	}
-	if st, ct, b, exp, err := h.doUpstream(r, body); err != nil || exp {
+	st, ct, b, exp, err := h.doUpstream(r, body)
+	if err != nil || exp {
+		errStr := ""
+		if err != nil {
+			errStr = h.s.Scrub(err.Error())
+		}
+		h.log.Warn("upstream_error", "status", http.StatusServiceUnavailable, "code", "kaggle_session_expired", "stream", false, "path", h.s.Scrub(r.URL.Path), "upstream_status", st, "session_expired", exp, "err", errStr)
 		writeJSON(w, 503, secreturl.SessionExpiredJSON)
 	} else {
+		if st >= 400 {
+			h.log.Warn("upstream_error", "status", st, "stream", false, "path", h.s.Scrub(r.URL.Path), "upstream_status", st, "session_expired", false)
+		}
 		w.Header().Set("Content-Type", ct)
 		wrote = true
 		w.WriteHeader(st)
@@ -102,6 +111,7 @@ func (h *Handler) serveSSE(w http.ResponseWriter, r *http.Request, body []byte, 
 		select {
 		case <-done:
 			if st != 200 && !exp && err == nil && !*wrote {
+				h.log.Warn("upstream_error", "status", st, "code", "", "stream", true, "path", h.s.Scrub(r.URL.Path), "upstream_status", st, "session_expired", exp, "headers_sent", *wrote, "err", "")
 				w.Header().Set("Content-Type", ct)
 				*wrote = true
 				w.WriteHeader(st)
@@ -111,6 +121,13 @@ func (h *Handler) serveSSE(w http.ResponseWriter, r *http.Request, body []byte, 
 			db, fb, ce := buildChunks(b)
 			msg = fmt.Sprintf("data: %s\n\ndata: %s\n\ndata: [DONE]\n\n", h.s.Scrub(string(db)), h.s.Scrub(string(fb)))
 			if err != nil || exp || st != 200 || ce != nil {
+				errStr := ""
+				if err != nil {
+					errStr = h.s.Scrub(err.Error())
+				} else if ce != nil {
+					errStr = h.s.Scrub(ce.Error())
+				}
+				h.log.Warn("upstream_error", "status", http.StatusServiceUnavailable, "code", "kaggle_session_expired", "stream", true, "path", h.s.Scrub(r.URL.Path), "upstream_status", st, "session_expired", exp, "headers_sent", *wrote, "err", errStr)
 				if !*wrote {
 					writeJSON(w, 503, secreturl.SessionExpiredJSON)
 					return

@@ -115,6 +115,15 @@ Detail log: [2026-12-24-discovery.md](2026-12-24-discovery.md). No JWE URLs, tok
   - Earlier `23-min` soak was a false positive. Kaggle's true idle cutoff is `~40 min` (`MEASURED`): `5-min` `GET /api/kernels` pings returned `HTTP 200` through `15:37:39 IST` and flipped to `HTTP 404` at `15:42:40 IST` (`~42 min` after the `15:00:45` cell) when Kaggle prompted `"continue editing?"`.
   - `GET /api/kernels` does **NOT** reset the `~40-min` idle timer.
   - Jupyter kernel WebSocket `execute_request` (`pass`) `45-min` soak remains `GAP` (deferred, out of scope for PR #3).
+- **FP16 KV Context Sweeps on `1x T4` (`MEASURED`, `2026-12-24`):**
+  - `64K` (`65536`) FP16 KV: 97-tool `delegate_task` cold `52,987 ms` vs warm `12,379 ms` (`4.28x` KV prefix reuse; `llama-server` LCP `f_sim=0.999`, `f_keep=1.0`, zero HTTP `400`).
+  - `128K` (`131072`) FP16 KV: zero OOM, `1487.8 tok/s` prompt eval, `76.6 tok/s` decode.
+  - Cold HF streaming startup `~86s` (`MEASURED`); private Kaggle Dataset `/kaggle/input` verified-in-place startup `~5-10s` (`ESTIMATE`, zero code changes, `429.5 GB` private storage `DOCUMENTED`).
+- **Mellum Completion Workflow Additions (`DOCUMENTED`):**
+  - Explicit target `cwd` contract for Kaggle-backed Pi subagents (`t3_project_list` + `target.projectId` + `Working directory (cwd): <TARGET_DIR>` in `delegate_task.task`, avoiding `/home/sahil/.t3/scratch`; raw `pi` CLI uses `(cd "$TARGET_DIR" && ...)` since `pi` has no `--cwd` flag).
+  - Read-only OptMem inside Pi subagents (`OPTMEM_RO=1 OPTMEM_SUBAGENT=1 optmem --read-only --cwd <TARGET_DIR> wake|status|recall|zoom`; subagent `note`/`nap`/`sync`/`forget` banned; main orchestrator owns writes).
+  - Local `/tmp/kgrun.log` (UTC RFC3339 lifecycle, scrubbed errno/errors) and remote `/tmp/kgrun/llama-server.log` (`event=startup`, `event=vram_snapshot`, `tok/s`/LCP, `event=ready`) telemetry; private Kaggle Dataset fast-startup docs in `docs/pi-t3-workflow.md`.
+  - Q1 decision gate (`Sat 2026-12-26 05:30 IST`) and ToS §4.3 boundaries remain intact; zero files changed in `fantastic25hippo/colab` and defaults untouched.
 
 ---
 

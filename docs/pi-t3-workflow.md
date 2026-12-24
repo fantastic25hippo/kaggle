@@ -1,10 +1,33 @@
 # Pi & T3 Code Workflow (`kgrun` Kaggle Provider)
 
-Opt-in companion workflow for routing Pi subagent turns to a Kaggle `T4 x2` notebook through the local loopback proxy `kgrun`.
+Opt-in companion workflow for routing Pi subagent turns to a Kaggle `T4 x2` notebook through the local loopback proxy `kgrun` on `127.0.0.1:18080`.
+
+---
+
+## 1. Pre-Q1 Opt-In Status
 
 > **Pre-Q1 Status (`DOCUMENTED`)**: The `kaggle` provider and global T3 Code / OpenCode rule block are strictly opt-in and non-default (`settings.json`, `opencode.jsonc`, and default provider/model settings are never modified). Pi/T3 default wiring and live automation remain gated behind `Q1 = GO` (kill date Sat `2026-12-26 05:30 IST`).
 
-## Declarative Model Manifest (`kaggle/models.json`)
+- Default providers, models, Pi profile extensions (`colrun-provider.js`), and `opendesign` remain untouched (`DOCUMENTED`).
+- The global rule block is installed only inside the sentinel markers `<!-- kgrun-kaggle-rule:start -->` ... `<!-- kgrun-kaggle-rule:end -->` in `${XDG_CONFIG_HOME:-$HOME/.config}/opencode/AGENTS.md` (`DOCUMENTED`).
+
+---
+
+## 2. One-Time Laptop Setup
+
+```bash
+make install && make install-pi-provider && make install-t3-rule
+```
+
+- `make install` builds `kgrun` into `${PREFIX:-$HOME/.local}/bin/kgrun`, ensures mode `0755`, and runs a lightweight binary smoke check.
+- `make install-pi-provider` runs `./scripts/install-pi-provider.sh` (zero Python, zero `jq`; uses `node`) to read `kaggle/models.json` (override with `--manifest <path>` or `KGRUN_MANIFEST_FILE`) and merge the opt-in `providers.kaggle` entry into `~/.pi/agent/models.json`, creating a `.bak.<UTC>` backup when updating an existing file. It also reads `${T3_SETTINGS_FILE:-$HOME/.t3/userdata/settings.json}` (read-only, never modified) for any Pi provider `PI_CODING_AGENT_DIR` environment entry and merges the exact same opt-in `providers.kaggle` entry into `{PI_CODING_AGENT_DIR}/models.json` with its own `.bak.<UTC>` backup, preserving existing providers (such as `opendesign`), extensions (such as `colrun-provider.js`), settings, and all other keys.
+  - Override target(s) with `--models-file <path>` or `PI_MODELS_FILE` (disables T3 profile auto-registration).
+  - Override manifest path with `--manifest <path>` or `KGRUN_MANIFEST_FILE`; per-model overrides use `--model <id>`, `--ctx <n_ctx>`, `--max-tokens <n>`, and `--kv-type f16` (all flags accept both `--flag value` and `--flag=value`).
+  - `--ctx <n>` clamps `maxTokens` to `Math.min(model.max_tokens, ctx)` unless `--max-tokens` is given explicitly; unknown model IDs and non-`f16` `--kv-type` values fail cleanly without modifying existing files.
+- `make install-t3-rule` runs `./scripts/install-t3-rule.sh` (zero Python; uses `node`) to idempotently insert or update the sentinel-fenced `<!-- kgrun-kaggle-rule:start -->` ... `<!-- kgrun-kaggle-rule:end -->` rule block in `${XDG_CONFIG_HOME:-$HOME/.config}/opencode/AGENTS.md`, creating a `.bak.<UTC>` backup and preserving existing lines and file mode when updating.
+  - Override target with `--rule-file <path>` or `KGRUN_T3_RULE_FILE`.
+
+### Declarative Model Manifest (`kaggle/models.json`)
 
 A single declarative manifest, `kaggle/models.json`, drives **both** sides of the workflow (`DOCUMENTED`):
 
@@ -25,53 +48,113 @@ Default `mellum` profile (`DOCUMENTED`): `65536` (`64K`) context window, `16384`
 - **Model validation (`DOCUMENTED`)**: `install-pi-provider.sh` strictly validates the manifest (unique `id` matching `^[A-Za-z0-9._-]+$`, non-empty `name`, integer `n_ctx >= 512`, integer `1 <= max_tokens <= n_ctx`, `kv_type: "f16"`, allowlisted `split_mode`, boolean `reasoning`, and optional `input` array of non-empty strings defaulting to `["text"]`).
 - **Multi-GPU entries (`DOCUMENTED`)**: add models that need two T4s in `kaggle/models.json` with `"split_mode": "layer"` and `"cuda_visible_devices": "0,1"`; FP16 (`f16`) KV cache remains mandatory on T4 `sm_75`.
 
-## `/kaggle/input` Local-First Attachment Layout
+---
 
-Model and engine artifacts resolve in this order (`DOCUMENTED`):
-
-1. **Attached Kaggle Dataset / Model under `/kaggle/input`** — attach the Dataset/Model to the notebook; `kgrun` verifies the attached artifact's SHA-256 against the manifest and passes the path directly to `llama-server -m` without copying multi-GB weights or hitting Hugging Face (`DOCUMENTED`).
-2. **`/tmp/kgrun/` per-model session cache** — downloaded or extracted artifacts are reused from the per-model cache within the same Kaggle session (`DOCUMENTED`).
-3. **Anonymous Hugging Face fallback** — if neither local source exists, download from the manifest `url`/`gguf_url` and verify the SHA-256 checksum before use (`DOCUMENTED`).
-
-## One-Time Setup
-
-```bash
-make install && make install-pi-provider && make install-t3-rule
-```
-
-- `make install` builds `kgrun` into `${PREFIX:-$HOME/.local}/bin/kgrun`, ensures mode `0755`, and runs a lightweight binary smoke check.
-- `make install-pi-provider` runs `./scripts/install-pi-provider.sh` (zero Python, zero `jq`; uses `node`) to read `kaggle/models.json` (override with `--manifest <path>` or `KGRUN_MANIFEST_FILE`) and merge the opt-in `providers.kaggle` entry into `~/.pi/agent/models.json`, creating a `.bak.<UTC>` backup when updating an existing file. It also reads `${T3_SETTINGS_FILE:-$HOME/.t3/userdata/settings.json}` (read-only, never modified) for any Pi provider `PI_CODING_AGENT_DIR` environment entry and merges the exact same opt-in `providers.kaggle` entry into `{PI_CODING_AGENT_DIR}/models.json` with its own `.bak.<UTC>` backup, preserving existing providers (such as `opendesign`), extensions (such as `colrun-provider.js`), settings, and all other keys.
-  - Override target(s) with `--models-file <path>` or `PI_MODELS_FILE` (disables T3 profile auto-registration).
-  - Override manifest path with `--manifest <path>` or `KGRUN_MANIFEST_FILE`; per-model overrides use `--model <id>`, `--ctx <n_ctx>`, `--max-tokens <n>`, and `--kv-type f16` (all flags accept both `--flag value` and `--flag=value`).
-  - `--ctx <n>` clamps `maxTokens` to `Math.min(model.max_tokens, ctx)` unless `--max-tokens` is given explicitly; unknown model IDs and non-`f16` `--kv-type` values fail cleanly without modifying existing files.
-- `make install-t3-rule` runs `./scripts/install-t3-rule.sh` (zero Python; uses `node`) to idempotently insert or update the sentinel-fenced `<!-- kgrun-kaggle-rule:start -->` ... `<!-- kgrun-kaggle-rule:end -->` rule block in `${XDG_CONFIG_HOME:-$HOME/.config}/opencode/AGENTS.md`, creating a `.bak.<UTC>` backup and preserving existing lines and file mode when updating.
-  - Override target with `--rule-file <path>` or `KGRUN_T3_RULE_FILE`.
-
-## Zero-Touch 2-Step Workflow
+## 3. Daily End-to-End Startup
 
 1. **Kaggle `T4 x2` notebook** — start the session and copy the notebook's `VSCode Compatible URL` to the clipboard (no manual bootstrap cell required).
-2. **T3 Code** — either paste the URL into chat or say `"Kaggle GPU is up"` (when the URL is on the clipboard):
-   - Pasted URL: your agent pipes it via `stdin` to `kgrun up` (`printf '%s\n' '<URL>' | kgrun up`). Never pass Kaggle URLs or tokens in CLI argv, files, logs, or commits.
-   - Clipboard flow: your agent runs `kgrun up --from-clipboard` (reads the URL and **immediately clears the clipboard**).
+2. **Local `kgrun up`** — paste the URL into chat or say `"Kaggle GPU is up"` (when the URL is on the clipboard):
+   - Pasted URL (piped via `stdin`, never CLI argv):
+     ```bash
+     printf '%s\n' '<URL>' | kgrun up
+     ```
+   - Clipboard flow (reads the URL and **immediately clears** the clipboard):
+     ```bash
+     kgrun up --from-clipboard
+     ```
    - `kgrun up` auto-bootstraps Kaggle (`llama-server` on loopback) if needed, starts the detached loopback proxy on `127.0.0.1:18080`, and prints JSON (`DOCUMENTED`):
      ```json
      {"ready":true,"listen":"127.0.0.1:18080",...}
      ```
-   - Once ready, your agent calls `orchestrator_capabilities({ refresh: true })`.
-   - Inside T3 Code, your agent dispatches the native Pi subagent via `delegate_task` with:
-     ```json
-     { "providerInstanceId": "pi", "model": "kaggle/mellum", "options": { "thinking": "off" } }
-     ```
-     (`kaggle/<id>` for models declared in `kaggle/models.json`; default `kaggle/mellum`, `DOCUMENTED`) and sends follow-ups with `t3_thread_send`.
-   - Outside T3 Code only (fallback), dispatch the raw CLI:
-     ```bash
-     pi --provider kaggle --model <id> --no-session -p "<prompt>"
-     ```
-     (default `id` is `mellum`: `pi --provider kaggle --model mellum --no-session -p "<prompt>"`).
+3. **Refresh T3 discovery** — once ready, call:
+   ```js
+   orchestrator_capabilities({ refresh: true })
+   ```
+4. **Verify health and logs**:
+   ```bash
+   curl -fsS http://127.0.0.1:18080/health
+   tail -n 20 /tmp/kgrun.log
+   ```
+   `/health` should return `200` with `n_ctx`, `kv_type`, and model metadata (`MEASURED`); `/tmp/kgrun.log` should end with `up_ready` and `serve_listen` entries in UTC RFC3339 (`DOCUMENTED`).
+5. **Dispatch the native Pi subagent** inside T3 Code via `delegate_task`:
+   ```json
+   {
+     "providerInstanceId": "pi",
+     "model": "kaggle/mellum",
+     "options": { "thinking": "off" },
+     "target": { "projectId": "<matching projectId>" },
+     "isolation": "shared",
+     "task": "Working directory (cwd): <TARGET_DIR>\n\n<prompt>"
+   }
+   ```
+   (`kaggle/<id>` for models declared in `kaggle/models.json`; default `kaggle/mellum`, `DOCUMENTED`; see §4 for the explicit `cwd` contract.) Follow up with `t3_thread_send`.
 
-## Plug-and-Play Model & Context Reconfiguration
+---
 
-To switch to a model declared in `kaggle/models.json` or adjust its context window (for example `128K` = `131072` context, `DOCUMENTED`), run these steps in order (`DOCUMENTED`):
+## 4. Explicit `cwd` for Kaggle-Backed Pi Subagents
+
+**Why this matters (`DOCUMENTED`)**: T3 `delegate_task` takes `target.projectId` and has **no** `cwd` parameter, while the `pi` CLI has **no** `--cwd` flag. Omitting `target.projectId` from a `"No project"` thread lands Pi in `/home/sahil/.t3/scratch` (a temp/scratch directory), not the repo the user intended.
+
+When the user says *"start this Kaggle Pi subagent inside `TARGET_DIR`"* (or targets a specific repo/directory), **ALWAYS**:
+
+1. **Resolve `TARGET_DIR`** to an absolute path — default to the active repo root, never `/home/sahil/.t3/scratch` or a temp dir.
+2. **Call `t3_project_list`** and pass the matching `target.projectId` in `delegate_task` (with `"isolation": "shared"` unless an isolated worktree was requested):
+   ```json
+   {
+     "providerInstanceId": "pi",
+     "model": "kaggle/mellum",
+     "options": { "thinking": "off" },
+     "target": { "projectId": "<projectId matching TARGET_DIR>" },
+     "isolation": "shared",
+     "task": "Working directory (cwd): <TARGET_DIR>\n\nVerify `pwd` / `cd <TARGET_DIR>` before reading, editing, or running commands.\n\n<prompt>"
+   }
+   ```
+3. **Include an explicit first line in `delegate_task.task`**: `Working directory (cwd): <TARGET_DIR>` instructing the Pi subagent to verify `pwd` / `cd <TARGET_DIR>` before reading, editing, or running commands.
+
+**Outside T3 Code only (raw `pi` CLI fallback)** — ALWAYS `cd` into the target directory explicitly, because `pi` has no `--cwd` flag:
+
+```bash
+(cd "$TARGET_DIR" && OPTMEM_RO=1 OPTMEM_SUBAGENT=1 pi --provider kaggle --model <id> --thinking off --no-session -p "<prompt>")
+```
+
+(Default `id` is `mellum`: `pi --provider kaggle --model mellum --no-session -p "<prompt>"`.)
+
+---
+
+## 5. Read-Only OptMem in Pi Subagents
+
+Pi subagents MUST remain strictly **read-only** on OptMem (`AGENTS.md` Rule 6): only the main/orchestrator session owns `optmem note`, `optmem nap`, and `optmem sync` (`DOCUMENTED`).
+
+When `TARGET_DIR` (or an ancestor) contains `.optmem`:
+
+- Instruct the Pi subagent via `delegate_task.task` to wake read-only with:
+  ```bash
+  OPTMEM_RO=1 OPTMEM_SUBAGENT=1 optmem --read-only --cwd "$TARGET_DIR" wake
+  ```
+- Optional read-only queries (same env and `--read-only` guard every time):
+  ```bash
+  OPTMEM_RO=1 OPTMEM_SUBAGENT=1 optmem --read-only --cwd "$TARGET_DIR" status
+  OPTMEM_RO=1 OPTMEM_SUBAGENT=1 optmem --read-only --cwd "$TARGET_DIR" recall '<regex>'
+  OPTMEM_RO=1 OPTMEM_SUBAGENT=1 optmem --read-only --cwd "$TARGET_DIR" zoom <lo-hi>
+  ```
+- Or read the `WAKE.md` file path reported by `status` directly.
+- **Never** run `optmem note`, `optmem nap`, `optmem sync`, or `optmem forget` as a Pi subagent, and never pass `--help` after a subcommand.
+- Report durable facts back to the parent orchestrator in the reply; the parent decides whether to write notes, nap, or sync.
+
+Example `delegate_task.task` prefix:
+
+```text
+Working directory (cwd): <TARGET_DIR>
+OptMem is read-only: run `OPTMEM_RO=1 OPTMEM_SUBAGENT=1 optmem --read-only --cwd <TARGET_DIR> wake` first. You may run `status`, `recall <regex>`, or `zoom <lo-hi>` read-only or read the reported WAKE.md file. NEVER run optmem note, optmem nap, optmem sync, or optmem forget. Report durable facts back to the parent in your reply.
+```
+
+Existing Pi profile extensions (`colrun-provider.js`), `opendesign`, and all defaults remain untouched (`DOCUMENTED`).
+
+---
+
+## 6. Model Swap & Context Reconfigure (`64K` default / `128K` FP16 KV)
+
+To switch to a model declared in `kaggle/models.json` or adjust its context window (default `64K` = `65536`; example `128K` = `131072`, `DOCUMENTED`), run these 3 steps in exact order (`DOCUMENTED`):
 
 1. **Sync Pi provider models** (keeps both `~/.pi/agent/models.json` and T3 `PI_CODING_AGENT_DIR/models.json` in sync with `.bak.<UTC>` backups):
    ```bash
@@ -82,15 +165,90 @@ To switch to a model declared in `kaggle/models.json` or adjust its context wind
    ```bash
    kgrun up --from-clipboard --model <id> --ctx <n_ctx>
    ```
-   (or pipe the URL via `stdin`: `printf '%s\n' '<URL>' | kgrun up --model <id> --ctx <n_ctx>`).
+   (or pipe the URL via `stdin`: `printf '%s\n' '<URL>' | kgrun up --model <id> --ctx <n_ctx>`; add `--reconfigure` if an existing session/engine is already healthy).
 3. **Refresh T3 discovery**:
    ```js
    orchestrator_capabilities({ refresh: true })
    ```
-4. **Dispatch** `delegate_task` with `{ providerInstanceId: "pi", model: "kaggle/<id>", options: { thinking: "off" } }` (default `kaggle/mellum`), then follow up with `t3_thread_send`.
 
+Then dispatch `delegate_task` with `{ providerInstanceId: "pi", model: "kaggle/<id>", options: { thinking: "off" } }` (default `kaggle/mellum`), and follow up with `t3_thread_send`.
+
+- **T4 `sm_75` FP16 KV invariant (`DOCUMENTED`)**: `kv_type` must be `f16` (`-ctk f16 -ctv f16`); the Go CLI and installers reject `q8_0` KV cache on T4 `sm_75`.
 - Manifest edits to `kaggle/models.json` apply to both `llama-server` (`-c <n_ctx>`, `-ctk f16 -ctv f16`) and Pi provider models (`contextWindow` / `maxTokens`) on the next sync and reconfigure (`DOCUMENTED`).
-- Use `"split_mode": "layer"` entries in `kaggle/models.json` for multi-GPU `T4 x2` models (`DOCUMENTED`); FP16 (`f16`) KV cache is mandatory on T4 `sm_75` (`DOCUMENTED`).
+- Use `"split_mode": "layer"` entries in `kaggle/models.json` for multi-GPU `T4 x2` models (`DOCUMENTED`); FP16 (`f16`) KV cache remains mandatory on T4 `sm_75`.
+
+---
+
+## 7. Fast Startup via Private Kaggle Dataset (`~86s` -> `~5-10s`, Zero Code Changes)
+
+Kaggle includes **`429.5 GB`** total private mountable storage (`214.75 GB` Private Datasets + `214.75 GB` Private Models, `DOCUMENTED`). Uploading the engine archive and GGUF weights once to private Kaggle Datasets lets `kgrun` start from local `/kaggle/input` instead of cold Hugging Face streaming.
+
+Exact dataset slugs and file paths matching `kaggle/models.json` `kaggle_input_path` entries (`DOCUMENTED`):
+
+- **Engine** (`kgrun-engine-t4`): `kgrun-engine-t4/llama-server-t4-sm_75-cu130-7de1119f.tar.gz`
+- **Model** (`mellum2-1-12b-a2-5b-thinking-gguf`): `mellum2-1-12b-a2-5b-thinking-gguf/Mellum2.1-12B-A2.5B-Thinking-Q4_K_M.gguf`
+
+One-time setup and daily use:
+
+1. Create/upload those private Kaggle Dataset(s) (or Private Model(s)) with the exact slugs/paths above so they mount under `/kaggle/input/<dataset-slug>/...` (`DOCUMENTED`). Datacenter-to-datacenter upload avoids laptop bandwidth (`MEASURED` in `KAGGLE_DISCOVERY_LOG.md` §5).
+2. Attach the dataset(s) to the `T4 x2` notebook session.
+3. Start the session and run `kgrun up` as usual — **zero code changes required**.
+
+Resolution order for artifacts (`DOCUMENTED`):
+
+1. **Attached Kaggle Dataset/Model under `/kaggle/input`** — `kgrun` verifies the attached artifact's SHA-256 in place and passes the path directly to `llama-server -m`; logs report `engine_source=kaggle_input model_source=kaggle_input` (`DOCUMENTED`).
+2. **`/tmp/kgrun/` per-model session cache** — reused within the same Kaggle session (`DOCUMENTED`).
+3. **Anonymous Hugging Face fallback** — download and SHA-256 verify before use (`DOCUMENTED`).
+
+Expected impact: cold Hugging Face streaming startup is `~86s` (`MEASURED`); with verified `/kaggle/input` attachments, cold startup drops to `~5-10s` (`ESTIMATE`, mostly `llama-server` weights load only).
+
+---
+
+## 8. Local & Remote Logs + VRAM Telemetry
+
+- **Local `/tmp/kgrun.log`** (`DOCUMENTED`) records UTC RFC3339 entries:
+  - `up_start`, `up_ready`, `serve_listen` lifecycle events.
+  - `bind_failed` with a scrubbed OS errno (never secret URL data).
+  - Scrubbed `upstream_error` and HTTP `503` `kaggle_session_expired` events when the Kaggle session lapses.
+- **Remote `/tmp/kgrun/llama-server.log` inside the Kaggle session** (`DOCUMENTED`) records:
+  - `event=startup` with `model`, `n_ctx`, `kv_type`, `cuda_visible_devices`, `split_mode`, `engine_source`, and `model_source`.
+  - `event=vram_snapshot` for `pre_launch` and `post_health` with GPU/VRAM MiB plus driver/CUDA versions.
+  - Native `llama-server` `tok/s` and LCP prefix-hit lines.
+  - `event=ready` once health passes.
+
+Quick inspection:
+
+```bash
+tail -n 40 /tmp/kgrun.log
+# Inside the Kaggle notebook terminal/session:
+tail -n 60 /tmp/kgrun/llama-server.log
+```
+
+---
+
+## 9. Verified Live Metrics & Expiry Table
+
+| Metric / Check | Value | Label |
+| --- | --- | --- |
+| `64K` (`65536`) FP16 KV on `1x T4`: 97-tool `delegate_task` cold | `52,987 ms` | `MEASURED` |
+| `64K` (`65536`) FP16 KV on `1x T4`: 97-tool `delegate_task` warm | `12,379 ms` | `MEASURED` |
+| Warm KV prefix reuse speedup (`4.28x`) | `52,987 / 12,379 ms` | `MEASURED` |
+| `llama-server` LCP prefix-hit on warm turn | `f_sim=0.999`, `f_keep=1.0`, zero HTTP `400` | `MEASURED` |
+| `128K` (`131072`) FP16 KV on `1x T4` | Zero OOM | `MEASURED` |
+| `128K` (`131072`) prompt throughput | `1487.8 tok/s` | `MEASURED` |
+| `128K` (`131072`) decode throughput | `76.6 tok/s` | `MEASURED` |
+| Cold Hugging Face streaming startup | `~86s` | `MEASURED` |
+| Private Kaggle Dataset `/kaggle/input` startup | `~5-10s` (`llama-server` load only) | `ESTIMATE` |
+| Session idle expiry cutoff | `~40 min` | `MEASURED` |
+| `GET /api/kernels` resets idle timer? | No | `MEASURED` |
+| WS `execute_request` keep-alive soak | Unverified | `GAP` |
+| Live E2E smoke decode throughput (`2026-12-24 15:57 IST`) | `97.68 tok/s` | `MEASURED` |
+| Live E2E smoke prompt eval throughput (`2026-12-24 15:57 IST`) | `433.86 tok/s` | `MEASURED` |
+
+- Live E2E smoke output contract (`MEASURED`, `2026-12-24 15:57 IST`): valid `reasoning_content`, `tool_calls` with `"index": 0`, `finish_reason: "tool_calls"`, `usage`, and `data: [DONE]`.
+- If a session expires (`~40 min` idle / HTTP `503` with `kaggle_session_expired`), start a fresh Kaggle `T4 x2` session and copy/paste the new `VSCode Compatible URL`.
+
+---
 
 ## `kgrun up` Flags & Security Notes
 
@@ -112,22 +270,3 @@ To switch to a model declared in `kaggle/models.json` or adjust its context wind
 - **Single-line `stdin` on `kgrun serve` (`DOCUMENTED`)**: `kgrun serve` stops reading `stdin` after the first non-empty line, so pressing `Enter` interactively or piping via an open pipe returns immediately without waiting for EOF.
 - **T3 cgroup escape with `systemd-run --user --scope` (`DOCUMENTED`)**: When launching `kgrun serve`, `kgrun up` uses `systemd-run --user --scope --unit=kgrun-serve-<pid> --collect -- <kgrun> serve --listen <addr>` if `systemd-run` is on `PATH` and an active user systemd bus is detected, placing the proxy in its own sibling transient `.scope` unit outside T3 per-agent `t3code-opencode-*.scope` units while still receiving the SecretURL only over a private `stdin` pipe (zero URL in argv/env/disk). If `systemd-run` is unavailable or fails to start, or `KGRUN_NO_SYSTEMD=1` is set, it falls back cleanly to a direct `setsid` launch.
 - **Manual fallback**: You can still bootstrap manually in a Kaggle notebook cell (`!curl -fsSL https://raw.githubusercontent.com/fantastic25hippo/kaggle/main/kaggle/bootstrap.sh | bash`) and run `kgrun serve` (or `kgrun up --skip-bootstrap`).
-
-## Session Expiry & Keep-Alive Notes
-
-- Idle cutoff: `~40 min` (`MEASURED`).
-- `GET /api/kernels` polling does **not** reset the idle timer (`MEASURED`).
-- Jupyter WebSocket `execute_request` keep-alive remains unverified (`GAP`).
-- If a session expires (`~40 min` idle / HTTP `503` with `kaggle_session_expired`), start a fresh Kaggle `T4 x2` session and copy/paste the new `VSCode Compatible URL`.
-
-## Verified Live E2E Benchmark (`MEASURED`, 2026-12-24 15:57 IST)
-
-| Metric / Check | Value | Label |
-| --- | --- | --- |
-| Decode throughput | `97.68 tok/s` | `MEASURED` |
-| Prompt eval throughput | `433.86 tok/s` | `MEASURED` |
-| `reasoning_content` | Valid | `MEASURED` |
-| `tool_calls` | Present with `index: 0` | `MEASURED` |
-| `finish_reason` | `"tool_calls"` | `MEASURED` |
-| `usage` | Present | `MEASURED` |
-| Stream terminator | `data: [DONE]` | `MEASURED` |
