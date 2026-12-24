@@ -22,7 +22,9 @@ func runUp(args []string) int {
 	fs := flag.NewFlagSet("up", flag.ContinueOnError)
 	listen, logPath, pidPath := fs.String("listen", "127.0.0.1:18080", ""), fs.String("log", "/tmp/kgrun.log", ""), fs.String("pidfile", "/tmp/kgrun.pid", "")
 	fromClip, skipBoot, bootTO := fs.Bool("from-clipboard", false, ""), fs.Bool("skip-bootstrap", false, ""), fs.Duration("bootstrap-timeout", remoteboot.DefaultBootstrapTimeout, "")
-	if fs.Parse(args) != nil || fs.NArg() > 0 || secreturl.ValidateLoopbackListen(*listen) != nil {
+	model, kvType := fs.String("model", "", ""), fs.String("kv-type", "", "")
+	ctxSize, reconf := fs.Int("ctx", 0, ""), fs.Bool("reconfigure", false, "")
+	if fs.Parse(args) != nil || fs.NArg() > 0 || secreturl.ValidateLoopbackListen(*listen) != nil || !validUp(*model, *ctxSize, *kvType, *skipBoot, *reconf) {
 		return die(2, "invalid flags or arguments")
 	}
 	sec, err := (*secreturl.SecretURL)(nil), fmt.Errorf("no clipboard CLI found")
@@ -48,7 +50,7 @@ func runUp(args []string) int {
 	}
 	bootstrapped := false
 	if err == nil && !*skipBoot {
-		res, be := remoteboot.EnsureHealthy(context.Background(), sec, remoteboot.Options{Timeout: *bootTO})
+		res, be := remoteboot.EnsureHealthy(context.Background(), sec, remoteboot.Options{Timeout: *bootTO, Model: *model, Ctx: *ctxSize, KVType: *kvType, Reconfigure: *reconf})
 		bootstrapped, err = res.Bootstrapped, be
 	}
 	if err != nil {
@@ -150,4 +152,9 @@ func runUp(args []string) int {
 		return die(1, "timed out waiting for local health")
 	}
 	return die(1, "failed to start kgrun serve")
+}
+
+func validUp(model string, ctxSize int, kvType string, skipBoot, reconf bool) bool {
+	okModel := model == "" || strings.IndexFunc(model, func(r rune) bool { return !strings.ContainsRune("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-", r) }) < 0
+	return okModel && !(ctxSize < 0 || ctxSize > 0 && ctxSize < 512) && !(kvType != "" && kvType != "f16") && !(skipBoot && (reconf || model != "" || ctxSize > 0 || kvType != ""))
 }

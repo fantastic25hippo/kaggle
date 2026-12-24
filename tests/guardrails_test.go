@@ -304,6 +304,7 @@ func TestRejectArgsAndLoad(t *testing.T) {
 		"--listen", "127.0.0.1:18080", "[::1]:18080",
 		"--keepalive-interval", "5m",
 		"--keepalive-comment-interval", "5s",
+		"--model", "mellum", "--ctx", "65536", "--kv-type", "f16", "--reconfigure",
 	}
 	if err := secreturl.RejectArgs(goodArgs); err != nil {
 		t.Fatalf("expected goodArgs allowed, got: %v", err)

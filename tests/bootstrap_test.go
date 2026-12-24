@@ -6,12 +6,14 @@ import (
 	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
@@ -21,15 +23,104 @@ import (
 )
 
 const (
-	wantEngineURL    = "https://huggingface.co/avgrocketman/colab-compile-cache/resolve/165e20b760de22163de47254fe7f63515e57f23e/cpp/llamacpp/7de1119f/t4-sm_75-cu130/llama-server-t4-sm_75-cu130-7de1119f.tar.gz"
-	wantEngineSHA256 = "83d7c9d3e5573cdd4f9f95fb008a881c49b95aa0fa4741fc21f40d68a8850867"
-	wantModelURL     = "https://huggingface.co/avgrocketman/Mellum2.1-12B-A2.5B-Thinking-GGUF/resolve/c5575f4ff6969b858a1c1c80b78a32c987aa99d9/Mellum2.1-12B-A2.5B-Thinking-Q4_K_M.gguf"
-	wantModelSHA256  = "ecc4d5b8107fc219e23c494b2d107552137637b6c6002ee713e0ba8af7fa2755"
+	wantEngineURL       = "https://huggingface.co/avgrocketman/colab-compile-cache/resolve/165e20b760de22163de47254fe7f63515e57f23e/cpp/llamacpp/7de1119f/t4-sm_75-cu130/llama-server-t4-sm_75-cu130-7de1119f.tar.gz"
+	wantEngineSHA256    = "83d7c9d3e5573cdd4f9f95fb008a881c49b95aa0fa4741fc21f40d68a8850867"
+	wantEngineInputPath = "kgrun-engine-t4/llama-server-t4-sm_75-cu130-7de1119f.tar.gz"
+	wantModelURL        = "https://huggingface.co/avgrocketman/Mellum2.1-12B-A2.5B-Thinking-GGUF/resolve/c5575f4ff6969b858a1c1c80b78a32c987aa99d9/Mellum2.1-12B-A2.5B-Thinking-Q4_K_M.gguf"
+	wantModelSHA256     = "ecc4d5b8107fc219e23c494b2d107552137637b6c6002ee713e0ba8af7fa2755"
+	wantModelInputPath  = "mellum2-1-12b-a2-5b-thinking-gguf/Mellum2.1-12B-A2.5B-Thinking-Q4_K_M.gguf"
+	wantModelBURL       = "https://huggingface.co/avgrocketman/SecondTestModel-GGUF/resolve/0000000000000000000000000000000000000000/SecondTestModel-Q4_K_M.gguf"
+	wantModelBSHA256    = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	wantModelBInputPath = "second-test-model-gguf/SecondTestModel-Q4_K_M.gguf"
+	wantManifestURL     = "https://raw.githubusercontent.com/fantastic25hippo/kaggle/main/kaggle/models.json"
 )
+
+type manifestEngine struct {
+	URL             string `json:"url"`
+	SHA256          string `json:"sha256"`
+	KaggleInputPath string `json:"kaggle_input_path"`
+}
+
+type manifestModel struct {
+	ID              string   `json:"id"`
+	Name            string   `json:"name"`
+	GGUFURL         string   `json:"gguf_url"`
+	GGUFSHA256      string   `json:"gguf_sha256"`
+	KaggleInputPath string   `json:"kaggle_input_path"`
+	CUDADevices     string   `json:"cuda_visible_devices"`
+	SplitMode       string   `json:"split_mode"`
+	NCtx            int      `json:"n_ctx"`
+	MaxTokens       int      `json:"max_tokens"`
+	KVType          string   `json:"kv_type"`
+	Reasoning       bool     `json:"reasoning"`
+	Input           []string `json:"input"`
+	ExtraArgs       []string `json:"extra_args"`
+}
+
+type manifestSpec struct {
+	SchemaVersion int             `json:"schema_version"`
+	DefaultModel  string          `json:"default_model"`
+	Engine        manifestEngine  `json:"engine"`
+	Models        []manifestModel `json:"models"`
+}
+
+func defaultTestModel() manifestModel {
+	return manifestModel{
+		ID:              "mellum",
+		Name:            "Mellum2.1-12B-A2.5B-Thinking",
+		GGUFURL:         wantModelURL,
+		GGUFSHA256:      wantModelSHA256,
+		KaggleInputPath: wantModelInputPath,
+		CUDADevices:     "0",
+		SplitMode:       "none",
+		NCtx:            65536,
+		MaxTokens:       16384,
+		KVType:          "f16",
+		Reasoning:       true,
+		Input:           []string{"text"},
+		ExtraArgs:       []string{"--jinja"},
+	}
+}
+
+func secondTestModel() manifestModel {
+	return manifestModel{
+		ID:              "second-model",
+		Name:            "SecondTestModel-Q4",
+		GGUFURL:         wantModelBURL,
+		GGUFSHA256:      wantModelBSHA256,
+		KaggleInputPath: wantModelBInputPath,
+		CUDADevices:     "0,1",
+		SplitMode:       "layer",
+		NCtx:            32768,
+		MaxTokens:       8192,
+		KVType:          "f16",
+		Reasoning:       false,
+		Input:           []string{"text"},
+		ExtraArgs:       []string{"--jinja"},
+	}
+}
+
+func testManifestSpec() manifestSpec {
+	return manifestSpec{
+		SchemaVersion: 1,
+		DefaultModel:  "mellum",
+		Engine: manifestEngine{
+			URL:             wantEngineURL,
+			SHA256:          wantEngineSHA256,
+			KaggleInputPath: wantEngineInputPath,
+		},
+		Models: []manifestModel{defaultTestModel(), secondTestModel()},
+	}
+}
 
 func bootstrapScriptPath(t *testing.T) string {
 	t.Helper()
 	return filepath.Join(repoRoot(t), "kaggle", "bootstrap.sh")
+}
+
+func bootstrapManifestPath(t *testing.T) string {
+	t.Helper()
+	return filepath.Join(repoRoot(t), "kaggle", "models.json")
 }
 
 func TestBootstrapStatic(t *testing.T) {
@@ -56,21 +147,29 @@ func TestBootstrapStatic(t *testing.T) {
 	mustContain := []string{
 		"#!/usr/bin/env bash",
 		"set -euo pipefail",
-		wantEngineURL,
-		wantEngineSHA256,
-		wantModelURL,
-		wantModelSHA256,
+		"KGRUN_MANIFEST_FILE",
+		"KGRUN_MANIFEST_URL",
+		"KGRUN_REF",
+		"KGRUN_MODEL",
+		"KGRUN_CTX",
+		"KGRUN_KV_TYPE",
+		"KAGGLE_INPUT_DIR",
+		"models.json",
+		"active.env",
 		"/tmp/kgrun",
-		"awk 'NR==1",
+		"awk",
+		"sha256sum",
+		"mkfifo",
+		"stat -Lc",
+		"curl -fsSL --retry 3",
 		"LD_LIBRARY_PATH",
-		"nohup env CUDA_VISIBLE_DEVICES=0",
+		"nohup env CUDA_VISIBLE_DEVICES",
 		"</dev/null",
 		"-ngl 99",
-		"-c 8192",
-		"--jinja",
+		"-ctk",
+		"-ctv",
+		"--split-mode layer",
 		"--host 127.0.0.1",
-		"mkfifo",
-		"sha256sum",
 	}
 	for _, s := range mustContain {
 		if !strings.Contains(src, s) {
@@ -80,33 +179,98 @@ func TestBootstrapStatic(t *testing.T) {
 
 	mustNotContain := []*regexp.Regexp{
 		regexp.MustCompile(`(?i)\bpython[0-9.]*\b`),
+		regexp.MustCompile(`\bjq\b`),
+		regexp.MustCompile(`\bnode\b`),
 		regexp.MustCompile(`/dev/shm`),
 		regexp.MustCompile(`/kaggle/working`),
 		regexp.MustCompile(`head\s+-n\s*1`),
 		regexp.MustCompile(`--split-mode\s+tensor`),
 		regexp.MustCompile(`-sm\s+tensor`),
+		regexp.MustCompile(`(?i)\btensor\b`),
 		regexp.MustCompile(`(?i)\b(ngrok|cloudflared|bore|frp|tmate)\b`),
 		regexp.MustCompile(`ssh\s+-R`),
 		regexp.MustCompile(`0\.0\.0\.0`),
+		regexp.MustCompile(`":[0-9]{2,5}"`),
+		regexp.MustCompile(`(?i)\b(puppeteer|playwright|selenium|chromedriver|xdotool)\b`),
 	}
 	for _, re := range mustNotContain {
 		if loc := re.FindString(src); loc != "" {
 			t.Errorf("bootstrap.sh contains forbidden pattern %q (%s)", loc, re.String())
 		}
 	}
+
+	manifestPath := bootstrapManifestPath(t)
+	manifestRaw, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", manifestPath, err)
+	}
+	var got manifestSpec
+	if err := json.Unmarshal(manifestRaw, &got); err != nil {
+		t.Fatalf("models.json is not valid JSON: %v", err)
+	}
+	want := manifestSpec{
+		SchemaVersion: 1,
+		DefaultModel:  "mellum",
+		Engine: manifestEngine{
+			URL:             wantEngineURL,
+			SHA256:          wantEngineSHA256,
+			KaggleInputPath: wantEngineInputPath,
+		},
+		Models: []manifestModel{defaultTestModel()},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("models.json mismatch:\n got: %#v\nwant: %#v", got, want)
+	}
+
+	var rootObj map[string]json.RawMessage
+	if err := json.Unmarshal(manifestRaw, &rootObj); err != nil {
+		t.Fatal(err)
+	}
+	assertJSONKeys(t, "models.json root", rootObj, "schema_version", "default_model", "engine", "models")
+	var engineObj map[string]json.RawMessage
+	if err := json.Unmarshal(rootObj["engine"], &engineObj); err != nil {
+		t.Fatal(err)
+	}
+	assertJSONKeys(t, "models.json engine", engineObj, "url", "sha256", "kaggle_input_path")
+}
+
+func assertJSONKeys(t *testing.T, label string, obj map[string]json.RawMessage, keys ...string) {
+	t.Helper()
+	if len(obj) != len(keys) {
+		t.Fatalf("%s has %d keys, want %d (%v)", label, len(obj), len(keys), keys)
+	}
+	for _, k := range keys {
+		if _, ok := obj[k]; !ok {
+			t.Fatalf("%s missing key %q", label, k)
+		}
+	}
 }
 
 type bootstrapHarness struct {
-	t           *testing.T
-	scriptPath  string
-	binDir      string
-	fixtureDir  string
-	stateDir    string
-	kgrunDir    string
-	kgrunPort   string
-	realSHA256  string
-	engineBytes []byte
-	modelBytes  []byte
+	t                *testing.T
+	root             string
+	scriptPath       string
+	binDir           string
+	fixtureDir       string
+	stateDir         string
+	kgrunDir         string
+	manifestPath     string
+	kgrunPort        string
+	realSHA256       string
+	engineBytes      []byte
+	modelBytes       []byte
+	secondModelBytes []byte
+}
+
+func freePort(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("pick free port: %v", err)
+	}
+	port := strconv.Itoa(ln.Addr().(*net.TCPAddr).Port)
+	_ = ln.Close()
+	return port
 }
 
 func newBootstrapHarness(t *testing.T) *bootstrapHarness {
@@ -116,6 +280,7 @@ func newBootstrapHarness(t *testing.T) *bootstrapHarness {
 	fixtureDir := filepath.Join(root, "fixtures")
 	stateDir := filepath.Join(root, "state")
 	kgrunDir := filepath.Join(root, "kgrun")
+	manifestPath := filepath.Join(root, "models.json")
 	for _, d := range []string{binDir, fixtureDir, stateDir} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			t.Fatalf("mkdir %s: %v", d, err)
@@ -129,6 +294,7 @@ func newBootstrapHarness(t *testing.T) *bootstrapHarness {
 
 	engineBytes := makeFakeEngineTarball(t)
 	modelBytes := []byte("fake-gguf-model-payload-v1")
+	secondModelBytes := []byte("fake-gguf-model-payload-second-v1")
 
 	if err := os.WriteFile(filepath.Join(fixtureDir, "engine.tar.gz"), engineBytes, 0o644); err != nil {
 		t.Fatal(err)
@@ -136,19 +302,51 @@ func newBootstrapHarness(t *testing.T) *bootstrapHarness {
 	if err := os.WriteFile(filepath.Join(fixtureDir, "model.gguf"), modelBytes, 0o644); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(fixtureDir, "second-model.gguf"), secondModelBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ms := testManifestSpec()
+	prettyManifest, err := json.MarshalIndent(ms, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	minifiedManifest, err := json.Marshal(ms)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(manifestPath, append(prettyManifest, '\n'), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(fixtureDir, "manifest.json"), minifiedManifest, 0o644); err != nil {
+		t.Fatal(err)
+	}
 
 	engineRealHex := sha256Hex(engineBytes)
 	modelRealHex := sha256Hex(modelBytes)
+	secondModelRealHex := sha256Hex(secondModelBytes)
 
 	mockCurl := `#!/usr/bin/env bash
 set -euo pipefail
 url=""
+out=""
+prev=""
 for arg in "$@"; do
+  if [[ "$prev" == "-o" ]]; then out="$arg"; fi
   case "$arg" in
     http://*|https://*) url="$arg" ;;
   esac
+  prev="$arg"
 done
 printf '%s\n' "$url" >> "$STATE_DIR/curl.log"
+emit_fixture() {
+  local src="$1"
+  if [[ -n "$out" ]]; then
+    cat "$src" > "$out"
+  else
+    cat "$src"
+  fi
+}
 case "$url" in
   */health)
     if [[ -f "$STATE_DIR/health.always200" ]]; then
@@ -157,26 +355,37 @@ case "$url" in
     if [[ -f "$STATE_DIR/health.forcefail" ]]; then
       exit 22
     fi
-    if [[ -f "$STATE_DIR/server.ready" ]]; then
-      exit 0
+    if [[ -f "$STATE_DIR/server.ready" && -f "$STATE_DIR/server.pid" ]]; then
+      pid="$(cat "$STATE_DIR/server.pid")"
+      if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+        exit 0
+      fi
     fi
     exit 22
+    ;;
+  http*models.json*)
+    printf 'manifest\n' >> "$STATE_DIR/manifest.log"
+    emit_fixture "$FIXTURE_DIR/manifest.json"
     ;;
   "` + wantEngineURL + `")
     printf 'engine\n' >> "$STATE_DIR/downloads.log"
     if [[ -f "$STATE_DIR/corrupt.engine" ]]; then
       printf 'corrupted-engine-bytes'
-      exit 0
+    else
+      emit_fixture "$FIXTURE_DIR/engine.tar.gz"
     fi
-    cat "$FIXTURE_DIR/engine.tar.gz"
     ;;
   "` + wantModelURL + `")
     printf 'model\n' >> "$STATE_DIR/downloads.log"
     if [[ -f "$STATE_DIR/corrupt.model" ]]; then
       printf 'corrupted-model-bytes'
-      exit 0
+    else
+      emit_fixture "$FIXTURE_DIR/model.gguf"
     fi
-    cat "$FIXTURE_DIR/model.gguf"
+    ;;
+  "` + wantModelBURL + `")
+    printf 'model-b\n' >> "$STATE_DIR/downloads.log"
+    emit_fixture "$FIXTURE_DIR/second-model.gguf"
     ;;
   *)
     printf 'unexpected curl url: %s\n' "$url" >&2
@@ -192,6 +401,8 @@ if [[ "$actual" == "` + engineRealHex + `" ]]; then
   printf '` + wantEngineSHA256 + `  -\n'
 elif [[ "$actual" == "` + modelRealHex + `" ]]; then
   printf '` + wantModelSHA256 + `  -\n'
+elif [[ "$actual" == "` + secondModelRealHex + `" ]]; then
+  printf '` + wantModelBSHA256 + `  -\n'
 else
   printf '0000000000000000000000000000000000000000000000000000000000000000  -\n'
 fi
@@ -204,19 +415,93 @@ fi
 	}
 
 	h := &bootstrapHarness{
-		t:           t,
-		scriptPath:  bootstrapScriptPath(t),
-		binDir:      binDir,
-		fixtureDir:  fixtureDir,
-		stateDir:    stateDir,
-		kgrunDir:    kgrunDir,
-		kgrunPort:   "18923",
-		realSHA256:  realSHA256,
-		engineBytes: engineBytes,
-		modelBytes:  modelBytes,
+		t:                t,
+		root:             root,
+		scriptPath:       bootstrapScriptPath(t),
+		binDir:           binDir,
+		fixtureDir:       fixtureDir,
+		stateDir:         stateDir,
+		kgrunDir:         kgrunDir,
+		manifestPath:     manifestPath,
+		kgrunPort:        freePort(t),
+		realSHA256:       realSHA256,
+		engineBytes:      engineBytes,
+		modelBytes:       modelBytes,
+		secondModelBytes: secondModelBytes,
 	}
 	t.Cleanup(h.killFakeServer)
 	return h
+}
+
+func (h *bootstrapHarness) env(overrides ...string) []string {
+	skip := map[string]bool{
+		"STATE_DIR":        true,
+		"FIXTURE_DIR":      true,
+		"REAL_SHA256SUM":   true,
+		"KAGGLE_INPUT_DIR": true,
+	}
+	m := map[string]string{}
+	for _, kv := range os.Environ() {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		if strings.HasPrefix(k, "KGRUN_") || skip[k] {
+			continue
+		}
+		m[k] = v
+	}
+	defaults := map[string]string{
+		"PATH":                   h.binDir + ":" + os.Getenv("PATH"),
+		"KGRUN_DIR":              h.kgrunDir,
+		"KGRUN_PORT":             h.kgrunPort,
+		"KGRUN_HEALTH_WAIT_SECS": "5",
+		"KGRUN_MANIFEST_FILE":    h.manifestPath,
+		"KAGGLE_INPUT_DIR":       filepath.Join(h.root, "no-kaggle-input"),
+		"STATE_DIR":              h.stateDir,
+		"FIXTURE_DIR":            h.fixtureDir,
+		"REAL_SHA256SUM":         h.realSHA256,
+	}
+	for k, v := range defaults {
+		m[k] = v
+	}
+	for _, kv := range overrides {
+		k, v, ok := strings.Cut(kv, "=")
+		if ok {
+			m[k] = v
+		}
+	}
+	out := make([]string, 0, len(m))
+	for k, v := range m {
+		out = append(out, k+"="+v)
+	}
+	return out
+}
+
+func (h *bootstrapHarness) runEnv(overrides ...string) (string, error) {
+	h.t.Helper()
+	cmd := exec.Command("bash", h.scriptPath)
+	cmd.Env = h.env(overrides...)
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
+
+func (h *bootstrapHarness) run() (string, error) {
+	h.t.Helper()
+	return h.runEnv()
+}
+
+func (h *bootstrapHarness) runPipedEnv(overrides ...string) (string, error) {
+	h.t.Helper()
+	scriptBytes, err := os.ReadFile(h.scriptPath)
+	if err != nil {
+		h.t.Fatalf("read bootstrap script: %v", err)
+	}
+	cmd := exec.Command("bash")
+	cmd.Stdin = bytes.NewReader(scriptBytes)
+	cmd.Env = h.env(append([]string{"KGRUN_MANIFEST_FILE="}, overrides...)...)
+	out, err := cmd.CombinedOutput()
+	return string(out), err
 }
 
 func (h *bootstrapHarness) killFakeServer() {
@@ -231,20 +516,129 @@ func (h *bootstrapHarness) killFakeServer() {
 	_ = syscall.Kill(pid, syscall.SIGKILL)
 }
 
-func (h *bootstrapHarness) run() (string, error) {
+func (h *bootstrapHarness) serverPID() int {
 	h.t.Helper()
-	cmd := exec.Command("bash", h.scriptPath)
-	cmd.Env = append(os.Environ(),
-		"PATH="+h.binDir+":"+os.Getenv("PATH"),
-		"KGRUN_DIR="+h.kgrunDir,
-		"KGRUN_PORT="+h.kgrunPort,
-		"KGRUN_HEALTH_WAIT_SECS=5",
-		"STATE_DIR="+h.stateDir,
-		"FIXTURE_DIR="+h.fixtureDir,
-		"REAL_SHA256SUM="+h.realSHA256,
-	)
-	out, err := cmd.CombinedOutput()
-	return string(out), err
+	data, err := os.ReadFile(filepath.Join(h.stateDir, "server.pid"))
+	if err != nil {
+		h.t.Fatalf("read server.pid: %v", err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil || pid <= 0 {
+		h.t.Fatalf("invalid server.pid %q: %v", string(data), err)
+	}
+	return pid
+}
+
+func (h *bootstrapHarness) serverArgs() string {
+	h.t.Helper()
+	data, err := os.ReadFile(filepath.Join(h.stateDir, "server.args"))
+	if err != nil {
+		h.t.Fatalf("read server.args: %v", err)
+	}
+	return string(data)
+}
+
+func (h *bootstrapHarness) serverEnv() string {
+	h.t.Helper()
+	data, err := os.ReadFile(filepath.Join(h.stateDir, "server.env"))
+	if err != nil {
+		h.t.Fatalf("read server.env: %v", err)
+	}
+	return string(data)
+}
+
+func (h *bootstrapHarness) downloads() []string {
+	h.t.Helper()
+	return readLines(h.t, filepath.Join(h.stateDir, "downloads.log"))
+}
+
+func (h *bootstrapHarness) hashes() []string {
+	h.t.Helper()
+	return readLines(h.t, filepath.Join(h.stateDir, "sha256sum.log"))
+}
+
+func (h *bootstrapHarness) launches() []string {
+	h.t.Helper()
+	return readLines(h.t, filepath.Join(h.stateDir, "server.launches"))
+}
+
+func (h *bootstrapHarness) curlURLs() []string {
+	h.t.Helper()
+	return readLines(h.t, filepath.Join(h.stateDir, "curl.log"))
+}
+
+func (h *bootstrapHarness) resetLogs() {
+	_ = os.Remove(filepath.Join(h.stateDir, "downloads.log"))
+	_ = os.Remove(filepath.Join(h.stateDir, "sha256sum.log"))
+	_ = os.Remove(filepath.Join(h.stateDir, "manifest.log"))
+	_ = os.Remove(filepath.Join(h.stateDir, "curl.log"))
+}
+
+func parseEnvFile(t *testing.T, path string) map[string]string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	out := map[string]string{}
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		if line == "" {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if ok {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+func activeEnv(t *testing.T, h *bootstrapHarness) map[string]string {
+	t.Helper()
+	return parseEnvFile(t, filepath.Join(h.kgrunDir, "active.env"))
+}
+
+func assertPIDAlive(t *testing.T, pid int) {
+	t.Helper()
+	if err := syscall.Kill(pid, 0); err != nil {
+		t.Fatalf("expected pid %d alive, got: %v", pid, err)
+	}
+}
+
+func waitPIDGone(t *testing.T, pid int) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if err := syscall.Kill(pid, 0); err != nil {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("expected pid %d to be gone", pid)
+}
+
+func writeKaggleInputFile(t *testing.T, inputDir, rel string, data []byte) string {
+	t.Helper()
+	p := filepath.Join(inputDir, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", filepath.Dir(p), err)
+	}
+	if err := os.WriteFile(p, data, 0o644); err != nil {
+		t.Fatalf("write %s: %v", p, err)
+	}
+	return p
+}
+
+func assertNoNonHealthCurls(t *testing.T, h *bootstrapHarness) {
+	t.Helper()
+	for _, u := range h.curlURLs() {
+		if !strings.HasSuffix(u, "/health") {
+			t.Fatalf("expected zero downloads/manifest fetches, saw curl URL %q", u)
+		}
+	}
+	if d := h.downloads(); len(d) != 0 {
+		t.Fatalf("expected zero downloads, got %v", d)
+	}
 }
 
 func makeFakeEngineTarball(t *testing.T) []byte {
@@ -256,8 +650,13 @@ printf '%s\n' "$$" > "$STATE_DIR/server.pid"
 printf 'CUDA_VISIBLE_DEVICES=%s\nLD_LIBRARY_PATH=%s\n' "${CUDA_VISIBLE_DEVICES:-}" "${LD_LIBRARY_PATH:-}" > "$STATE_DIR/server.env"
 printf '%s\n' "$*" > "$STATE_DIR/server.args"
 touch "$STATE_DIR/server.ready"
-exec sleep 30
+exec -a llama-server sleep 300
 `
+	return makeTarballWithLlamaServer(t, script)
+}
+
+func makeTarballWithLlamaServer(t *testing.T, script string) []byte {
+	t.Helper()
 	var buf bytes.Buffer
 	gzw := gzip.NewWriter(&buf)
 	tw := tar.NewWriter(gzw)
@@ -302,16 +701,31 @@ func readLines(t *testing.T, path string) []string {
 	return strings.Split(trimmed, "\n")
 }
 
+func writeModifiedManifest(t *testing.T, mutate func(*manifestSpec)) string {
+	t.Helper()
+	ms := testManifestSpec()
+	mutate(&ms)
+	data, err := json.MarshalIndent(ms, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(t.TempDir(), "models.json")
+	if err := os.WriteFile(p, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
 func TestBootstrapFreshRestartAndShortCircuit(t *testing.T) {
 	h := newBootstrapHarness(t)
 
-	// 1. Fresh run: downloads both, hashes via FIFO, unpacks, starts server.
-	out, err := h.run()
+	// 1. Fresh run via script-adjacent kaggle/models.json (zero manifest network).
+	out, err := h.runEnv("KGRUN_MANIFEST_FILE=")
 	if err != nil {
 		t.Fatalf("fresh run failed: %v\noutput:\n%s", err, out)
 	}
 
-	downloads := readLines(t, filepath.Join(h.stateDir, "downloads.log"))
+	downloads := h.downloads()
 	if len(downloads) != 2 {
 		t.Fatalf("expected 2 downloads on fresh run, got %v", downloads)
 	}
@@ -319,16 +733,21 @@ func TestBootstrapFreshRestartAndShortCircuit(t *testing.T) {
 		t.Fatalf("unexpected download order: %v", downloads)
 	}
 
-	hashes := readLines(t, filepath.Join(h.stateDir, "sha256sum.log"))
+	hashes := h.hashes()
 	if len(hashes) != 2 {
 		t.Fatalf("expected 2 sha256sum calls on fresh run, got %d", len(hashes))
 	}
 
-	envBytes, err := os.ReadFile(filepath.Join(h.stateDir, "server.env"))
+	cachedModel := filepath.Join(h.kgrunDir, "models", "mellum", "model.gguf")
+	cachedData, err := os.ReadFile(cachedModel)
 	if err != nil {
-		t.Fatalf("read server.env: %v", err)
+		t.Fatalf("expected per-model cached GGUF at %s: %v", cachedModel, err)
 	}
-	envStr := string(envBytes)
+	if !bytes.Equal(cachedData, h.modelBytes) {
+		t.Fatalf("cached model content mismatch")
+	}
+
+	envStr := h.serverEnv()
 	if !strings.Contains(envStr, "CUDA_VISIBLE_DEVICES=0") {
 		t.Fatalf("expected CUDA_VISIBLE_DEVICES=0 in server.env, got:\n%s", envStr)
 	}
@@ -337,18 +756,25 @@ func TestBootstrapFreshRestartAndShortCircuit(t *testing.T) {
 		t.Fatalf("expected LD_LIBRARY_PATH to contain %s, got:\n%s", wantLibDir, envStr)
 	}
 
-	argsBytes, err := os.ReadFile(filepath.Join(h.stateDir, "server.args"))
-	if err != nil {
-		t.Fatalf("read server.args: %v", err)
-	}
-	argsStr := string(argsBytes)
-	for _, flag := range []string{"--host 127.0.0.1", "--port " + h.kgrunPort, "-ngl 99", "-c 8192", "--jinja"} {
+	argsStr := h.serverArgs()
+	for _, flag := range []string{
+		"--host 127.0.0.1",
+		"--port " + h.kgrunPort,
+		"-ngl 99",
+		"-c 65536",
+		"-ctk f16",
+		"-ctv f16",
+		"--jinja",
+		"-m " + cachedModel,
+	} {
 		if !strings.Contains(argsStr, flag) {
 			t.Fatalf("expected server args to contain %q, got: %s", flag, argsStr)
 		}
 	}
+	if strings.Contains(argsStr, "--split-mode") {
+		t.Fatalf("split_mode=none must not pass --split-mode, got: %s", argsStr)
+	}
 
-	// Verify unpacked marker exists.
 	markerBytes, err := os.ReadFile(filepath.Join(h.kgrunDir, "bin", ".engine.unpacked"))
 	if err != nil {
 		t.Fatalf("expected .engine.unpacked marker: %v", err)
@@ -357,43 +783,546 @@ func TestBootstrapFreshRestartAndShortCircuit(t *testing.T) {
 		t.Fatalf("unexpected .engine.unpacked marker: %q", string(markerBytes))
 	}
 
+	pid := h.serverPID()
+	act := activeEnv(t, h)
+	wantActive := map[string]string{
+		"PID":                  strconv.Itoa(pid),
+		"MODEL":                "mellum",
+		"CTX":                  "65536",
+		"KV_TYPE":              "f16",
+		"SPLIT_MODE":           "none",
+		"CUDA_VISIBLE_DEVICES": "0",
+		"PORT":                 h.kgrunPort,
+		"ENGINE_SHA256":        wantEngineSHA256,
+		"MODEL_SHA256":         wantModelSHA256,
+	}
+	for k, want := range wantActive {
+		if act[k] != want {
+			t.Fatalf("active.env[%s] = %q, want %q (active=%v)", k, act[k], want, act)
+		}
+	}
+
 	// 2. Restart (intra-session cache hit): /health fails initially, markers present -> no re-download, no re-hash, relaunches server.
 	h.killFakeServer()
 	_ = os.Remove(filepath.Join(h.stateDir, "server.ready"))
-	_ = os.Remove(filepath.Join(h.stateDir, "downloads.log"))
-	_ = os.Remove(filepath.Join(h.stateDir, "sha256sum.log"))
+	h.resetLogs()
 
 	out, err = h.run()
 	if err != nil {
 		t.Fatalf("restart run failed: %v\noutput:\n%s", err, out)
 	}
-	if d := readLines(t, filepath.Join(h.stateDir, "downloads.log")); len(d) != 0 {
+	if d := h.downloads(); len(d) != 0 {
 		t.Fatalf("expected 0 downloads on restart cache hit, got %v", d)
 	}
-	if s := readLines(t, filepath.Join(h.stateDir, "sha256sum.log")); len(s) != 0 {
+	if s := h.hashes(); len(s) != 0 {
 		t.Fatalf("expected 0 sha256sum calls on restart cache hit, got %d", len(s))
 	}
-	if launches := readLines(t, filepath.Join(h.stateDir, "server.launches")); len(launches) != 2 {
+	if launches := h.launches(); len(launches) != 2 {
 		t.Fatalf("expected 2 total server launches after restart, got %d", len(launches))
 	}
+	restartedPID := h.serverPID()
+	if restartedPID == pid {
+		t.Fatalf("expected restart to launch a new PID, still %d", restartedPID)
+	}
+	if got := activeEnv(t, h)["PID"]; got != strconv.Itoa(restartedPID) {
+		t.Fatalf("active.env PID = %q, want %d", got, restartedPID)
+	}
 
-	// 3. /health 200 short-circuit: exits 0 immediately without download, hash, or relaunch.
+	// 3. /health 200 with matching active.env short-circuits with zero downloads/hashes/restarts.
 	if err := os.WriteFile(filepath.Join(h.stateDir, "health.always200"), []byte("ok"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	h.resetLogs()
 	out, err = h.run()
 	if err != nil {
 		t.Fatalf("short-circuit run failed: %v\noutput:\n%s", err, out)
 	}
-	if d := readLines(t, filepath.Join(h.stateDir, "downloads.log")); len(d) != 0 {
+	if d := h.downloads(); len(d) != 0 {
 		t.Fatalf("expected 0 downloads on short-circuit, got %v", d)
 	}
-	if s := readLines(t, filepath.Join(h.stateDir, "sha256sum.log")); len(s) != 0 {
+	if s := h.hashes(); len(s) != 0 {
 		t.Fatalf("expected 0 sha256sum calls on short-circuit, got %d", len(s))
 	}
-	if launches := readLines(t, filepath.Join(h.stateDir, "server.launches")); len(launches) != 2 {
+	if launches := h.launches(); len(launches) != 2 {
 		t.Fatalf("expected server not relaunched on short-circuit, got %d launches", len(launches))
 	}
+	if gotPID := h.serverPID(); gotPID != restartedPID {
+		t.Fatalf("short-circuit changed server PID from %d to %d", restartedPID, gotPID)
+	}
+	assertPIDAlive(t, restartedPID)
+}
+
+func TestBootstrapKaggleInputLocalFirst(t *testing.T) {
+	t.Run("exact_path_and_fast_path", func(t *testing.T) {
+		h := newBootstrapHarness(t)
+		inputDir := filepath.Join(h.root, "kaggle-input-exact")
+		enginePath := writeKaggleInputFile(t, inputDir, wantEngineInputPath, h.engineBytes)
+		modelPath := writeKaggleInputFile(t, inputDir, wantModelInputPath, h.modelBytes)
+
+		out, err := h.runEnv("KAGGLE_INPUT_DIR=" + inputDir)
+		if err != nil {
+			t.Fatalf("local-first run failed: %v\noutput:\n%s", err, out)
+		}
+		assertNoNonHealthCurls(t, h)
+		if hashes := h.hashes(); len(hashes) != 2 {
+			t.Fatalf("expected 2 local sha256sum calls (engine+model), got %d", len(hashes))
+		}
+		if launches := h.launches(); len(launches) != 1 {
+			t.Fatalf("expected 1 launch, got %d", len(launches))
+		}
+
+		argsStr := h.serverArgs()
+		if !strings.Contains(argsStr, "-m "+modelPath) {
+			t.Fatalf("expected server -m to use local input path %q, got: %s", modelPath, argsStr)
+		}
+		cacheModel := filepath.Join(h.kgrunDir, "models", "mellum", "model.gguf")
+		if strings.Contains(argsStr, cacheModel) {
+			t.Fatalf("server args must not point at cache path %q", cacheModel)
+		}
+		if _, err := os.Stat(cacheModel); !os.IsNotExist(err) {
+			t.Fatalf("expected NO copy of GGUF into %s", cacheModel)
+		}
+		if _, err := os.Stat(filepath.Join(h.kgrunDir, "engine.tar.gz")); !os.IsNotExist(err) {
+			t.Fatalf("expected NO copy of engine tarball into KGRUN_DIR")
+		}
+		if _, err := os.Stat(filepath.Join(h.kgrunDir, "bin", ".engine.unpacked")); err != nil {
+			t.Fatalf("expected engine unpacked marker: %v", err)
+		}
+		marker := filepath.Join(h.kgrunDir, "models", "mellum", "input.verified")
+		markerData, err := os.ReadFile(marker)
+		if err != nil {
+			t.Fatalf("expected input.verified marker %s: %v", marker, err)
+		}
+		if !strings.Contains(string(markerData), wantModelSHA256) || !strings.Contains(string(markerData), modelPath) {
+			t.Fatalf("unexpected input.verified marker content: %q", string(markerData))
+		}
+		if engineMarker, err := os.ReadFile(filepath.Join(h.kgrunDir, "engine.local.verified")); err == nil {
+			if !strings.Contains(string(engineMarker), enginePath) {
+				t.Fatalf("unexpected engine.local.verified marker: %q", string(engineMarker))
+			}
+		}
+
+		// Second run: unchanged local file stats -> markers fast-path, zero re-hash.
+		h.killFakeServer()
+		_ = os.Remove(filepath.Join(h.stateDir, "server.ready"))
+		h.resetLogs()
+
+		out, err = h.runEnv("KAGGLE_INPUT_DIR=" + inputDir)
+		if err != nil {
+			t.Fatalf("second local-first run failed: %v\noutput:\n%s", err, out)
+		}
+		assertNoNonHealthCurls(t, h)
+		if hashes := h.hashes(); len(hashes) != 0 {
+			t.Fatalf("expected 0 sha256sum calls on verified-marker fast path, got %d", len(hashes))
+		}
+		if launches := h.launches(); len(launches) != 2 {
+			t.Fatalf("expected relaunch on restart, got %d launches", len(launches))
+		}
+		if _, err := os.Stat(cacheModel); !os.IsNotExist(err) {
+			t.Fatalf("expected still NO copy of GGUF into %s", cacheModel)
+		}
+	})
+
+	t.Run("basename_fallback", func(t *testing.T) {
+		h := newBootstrapHarness(t)
+		inputDir := filepath.Join(h.root, "kaggle-input-nested")
+		// Not at the exact kaggle_input_path; discovered by basename under datasets/models nesting.
+		writeKaggleInputFile(t, inputDir, "datasets/owner/engine/llama-server-t4-sm_75-cu130-7de1119f.tar.gz", h.engineBytes)
+		modelPath := writeKaggleInputFile(t, inputDir, "models/owner/slug/Mellum2.1-12B-A2.5B-Thinking-Q4_K_M.gguf", h.modelBytes)
+
+		out, err := h.runEnv("KAGGLE_INPUT_DIR=" + inputDir)
+		if err != nil {
+			t.Fatalf("basename fallback run failed: %v\noutput:\n%s", err, out)
+		}
+		assertNoNonHealthCurls(t, h)
+		if hashes := h.hashes(); len(hashes) != 2 {
+			t.Fatalf("expected 2 local sha256sum calls, got %d", len(hashes))
+		}
+		argsStr := h.serverArgs()
+		if !strings.Contains(argsStr, "-m "+modelPath) {
+			t.Fatalf("expected server -m to use nested local path %q, got: %s", modelPath, argsStr)
+		}
+		cacheModel := filepath.Join(h.kgrunDir, "models", "mellum", "model.gguf")
+		if _, err := os.Stat(cacheModel); !os.IsNotExist(err) {
+			t.Fatalf("expected NO copy of GGUF into %s", cacheModel)
+		}
+	})
+
+	t.Run("corrupt_input_fails", func(t *testing.T) {
+		h := newBootstrapHarness(t)
+		inputDir := filepath.Join(h.root, "kaggle-input-corrupt")
+		writeKaggleInputFile(t, inputDir, wantEngineInputPath, h.engineBytes)
+		writeKaggleInputFile(t, inputDir, wantModelInputPath, []byte("corrupt-model-bytes"))
+
+		out, err := h.runEnv("KAGGLE_INPUT_DIR=" + inputDir)
+		if err == nil {
+			t.Fatalf("expected non-zero exit on corrupt kaggle input, got success:\n%s", out)
+		}
+		if !strings.Contains(strings.ToLower(out), "sha256 mismatch") {
+			t.Fatalf("expected sha256 mismatch error, got:\n%s", out)
+		}
+		if launches := h.launches(); len(launches) != 0 {
+			t.Fatalf("expected server NOT launched on corrupt input, got %d launches", len(launches))
+		}
+		marker := filepath.Join(h.kgrunDir, "models", "mellum", "input.verified")
+		if _, err := os.Stat(marker); !os.IsNotExist(err) {
+			t.Fatalf("expected input.verified marker NOT created on mismatch")
+		}
+		if d := h.downloads(); len(d) != 0 {
+			t.Fatalf("expected zero downloads on corrupt local input, got %v", d)
+		}
+	})
+
+	t.Run("absent_input_falls_back_to_hf", func(t *testing.T) {
+		h := newBootstrapHarness(t)
+		inputDir := filepath.Join(h.root, "absent-kaggle-input")
+		_ = os.RemoveAll(inputDir)
+		out, err := h.runEnv("KAGGLE_INPUT_DIR=" + inputDir)
+		if err != nil {
+			t.Fatalf("absent input fallback run failed: %v\noutput:\n%s", err, out)
+		}
+		downloads := h.downloads()
+		if len(downloads) != 2 || downloads[0] != "engine" || downloads[1] != "model" {
+			t.Fatalf("expected HF downloads engine,model, got %v", downloads)
+		}
+		cacheModel := filepath.Join(h.kgrunDir, "models", "mellum", "model.gguf")
+		if data, err := os.ReadFile(cacheModel); err != nil || !bytes.Equal(data, h.modelBytes) {
+			t.Fatalf("expected downloaded cache model at %s (err=%v)", cacheModel, err)
+		}
+		if argsStr := h.serverArgs(); !strings.Contains(argsStr, "-m "+cacheModel) {
+			t.Fatalf("expected server -m to use cache path %q, got: %s", cacheModel, argsStr)
+		}
+	})
+}
+
+func TestBootstrapReconfigureAndMultiModel(t *testing.T) {
+	h := newBootstrapHarness(t)
+
+	out, err := h.run()
+	if err != nil {
+		t.Fatalf("initial run failed: %v\noutput:\n%s", err, out)
+	}
+	pid1 := h.serverPID()
+	if launches := h.launches(); len(launches) != 1 {
+		t.Fatalf("expected 1 initial launch, got %d", len(launches))
+	}
+	if !strings.Contains(h.serverArgs(), "-c 65536") {
+		t.Fatalf("expected initial -c 65536, got: %s", h.serverArgs())
+	}
+
+	// Reconfigure CTX 65536 -> 131072: stop old server, relaunch with new ctx.
+	h.resetLogs()
+	out, err = h.runEnv("KGRUN_CTX=131072")
+	if err != nil {
+		t.Fatalf("reconfigure ctx run failed: %v\noutput:\n%s", err, out)
+	}
+	if d := h.downloads(); len(d) != 0 {
+		t.Fatalf("expected 0 downloads on ctx reconfigure, got %v", d)
+	}
+	if s := h.hashes(); len(s) != 0 {
+		t.Fatalf("expected 0 sha256sum calls on ctx reconfigure, got %d", len(s))
+	}
+	if launches := h.launches(); len(launches) != 2 {
+		t.Fatalf("expected 2 total launches after ctx reconfigure, got %d", len(launches))
+	}
+	pid2 := h.serverPID()
+	if pid2 == pid1 {
+		t.Fatalf("expected new PID after reconfigure, still %d", pid2)
+	}
+	waitPIDGone(t, pid1)
+	argsStr := h.serverArgs()
+	if !strings.Contains(argsStr, "-c 131072") {
+		t.Fatalf("expected reconfigured args to contain -c 131072, got: %s", argsStr)
+	}
+	if strings.Contains(argsStr, "-c 65536") {
+		t.Fatalf("old ctx flag still present: %s", argsStr)
+	}
+	act := activeEnv(t, h)
+	if act["CTX"] != "131072" || act["PID"] != strconv.Itoa(pid2) || act["MODEL"] != "mellum" {
+		t.Fatalf("unexpected active.env after ctx reconfigure: %v", act)
+	}
+
+	// Idempotent no-op: same KGRUN_CTX=131072 with healthy matching server.
+	h.resetLogs()
+	beforeLaunches := len(h.launches())
+	out, err = h.runEnv("KGRUN_CTX=131072")
+	if err != nil {
+		t.Fatalf("idempotent ctx run failed: %v\noutput:\n%s", err, out)
+	}
+	if d := h.downloads(); len(d) != 0 {
+		t.Fatalf("expected 0 downloads on idempotent run, got %v", d)
+	}
+	if s := h.hashes(); len(s) != 0 {
+		t.Fatalf("expected 0 sha256sum calls on idempotent run, got %d", len(s))
+	}
+	if launches := h.launches(); len(launches) != beforeLaunches {
+		t.Fatalf("expected no relaunch on idempotent run, launches %d -> %d", beforeLaunches, len(launches))
+	}
+	if got := h.serverPID(); got != pid2 {
+		t.Fatalf("expected same PID %d on idempotent run, got %d", pid2, got)
+	}
+	assertPIDAlive(t, pid2)
+
+	// Switch to second model: cuda 0,1 + split_mode layer + per-model cache dir.
+	h.resetLogs()
+	out, err = h.runEnv("KGRUN_MODEL=second-model")
+	if err != nil {
+		t.Fatalf("second-model run failed: %v\noutput:\n%s", err, out)
+	}
+	downloads := h.downloads()
+	if len(downloads) != 1 || downloads[0] != "model-b" {
+		t.Fatalf("expected only model-b download, got %v", downloads)
+	}
+	if s := h.hashes(); len(s) != 1 {
+		t.Fatalf("expected 1 sha256sum call for model-b download, got %d", len(s))
+	}
+	if launches := h.launches(); len(launches) != 3 {
+		t.Fatalf("expected 3 total launches after model switch, got %d", len(launches))
+	}
+	pid3 := h.serverPID()
+	if pid3 == pid2 {
+		t.Fatalf("expected new PID after model switch, still %d", pid3)
+	}
+	waitPIDGone(t, pid2)
+
+	cacheB := filepath.Join(h.kgrunDir, "models", "second-model", "model.gguf")
+	if data, err := os.ReadFile(cacheB); err != nil || !bytes.Equal(data, h.secondModelBytes) {
+		t.Fatalf("expected second-model cache at %s (err=%v)", cacheB, err)
+	}
+	if _, err := os.Stat(filepath.Join(h.kgrunDir, "models", "mellum", "model.gguf")); err != nil {
+		t.Fatalf("expected mellum cache preserved: %v", err)
+	}
+	argsStr = h.serverArgs()
+	for _, flag := range []string{
+		"-m " + cacheB,
+		"-c 32768",
+		"-ctk f16",
+		"-ctv f16",
+		"--split-mode layer",
+		"--jinja",
+		"--host 127.0.0.1",
+	} {
+		if !strings.Contains(argsStr, flag) {
+			t.Fatalf("expected second-model args to contain %q, got: %s", flag, argsStr)
+		}
+	}
+	if envStr := h.serverEnv(); !strings.Contains(envStr, "CUDA_VISIBLE_DEVICES=0,1") {
+		t.Fatalf("expected CUDA_VISIBLE_DEVICES=0,1 in server.env, got:\n%s", envStr)
+	}
+	act = activeEnv(t, h)
+	wantActive := map[string]string{
+		"PID":                  strconv.Itoa(pid3),
+		"MODEL":                "second-model",
+		"CTX":                  "32768",
+		"KV_TYPE":              "f16",
+		"SPLIT_MODE":           "layer",
+		"CUDA_VISIBLE_DEVICES": "0,1",
+		"PORT":                 h.kgrunPort,
+		"ENGINE_SHA256":        wantEngineSHA256,
+		"MODEL_SHA256":         wantModelBSHA256,
+	}
+	for k, want := range wantActive {
+		if act[k] != want {
+			t.Fatalf("active.env[%s] = %q, want %q (active=%v)", k, act[k], want, act)
+		}
+	}
+}
+
+func TestBootstrapRejectsInvalidKVAndInputs(t *testing.T) {
+	t.Run("kv_q8_0_fresh", func(t *testing.T) {
+		h := newBootstrapHarness(t)
+		out, err := h.runEnv("KGRUN_KV_TYPE=q8_0")
+		if err == nil {
+			t.Fatalf("expected non-zero exit for q8_0 kv_type, got success:\n%s", out)
+		}
+		lower := strings.ToLower(out)
+		if !strings.Contains(lower, "kv") && !strings.Contains(lower, "f16") {
+			t.Fatalf("expected clear kv_type/f16 error, got:\n%s", out)
+		}
+		if launches := h.launches(); len(launches) != 0 {
+			t.Fatalf("expected server not launched on invalid kv_type, got %d launches", len(launches))
+		}
+		if d := h.downloads(); len(d) != 0 {
+			t.Fatalf("expected zero downloads on invalid kv_type, got %v", d)
+		}
+		if _, err := os.Stat(filepath.Join(h.kgrunDir, "active.env")); !os.IsNotExist(err) {
+			t.Fatalf("active.env must not be written on invalid kv_type")
+		}
+	})
+
+	t.Run("kv_q8_0_does_not_kill_healthy_server", func(t *testing.T) {
+		h := newBootstrapHarness(t)
+		out, err := h.run()
+		if err != nil {
+			t.Fatalf("initial run failed: %v\noutput:\n%s", err, out)
+		}
+		pid := h.serverPID()
+		out, err = h.runEnv("KGRUN_KV_TYPE=q8_0")
+		if err == nil {
+			t.Fatalf("expected non-zero exit for q8_0 kv_type, got success:\n%s", out)
+		}
+		assertPIDAlive(t, pid)
+		if launches := h.launches(); len(launches) != 1 {
+			t.Fatalf("expected existing server untouched, launches=%d", len(launches))
+		}
+		if got := activeEnv(t, h)["PID"]; got != strconv.Itoa(pid) {
+			t.Fatalf("active.env PID changed from %d to %q on rejected config", pid, got)
+		}
+	})
+
+	t.Run("invalid_manifest_kv_type", func(t *testing.T) {
+		h := newBootstrapHarness(t)
+		manifest := writeModifiedManifest(t, func(m *manifestSpec) {
+			m.Models[0].KVType = "q8_0"
+		})
+		out, err := h.runEnv("KGRUN_MANIFEST_FILE=" + manifest)
+		if err == nil {
+			t.Fatalf("expected non-zero exit for manifest kv_type q8_0, got success:\n%s", out)
+		}
+		if launches := h.launches(); len(launches) != 0 {
+			t.Fatalf("expected server not launched on invalid manifest kv_type, got %d", len(launches))
+		}
+	})
+
+	t.Run("invalid_manifest_split_mode", func(t *testing.T) {
+		h := newBootstrapHarness(t)
+		manifest := writeModifiedManifest(t, func(m *manifestSpec) {
+			m.Models[0].SplitMode = "weird-mode"
+		})
+		out, err := h.runEnv("KGRUN_MANIFEST_FILE=" + manifest)
+		if err == nil {
+			t.Fatalf("expected non-zero exit for invalid split_mode, got success:\n%s", out)
+		}
+		if !strings.Contains(strings.ToLower(out), "split") {
+			t.Fatalf("expected clear split_mode error, got:\n%s", out)
+		}
+		if launches := h.launches(); len(launches) != 0 {
+			t.Fatalf("expected server not launched on invalid split_mode, got %d", len(launches))
+		}
+	})
+
+	t.Run("unknown_model", func(t *testing.T) {
+		h := newBootstrapHarness(t)
+		out, err := h.runEnv("KGRUN_MODEL=does-not-exist")
+		if err == nil {
+			t.Fatalf("expected non-zero exit for unknown model, got success:\n%s", out)
+		}
+		if !strings.Contains(strings.ToLower(out), "model") {
+			t.Fatalf("expected clear unknown-model error, got:\n%s", out)
+		}
+		if launches := h.launches(); len(launches) != 0 {
+			t.Fatalf("expected server not launched for unknown model, got %d", len(launches))
+		}
+		if d := h.downloads(); len(d) != 0 {
+			t.Fatalf("expected zero downloads for unknown model, got %v", d)
+		}
+	})
+
+	t.Run("invalid_model_id", func(t *testing.T) {
+		h := newBootstrapHarness(t)
+		out, err := h.runEnv("KGRUN_MODEL=../evil")
+		if err == nil {
+			t.Fatalf("expected non-zero exit for invalid model id, got success:\n%s", out)
+		}
+		if launches := h.launches(); len(launches) != 0 {
+			t.Fatalf("expected server not launched for invalid model id, got %d", len(launches))
+		}
+	})
+
+	t.Run("bad_ctx", func(t *testing.T) {
+		for _, val := range []string{"511", "0", "notanint", "-1"} {
+			t.Run(val, func(t *testing.T) {
+				h := newBootstrapHarness(t)
+				out, err := h.runEnv("KGRUN_CTX=" + val)
+				if err == nil {
+					t.Fatalf("expected non-zero exit for KGRUN_CTX=%s, got success:\n%s", val, out)
+				}
+				if !strings.Contains(strings.ToLower(out), "ctx") {
+					t.Fatalf("expected clear ctx error for %s, got:\n%s", val, out)
+				}
+				if launches := h.launches(); len(launches) != 0 {
+					t.Fatalf("expected server not launched for bad ctx %s, got %d", val, len(launches))
+				}
+				if d := h.downloads(); len(d) != 0 {
+					t.Fatalf("expected zero downloads for bad ctx %s, got %v", val, d)
+				}
+			})
+		}
+	})
+
+	t.Run("missing_manifest_file", func(t *testing.T) {
+		h := newBootstrapHarness(t)
+		missing := filepath.Join(h.root, "does-not-exist-models.json")
+		out, err := h.runEnv("KGRUN_MANIFEST_FILE=" + missing)
+		if err == nil {
+			t.Fatalf("expected non-zero exit for missing manifest file, got success:\n%s", out)
+		}
+		if !strings.Contains(strings.ToLower(out), "manifest") {
+			t.Fatalf("expected clear manifest error, got:\n%s", out)
+		}
+		if launches := h.launches(); len(launches) != 0 {
+			t.Fatalf("expected server not launched for missing manifest, got %d", len(launches))
+		}
+	})
+
+	t.Run("remote_manifest_piped", func(t *testing.T) {
+		h := newBootstrapHarness(t)
+		out, err := h.runPipedEnv()
+		if err != nil {
+			t.Fatalf("piped remote-manifest bootstrap failed: %v\noutput:\n%s", err, out)
+		}
+		manifestCalls := readLines(t, filepath.Join(h.stateDir, "manifest.log"))
+		if len(manifestCalls) != 1 {
+			t.Fatalf("expected 1 remote manifest fetch, got %v", manifestCalls)
+		}
+		foundManifestURL := false
+		for _, u := range h.curlURLs() {
+			if u == wantManifestURL {
+				foundManifestURL = true
+			}
+		}
+		if !foundManifestURL {
+			t.Fatalf("expected curl to fetch default manifest URL %q, got URLs: %v", wantManifestURL, h.curlURLs())
+		}
+		downloads := h.downloads()
+		if len(downloads) != 2 || downloads[0] != "engine" || downloads[1] != "model" {
+			t.Fatalf("expected downloads engine,model from piped bootstrap, got %v", downloads)
+		}
+		if launches := h.launches(); len(launches) != 1 {
+			t.Fatalf("expected 1 launch from piped bootstrap, got %d", len(launches))
+		}
+		argsStr := h.serverArgs()
+		if !strings.Contains(argsStr, "-c 65536") || !strings.Contains(argsStr, "--jinja") {
+			t.Fatalf("unexpected server args from piped bootstrap: %s", argsStr)
+		}
+		if act := activeEnv(t, h); act["MODEL"] != "mellum" || act["CTX"] != "65536" {
+			t.Fatalf("unexpected active.env from piped bootstrap: %v", act)
+		}
+	})
+
+	t.Run("remote_manifest_url_override", func(t *testing.T) {
+		h := newBootstrapHarness(t)
+		customURL := "https://manifest.test/custom/models.json"
+		out, err := h.runPipedEnv("KGRUN_MANIFEST_URL="+customURL, "KGRUN_KV_TYPE=q8_0")
+		if err == nil {
+			t.Fatalf("expected rejection after custom manifest fetch, got success:\n%s", out)
+		}
+		if manifestCalls := readLines(t, filepath.Join(h.stateDir, "manifest.log")); len(manifestCalls) != 1 {
+			t.Fatalf("expected custom manifest fetch, got %v", manifestCalls)
+		}
+		found := false
+		for _, u := range h.curlURLs() {
+			if u == customURL {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("expected curl log to contain %q, got %v", customURL, h.curlURLs())
+		}
+		if launches := h.launches(); len(launches) != 0 {
+			t.Fatalf("expected no launch on rejected remote config, got %d", len(launches))
+		}
+	})
 }
 
 func TestBootstrapSHA256Mismatch(t *testing.T) {
@@ -408,7 +1337,10 @@ func TestBootstrapSHA256Mismatch(t *testing.T) {
 			if err == nil {
 				t.Fatalf("expected non-zero exit on corrupted %s, got success:\n%s", target, out)
 			}
-			if launches := readLines(t, filepath.Join(h.stateDir, "server.launches")); len(launches) != 0 {
+			if !strings.Contains(strings.ToLower(out), "sha256 mismatch") {
+				t.Fatalf("expected sha256 mismatch error for %s, got:\n%s", target, out)
+			}
+			if launches := h.launches(); len(launches) != 0 {
 				t.Fatalf("expected server NOT launched on %s SHA256 mismatch, got %d launches", target, len(launches))
 			}
 			if target == "engine" {
@@ -417,8 +1349,13 @@ func TestBootstrapSHA256Mismatch(t *testing.T) {
 				}
 			}
 			if target == "model" {
-				if _, err := os.Stat(filepath.Join(h.kgrunDir, "model.gguf.sha256")); !os.IsNotExist(err) {
-					t.Fatalf("expected model marker NOT created on model mismatch")
+				marker := filepath.Join(h.kgrunDir, "models", "mellum", "model.gguf.sha256")
+				if _, err := os.Stat(marker); !os.IsNotExist(err) {
+					t.Fatalf("expected model cache marker NOT created on model mismatch")
+				}
+				cacheModel := filepath.Join(h.kgrunDir, "models", "mellum", "model.gguf")
+				if _, err := os.Stat(cacheModel); !os.IsNotExist(err) {
+					t.Fatalf("expected model cache file NOT created on model mismatch")
 				}
 			}
 		})
@@ -492,13 +1429,7 @@ func main() {
 }
 
 func TestBootstrapSurvivesSIGHUPAndClosedStdin(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("pick free port: %v", err)
-	}
-	port := strconv.Itoa(ln.Addr().(*net.TCPAddr).Port)
-	_ = ln.Close()
-
+	port := freePort(t)
 	h := newBootstrapHarness(t)
 	h.kgrunPort = port
 
@@ -529,14 +1460,25 @@ fi
 	mockCurl := `#!/usr/bin/env bash
 set -euo pipefail
 url=""
+out=""
+prev=""
 for arg in "$@"; do
+  if [[ "$prev" == "-o" ]]; then out="$arg"; fi
   case "$arg" in
     http://*|https://*) url="$arg" ;;
   esac
+  prev="$arg"
 done
 case "$url" in
   */health)
     exec "` + realCurl + `" "$@"
+    ;;
+  http*models.json*)
+    if [[ -n "$out" ]]; then
+      cat "$FIXTURE_DIR/manifest.json" > "$out"
+    else
+      cat "$FIXTURE_DIR/manifest.json"
+    fi
     ;;
   "` + wantEngineURL + `")
     cat "$FIXTURE_DIR/engine.tar.gz"
@@ -564,28 +1506,13 @@ esac
 	cmd := exec.Command("env", "--default-signal=HUP", "bash")
 	cmd.Stdin = bytes.NewReader(scriptBytes)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Env = append(os.Environ(),
-		"PATH="+h.binDir+":"+os.Getenv("PATH"),
-		"KGRUN_DIR="+h.kgrunDir,
-		"KGRUN_PORT="+h.kgrunPort,
-		"KGRUN_HEALTH_WAIT_SECS=5",
-		"STATE_DIR="+h.stateDir,
-		"FIXTURE_DIR="+h.fixtureDir,
-		"REAL_SHA256SUM="+h.realSHA256,
-	)
+	cmd.Env = h.env("KGRUN_MANIFEST_FILE=")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("piped bootstrap run failed: %v\noutput:\n%s", err, out)
 	}
 
-	pidData, err := os.ReadFile(filepath.Join(h.stateDir, "server.pid"))
-	if err != nil {
-		t.Fatalf("read server.pid: %v", err)
-	}
-	pid, err := strconv.Atoi(strings.TrimSpace(string(pidData)))
-	if err != nil || pid <= 0 {
-		t.Fatalf("invalid server.pid %q: %v", string(pidData), err)
-	}
+	pid := h.serverPID()
 
 	// Deliver SIGHUP to the launched server (simulating shell/cell hangup).
 	if err := syscall.Kill(pid, syscall.SIGHUP); err != nil {

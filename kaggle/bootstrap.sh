@@ -4,16 +4,393 @@ set -euo pipefail
 KGRUN_DIR="${KGRUN_DIR:-/tmp/kgrun}"
 KGRUN_PORT="${KGRUN_PORT:-8080}"
 KGRUN_HEALTH_WAIT_SECS="${KGRUN_HEALTH_WAIT_SECS:-120}"
+KAGGLE_INPUT_DIR="${KAGGLE_INPUT_DIR:-/kaggle/input}"
+KGRUN_REF="${KGRUN_REF:-main}"
+KGRUN_MANIFEST_FILE="${KGRUN_MANIFEST_FILE:-}"
+KGRUN_MANIFEST_URL="${KGRUN_MANIFEST_URL:-https://raw.githubusercontent.com/fantastic25hippo/kaggle/${KGRUN_REF}/kaggle/models.json}"
+KGRUN_MODEL="${KGRUN_MODEL:-}"
+KGRUN_CTX="${KGRUN_CTX:-}"
+KGRUN_KV_TYPE="${KGRUN_KV_TYPE:-}"
 
-readonly ENGINE_URL="https://huggingface.co/avgrocketman/colab-compile-cache/resolve/165e20b760de22163de47254fe7f63515e57f23e/cpp/llamacpp/7de1119f/t4-sm_75-cu130/llama-server-t4-sm_75-cu130-7de1119f.tar.gz"
-readonly ENGINE_SHA256="83d7c9d3e5573cdd4f9f95fb008a881c49b95aa0fa4741fc21f40d68a8850867"
-readonly MODEL_URL="https://huggingface.co/avgrocketman/Mellum2.1-12B-A2.5B-Thinking-GGUF/resolve/c5575f4ff6969b858a1c1c80b78a32c987aa99d9/Mellum2.1-12B-A2.5B-Thinking-Q4_K_M.gguf"
-readonly MODEL_SHA256="ecc4d5b8107fc219e23c494b2d107552137637b6c6002ee713e0ba8af7fa2755"
+mkdir -p "$KGRUN_DIR"
 
 HEALTH_URL="http://127.0.0.1:${KGRUN_PORT}/health"
+ACTIVE_FILE="${KGRUN_DIR}/active.env"
+BIN_DIR="${KGRUN_DIR}/bin"
+UNPACK_MARKER="${BIN_DIR}/.engine.unpacked"
+ENGINE_TAR="${KGRUN_DIR}/engine.tar.gz"
+ENGINE_MARKER="${KGRUN_DIR}/engine.tar.gz.sha256"
+LOG_FILE="${KGRUN_DIR}/llama-server.log"
 
-if curl -fsS --max-time 2 "$HEALTH_URL" >/dev/null 2>&1; then
-  exit 0
+TMP_MANIFEST=""
+cleanup() {
+  if [[ -n "$TMP_MANIFEST" ]]; then
+    rm -f "$TMP_MANIFEST"
+  fi
+}
+trap cleanup EXIT
+
+# Load manifest: explicit file, then script-adjacent file, then remote fetch (curl | bash).
+SCRIPT_DIR=""
+if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
+  SCRIPT_DIR="$(dirname "${BASH_SOURCE[0]}")"
+fi
+
+if [[ -n "$KGRUN_MANIFEST_FILE" ]]; then
+  if [[ ! -f "$KGRUN_MANIFEST_FILE" || ! -r "$KGRUN_MANIFEST_FILE" ]]; then
+    printf 'error: manifest file is not readable: %s\n' "$KGRUN_MANIFEST_FILE" >&2
+    exit 1
+  fi
+  MANIFEST_FILE="$KGRUN_MANIFEST_FILE"
+elif [[ -n "$SCRIPT_DIR" && -r "${SCRIPT_DIR}/models.json" ]]; then
+  MANIFEST_FILE="${SCRIPT_DIR}/models.json"
+else
+  TMP_MANIFEST="$(mktemp "${KGRUN_DIR}/.models.json.XXXXXX")"
+  if ! curl -fsSL --retry 3 "$KGRUN_MANIFEST_URL" -o "$TMP_MANIFEST"; then
+    printf 'error: failed to fetch manifest from %s\n' "$KGRUN_MANIFEST_URL" >&2
+    exit 1
+  fi
+  MANIFEST_FILE="$TMP_MANIFEST"
+fi
+
+# General pure-awk JSON tokenizer/parser (handles pretty-printed and minified JSON).
+JSON_INDEX="$(awk '
+BEGIN { RS = "\001" }
+{ src = $0 }
+END {
+  n = length(src)
+  pos = 1
+  fail = 0
+  parse_value("")
+  if (pos <= n) {
+    skip_ws()
+    if (pos <= n) die()
+  }
+  exit(fail ? 2 : 0)
+}
+function die() {
+  fail = 1
+  exit 2
+}
+function skip_ws(   c) {
+  while (pos <= n) {
+    c = substr(src, pos, 1)
+    if (c == " " || c == "\t" || c == "\n" || c == "\r") pos++
+    else return
+  }
+}
+function expect_literal(lit,   l) {
+  l = length(lit)
+  if (substr(src, pos, l) != lit) die()
+  pos += l
+}
+function parse_value(path,   c) {
+  skip_ws()
+  if (pos > n) die()
+  c = substr(src, pos, 1)
+  if (c == "{") parse_object(path)
+  else if (c == "[") parse_array(path)
+  else if (c == "\"") emit(path, parse_string())
+  else if (c == "t") { expect_literal("true"); emit(path, "true") }
+  else if (c == "f") { expect_literal("false"); emit(path, "false") }
+  else if (c == "n") { expect_literal("null"); emit(path, "null") }
+  else if (c == "-" || (c >= "0" && c <= "9")) emit(path, parse_number())
+  else die()
+}
+function parse_string(   c, out, esc, h, i, cp, d) {
+  if (substr(src, pos, 1) != "\"") die()
+  pos++
+  out = ""
+  while (pos <= n) {
+    c = substr(src, pos, 1)
+    if (c == "\"") { pos++; return out }
+    if (c == "\\") {
+      pos++
+      if (pos > n) die()
+      esc = substr(src, pos, 1)
+      if (esc == "\"") out = out "\""
+      else if (esc == "\\") out = out "\\"
+      else if (esc == "/") out = out "/"
+      else if (esc == "b") out = out "\b"
+      else if (esc == "f") out = out "\f"
+      else if (esc == "n") out = out "\n"
+      else if (esc == "r") out = out "\r"
+      else if (esc == "t") out = out "\t"
+      else if (esc == "u") {
+        h = tolower(substr(src, pos + 1, 4))
+        if (length(h) != 4) die()
+        cp = 0
+        for (i = 1; i <= 4; i++) {
+          d = substr(h, i, 1)
+          cp *= 16
+          if (d >= "0" && d <= "9") cp += (index("0123456789", d) - 1)
+          else if (d >= "a" && d <= "f") cp += (index("abcdef", d) + 9)
+          else die()
+        }
+        if (cp < 128) out = out sprintf("%c", cp)
+        else out = out "?"
+        pos += 4
+      } else die()
+      pos++
+    } else {
+      out = out c
+      pos++
+    }
+  }
+  die()
+}
+function parse_number(   start, c) {
+  start = pos
+  if (substr(src, pos, 1) == "-") pos++
+  while (pos <= n) {
+    c = substr(src, pos, 1)
+    if (c >= "0" && c <= "9") pos++
+    else break
+  }
+  if (pos <= n && substr(src, pos, 1) == ".") {
+    pos++
+    while (pos <= n) {
+      c = substr(src, pos, 1)
+      if (c >= "0" && c <= "9") pos++
+      else break
+    }
+  }
+  if (pos <= n) {
+    c = substr(src, pos, 1)
+    if (c == "e" || c == "E") {
+      pos++
+      if (pos <= n) {
+        c = substr(src, pos, 1)
+        if (c == "+" || c == "-") pos++
+      }
+      while (pos <= n) {
+        c = substr(src, pos, 1)
+        if (c >= "0" && c <= "9") pos++
+        else break
+      }
+    }
+  }
+  if (pos == start) die()
+  return substr(src, start, pos - start)
+}
+function parse_object(path,   key, child, c) {
+  pos++
+  skip_ws()
+  if (substr(src, pos, 1) == "}") { pos++; return }
+  while (1) {
+    skip_ws()
+    if (substr(src, pos, 1) != "\"") die()
+    key = parse_string()
+    skip_ws()
+    if (substr(src, pos, 1) != ":") die()
+    pos++
+    if (path == "") child = key
+    else child = path "." key
+    parse_value(child)
+    skip_ws()
+    c = substr(src, pos, 1)
+    if (c == ",") { pos++; continue }
+    if (c == "}") { pos++; return }
+    die()
+  }
+}
+function parse_array(path,   idx, child, c) {
+  pos++
+  skip_ws()
+  if (substr(src, pos, 1) == "]") { pos++; return }
+  idx = 0
+  while (1) {
+    if (path == "") child = idx ""
+    else child = path "." idx
+    parse_value(child)
+    idx++
+    skip_ws()
+    c = substr(src, pos, 1)
+    if (c == ",") { pos++; continue }
+    if (c == "]") { pos++; return }
+    die()
+  }
+}
+function emit(path, val) {
+  if (path != "") printf "%s\t%s\n", path, val
+}
+' "$MANIFEST_FILE")" || {
+  printf 'error: invalid manifest JSON: %s\n' "$MANIFEST_FILE" >&2
+  exit 1
+}
+
+manifest_get() {
+  local key="$1"
+  printf '%s\n' "$JSON_INDEX" | awk -F '\t' -v k="$key" '$1 == k { print substr($0, length($1) + 2); exit }'
+}
+
+manifest_has() {
+  local key="$1"
+  printf '%s\n' "$JSON_INDEX" | awk -F '\t' -v k="$key" '$1 == k { found = 1; exit } END { exit(found ? 0 : 1) }'
+}
+
+DEFAULT_MODEL="$(manifest_get default_model)"
+if [[ -z "$DEFAULT_MODEL" ]]; then
+  printf 'error: manifest missing default_model\n' >&2
+  exit 1
+fi
+REQ_MODEL="${KGRUN_MODEL:-$DEFAULT_MODEL}"
+if [[ ! "$REQ_MODEL" =~ ^[A-Za-z0-9._-]+$ ]] || [[ "$REQ_MODEL" == *".."* ]]; then
+  printf 'error: invalid model id: %s\n' "$REQ_MODEL" >&2
+  exit 1
+fi
+TARGET_IDX="$(printf '%s\n' "$JSON_INDEX" | awk -F '\t' -v id="$REQ_MODEL" '
+  $1 ~ /^models\.[0-9]+\.id$/ {
+    n = split($1, a, ".")
+    if ($2 == id) { print a[2]; exit }
+  }')"
+if [[ -z "$TARGET_IDX" ]]; then
+  printf 'error: model not found in manifest: %s\n' "$REQ_MODEL" >&2
+  exit 1
+fi
+
+MODEL_ID="$(manifest_get "models.${TARGET_IDX}.id")"
+MODEL_NAME="$(manifest_get "models.${TARGET_IDX}.name")"
+MODEL_URL="$(manifest_get "models.${TARGET_IDX}.gguf_url")"
+MODEL_SHA256="$(manifest_get "models.${TARGET_IDX}.gguf_sha256")"
+MODEL_INPUT_PATH="$(manifest_get "models.${TARGET_IDX}.kaggle_input_path")"
+CUDA_DEVS="$(manifest_get "models.${TARGET_IDX}.cuda_visible_devices")"
+SPLIT_MODE="$(manifest_get "models.${TARGET_IDX}.split_mode")"
+MANIFEST_CTX="$(manifest_get "models.${TARGET_IDX}.n_ctx")"
+MANIFEST_KV_TYPE="$(manifest_get "models.${TARGET_IDX}.kv_type")"
+
+ENGINE_URL="$(manifest_get engine.url)"
+ENGINE_SHA256="$(manifest_get engine.sha256)"
+ENGINE_INPUT_PATH="$(manifest_get engine.kaggle_input_path)"
+
+EXTRA_ARGS=()
+extra_idx=0
+while manifest_has "models.${TARGET_IDX}.extra_args.${extra_idx}"; do
+  EXTRA_ARGS+=("$(manifest_get "models.${TARGET_IDX}.extra_args.${extra_idx}")")
+  extra_idx=$((extra_idx + 1))
+done
+
+EFFECTIVE_CTX="${KGRUN_CTX:-$MANIFEST_CTX}"
+if [[ ! "$EFFECTIVE_CTX" =~ ^[0-9]+$ ]]; then
+  printf 'error: invalid ctx value: %s (must be an integer >= 512)\n' "$EFFECTIVE_CTX" >&2
+  exit 1
+fi
+if (( 10#$EFFECTIVE_CTX < 512 )); then
+  printf 'error: invalid ctx value: %s (must be >= 512)\n' "$EFFECTIVE_CTX" >&2
+  exit 1
+fi
+EFFECTIVE_KV="${KGRUN_KV_TYPE:-$MANIFEST_KV_TYPE}"
+if [[ "$EFFECTIVE_KV" != "f16" ]]; then
+  printf 'error: unsupported kv_type=%s (only f16 is allowed)\n' "$EFFECTIVE_KV" >&2
+  exit 1
+fi
+if [[ "$SPLIT_MODE" != "none" && "$SPLIT_MODE" != "layer" ]]; then
+  printf 'error: unsupported split_mode=%s (allowed: none, layer)\n' "$SPLIT_MODE" >&2
+  exit 1
+fi
+if [[ -z "$ENGINE_URL" || -z "$ENGINE_SHA256" || -z "$MODEL_URL" || -z "$MODEL_SHA256" ]]; then
+  printf 'error: manifest missing required engine/model url or sha256\n' >&2
+  exit 1
+fi
+
+health_ok() {
+  curl -fsS --max-time 2 "$HEALTH_URL" >/dev/null 2>&1
+}
+
+is_llama_pid() {
+  local pid="$1" cmdline comm
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  cmdline=""
+  comm=""
+  if [[ -r "/proc/$pid/cmdline" ]]; then
+    cmdline="$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)"
+  fi
+  if [[ -r "/proc/$pid/comm" ]]; then
+    comm="$(cat "/proc/$pid/comm" 2>/dev/null || true)"
+  fi
+  [[ "$cmdline" == *llama-server* || "$comm" == *llama-server* ]]
+}
+
+ACTIVE_PID=""
+ACTIVE_MODEL=""
+ACTIVE_CTX=""
+ACTIVE_KV_TYPE=""
+ACTIVE_SPLIT_MODE=""
+ACTIVE_CUDA=""
+ACTIVE_PORT=""
+ACTIVE_ENGINE_SHA=""
+ACTIVE_MODEL_SHA=""
+
+load_active() {
+  ACTIVE_PID=""
+  ACTIVE_MODEL=""
+  ACTIVE_CTX=""
+  ACTIVE_KV_TYPE=""
+  ACTIVE_SPLIT_MODE=""
+  ACTIVE_CUDA=""
+  ACTIVE_PORT=""
+  ACTIVE_ENGINE_SHA=""
+  ACTIVE_MODEL_SHA=""
+  [[ -f "$ACTIVE_FILE" ]] || return 0
+  local key val
+  while IFS='=' read -r key val || [[ -n "$key" ]]; do
+    case "$key" in
+      PID) ACTIVE_PID="$val" ;;
+      MODEL) ACTIVE_MODEL="$val" ;;
+      CTX) ACTIVE_CTX="$val" ;;
+      KV_TYPE) ACTIVE_KV_TYPE="$val" ;;
+      SPLIT_MODE) ACTIVE_SPLIT_MODE="$val" ;;
+      CUDA_VISIBLE_DEVICES) ACTIVE_CUDA="$val" ;;
+      PORT) ACTIVE_PORT="$val" ;;
+      ENGINE_SHA256) ACTIVE_ENGINE_SHA="$val" ;;
+      MODEL_SHA256) ACTIVE_MODEL_SHA="$val" ;;
+    esac
+  done < "$ACTIVE_FILE"
+}
+
+active_matches() {
+  [[ "$ACTIVE_MODEL" == "$MODEL_ID" ]] || return 1
+  [[ "$ACTIVE_CTX" == "$EFFECTIVE_CTX" ]] || return 1
+  [[ "$ACTIVE_KV_TYPE" == "$EFFECTIVE_KV" ]] || return 1
+  [[ "$ACTIVE_SPLIT_MODE" == "$SPLIT_MODE" ]] || return 1
+  [[ "$ACTIVE_CUDA" == "$CUDA_DEVS" ]] || return 1
+  [[ "$ACTIVE_PORT" == "$KGRUN_PORT" ]] || return 1
+  [[ "$ACTIVE_ENGINE_SHA" == "$ENGINE_SHA256" ]] || return 1
+  [[ "$ACTIVE_MODEL_SHA" == "$MODEL_SHA256" ]] || return 1
+  return 0
+}
+
+stop_active_server() {
+  local pid="$ACTIVE_PID" i
+  if [[ -n "$pid" ]] && is_llama_pid "$pid"; then
+    kill -TERM "$pid" 2>/dev/null || true
+    i=0
+    while (( i < 50 )); do
+      if ! is_llama_pid "$pid"; then
+        break
+      fi
+      sleep 0.2
+      i=$((i + 1))
+    done
+    if is_llama_pid "$pid"; then
+      kill -KILL "$pid" 2>/dev/null || true
+    fi
+  fi
+  i=0
+  while health_ok && (( i < 25 )); do
+    sleep 0.2
+    i=$((i + 1))
+  done
+}
+
+if health_ok; then
+  load_active
+  if active_matches; then
+    exit 0
+  fi
+  stop_active_server
+  rm -f "$ACTIVE_FILE"
 fi
 
 mkdir -p "$KGRUN_DIR"
@@ -70,16 +447,54 @@ fetch_verified() {
   rm -rf "$tmp_dir"
 }
 
-ENGINE_TAR="${KGRUN_DIR}/engine.tar.gz"
-ENGINE_MARKER="${KGRUN_DIR}/engine.tar.gz.sha256"
-MODEL_PATH="${KGRUN_DIR}/model.gguf"
-MODEL_MARKER="${KGRUN_DIR}/model.gguf.sha256"
-BIN_DIR="${KGRUN_DIR}/bin"
-UNPACK_MARKER="${BIN_DIR}/.engine.unpacked"
-LOG_FILE="${KGRUN_DIR}/llama-server.log"
+find_kaggle_input() {
+  local rel_path="$1" url="$2" fname="" raw="" found=""
+  [[ -d "$KAGGLE_INPUT_DIR" ]] || return 1
+  if [[ -n "$rel_path" && "$rel_path" != /* && "$rel_path" != *..* ]]; then
+    if [[ -f "${KAGGLE_INPUT_DIR}/${rel_path}" ]]; then
+      printf '%s\n' "${KAGGLE_INPUT_DIR}/${rel_path}"
+      return 0
+    fi
+  fi
+  if [[ -n "$rel_path" ]]; then
+    fname="${rel_path##*/}"
+  fi
+  if [[ -z "$fname" && -n "$url" ]]; then
+    raw="${url##*/}"
+    fname="${raw%%[?#]*}"
+  fi
+  [[ -n "$fname" ]] || return 1
+  found="$(find "$KAGGLE_INPUT_DIR" -maxdepth 6 -type f -name "$fname" 2>/dev/null | awk 'NR==1')"
+  if [[ -n "$found" ]]; then
+    printf '%s\n' "$found"
+    return 0
+  fi
+  return 1
+}
 
-fetch_verified "$ENGINE_URL" "$ENGINE_TAR" "$ENGINE_SHA256" "$ENGINE_MARKER"
-fetch_verified "$MODEL_URL" "$MODEL_PATH" "$MODEL_SHA256" "$MODEL_MARKER"
+verify_local_file() {
+  local src_path="$1" expected_sha="$2" marker="$3"
+  local stat_sig marker_existing actual_sha
+  stat_sig="$(stat -Lc '%s:%Y' "$src_path" 2>/dev/null || true)"
+  if [[ -f "$marker" ]]; then
+    marker_existing="$(cat "$marker" 2>/dev/null || true)"
+    if [[ "$marker_existing" == "${expected_sha} ${stat_sig} ${src_path}" ]]; then
+      return 0
+    fi
+  fi
+  actual_sha="$(sha256sum < "$src_path" | awk 'NR==1 {print $1}')"
+  if [[ "$actual_sha" != "$expected_sha" ]]; then
+    printf 'error: sha256 mismatch for %s (expected=%s actual=%s)\n' "$src_path" "$expected_sha" "$actual_sha" >&2
+    exit 1
+  fi
+  mkdir -p "$(dirname "$marker")"
+  printf '%s %s %s\n' "$expected_sha" "$stat_sig" "$src_path" > "$marker"
+}
+
+MODEL_CACHE_DIR="${KGRUN_DIR}/models/${MODEL_ID}"
+MODEL_CACHE_PATH="${MODEL_CACHE_DIR}/model.gguf"
+MODEL_FETCH_MARKER="${MODEL_CACHE_DIR}/model.gguf.sha256"
+MODEL_INPUT_MARKER="${MODEL_CACHE_DIR}/input.verified"
 
 need_unpack=1
 if [[ -f "$UNPACK_MARKER" && -d "$BIN_DIR" ]]; then
@@ -91,9 +506,19 @@ if [[ -f "$UNPACK_MARKER" && -d "$BIN_DIR" ]]; then
 fi
 
 if [[ $need_unpack -eq 1 ]]; then
+  ENGINE_TAR_SRC=""
+  local_engine="$(find_kaggle_input "$ENGINE_INPUT_PATH" "$ENGINE_URL" || true)"
+  if [[ -n "$local_engine" ]]; then
+    mkdir -p "$KGRUN_DIR"
+    verify_local_file "$local_engine" "$ENGINE_SHA256" "${KGRUN_DIR}/engine.local.verified"
+    ENGINE_TAR_SRC="$local_engine"
+  else
+    fetch_verified "$ENGINE_URL" "$ENGINE_TAR" "$ENGINE_SHA256" "$ENGINE_MARKER"
+    ENGINE_TAR_SRC="$ENGINE_TAR"
+  fi
   rm -rf "$BIN_DIR"
   mkdir -p "$BIN_DIR"
-  tar -xzf "$ENGINE_TAR" -C "$BIN_DIR"
+  tar -xzf "$ENGINE_TAR_SRC" -C "$BIN_DIR"
   printf '%s\n' "$ENGINE_SHA256" > "$UNPACK_MARKER"
 fi
 
@@ -104,10 +529,55 @@ if [[ -z "$LLAMA_BIN" ]]; then
 fi
 chmod +x "$LLAMA_BIN"
 
+mkdir -p "$MODEL_CACHE_DIR"
+local_model="$(find_kaggle_input "$MODEL_INPUT_PATH" "$MODEL_URL" || true)"
+if [[ -n "$local_model" ]]; then
+  verify_local_file "$local_model" "$MODEL_SHA256" "$MODEL_INPUT_MARKER"
+  MODEL_PATH="$local_model"
+else
+  fetch_verified "$MODEL_URL" "$MODEL_CACHE_PATH" "$MODEL_SHA256" "$MODEL_FETCH_MARKER"
+  MODEL_PATH="$MODEL_CACHE_PATH"
+fi
+
 export LD_LIBRARY_PATH="$(dirname "$LLAMA_BIN")${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
-nohup env CUDA_VISIBLE_DEVICES=0 "$LLAMA_BIN" --host 127.0.0.1 --port "$KGRUN_PORT" -m "$MODEL_PATH" -ngl 99 -c 8192 --jinja </dev/null > "$LOG_FILE" 2>&1 &
+SERVER_ARGS=(
+  --host 127.0.0.1
+  --port "$KGRUN_PORT"
+  -m "$MODEL_PATH"
+  -ngl 99
+  -c "$EFFECTIVE_CTX"
+  -ctk "$EFFECTIVE_KV"
+  -ctv "$EFFECTIVE_KV"
+)
+if [[ "$SPLIT_MODE" == "layer" ]]; then
+  SERVER_ARGS+=(--split-mode layer)
+fi
+if (( ${#EXTRA_ARGS[@]} > 0 )); then
+  for arg in "${EXTRA_ARGS[@]}"; do
+    SERVER_ARGS+=("$arg")
+  done
+fi
+
+nohup env CUDA_VISIBLE_DEVICES="$CUDA_DEVS" "$LLAMA_BIN" "${SERVER_ARGS[@]}" </dev/null > "$LOG_FILE" 2>&1 &
 SERVER_PID=$!
+
+write_active() {
+  local pid="$1"
+  local tmp="${KGRUN_DIR}/.active.env.tmp.$$"
+  {
+    printf 'PID=%s\n' "$pid"
+    printf 'MODEL=%s\n' "$MODEL_ID"
+    printf 'CTX=%s\n' "$EFFECTIVE_CTX"
+    printf 'KV_TYPE=%s\n' "$EFFECTIVE_KV"
+    printf 'SPLIT_MODE=%s\n' "$SPLIT_MODE"
+    printf 'CUDA_VISIBLE_DEVICES=%s\n' "$CUDA_DEVS"
+    printf 'PORT=%s\n' "$KGRUN_PORT"
+    printf 'ENGINE_SHA256=%s\n' "$ENGINE_SHA256"
+    printf 'MODEL_SHA256=%s\n' "$MODEL_SHA256"
+  } > "$tmp"
+  mv -f "$tmp" "$ACTIVE_FILE"
+}
 
 elapsed=0
 while [[ $elapsed -lt $KGRUN_HEALTH_WAIT_SECS ]]; do
@@ -116,7 +586,8 @@ while [[ $elapsed -lt $KGRUN_HEALTH_WAIT_SECS ]]; do
     tail -n 40 "$LOG_FILE" >&2 || true
     exit 1
   fi
-  if curl -fsS --max-time 2 "$HEALTH_URL" >/dev/null 2>&1; then
+  if health_ok; then
+    write_active "$SERVER_PID"
     exit 0
   fi
   sleep 1
