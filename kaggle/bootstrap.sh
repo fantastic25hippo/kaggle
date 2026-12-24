@@ -106,7 +106,7 @@ chmod +x "$LLAMA_BIN"
 
 export LD_LIBRARY_PATH="$(dirname "$LLAMA_BIN")${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
-CUDA_VISIBLE_DEVICES=0 "$LLAMA_BIN" --host 127.0.0.1 --port "$KGRUN_PORT" -m "$MODEL_PATH" -ngl 99 -c 8192 --jinja > "$LOG_FILE" 2>&1 &
+nohup env CUDA_VISIBLE_DEVICES=0 "$LLAMA_BIN" --host 127.0.0.1 --port "$KGRUN_PORT" -m "$MODEL_PATH" -ngl 99 -c 8192 --jinja </dev/null > "$LOG_FILE" 2>&1 &
 SERVER_PID=$!
 
 elapsed=0

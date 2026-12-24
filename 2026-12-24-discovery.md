@@ -1,6 +1,6 @@
 # Phase 0 Discovery & Official Kaggle Jupyter Server Results (2026-12-24)
 
-**Status:** `MEASURED` — Phase 0 **4/4 PASS** (`0a`–`0d`) in an isolated non-Q1 `T4 x2` session.  
+**Status:** `MEASURED` — Phase 0 **3/4 PASS** (`0a`–`0c`), **`0d` REVISED** (`GET /api/kernels` does not reset ~40-min idle timer; WS `execute_request` 45-min soak is `GAP`). Live E2E smoke test **`PASS`** (`2026-12-24 15:57 IST`) in an isolated non-Q1 `T4 x2` session.  
 **Scope:** Verification of the official Kaggle Jupyter Server endpoint and `kgrun` runtime assumptions. No JWE URLs, tokens, or secrets are recorded here.  
 **Canonical spec:** [KAGGLE_DISCOVERY_LOG.md](KAGGLE_DISCOVERY_LOG.md)
 
@@ -36,11 +36,12 @@
 
 ---
 
-## 0d — Idle-Timer Soak (`PASS -> REST-only`, Kill Criterion #2 cleared)
+## 0d — Idle-Timer Soak (`REVISED` — `GET /api/kernels` insufficient; WS soak `GAP`)
 
-- **Keep-alive soak (`MEASURED`):** `23/23` unattended `GET /api/kernels` pings (60s interval, `14:33:17`–`14:56:37 IST`) returned `HTTP 200`.
-- **Post-soak inference (`MEASURED`):** Post-23m `POST /proxy/8080/v1/chat/completions` returned `HTTP 200` (`3.88s`).
-- **Decision:** `kgrun` uses REST-only keep-alive → **100% Go stdlib, zero external dependencies**.
+- **Initial 23-min soak (`MEASURED`, superseded / false positive):** `23/23` unattended `GET /api/kernels` pings (`60s` interval, `14:33:17`–`14:56:37 IST`) returned `HTTP 200`, and post-23m `POST /proxy/8080/v1/chat/completions` returned `HTTP 200` (`3.88s`). That 23-min window was shorter than Kaggle's true idle cutoff and produced a false positive.
+- **Revised true idle cutoff (`MEASURED`):** Kaggle's true idle cutoff is `~40 min`. In the extended check after the `15:00:45 IST` cell, `5-min` `GET /api/kernels` pings returned `HTTP 200` through `15:37:39 IST` and flipped to `HTTP 404` at `15:42:40 IST` (`~42 min` after the `15:00:45` cell) when Kaggle prompted `"continue editing?"`.
+- **Finding (`MEASURED`):** `GET /api/kernels` does **NOT** reset the `~40-min` idle timer. (Kill Criterion #2 is **not** cleared by REST-only pings.)
+- **Remaining check (`GAP`):** A Jupyter kernel WebSocket `execute_request` (`pass`) `45-min` soak remains `GAP` (deferred, out of scope for PR #3).
 
 ---
 
@@ -61,6 +62,21 @@
 
 ---
 
+## Live E2E Smoke Test & Bootstrap `SIGHUP` Fix (`MEASURED`, `2026-12-24 15:57 IST`)
+
+- **Bootstrap `SIGHUP` bug & fix (`MEASURED`):**
+  - Launching `llama-server` with a plain `&` in `kaggle/bootstrap.sh` allowed the exiting IPython `!curl ... | bash` shell to send `SIGHUP` and kill `llama-server` (`health: 500`).
+  - Wrapping the launch with `nohup env CUDA_VISIBLE_DEVICES=0 ... </dev/null` kept `PID 215` alive and healthy in `5s`.
+- **Local `kgrun probe` (`MEASURED`, `2026-12-24 15:57 IST`):**
+  - Returned `{"ok":true,"kernels":{"ok":true,"status":200},"health":{"ok":true,"status":200}}`.
+- **Local `kgrun serve` streaming E2E (`MEASURED`, `2026-12-24 15:57 IST`):**
+  - `kgrun serve --listen 127.0.0.1:18080` serving streaming `POST /v1/chat/completions` (`stream: true`, `include_usage: true`, `tools: [get_weather]`) on `Mellum2.1-12B-A2.5B-Thinking`:
+    - Decode throughput: `97.68 tok/s` (`138` tok in `1.40s`).
+    - Prompt eval throughput: `433.86 tok/s` (`167` tok in `0.38s`).
+    - Output contract: valid `reasoning_content`, `tool_calls` with `"index": 0` and `{"city": "Kolkata"}`, `finish_reason: "tool_calls"`, `usage`, and `data: [DONE]`.
+
+---
+
 ## Gate Status
 
-- **Decision gate:** Pi/T3 default wiring remains gated behind `Q1` GO (kill date Sat `2026-12-26 05:30 IST`).
+- **Decision gate (`Q1 = GO`, kill date Sat `2026-12-26 05:30 IST`):** Hermetic `kgrun` and the opt-in Pi `kaggle` provider are authorized pre-Q1. Pi/T3 default wiring and live automation remain gated behind `Q1 = GO`.
