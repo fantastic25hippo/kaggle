@@ -432,6 +432,8 @@ CUDA_DEVS="$(manifest_get "models.${TARGET_IDX}.cuda_visible_devices")"
 SPLIT_MODE="$(manifest_get "models.${TARGET_IDX}.split_mode")"
 MANIFEST_CTX="$(manifest_get "models.${TARGET_IDX}.n_ctx")"
 MANIFEST_KV_TYPE="$(manifest_get "models.${TARGET_IDX}.kv_type")"
+ENGINE_URL="$(manifest_get "engine.url")"
+ENGINE_INPUT_PATH="$(manifest_get "engine.kaggle_input_path")"
 ENGINE_BINARY_PATH="$(manifest_get "engine.kaggle_binary_path")"
 
 EXTRA_ARGS=()
@@ -500,20 +502,54 @@ find_file_under() {
   return 1
 }
 
+BIN_DIR="${KGRUN_DIR%/}/bin"
 LLAMA_BIN=""
-if [[ -f "${KGRUN_DIR}/bin/llama-server" ]]; then
-  LLAMA_BIN="${KGRUN_DIR}/bin/llama-server"
-elif [[ -d "${KGRUN_DIR}/bin" ]]; then
-  LLAMA_BIN="$(find "${KGRUN_DIR}/bin" -type f -name llama-server 2>/dev/null | awk 'NR==1')"
+if [[ -f "${BIN_DIR}/llama-server" ]]; then
+  LLAMA_BIN="${BIN_DIR}/llama-server"
+elif [[ -d "$BIN_DIR" ]]; then
+  LLAMA_BIN="$(find "$BIN_DIR" -type f -name llama-server 2>/dev/null | awk 'NR==1')"
 fi
 if [[ -z "$LLAMA_BIN" && -d "$KAGGLE_INPUT_DIR" ]]; then
   LLAMA_BIN="$(find_file_under "$KAGGLE_INPUT_DIR" "$ENGINE_BINARY_PATH" "" || true)"
   if [[ -z "$LLAMA_BIN" ]]; then
     LLAMA_BIN="$(find "$KAGGLE_INPUT_DIR" -maxdepth 6 -type f -name llama-server 2>/dev/null | awk 'NR==1')"
   fi
+  if [[ -z "$LLAMA_BIN" ]]; then
+    ENGINE_TAR_SRC="$(find_file_under "$KAGGLE_INPUT_DIR" "$ENGINE_INPUT_PATH" "$ENGINE_URL" || true)"
+    if [[ -z "$ENGINE_TAR_SRC" ]]; then
+      ENGINE_TAR_SRC="$(find "$KAGGLE_INPUT_DIR" -maxdepth 6 -type f -name 'llama-server-*.tar.gz' 2>/dev/null | awk 'NR==1')"
+    fi
+    if [[ -n "$ENGINE_TAR_SRC" && -f "$ENGINE_TAR_SRC" ]]; then
+      mkdir -p "$BIN_DIR"
+      tar -xzf "$ENGINE_TAR_SRC" -C "$BIN_DIR"
+      if [[ -f "${BIN_DIR}/llama-server" ]]; then
+        LLAMA_BIN="${BIN_DIR}/llama-server"
+      else
+        LLAMA_BIN="$(find "$BIN_DIR" -type f -name llama-server 2>/dev/null | awk 'NR==1')"
+      fi
+    fi
+  fi
 fi
-[[ -n "$LLAMA_BIN" && -f "$LLAMA_BIN" ]] || die "llama-server binary not found under ${KGRUN_DIR}/bin or ${KAGGLE_INPUT_DIR}"
-[[ -x "$LLAMA_BIN" ]] || chmod +x "$LLAMA_BIN" 2>/dev/null || true
+[[ -n "$LLAMA_BIN" && -f "$LLAMA_BIN" ]] || die "llama-server binary not found under ${BIN_DIR} or ${KAGGLE_INPUT_DIR}"
+if [[ "$LLAMA_BIN" != "${BIN_DIR}/"* || ! -x "$LLAMA_BIN" ]]; then
+  if [[ "$LLAMA_BIN" != "${BIN_DIR}/"* ]]; then
+    mkdir -p "$BIN_DIR"
+    bin_src_dir="$(dirname "$LLAMA_BIN")"
+    rm -f "${BIN_DIR}/llama-server"
+    cp -a "$LLAMA_BIN" "${BIN_DIR}/llama-server"
+    shopt -s nullglob
+    for so_file in "${bin_src_dir}"/*.so*; do
+      [[ -e "$so_file" || -L "$so_file" ]] || continue
+      cp -a "$so_file" "${BIN_DIR}/"
+    done
+    shopt -u nullglob
+    chmod +x "${BIN_DIR}/llama-server"
+    LLAMA_BIN="${BIN_DIR}/llama-server"
+  else
+    chmod +x "$LLAMA_BIN"
+  fi
+fi
+[[ -x "$LLAMA_BIN" ]] || die "llama-server binary is not executable: $LLAMA_BIN"
 
 MODEL_PATH=""
 if [[ -f "${KGRUN_DIR}/models/${MODEL_ID}/model.gguf" ]]; then
@@ -715,8 +751,8 @@ read_spec_metrics() {
       name = $1
       sub(/\{.*$/, "", name)
       val = $NF + 0
-      if (name == "llamacpp:draft_tokens_total" || name == "draft_n") draft = val
-      else if (name == "llamacpp:draft_tokens_accepted_total" || name == "draft_n_accepted") acc = val
+      if (name == "llamacpp:spec_decode_num_draft_tokens_total" || name == "llamacpp:draft_tokens_total" || name == "draft_n") draft = val
+      else if (name == "llamacpp:spec_decode_num_accepted_tokens_total" || name == "llamacpp:draft_tokens_accepted_total" || name == "draft_n_accepted") acc = val
     }
     END { printf "%d\t%d\n", draft, acc }
   ' "$METRICS_FILE"
