@@ -288,6 +288,8 @@ func TestRejectArgsAndLoad(t *testing.T) {
 		"KAGGLE_JUPYTER_URL=x",
 		"--url",
 		"-url",
+		"--url=x",
+		"-url=x",
 		"--jupyter-url",
 		"--token",
 		"-token",
@@ -300,7 +302,7 @@ func TestRejectArgsAndLoad(t *testing.T) {
 	}
 
 	goodArgs := []string{
-		"kgrun", "serve", "probe",
+		"kgrun", "serve", "probe", "save-url",
 		"--listen", "127.0.0.1:18080", "[::1]:18080",
 		"--keepalive-interval", "5m",
 		"--keepalive-comment-interval", "5s",
@@ -356,6 +358,78 @@ func TestRejectArgsAndLoad(t *testing.T) {
 	defer os.Unsetenv(secreturl.EnvVar)
 	if _, err := secreturl.Load([]string{"kgrun", "--url"}, nil); err == nil {
 		t.Fatalf("expected Load to reject forbidden arg")
+	}
+}
+
+func TestRuntimeURLFileSecurity(t *testing.T) {
+	t.Setenv("KGRUN_URL_FILE", "")
+	t.Setenv("XDG_RUNTIME_DIR", "")
+	if got := secreturl.RuntimeURLPath(); got != "" {
+		t.Fatalf("expected empty RuntimeURLPath, got %q", got)
+	}
+	t.Setenv("XDG_RUNTIME_DIR", "/run/user/1000")
+	if got, want := secreturl.RuntimeURLPath(), filepath.Join("/run/user/1000", "kgrun.url"); got != want {
+		t.Fatalf("RuntimeURLPath=%q, want %q", got, want)
+	}
+	t.Setenv("KGRUN_URL_FILE", "/custom/override.url")
+	if got := secreturl.RuntimeURLPath(); got != "/custom/override.url" {
+		t.Fatalf("RuntimeURLPath override=%q", got)
+	}
+
+	u, err := secreturl.Parse(sentinelURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "kgrun.url")
+	if err := secreturl.SaveFile(path, u); err != nil {
+		t.Fatalf("SaveFile: %v", err)
+	}
+	fi, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0600 {
+		t.Fatalf("expected 0600 perms, got %o", fi.Mode().Perm())
+	}
+	loaded, err := secreturl.LoadFile(path)
+	if err != nil {
+		t.Fatalf("LoadFile: %v", err)
+	}
+	assertNoLeak(t, "loaded String()", loaded.String())
+
+	// Bad permissions rejected on read
+	if err := os.Chmod(path, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := secreturl.LoadFile(path); err == nil {
+		t.Fatalf("expected 0644 file to be rejected on LoadFile")
+	} else {
+		assertNoLeak(t, "bad perms error", err.Error())
+	}
+	_ = os.Chmod(path, 0600)
+
+	// Symlink rejected on both read and write
+	target := filepath.Join(dir, "real.url")
+	if err := os.WriteFile(target, []byte(sentinelURL+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	sym := filepath.Join(dir, "sym.url")
+	if err := os.Symlink(target, sym); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := secreturl.LoadFile(sym); err == nil {
+		t.Fatalf("expected symlink rejected on LoadFile")
+	} else {
+		assertNoLeak(t, "symlink load error", err.Error())
+	}
+	if err := secreturl.SaveFile(sym, u); err == nil {
+		t.Fatalf("expected symlink rejected on SaveFile")
+	} else {
+		assertNoLeak(t, "symlink save error", err.Error())
+	}
+	if err := secreturl.SaveFile(path, nil); err == nil {
+		t.Fatalf("expected nil SecretURL rejected on SaveFile")
 	}
 }
 
