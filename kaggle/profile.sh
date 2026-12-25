@@ -733,7 +733,7 @@ capture_hw_gpus_json() {
     return 0
   fi
   local raw
-  raw="$(nvidia-smi --query-gpu=index,name,pci.bus_id,pcie.link.gen.current,pcie.link.gen.max,pcie.link.width.current,pcie.link.width.max,power.limit,power.default_limit,clocks.max.sm,clocks.max.mem,clocks.current.sm,clocks.current.mem,temperature.gpu,clocks_throttle_reasons.active,clocks_throttle_reasons.sw_power_cap,clocks_throttle_reasons.hw_thermal_slowdown,clocks_throttle_reasons.hw_power_brake_slowdown --format=csv,noheader,nounits 2>/dev/null || true)"
+  raw="$(nvidia-smi --query-gpu=index,name,pci.bus_id,pcie.link.gen.current,pcie.link.gen.max,pcie.link.width.current,pcie.link.width.max,power.limit,power.default_limit,clocks.max.sm,clocks.max.memory,clocks.current.sm,clocks.current.memory,temperature.gpu,clocks_event_reasons.active,clocks_event_reasons.sw_power_cap,clocks_event_reasons.hw_thermal_slowdown,clocks_event_reasons.hw_power_brake_slowdown --format=csv,noheader,nounits 2>/dev/null || true)"
   if [[ -z "$raw" ]]; then
     printf '[]'
     return 0
@@ -873,7 +873,7 @@ export LD_LIBRARY_PATH="$(dirname "$LLAMA_BIN")${LD_LIBRARY_PATH:+:$LD_LIBRARY_P
 
 SERVER_ARGS=()
 build_server_args() {
-  local ub="${1:-}" has_metrics=0 arg
+  local ub="${1:-}" has_metrics=0 has_verbosity=0 arg
   SERVER_ARGS=(
     --host 127.0.0.1
     --port "$KGRUN_PORT"
@@ -894,11 +894,19 @@ build_server_args() {
       if [[ "$arg" == "--metrics" ]]; then
         has_metrics=1
       fi
+      case "$arg" in
+        -lv|--verbosity|--log-verbosity|-lv=*|--verbosity=*|--log-verbosity=*|-v|--verbose|--log-verbose)
+          has_verbosity=1
+          ;;
+      esac
       SERVER_ARGS+=("$arg")
     done
   fi
   if [[ $has_metrics -eq 0 ]]; then
     SERVER_ARGS+=(--metrics)
+  fi
+  if [[ $has_verbosity -eq 0 ]]; then
+    SERVER_ARGS+=(-lv 4)
   fi
 }
 
