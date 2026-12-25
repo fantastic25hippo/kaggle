@@ -1,7 +1,9 @@
 package tests
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -282,6 +284,50 @@ func TestProfileDryRun(t *testing.T) {
 	}
 }
 
+func fakeLlamaServerScript(pidFile, readyFile string) string {
+	return fmt.Sprintf(`#!/usr/bin/env bash
+echo "$$" >> %q
+echo "llm_load_print_meta: flash_attn = 1"
+echo "llama_kv_cache_init: kv buffer size = 512.00 MiB (f16)"
+echo "llama_model_load: split-mode layer across 2 GPUs"
+echo "speculative: disabled (no draft model)"
+touch %q
+trap 'rm -f %q; exit 0' TERM INT
+while true; do sleep 0.2; done
+`, pidFile, readyFile, readyFile)
+}
+
+func writeTestTarGz(t *testing.T, archivePath, entryName string, content []byte, mode int64) {
+	t.Helper()
+	f, err := os.Create(archivePath)
+	if err != nil {
+		t.Fatalf("create archive %s: %v", archivePath, err)
+	}
+	gw := gzip.NewWriter(f)
+	tw := tar.NewWriter(gw)
+	hdr := &tar.Header{
+		Name:     entryName,
+		Mode:     mode,
+		Size:     int64(len(content)),
+		Typeflag: tar.TypeReg,
+	}
+	if err := tw.WriteHeader(hdr); err != nil {
+		t.Fatalf("write tar header: %v", err)
+	}
+	if _, err := tw.Write(content); err != nil {
+		t.Fatalf("write tar content: %v", err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("close tar writer: %v", err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatalf("close gzip writer: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close archive file: %v", err)
+	}
+}
+
 func setupMockEnv(t *testing.T, eagerFallback bool) (kgrunDir, manifest, stubDir, pidFile string) {
 	t.Helper()
 	tmp := t.TempDir()
@@ -307,16 +353,7 @@ func setupMockEnv(t *testing.T, eagerFallback bool) (kgrunDir, manifest, stubDir
 	readyFile := filepath.Join(stateDir, "server.ready")
 
 	// Fake llama-server
-	writeExec(t, filepath.Join(binDir, "llama-server"), fmt.Sprintf(`#!/usr/bin/env bash
-echo "$$" >> %q
-echo "llm_load_print_meta: flash_attn = 1"
-echo "llama_kv_cache_init: kv buffer size = 512.00 MiB (f16)"
-echo "llama_model_load: split-mode layer across 2 GPUs"
-echo "speculative: disabled (no draft model)"
-touch %q
-trap 'rm -f %q; exit 0' TERM INT
-while true; do sleep 0.2; done
-`, pidFile, readyFile, readyFile))
+	writeExec(t, filepath.Join(binDir, "llama-server"), fakeLlamaServerScript(pidFile, readyFile))
 
 	// Fake curl handling /health, /metrics, and /v1/chat/completions
 	writeExec(t, filepath.Join(stubDir, "curl"), fmt.Sprintf(`#!/usr/bin/env bash
@@ -622,6 +659,276 @@ func TestProfileMissingNsysAuto(t *testing.T) {
 	}
 	if len(rep.Benchmarks) != 1 {
 		t.Fatalf("expected 1 benchmark entry, got %d", len(rep.Benchmarks))
+	}
+
+	time.Sleep(100 * time.Millisecond)
+	assertNoAlivePIDs(t, pidFile)
+}
+
+func TestProfileStagesReadOnlyInputBinary(t *testing.T) {
+	script := profileScriptPath(t)
+	kgrunDir, manifest, stubDir, pidFile := setupMockEnv(t, false)
+	tmp := t.TempDir()
+
+	// Remove pre-populated binary so profile.sh must stage from KAGGLE_INPUT_DIR.
+	if err := os.Remove(filepath.Join(kgrunDir, "bin", "llama-server")); err != nil {
+		t.Fatalf("remove pre-populated llama-server: %v", err)
+	}
+
+	inputDir := filepath.Join(tmp, "kaggle_input")
+	engineDir := filepath.Join(inputDir, "engine")
+	if err := os.MkdirAll(engineDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stateDir := filepath.Join(filepath.Dir(pidFile), "state")
+	readyFile := filepath.Join(stateDir, "server.ready")
+
+	binSrc := filepath.Join(engineDir, "llama-server")
+	libSrc := filepath.Join(engineDir, "libfake.so.1")
+	if err := os.WriteFile(binSrc, []byte(fakeLlamaServerScript(pidFile, readyFile)), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(libSrc, []byte("fake-shared-lib"), 0o444); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() {
+		_ = os.Chmod(inputDir, 0o755)
+		_ = os.Chmod(engineDir, 0o755)
+		_ = os.Chmod(binSrc, 0o644)
+		_ = os.Chmod(libSrc, 0o644)
+	})
+
+	if err := os.Chmod(engineDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(inputDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+
+	outPath := filepath.Join(kgrunDir, "ro_stage.json")
+	cmd := exec.Command("bash", script,
+		"--manifest", manifest,
+		"--contexts", "512",
+		"--nsys", "off",
+		"--out", outPath,
+	)
+	cmd.Env = append(os.Environ(),
+		"KGRUN_DIR="+kgrunDir,
+		"KAGGLE_INPUT_DIR="+inputDir,
+		"KGRUN_HEALTH_WAIT_SECS=10",
+		"PATH="+stubDir+":"+os.Getenv("PATH"),
+	)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("profile.sh failed with read-only KAGGLE_INPUT_DIR: %v\nstdout:\n%s\nstderr:\n%s", err, stdout.String(), stderr.String())
+	}
+
+	raw, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatalf("read output JSON: %v", err)
+	}
+	var rep profileReport
+	if err := json.Unmarshal(raw, &rep); err != nil {
+		t.Fatalf("unmarshal output JSON: %v\nraw:\n%s", err, raw)
+	}
+	if len(rep.Benchmarks) != 1 {
+		t.Fatalf("expected 1 benchmark entry, got %d", len(rep.Benchmarks))
+	}
+
+	stagedBin := filepath.Join(kgrunDir, "bin", "llama-server")
+	fi, err := os.Stat(stagedBin)
+	if err != nil {
+		t.Fatalf("expected staged binary at %s: %v", stagedBin, err)
+	}
+	if fi.Mode()&0o111 == 0 {
+		t.Fatalf("expected staged binary %s to be executable, got mode %o", stagedBin, fi.Mode())
+	}
+
+	stagedLib := filepath.Join(kgrunDir, "bin", "libfake.so.1")
+	if _, err := os.Stat(stagedLib); err != nil {
+		t.Fatalf("expected sibling shared library to be staged at %s: %v", stagedLib, err)
+	}
+
+	time.Sleep(100 * time.Millisecond)
+	assertNoAlivePIDs(t, pidFile)
+}
+
+func TestProfileUnpacksInputTarball(t *testing.T) {
+	script := profileScriptPath(t)
+	kgrunDir, manifest, stubDir, pidFile := setupMockEnv(t, false)
+	tmp := t.TempDir()
+
+	// Remove pre-populated binary so profile.sh must unpack the tarball from KAGGLE_INPUT_DIR.
+	if err := os.Remove(filepath.Join(kgrunDir, "bin", "llama-server")); err != nil {
+		t.Fatalf("remove pre-populated llama-server: %v", err)
+	}
+
+	inputDir := filepath.Join(tmp, "kaggle_input")
+	engineDir := filepath.Join(inputDir, "engine")
+	if err := os.MkdirAll(engineDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stateDir := filepath.Join(filepath.Dir(pidFile), "state")
+	readyFile := filepath.Join(stateDir, "server.ready")
+
+	archivePath := filepath.Join(engineDir, "llama-server-test.tar.gz")
+	writeTestTarGz(t, archivePath, "llama-server", []byte(fakeLlamaServerScript(pidFile, readyFile)), 0o444)
+	if err := os.Chmod(archivePath, 0o444); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() {
+		_ = os.Chmod(inputDir, 0o755)
+		_ = os.Chmod(engineDir, 0o755)
+		_ = os.Chmod(archivePath, 0o644)
+	})
+
+	if err := os.Chmod(engineDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(inputDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+
+	outPath := filepath.Join(kgrunDir, "ro_tarball.json")
+	cmd := exec.Command("bash", script,
+		"--manifest", manifest,
+		"--contexts", "512",
+		"--nsys", "off",
+		"--out", outPath,
+	)
+	cmd.Env = append(os.Environ(),
+		"KGRUN_DIR="+kgrunDir,
+		"KAGGLE_INPUT_DIR="+inputDir,
+		"KGRUN_HEALTH_WAIT_SECS=10",
+		"PATH="+stubDir+":"+os.Getenv("PATH"),
+	)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("profile.sh failed to unpack tarball from read-only KAGGLE_INPUT_DIR: %v\nstdout:\n%s\nstderr:\n%s", err, stdout.String(), stderr.String())
+	}
+
+	raw, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatalf("read output JSON: %v", err)
+	}
+	var rep profileReport
+	if err := json.Unmarshal(raw, &rep); err != nil {
+		t.Fatalf("unmarshal output JSON: %v\nraw:\n%s", err, raw)
+	}
+	if len(rep.Benchmarks) != 1 {
+		t.Fatalf("expected 1 benchmark entry, got %d", len(rep.Benchmarks))
+	}
+
+	stagedBin := filepath.Join(kgrunDir, "bin", "llama-server")
+	fi, err := os.Stat(stagedBin)
+	if err != nil {
+		t.Fatalf("expected unpacked binary at %s: %v", stagedBin, err)
+	}
+	if fi.Mode()&0o111 == 0 {
+		t.Fatalf("expected unpacked binary %s to be executable, got mode %o", stagedBin, fi.Mode())
+	}
+
+	time.Sleep(100 * time.Millisecond)
+	assertNoAlivePIDs(t, pidFile)
+}
+
+func TestProfileSpecMetricsB13710(t *testing.T) {
+	script := profileScriptPath(t)
+	kgrunDir, manifest, stubDir, pidFile := setupMockEnv(t, false)
+	stateDir := filepath.Join(filepath.Dir(pidFile), "state")
+	readyFile := filepath.Join(stateDir, "server.ready")
+
+	// Override fake curl so /metrics emits ONLY llama.cpp b13710 counter names.
+	writeExec(t, filepath.Join(stubDir, "curl"), fmt.Sprintf(`#!/usr/bin/env bash
+url=""
+for a in "$@"; do
+  case "$a" in
+    http://*|https://*) url="$a" ;;
+  esac
+done
+case "$url" in
+  */health)
+    if [[ ! -f %q ]]; then
+      exit 22
+    fi
+    printf '{"status":"ok"}\n'
+    ;;
+  */metrics)
+    count_file=%q
+    c=0
+    if [[ -f "$count_file" ]]; then c="$(cat "$count_file")"; fi
+    c=$((c + 1))
+    echo "$c" > "$count_file"
+    case "$c" in
+      1) draft=100; acc=60 ;;
+      2) draft=125; acc=78 ;;
+      3) draft=125; acc=78 ;;
+      *) draft=160; acc=102 ;;
+    esac
+    printf '# HELP llamacpp:spec_decode_num_draft_tokens_total Draft tokens\n'
+    printf 'llamacpp:spec_decode_num_draft_tokens_total %%d\n' "$draft"
+    printf 'llamacpp:spec_decode_num_accepted_tokens_total %%d\n' "$acc"
+    ;;
+  */v1/chat/completions)
+    req_file=%q
+    rc=0
+    if [[ -f "$req_file" ]]; then rc="$(cat "$req_file")"; fi
+    rc=$((rc + 1))
+    echo "$rc" > "$req_file"
+    if [[ "$rc" -eq 1 ]]; then
+      printf '{"choices":[{"message":{"content":"ok"}}],"timings":{"prompt_per_second":512.5,"predicted_per_second":64.25}}\n'
+    else
+      printf '{"choices":[{"message":{"content":"ok"}}],"timings":{"prompt_per_second":1024.75,"predicted_per_second":58.5}}\n'
+    fi
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+`, readyFile, filepath.Join(stateDir, "metrics_b13710_count"), filepath.Join(stateDir, "chat_b13710_count")))
+
+	outPath := filepath.Join(kgrunDir, "b13710_metrics.json")
+	cmd := exec.Command("bash", script,
+		"--manifest", manifest,
+		"--contexts", "512,2048",
+		"--nsys", "off",
+		"--out", outPath,
+	)
+	cmd.Env = append(os.Environ(),
+		"KGRUN_DIR="+kgrunDir,
+		"KGRUN_HEALTH_WAIT_SECS=10",
+		"PATH="+stubDir+":"+os.Getenv("PATH"),
+	)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("profile.sh failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout.String(), stderr.String())
+	}
+
+	raw, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatalf("read output JSON: %v", err)
+	}
+	var rep profileReport
+	if err := json.Unmarshal(raw, &rep); err != nil {
+		t.Fatalf("unmarshal output JSON: %v\nraw:\n%s", err, raw)
+	}
+	if len(rep.Benchmarks) != 2 {
+		t.Fatalf("len(benchmarks)=%d, want 2", len(rep.Benchmarks))
+	}
+	b0, b1 := rep.Benchmarks[0], rep.Benchmarks[1]
+	if b0.DraftTokens != 25 || b0.DraftTokensAccepted != 18 {
+		t.Fatalf("benchmark[0] b13710 deltas: got draft=%d accepted=%d, want 25/18", b0.DraftTokens, b0.DraftTokensAccepted)
+	}
+	if b1.DraftTokens != 35 || b1.DraftTokensAccepted != 24 {
+		t.Fatalf("benchmark[1] b13710 deltas: got draft=%d accepted=%d, want 35/24", b1.DraftTokens, b1.DraftTokensAccepted)
 	}
 
 	time.Sleep(100 * time.Millisecond)
