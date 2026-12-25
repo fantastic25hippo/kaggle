@@ -71,6 +71,20 @@ func TestInstallT3RuleExplicitCwdAndReadOnlyOptMem(t *testing.T) {
 		}
 		text := string(raw)
 
+		// Save-URL and $XDG_RUNTIME_DIR/kgrun.url fallback contract.
+		for _, want := range []string{
+			"kgrun save-url",
+			"$XDG_RUNTIME_DIR/kgrun.url",
+			"0600",
+			"KGRUN_URL_FILE",
+			"never `/tmp` or `$HOME`",
+			"non-URL clipboard text",
+		} {
+			if !strings.Contains(text, want) {
+				t.Fatalf("rendered rule missing save-url/fallback contract %q:\n%s", want, text)
+			}
+		}
+
 		// Explicit target working directory contract.
 		for _, want := range []string{
 			"t3_project_list",
@@ -203,6 +217,9 @@ func TestInstallT3RuleFreshAndIdempotent(t *testing.T) {
 			t3RuleEndMarker,
 			"kgrun up --from-clipboard",
 			"kgrun up",
+			"kgrun save-url",
+			"$XDG_RUNTIME_DIR/kgrun.url",
+			"KGRUN_URL_FILE",
 			"kaggle/mellum",
 			"kaggle/qwen3.6-35b-a3b",
 			"qwen3.6-35b-a3b",
@@ -385,7 +402,7 @@ func TestInstallT3RuleFreshAndIdempotent(t *testing.T) {
 		if strings.Contains(text, "OLD STALE RULE CONTENT") {
 			t.Fatalf("stale block content was not replaced:\n%s", text)
 		}
-		if !strings.Contains(text, "kgrun up --from-clipboard") || !strings.Contains(text, "delegate_task") || !strings.Contains(text, "t3_thread_send") || !strings.Contains(text, "kaggle/models.json") || !strings.Contains(text, "install-pi-provider.sh") {
+		if !strings.Contains(text, "kgrun up --from-clipboard") || !strings.Contains(text, "kgrun save-url") || !strings.Contains(text, "$XDG_RUNTIME_DIR/kgrun.url") || !strings.Contains(text, "delegate_task") || !strings.Contains(text, "t3_thread_send") || !strings.Contains(text, "kaggle/models.json") || !strings.Contains(text, "install-pi-provider.sh") {
 			t.Fatalf("updated block missing canonical content:\n%s", text)
 		}
 		if strings.Count(text, t3RuleStartMarker) != 1 || strings.Count(text, t3RuleEndMarker) != 1 {

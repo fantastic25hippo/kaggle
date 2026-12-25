@@ -23,28 +23,33 @@ import (
 )
 
 const (
-	wantEngineURL       = "https://huggingface.co/avgrocketman/colab-compile-cache/resolve/165e20b760de22163de47254fe7f63515e57f23e/cpp/llamacpp/7de1119f/t4-sm_75-cu130/llama-server-t4-sm_75-cu130-7de1119f.tar.gz"
-	wantEngineSHA256    = "83d7c9d3e5573cdd4f9f95fb008a881c49b95aa0fa4741fc21f40d68a8850867"
-	wantEngineDataset   = "zainzulu/kgrun-engine-t4"
-	wantEngineInputPath = "datasets/zainzulu/kgrun-engine-t4/llama-server-t4-sm_75-cu130-7de1119f.tar.gz"
-	wantModelURL        = "https://huggingface.co/avgrocketman/Mellum2.1-12B-A2.5B-Thinking-GGUF/resolve/c5575f4ff6969b858a1c1c80b78a32c987aa99d9/Mellum2.1-12B-A2.5B-Thinking-Q4_K_M.gguf"
-	wantModelSHA256     = "ecc4d5b8107fc219e23c494b2d107552137637b6c6002ee713e0ba8af7fa2755"
-	wantModelInputPath  = "mellum2-1-12b-a2-5b-thinking-gguf/Mellum2.1-12B-A2.5B-Thinking-Q4_K_M.gguf"
-	wantModelBURL       = "https://huggingface.co/avgrocketman/SecondTestModel-GGUF/resolve/0000000000000000000000000000000000000000/SecondTestModel-Q4_K_M.gguf"
-	wantModelBSHA256    = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-	wantModelBInputPath = "second-test-model-gguf/SecondTestModel-Q4_K_M.gguf"
-	wantQwenURL         = "https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF/resolve/4a3a39659678d382ccdb388bced90e5a711cd5ea/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf"
-	wantQwenSHA256      = "ac0e2c1189e055faa36eff361580e79c5bd6f8e76bffb4ce547f167d53e31a61"
-	wantQwenDataset     = "zainzulu/qwen3-6-35b-a3b-gguf"
-	wantQwenInputPath   = "datasets/zainzulu/qwen3-6-35b-a3b-gguf/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf"
-	wantManifestURL     = "https://raw.githubusercontent.com/fantastic25hippo/kaggle/main/kaggle/models.json"
+	wantEngineURL          = "https://huggingface.co/avgrocketman/colab-compile-cache/resolve/165e20b760de22163de47254fe7f63515e57f23e/cpp/llamacpp/7de1119f/t4-sm_75-cu130/llama-server-t4-sm_75-cu130-7de1119f.tar.gz"
+	wantEngineSHA256       = "83d7c9d3e5573cdd4f9f95fb008a881c49b95aa0fa4741fc21f40d68a8850867"
+	wantEngineBinarySHA256 = "8d012e741b69e4e1635a67b21673fdca86bd89df16c3e8c11e5e7a2b114d98b1"
+	wantEngineDataset      = "zainzulu/kgrun-engine-t4"
+	wantEngineInputPath    = "datasets/zainzulu/kgrun-engine-t4/llama-server-t4-sm_75-cu130-7de1119f.tar.gz"
+	wantEngineBinaryPath   = "datasets/zainzulu/kgrun-engine-t4/llama-server"
+	wantModelURL           = "https://huggingface.co/avgrocketman/Mellum2.1-12B-A2.5B-Thinking-GGUF/resolve/c5575f4ff6969b858a1c1c80b78a32c987aa99d9/Mellum2.1-12B-A2.5B-Thinking-Q4_K_M.gguf"
+	wantModelSHA256        = "ecc4d5b8107fc219e23c494b2d107552137637b6c6002ee713e0ba8af7fa2755"
+	wantModelInputPath     = "mellum2-1-12b-a2-5b-thinking-gguf/Mellum2.1-12B-A2.5B-Thinking-Q4_K_M.gguf"
+	wantModelBURL          = "https://huggingface.co/avgrocketman/SecondTestModel-GGUF/resolve/0000000000000000000000000000000000000000/SecondTestModel-Q4_K_M.gguf"
+	wantModelBSHA256       = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	wantModelBInputPath    = "second-test-model-gguf/SecondTestModel-Q4_K_M.gguf"
+	wantQwenURL            = "https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF/resolve/4a3a39659678d382ccdb388bced90e5a711cd5ea/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf"
+	wantQwenSHA256         = "ac0e2c1189e055faa36eff361580e79c5bd6f8e76bffb4ce547f167d53e31a61"
+	wantQwenSizeBytes      = int64(22134528992)
+	wantQwenDataset        = "zainzulu/qwen3-6-35b-a3b-gguf"
+	wantQwenInputPath      = "datasets/zainzulu/qwen3-6-35b-a3b-gguf/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf"
+	wantManifestURL        = "https://raw.githubusercontent.com/fantastic25hippo/kaggle/main/kaggle/models.json"
 )
 
 type manifestEngine struct {
-	URL             string `json:"url"`
-	SHA256          string `json:"sha256"`
-	KaggleInputPath string `json:"kaggle_input_path"`
-	KaggleDataset   string `json:"kaggle_dataset,omitempty"`
+	URL              string `json:"url"`
+	SHA256           string `json:"sha256"`
+	BinarySHA256     string `json:"binary_sha256,omitempty"`
+	KaggleInputPath  string `json:"kaggle_input_path"`
+	KaggleBinaryPath string `json:"kaggle_binary_path,omitempty"`
+	KaggleDataset    string `json:"kaggle_dataset,omitempty"`
 }
 
 type manifestModel struct {
@@ -52,6 +57,7 @@ type manifestModel struct {
 	Name            string   `json:"name"`
 	GGUFURL         string   `json:"gguf_url"`
 	GGUFSHA256      string   `json:"gguf_sha256"`
+	GGUFSizeBytes   int64    `json:"gguf_size_bytes,omitempty"`
 	KaggleInputPath string   `json:"kaggle_input_path"`
 	KaggleDataset   string   `json:"kaggle_dataset,omitempty"`
 	CUDADevices     string   `json:"cuda_visible_devices"`
@@ -95,6 +101,7 @@ func qwenTestModel() manifestModel {
 		Name:            "Qwen3.6-35B-A3B-UD-Q4_K_M",
 		GGUFURL:         wantQwenURL,
 		GGUFSHA256:      wantQwenSHA256,
+		GGUFSizeBytes:   wantQwenSizeBytes,
 		KaggleInputPath: wantQwenInputPath,
 		KaggleDataset:   wantQwenDataset,
 		CUDADevices:     "0,1",
@@ -241,10 +248,12 @@ func TestBootstrapStatic(t *testing.T) {
 		SchemaVersion: 1,
 		DefaultModel:  "mellum",
 		Engine: manifestEngine{
-			URL:             wantEngineURL,
-			SHA256:          wantEngineSHA256,
-			KaggleInputPath: wantEngineInputPath,
-			KaggleDataset:   wantEngineDataset,
+			URL:              wantEngineURL,
+			SHA256:           wantEngineSHA256,
+			BinarySHA256:     wantEngineBinarySHA256,
+			KaggleInputPath:  wantEngineInputPath,
+			KaggleBinaryPath: wantEngineBinaryPath,
+			KaggleDataset:    wantEngineDataset,
 		},
 		Models: []manifestModel{defaultTestModel(), qwenTestModel()},
 	}
@@ -261,7 +270,7 @@ func TestBootstrapStatic(t *testing.T) {
 	if err := json.Unmarshal(rootObj["engine"], &engineObj); err != nil {
 		t.Fatal(err)
 	}
-	assertJSONKeys(t, "models.json engine", engineObj, "url", "sha256", "kaggle_input_path", "kaggle_dataset")
+	assertJSONKeys(t, "models.json engine", engineObj, "url", "sha256", "binary_sha256", "kaggle_input_path", "kaggle_binary_path", "kaggle_dataset")
 	var modelsArr []map[string]json.RawMessage
 	if err := json.Unmarshal(rootObj["models"], &modelsArr); err != nil {
 		t.Fatal(err)
@@ -275,7 +284,7 @@ func TestBootstrapStatic(t *testing.T) {
 		"kv_type", "reasoning", "input", "extra_args",
 	}
 	assertJSONKeys(t, "models.json models[0]", modelsArr[0], baseModelKeys...)
-	assertJSONKeys(t, "models.json models[1]", modelsArr[1], append(baseModelKeys, "kaggle_dataset")...)
+	assertJSONKeys(t, "models.json models[1]", modelsArr[1], append(baseModelKeys, "gguf_size_bytes", "kaggle_dataset")...)
 }
 
 func assertJSONKeys(t *testing.T, label string, obj map[string]json.RawMessage, keys ...string) {
@@ -338,9 +347,9 @@ func newBootstrapHarness(t *testing.T) *bootstrapHarness {
 	}
 
 	engineBytes := makeFakeEngineTarball(t)
-	modelBytes := []byte("fake-gguf-model-payload-v1")
-	secondModelBytes := []byte("fake-gguf-model-payload-second-v1")
-	qwenModelBytes := []byte("fake-gguf-model-payload-qwen-v1")
+	modelBytes := []byte("GGUF-fake-model-payload-v1")
+	secondModelBytes := []byte("GGUF-fake-model-payload-second-v1")
+	qwenModelBytes := []byte("GGUF-fake-model-payload-qwen-v1")
 
 	if err := os.WriteFile(filepath.Join(fixtureDir, "engine.tar.gz"), engineBytes, 0o644); err != nil {
 		t.Fatal(err)
@@ -669,6 +678,9 @@ func waitPIDGone(t *testing.T, pid int) {
 		if err := syscall.Kill(pid, 0); err != nil {
 			return
 		}
+		if status, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid)); err == nil && strings.Contains(string(status), "State:\tZ") {
+			return
+		}
 		time.Sleep(50 * time.Millisecond)
 	}
 	t.Fatalf("expected pid %d to be gone", pid)
@@ -698,9 +710,8 @@ func assertNoNonHealthCurls(t *testing.T, h *bootstrapHarness) {
 	}
 }
 
-func makeFakeEngineTarball(t *testing.T) []byte {
-	t.Helper()
-	script := `#!/usr/bin/env bash
+func fakeEngineServerScript() string {
+	return `#!/usr/bin/env bash
 set -euo pipefail
 printf 'launch\n' >> "$STATE_DIR/server.launches"
 printf '%s\n' "$$" > "$STATE_DIR/server.pid"
@@ -711,7 +722,11 @@ printf 'fake-llama-server stderr boot line\n' >&2
 touch "$STATE_DIR/server.ready"
 exec -a llama-server sleep 300
 `
-	return makeTarballWithLlamaServer(t, script)
+}
+
+func makeFakeEngineTarball(t *testing.T) []byte {
+	t.Helper()
+	return makeTarballWithLlamaServer(t, fakeEngineServerScript())
 }
 
 func makeTarballWithLlamaServer(t *testing.T, script string) []byte {
@@ -923,8 +938,8 @@ func TestBootstrapKaggleInputLocalFirst(t *testing.T) {
 			t.Fatalf("local-first run failed: %v\noutput:\n%s", err, out)
 		}
 		assertNoNonHealthCurls(t, h)
-		if hashes := h.hashes(); len(hashes) != 2 {
-			t.Fatalf("expected 2 local sha256sum calls (engine+model), got %d", len(hashes))
+		if hashes := h.hashes(); len(hashes) != 1 {
+			t.Fatalf("expected 1 local sha256sum call (engine only; model uses fast verify), got %d", len(hashes))
 		}
 		if launches := h.launches(); len(launches) != 1 {
 			t.Fatalf("expected 1 launch, got %d", len(launches))
@@ -994,8 +1009,8 @@ func TestBootstrapKaggleInputLocalFirst(t *testing.T) {
 			t.Fatalf("basename fallback run failed: %v\noutput:\n%s", err, out)
 		}
 		assertNoNonHealthCurls(t, h)
-		if hashes := h.hashes(); len(hashes) != 2 {
-			t.Fatalf("expected 2 local sha256sum calls, got %d", len(hashes))
+		if hashes := h.hashes(); len(hashes) != 1 {
+			t.Fatalf("expected 1 local sha256sum call (engine only; model uses fast verify), got %d", len(hashes))
 		}
 		argsStr := h.serverArgs()
 		if !strings.Contains(argsStr, "-m "+modelPath) {
@@ -1017,8 +1032,8 @@ func TestBootstrapKaggleInputLocalFirst(t *testing.T) {
 		if err == nil {
 			t.Fatalf("expected non-zero exit on corrupt kaggle input, got success:\n%s", out)
 		}
-		if !strings.Contains(strings.ToLower(out), "sha256 mismatch") {
-			t.Fatalf("expected sha256 mismatch error, got:\n%s", out)
+		if !strings.Contains(strings.ToLower(out), "magic") {
+			t.Fatalf("expected GGUF magic header error on default fast verify, got:\n%s", out)
 		}
 		if launches := h.launches(); len(launches) != 0 {
 			t.Fatalf("expected server NOT launched on corrupt input, got %d launches", len(launches))
@@ -1640,6 +1655,17 @@ func assertLogContainsFields(t *testing.T, line string, fields ...string) {
 
 var utcTimestampRE = regexp.MustCompile(`^\[kgrun-bootstrap\] ts=\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z `)
 
+func assertReadyHasTimings(t *testing.T, line string) {
+	t.Helper()
+	for _, key := range []string{"engine_ms", "model_resolve_ms", "model_verify_ms", "llama_ready_ms", "total_ms"} {
+		re := regexp.MustCompile(`\b` + key + `=([0-9]+)\b`)
+		m := re.FindStringSubmatch(line)
+		if len(m) != 2 {
+			t.Errorf("ready line missing integer %s=: %s", key, line)
+		}
+	}
+}
+
 func assertNoSecretsInLog(t *testing.T, logText string) {
 	t.Helper()
 	for _, needle := range []string{"http://", "https://", "hf_", "Authorization", "token="} {
@@ -1683,6 +1709,7 @@ func TestBootstrapStartupHeaderAndArtifactSources(t *testing.T) {
 			"engine_source=hf",
 			"model_source=hf",
 		)
+		assertReadyHasTimings(t, ready)
 
 		if !strings.Contains(logText, "fake-llama-server stdout boot line") {
 			t.Errorf("llama-server stdout line not preserved in log:\n%s", logText)
@@ -1717,6 +1744,7 @@ func TestBootstrapStartupHeaderAndArtifactSources(t *testing.T) {
 			"engine_source=cache",
 			"model_source=cache",
 		)
+		assertReadyHasTimings(t, ready)
 		assertNoSecretsInLog(t, logText)
 	})
 
@@ -1741,6 +1769,7 @@ func TestBootstrapStartupHeaderAndArtifactSources(t *testing.T) {
 			"engine_source=kaggle_input",
 			"model_source=kaggle_input",
 		)
+		assertReadyHasTimings(t, ready)
 		assertNoSecretsInLog(t, logText)
 	})
 }
@@ -1861,8 +1890,27 @@ func TestBootstrapQwenRepoManifestLocalFirst(t *testing.T) {
 	writeKaggleInputFile(t, inputDir, wantEngineInputPath, h.engineBytes)
 	qwenPath := writeKaggleInputFile(t, inputDir, wantQwenInputPath, h.qwenModelBytes)
 
+	repoRaw, err := os.ReadFile(bootstrapManifestPath(t))
+	if err != nil {
+		t.Fatalf("read repo manifest: %v", err)
+	}
+	var ms manifestSpec
+	if err := json.Unmarshal(repoRaw, &ms); err != nil {
+		t.Fatalf("unmarshal repo manifest: %v", err)
+	}
+	// Adjust gguf_size_bytes to match the small synthetic test payload (exact 22GB value is verified in TestBootstrapStatic).
+	ms.Models[1].GGUFSizeBytes = int64(len(h.qwenModelBytes))
+	adjustedRaw, err := json.MarshalIndent(ms, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	adjustedManifest := filepath.Join(h.root, "qwen-manifest.json")
+	if err := os.WriteFile(adjustedManifest, adjustedRaw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
 	out, err := h.runEnv(
-		"KGRUN_MANIFEST_FILE="+bootstrapManifestPath(t),
+		"KGRUN_MANIFEST_FILE="+adjustedManifest,
 		"KGRUN_MODEL=qwen3.6-35b-a3b",
 		"KAGGLE_INPUT_DIR="+inputDir,
 	)
@@ -1870,8 +1918,8 @@ func TestBootstrapQwenRepoManifestLocalFirst(t *testing.T) {
 		t.Fatalf("qwen repo manifest run failed: %v\noutput:\n%s", err, out)
 	}
 	assertNoNonHealthCurls(t, h)
-	if hashes := h.hashes(); len(hashes) != 2 {
-		t.Fatalf("expected 2 local sha256sum calls (engine+qwen), got %d", len(hashes))
+	if hashes := h.hashes(); len(hashes) != 1 {
+		t.Fatalf("expected 1 local sha256sum call (engine only; qwen uses fast verify), got %d", len(hashes))
 	}
 	if launches := h.launches(); len(launches) != 1 {
 		t.Fatalf("expected 1 launch, got %d", len(launches))
@@ -1925,6 +1973,8 @@ func TestBootstrapQwenRepoManifestLocalFirst(t *testing.T) {
 		"engine_source=kaggle_input",
 		"model_source=kaggle_input",
 	)
+	ready := findLogLineByEvent(t, logText, "ready", "")
+	assertReadyHasTimings(t, ready)
 	assertNoSecretsInLog(t, logText)
 }
 
@@ -1990,8 +2040,8 @@ func TestBootstrapKaggleDatasetAutomount(t *testing.T) {
 			t.Fatalf("automount run failed: %v\noutput:\n%s", err, out)
 		}
 		assertNoNonHealthCurls(t, h)
-		if hashes := h.hashes(); len(hashes) != 2 {
-			t.Fatalf("expected 2 sha256sum calls (engine+model), got %d", len(hashes))
+		if hashes := h.hashes(); len(hashes) != 1 {
+			t.Fatalf("expected 1 sha256sum call (engine only; model uses fast verify), got %d", len(hashes))
 		}
 		pythonCalls := readLines(t, filepath.Join(h.stateDir, "python3.log"))
 		if len(pythonCalls) != 2 {
@@ -2145,6 +2195,328 @@ func TestBootstrapKaggleDatasetAutomount(t *testing.T) {
 		downloads := h.downloads()
 		if len(downloads) != 2 || downloads[0] != "engine" || downloads[1] != "model" {
 			t.Fatalf("expected HF downloads engine,model, got %v", downloads)
+		}
+	})
+}
+
+func installMockBinarySHA(t *testing.T, h *bootstrapHarness, binBytes []byte) {
+	t.Helper()
+	engineRealHex := sha256Hex(h.engineBytes)
+	binRealHex := sha256Hex(binBytes)
+	modelRealHex := sha256Hex(h.modelBytes)
+	mockSHA := `#!/usr/bin/env bash
+set -euo pipefail
+printf 'called\n' >> "$STATE_DIR/sha256sum.log"
+actual="$("$REAL_SHA256SUM" | awk 'NR==1 {print $1}')"
+if [[ "$actual" == "` + engineRealHex + `" ]]; then
+  printf '` + wantEngineSHA256 + `  -\n'
+elif [[ "$actual" == "` + binRealHex + `" ]]; then
+  printf '` + wantEngineBinarySHA256 + `  -\n'
+elif [[ "$actual" == "` + modelRealHex + `" ]]; then
+  printf '` + wantModelSHA256 + `  -\n'
+else
+  printf '0000000000000000000000000000000000000000000000000000000000000000  -\n'
+fi
+`
+	if err := os.WriteFile(filepath.Join(h.binDir, "sha256sum"), []byte(mockSHA), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBootstrapUnpackedEngineBinaryAndFallback(t *testing.T) {
+	t.Run("unpacked_binary_and_so_copy", func(t *testing.T) {
+		h := newBootstrapHarness(t)
+		binBytes := []byte(fakeEngineServerScript())
+		installMockBinarySHA(t, h, binBytes)
+
+		inputDir := filepath.Join(h.root, "kaggle-input-unpacked")
+		writeKaggleInputFile(t, inputDir, wantEngineBinaryPath, binBytes)
+		soDir := filepath.Dir(wantEngineBinaryPath)
+		writeKaggleInputFile(t, inputDir, filepath.Join(soDir, "libtest.so.1"), []byte("fake-so-content"))
+		writeKaggleInputFile(t, inputDir, wantModelInputPath, h.modelBytes)
+
+		manifest := writeModifiedManifest(t, func(m *manifestSpec) {
+			m.Engine.BinarySHA256 = wantEngineBinarySHA256
+			m.Engine.KaggleBinaryPath = wantEngineBinaryPath
+		})
+
+		out, err := h.runEnv("KGRUN_MANIFEST_FILE="+manifest, "KAGGLE_INPUT_DIR="+inputDir)
+		if err != nil {
+			t.Fatalf("unpacked binary run failed: %v\noutput:\n%s", err, out)
+		}
+		assertNoNonHealthCurls(t, h)
+		if hashes := h.hashes(); len(hashes) != 1 {
+			t.Fatalf("expected 1 sha256sum call (unpacked binary only), got %d", len(hashes))
+		}
+		copiedBin := filepath.Join(h.kgrunDir, "bin", "llama-server")
+		if info, err := os.Stat(copiedBin); err != nil || info.Mode()&0o111 == 0 {
+			t.Fatalf("expected executable llama-server at %s (err=%v)", copiedBin, err)
+		}
+		copiedSO := filepath.Join(h.kgrunDir, "bin", "libtest.so.1")
+		soData, err := os.ReadFile(copiedSO)
+		if err != nil || string(soData) != "fake-so-content" {
+			t.Fatalf("expected copied sibling .so at %s (err=%v, data=%q)", copiedSO, err, string(soData))
+		}
+		markerBytes, err := os.ReadFile(filepath.Join(h.kgrunDir, "bin", ".engine.unpacked"))
+		if err != nil {
+			t.Fatalf("expected .engine.unpacked marker: %v", err)
+		}
+		if strings.TrimSpace(string(markerBytes)) != wantEngineBinarySHA256 {
+			t.Fatalf("expected .engine.unpacked to contain %q, got %q", wantEngineBinarySHA256, strings.TrimSpace(string(markerBytes)))
+		}
+		logText := readServerLog(t, h)
+		startup := findLogLineByEvent(t, logText, "startup", "")
+		assertLogContainsFields(t, startup,
+			"engine_source=kaggle_input",
+			"model_source=kaggle_input",
+		)
+		ready := findLogLineByEvent(t, logText, "ready", "")
+		assertReadyHasTimings(t, ready)
+	})
+
+	t.Run("unpacked_binary_sha_mismatch", func(t *testing.T) {
+		h := newBootstrapHarness(t)
+		binBytes := []byte(fakeEngineServerScript())
+		installMockBinarySHA(t, h, binBytes)
+
+		inputDir := filepath.Join(h.root, "kaggle-input-bad-bin")
+		writeKaggleInputFile(t, inputDir, wantEngineBinaryPath, []byte("corrupted-binary-payload"))
+		writeKaggleInputFile(t, inputDir, wantModelInputPath, h.modelBytes)
+
+		manifest := writeModifiedManifest(t, func(m *manifestSpec) {
+			m.Engine.BinarySHA256 = wantEngineBinarySHA256
+			m.Engine.KaggleBinaryPath = wantEngineBinaryPath
+		})
+
+		out, err := h.runEnv("KGRUN_MANIFEST_FILE="+manifest, "KAGGLE_INPUT_DIR="+inputDir)
+		if err == nil {
+			t.Fatalf("expected non-zero exit on binary_sha256 mismatch, got success:\n%s", out)
+		}
+		if !strings.Contains(strings.ToLower(out), "sha256 mismatch") {
+			t.Fatalf("expected sha256 mismatch error, got:\n%s", out)
+		}
+		if launches := h.launches(); len(launches) != 0 {
+			t.Fatalf("expected server NOT launched on binary mismatch, got %d", len(launches))
+		}
+		if _, err := os.Stat(filepath.Join(h.kgrunDir, "bin", ".engine.unpacked")); !os.IsNotExist(err) {
+			t.Fatalf("expected .engine.unpacked NOT created on binary mismatch")
+		}
+	})
+
+	t.Run("unpacked_binary_warm_cache_reuse", func(t *testing.T) {
+		h := newBootstrapHarness(t)
+		binBytes := []byte(fakeEngineServerScript())
+		installMockBinarySHA(t, h, binBytes)
+
+		inputDir := filepath.Join(h.root, "kaggle-input-warm-bin")
+		writeKaggleInputFile(t, inputDir, wantEngineBinaryPath, binBytes)
+		writeKaggleInputFile(t, inputDir, wantModelInputPath, h.modelBytes)
+
+		manifest := writeModifiedManifest(t, func(m *manifestSpec) {
+			m.Engine.BinarySHA256 = wantEngineBinarySHA256
+			m.Engine.KaggleBinaryPath = wantEngineBinaryPath
+		})
+
+		if out, err := h.runEnv("KGRUN_MANIFEST_FILE="+manifest, "KAGGLE_INPUT_DIR="+inputDir); err != nil {
+			t.Fatalf("initial unpacked binary run failed: %v\noutput:\n%s", err, out)
+		}
+
+		h.killFakeServer()
+		_ = os.Remove(filepath.Join(h.stateDir, "server.ready"))
+		h.resetLogs()
+
+		out, err := h.runEnv("KGRUN_MANIFEST_FILE="+manifest, "KAGGLE_INPUT_DIR="+inputDir)
+		if err != nil {
+			t.Fatalf("warm cache restart after unpacked binary failed: %v\noutput:\n%s", err, out)
+		}
+		assertNoNonHealthCurls(t, h)
+		if hashes := h.hashes(); len(hashes) != 0 {
+			t.Fatalf("expected 0 sha256sum calls on warm cache reuse, got %d", len(hashes))
+		}
+		logText := readServerLog(t, h)
+		startup := findLogLineByEvent(t, logText, "startup", "")
+		assertLogContainsFields(t, startup,
+			"engine_source=cache",
+			"model_source=kaggle_input",
+		)
+	})
+
+	t.Run("unpacked_binary_absent_falls_back_to_tarball", func(t *testing.T) {
+		h := newBootstrapHarness(t)
+		inputDir := filepath.Join(h.root, "kaggle-input-tarball-only")
+		writeKaggleInputFile(t, inputDir, wantEngineInputPath, h.engineBytes)
+		writeKaggleInputFile(t, inputDir, wantModelInputPath, h.modelBytes)
+
+		manifest := writeModifiedManifest(t, func(m *manifestSpec) {
+			m.Engine.BinarySHA256 = wantEngineBinarySHA256
+			m.Engine.KaggleBinaryPath = wantEngineBinaryPath
+		})
+
+		out, err := h.runEnv("KGRUN_MANIFEST_FILE="+manifest, "KAGGLE_INPUT_DIR="+inputDir)
+		if err != nil {
+			t.Fatalf("tarball fallback run failed: %v\noutput:\n%s", err, out)
+		}
+		assertNoNonHealthCurls(t, h)
+		logText := readServerLog(t, h)
+		startup := findLogLineByEvent(t, logText, "startup", "")
+		assertLogContainsFields(t, startup, "engine_source=kaggle_input")
+		markerBytes, err := os.ReadFile(filepath.Join(h.kgrunDir, "bin", ".engine.unpacked"))
+		if err != nil {
+			t.Fatalf("expected .engine.unpacked marker: %v", err)
+		}
+		if strings.TrimSpace(string(markerBytes)) != wantEngineSHA256 {
+			t.Fatalf("expected tarball sha256 in .engine.unpacked, got %q", strings.TrimSpace(string(markerBytes)))
+		}
+	})
+
+	t.Run("unpacked_binary_absent_falls_back_to_hf", func(t *testing.T) {
+		h := newBootstrapHarness(t)
+		inputDir := filepath.Join(h.root, "kaggle-input-empty")
+		if err := os.MkdirAll(inputDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		manifest := writeModifiedManifest(t, func(m *manifestSpec) {
+			m.Engine.BinarySHA256 = wantEngineBinarySHA256
+			m.Engine.KaggleBinaryPath = wantEngineBinaryPath
+		})
+
+		out, err := h.runEnv("KGRUN_MANIFEST_FILE="+manifest, "KAGGLE_INPUT_DIR="+inputDir)
+		if err != nil {
+			t.Fatalf("HF fallback run failed: %v\noutput:\n%s", err, out)
+		}
+		downloads := h.downloads()
+		if len(downloads) != 2 || downloads[0] != "engine" || downloads[1] != "model" {
+			t.Fatalf("expected HF downloads engine,model, got %v", downloads)
+		}
+		logText := readServerLog(t, h)
+		startup := findLogLineByEvent(t, logText, "startup", "")
+		assertLogContainsFields(t, startup, "engine_source=hf", "model_source=hf")
+	})
+
+	t.Run("unpacked_binary_missing_binary_sha_fails", func(t *testing.T) {
+		h := newBootstrapHarness(t)
+		binBytes := []byte(fakeEngineServerScript())
+		inputDir := filepath.Join(h.root, "kaggle-input-no-sha")
+		writeKaggleInputFile(t, inputDir, wantEngineBinaryPath, binBytes)
+		writeKaggleInputFile(t, inputDir, wantModelInputPath, h.modelBytes)
+
+		manifest := writeModifiedManifest(t, func(m *manifestSpec) {
+			m.Engine.KaggleBinaryPath = wantEngineBinaryPath
+			m.Engine.BinarySHA256 = ""
+		})
+
+		out, err := h.runEnv("KGRUN_MANIFEST_FILE="+manifest, "KAGGLE_INPUT_DIR="+inputDir)
+		if err == nil {
+			t.Fatalf("expected non-zero exit when binary_sha256 is empty, got success:\n%s", out)
+		}
+		if !strings.Contains(strings.ToLower(out), "binary_sha256") {
+			t.Fatalf("expected binary_sha256 error, got:\n%s", out)
+		}
+		if launches := h.launches(); len(launches) != 0 {
+			t.Fatalf("expected server NOT launched when binary_sha256 is missing, got %d", len(launches))
+		}
+	})
+}
+
+func TestBootstrapFastLocalGGUFVerificationAndTimings(t *testing.T) {
+	t.Run("fast_verify_skips_sha256sum", func(t *testing.T) {
+		h := newBootstrapHarness(t)
+		inputDir := filepath.Join(h.root, "kaggle-input-fast")
+		writeKaggleInputFile(t, inputDir, wantEngineInputPath, h.engineBytes)
+		writeKaggleInputFile(t, inputDir, wantModelInputPath, h.modelBytes)
+
+		manifest := writeModifiedManifest(t, func(m *manifestSpec) {
+			m.Models[0].GGUFSizeBytes = int64(len(h.modelBytes))
+		})
+
+		out, err := h.runEnv("KGRUN_MANIFEST_FILE="+manifest, "KAGGLE_INPUT_DIR="+inputDir)
+		if err != nil {
+			t.Fatalf("fast local GGUF verify run failed: %v\noutput:\n%s", err, out)
+		}
+		if hashes := h.hashes(); len(hashes) != 1 {
+			t.Fatalf("expected 1 sha256sum call (engine only; model must NOT invoke sha256sum), got %d", len(hashes))
+		}
+		logText := readServerLog(t, h)
+		ready := findLogLineByEvent(t, logText, "ready", "")
+		assertReadyHasTimings(t, ready)
+	})
+
+	t.Run("wrong_size_rejected", func(t *testing.T) {
+		h := newBootstrapHarness(t)
+		inputDir := filepath.Join(h.root, "kaggle-input-wrong-size")
+		writeKaggleInputFile(t, inputDir, wantEngineInputPath, h.engineBytes)
+		writeKaggleInputFile(t, inputDir, wantModelInputPath, h.modelBytes)
+
+		manifest := writeModifiedManifest(t, func(m *manifestSpec) {
+			m.Models[0].GGUFSizeBytes = int64(len(h.modelBytes)) + 100
+		})
+
+		out, err := h.runEnv("KGRUN_MANIFEST_FILE="+manifest, "KAGGLE_INPUT_DIR="+inputDir)
+		if err == nil {
+			t.Fatalf("expected non-zero exit on size mismatch, got success:\n%s", out)
+		}
+		if !strings.Contains(strings.ToLower(out), "size mismatch") {
+			t.Fatalf("expected size mismatch error, got:\n%s", out)
+		}
+		if launches := h.launches(); len(launches) != 0 {
+			t.Fatalf("expected server NOT launched on size mismatch, got %d", len(launches))
+		}
+	})
+
+	t.Run("bad_magic_rejected", func(t *testing.T) {
+		h := newBootstrapHarness(t)
+		inputDir := filepath.Join(h.root, "kaggle-input-bad-magic")
+		badBytes := bytes.Repeat([]byte("X"), len(h.modelBytes))
+		writeKaggleInputFile(t, inputDir, wantEngineInputPath, h.engineBytes)
+		writeKaggleInputFile(t, inputDir, wantModelInputPath, badBytes)
+
+		manifest := writeModifiedManifest(t, func(m *manifestSpec) {
+			m.Models[0].GGUFSizeBytes = int64(len(badBytes))
+		})
+
+		out, err := h.runEnv("KGRUN_MANIFEST_FILE="+manifest, "KAGGLE_INPUT_DIR="+inputDir)
+		if err == nil {
+			t.Fatalf("expected non-zero exit on bad GGUF magic, got success:\n%s", out)
+		}
+		if !strings.Contains(strings.ToLower(out), "magic") {
+			t.Fatalf("expected GGUF magic error, got:\n%s", out)
+		}
+		if launches := h.launches(); len(launches) != 0 {
+			t.Fatalf("expected server NOT launched on bad magic, got %d", len(launches))
+		}
+	})
+
+	t.Run("strict_local_sha_verifies_hash", func(t *testing.T) {
+		h := newBootstrapHarness(t)
+		inputDir := filepath.Join(h.root, "kaggle-input-strict-ok")
+		writeKaggleInputFile(t, inputDir, wantEngineInputPath, h.engineBytes)
+		writeKaggleInputFile(t, inputDir, wantModelInputPath, h.modelBytes)
+
+		out, err := h.runEnv("KAGGLE_INPUT_DIR="+inputDir, "KGRUN_STRICT_LOCAL_SHA=1")
+		if err != nil {
+			t.Fatalf("strict local SHA run failed: %v\noutput:\n%s", err, out)
+		}
+		if hashes := h.hashes(); len(hashes) != 2 {
+			t.Fatalf("expected 2 sha256sum calls with KGRUN_STRICT_LOCAL_SHA=1 (engine+model), got %d", len(hashes))
+		}
+	})
+
+	t.Run("strict_local_sha_mismatch_rejected", func(t *testing.T) {
+		h := newBootstrapHarness(t)
+		inputDir := filepath.Join(h.root, "kaggle-input-strict-bad")
+		writeKaggleInputFile(t, inputDir, wantEngineInputPath, h.engineBytes)
+		writeKaggleInputFile(t, inputDir, wantModelInputPath, []byte("GGUF-corrupt-payload"))
+
+		out, err := h.runEnv("KAGGLE_INPUT_DIR="+inputDir, "KGRUN_STRICT_LOCAL_SHA=1")
+		if err == nil {
+			t.Fatalf("expected non-zero exit on strict local SHA mismatch, got success:\n%s", out)
+		}
+		if !strings.Contains(strings.ToLower(out), "sha256 mismatch") {
+			t.Fatalf("expected sha256 mismatch error with KGRUN_STRICT_LOCAL_SHA=1, got:\n%s", out)
+		}
+		if launches := h.launches(); len(launches) != 0 {
+			t.Fatalf("expected server NOT launched on strict SHA mismatch, got %d", len(launches))
 		}
 	})
 }

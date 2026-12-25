@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -25,7 +26,7 @@ const (
 
 var (
 	jwePathRe = regexp.MustCompile(`/k/[^/\s"'?#]+/[^/\s"'?#]+`)
-	badArgRe  = regexp.MustCompile(`://|/k/|/proxy|kaggle\.net|kaggle\.com|` + EnvVar + `|--url|-url|--jupyter-url|--token|-token`)
+	badArgRe  = regexp.MustCompile(`://|/k/|/proxy|kaggle\.net|kaggle\.com|` + EnvVar + `|(?:^|[^a-zA-Z0-9])--?url|--jupyter-url|--token|-token`)
 )
 
 type SecretURL struct{ base, jwe, path string }
@@ -68,8 +69,7 @@ func Load(args []string, stdin io.Reader) (*SecretURL, error) {
 	if err := RejectArgs(args); err != nil {
 		return nil, err
 	}
-	val, _ := os.LookupEnv(EnvVar)
-	_ = os.Unsetenv(EnvVar)
+	val, _ := os.Getenv(EnvVar), os.Unsetenv(EnvVar)
 	if s := strings.TrimSpace(val); s != "" {
 		return Parse(s)
 	}
@@ -79,6 +79,43 @@ func Load(args []string, stdin io.Reader) (*SecretURL, error) {
 		}
 	}
 	return nil, errors.New("missing " + EnvVar)
+}
+func RuntimeURLPath() string {
+	return cmp.Or(os.Getenv("KGRUN_URL_FILE"), map[bool]string{true: filepath.Join(os.Getenv("XDG_RUNTIME_DIR"), "kgrun.url")}[os.Getenv("XDG_RUNTIME_DIR") != ""])
+}
+func checkFile(path string, perm bool) error {
+	fi, err := os.Lstat(path)
+	if err == nil && (fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() || (perm && fi.Mode().Perm()&0077 != 0)) {
+		return errors.New("unsafe runtime URL file")
+	}
+	return err
+}
+func LoadFile(path string) (*SecretURL, error) {
+	if err := checkFile(path, true); err != nil {
+		return nil, err
+	}
+	b, err := os.ReadFile(path)
+	return map[bool]func() (*SecretURL, error){true: func() (*SecretURL, error) { return Parse(string(b)) }, false: func() (*SecretURL, error) { return nil, err }}[err == nil]()
+}
+func SaveFile(path string, u *SecretURL) error {
+	if u == nil || func() bool { _, e := Parse(u.base); return e != nil }() {
+		return errors.New("invalid Kaggle Jupyter URL")
+	}
+	if err := checkFile(path, false); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	f, err := os.CreateTemp(filepath.Dir(path), ".kgrun.url.*")
+	if err != nil {
+		return err
+	}
+	for _, fn := range []func() error{func() error { return f.Chmod(0600) }, func() error { return u.WriteLine(f) }, f.Close, func() error { return os.Rename(f.Name(), path) }} {
+		if err = fn(); err != nil {
+			_ = f.Close()
+			_ = os.Remove(f.Name())
+			break
+		}
+	}
+	return u.ScrubError(err)
 }
 func ValidateLoopbackListen(addr string) error {
 	if ap, err := netip.ParseAddrPort(addr); err != nil || !ap.Addr().IsLoopback() {
@@ -121,7 +158,7 @@ func (u *SecretURL) HTTPClient(base http.RoundTripper, timeout time.Duration) *h
 		cl.Header.Set("User-Agent", UserAgent)
 		resp, err := base.RoundTrip(cl)
 		if err == nil && resp != nil && resp.Header.Get("Location") != "" {
-			resp.Header.Set("Location", u.Scrub(resp.Header.Get("Location")))
+			resp.Header.Set("Location", strings.ReplaceAll(u.Scrub(resp.Header.Get("Location")), Redacted, "/redacted"))
 		}
 		return resp, u.ScrubError(err)
 	})}
