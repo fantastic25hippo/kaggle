@@ -47,7 +47,11 @@ LOG_FILE="${KGRUN_DIR}/llama-server.log"
 TELEMETRY_BOOT_FILE="${KGRUN_DIR}/telemetry_boot.json"
 DMON_CSV="${KGRUN_DIR}/dmon.csv"
 DMON_PID_FILE="${KGRUN_DIR}/dmon.pid"
-DMON_MAX_BYTES=5242880
+DMON_FIFO="${KGRUN_DIR}/.dmon.fifo"
+DMON_MAX_BYTES="${KGRUN_DMON_MAX_BYTES:-5242880}"
+if [[ ! "$DMON_MAX_BYTES" =~ ^[0-9]+$ ]] || (( 10#$DMON_MAX_BYTES <= 0 )); then
+  DMON_MAX_BYTES=5242880
+fi
 
 TMP_MANIFEST=""
 cleanup() {
@@ -443,20 +447,36 @@ stop_dmon_logger() {
     fi
     rm -f "$DMON_PID_FILE"
   fi
+  rm -f "$DMON_FIFO"
 }
 
 start_dmon_logger() {
   [[ "$KGRUN_TELEMETRY" == "1" ]] || return 0
   command -v nvidia-smi >/dev/null 2>&1 || return 0
   stop_dmon_logger
-  local size=0 tmp_pid
+  local size=0 init_bytes=0 tmp_pid
   if [[ -f "$DMON_CSV" ]]; then
     size="$(stat -Lc '%s' "$DMON_CSV" 2>/dev/null || true)"
     if [[ "$size" =~ ^[0-9]+$ ]] && (( size >= DMON_MAX_BYTES )); then
       mv -f "$DMON_CSV" "${DMON_CSV}.1"
+    elif [[ "$size" =~ ^[0-9]+$ ]]; then
+      init_bytes="$size"
     fi
   fi
-  nohup nvidia-smi dmon -s pucm -d 1 </dev/null >> "$DMON_CSV" 2>/dev/null &
+  rm -f "$DMON_FIFO"
+  mkfifo "$DMON_FIFO"
+  nohup bash -c '
+    out="$1"; rot="$2"; maxb="$3"; bytes="$4"; fifo="$5"
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      printf "%s\n" "$line" >> "$out"
+      bytes=$(( bytes + ${#line} + 1 ))
+      if (( bytes >= maxb )); then
+        mv -f "$out" "$rot"
+        bytes=0
+      fi
+    done < "$fifo"
+  ' kgrun-dmon-rotator "$DMON_CSV" "${DMON_CSV}.1" "$DMON_MAX_BYTES" "$init_bytes" "$DMON_FIFO" </dev/null >/dev/null 2>&1 &
+  nohup nvidia-smi dmon -s pucm -d 1 </dev/null > "$DMON_FIFO" 2>/dev/null &
   tmp_pid="${KGRUN_DIR}/.dmon.pid.tmp.$$"
   printf '%s\n' "$!" > "$tmp_pid"
   mv -f "$tmp_pid" "$DMON_PID_FILE"
@@ -918,6 +938,9 @@ has_metrics=0
 if (( ${#EXTRA_ARGS[@]} > 0 )); then
   for arg in "${EXTRA_ARGS[@]}"; do
     if [[ "$arg" == "--metrics" ]]; then
+      if [[ $has_metrics -eq 1 ]]; then
+        continue
+      fi
       has_metrics=1
     fi
     SERVER_ARGS+=("$arg")
@@ -927,8 +950,6 @@ if [[ $has_metrics -eq 0 ]]; then
   SERVER_ARGS+=(--metrics)
 fi
 
-FLASH_ATTN="auto"
-SPEC_TYPE="none"
 parse_server_telemetry_flags() {
   FLASH_ATTN=""
   SPEC_TYPE="none"
