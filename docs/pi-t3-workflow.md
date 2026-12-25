@@ -69,6 +69,11 @@ Optional `qwen3.6-35b-a3b` profile (`DOCUMENTED` manifest): `131072` (`128K`) co
      ```bash
      kgrun up --from-clipboard
      ```
+   - Save-URL flow (`DOCUMENTED`): save a valid Kaggle URL from env, piped `stdin`, or clipboard into RAM-only `$XDG_RUNTIME_DIR/kgrun.url` (`0600` perms; clears the clipboard if read from clipboard; never writes to `/tmp` or `$HOME`; override path with `KGRUN_URL_FILE`):
+     ```bash
+     kgrun save-url
+     ```
+     Then `kgrun up --from-clipboard` (if the clipboard holds non-URL text such as a copied prompt, it is left untouched and falls back cleanly to `$XDG_RUNTIME_DIR/kgrun.url`) and non-clipboard `kgrun up` (when env/`stdin` are empty) automatically fall back to `$XDG_RUNTIME_DIR/kgrun.url` (`DOCUMENTED`).
    - Select the dual-T4 Qwen manifest entry explicitly (omit `--model` for the default `mellum`):
      ```bash
      kgrun up --from-clipboard --model qwen3.6-35b-a3b
@@ -318,7 +323,7 @@ tail -n 60 /tmp/kgrun/llama-server.log
 | Flag | Purpose |
 | --- | --- |
 | `--listen <addr>` | Loopback listen address (default `127.0.0.1:18080`, `DOCUMENTED`). |
-| `--from-clipboard` | Read the Kaggle URL from the system clipboard (`xclip`/`xsel`/`wl-paste`) and immediately clear it (`DOCUMENTED`). |
+| `--from-clipboard` | Read the Kaggle URL from the system clipboard (`xclip`/`xsel`/`wl-paste`) and immediately clear it (`DOCUMENTED`). Non-URL clipboard text (such as a copied prompt) is left untouched and falls back cleanly to `$XDG_RUNTIME_DIR/kgrun.url`. |
 | `--skip-bootstrap` | Skip automatic Kaggle bootstrap when the remote `llama-server` is already running (`DOCUMENTED`). |
 | `--bootstrap-timeout <dur>` | Maximum time to wait for remote bootstrap and health check (default `3m`, `DOCUMENTED`). |
 | `--model <id>` | Select a model declared in `kaggle/models.json` (default manifest `default_model` `mellum`, `DOCUMENTED`). |
@@ -328,8 +333,9 @@ tail -n 60 /tmp/kgrun/llama-server.log
 | `--log <path>` | Log file path for the detached proxy process (`DOCUMENTED`). |
 | `--pidfile <path>` | PID file path for the detached proxy process (`DOCUMENTED`). |
 
-- **Clipboard auto-clear (`DOCUMENTED`)**: When `--from-clipboard` is used, `kgrun up` overwrites/clears the clipboard immediately after reading the URL so the secret does not linger.
-- **Zero-secrets rule (`DOCUMENTED`)**: Never pass Kaggle URLs or tokens in CLI argv, files, logs, or commits; the URL travels only via `stdin` pipe or the clipboard (which is immediately cleared).
+- **Clipboard auto-clear (`DOCUMENTED`)**: When `--from-clipboard` reads a valid Kaggle URL, `kgrun up` overwrites/clears the clipboard immediately after reading so the secret does not linger. If the clipboard holds non-URL text (e.g., a copied prompt), it is left untouched and `kgrun up --from-clipboard` falls back cleanly to `$XDG_RUNTIME_DIR/kgrun.url`.
+- **`kgrun save-url` & RAM-only URL file (`DOCUMENTED`)**: `kgrun save-url` saves a valid Kaggle URL from env, piped `stdin`, or the clipboard into RAM-only `$XDG_RUNTIME_DIR/kgrun.url` with `0600` permissions (clearing the clipboard if read from clipboard; never writing to `/tmp` or `$HOME`). Non-clipboard `kgrun up` also falls back to `$XDG_RUNTIME_DIR/kgrun.url` when env/`stdin` are empty. Override the URL file path with `KGRUN_URL_FILE`.
+- **Zero-secrets rule (`DOCUMENTED`)**: Never pass Kaggle URLs or tokens in CLI argv, logs, commits, `/tmp`, or `$HOME`; the URL travels only via `stdin` pipe, clipboard (immediately cleared on valid URL read), or RAM-only `$XDG_RUNTIME_DIR/kgrun.url` (`0600`, or `KGRUN_URL_FILE` override).
 - **Single-line `stdin` on `kgrun serve` (`DOCUMENTED`)**: `kgrun serve` stops reading `stdin` after the first non-empty line, so pressing `Enter` interactively or piping via an open pipe returns immediately without waiting for EOF.
 - **T3 cgroup escape with `systemd-run --user --scope` (`DOCUMENTED`)**: When launching `kgrun serve`, `kgrun up` uses `systemd-run --user --scope --unit=kgrun-serve-<pid> --collect -- <kgrun> serve --listen <addr>` if `systemd-run` is on `PATH` and an active user systemd bus is detected, placing the proxy in its own sibling transient `.scope` unit outside T3 per-agent `t3code-opencode-*.scope` units while still receiving the SecretURL only over a private `stdin` pipe (zero URL in argv/env/disk). If `systemd-run` is unavailable or fails to start, or `KGRUN_NO_SYSTEMD=1` is set, it falls back cleanly to a direct `setsid` launch.
 - **Manual fallback**: You can still bootstrap manually in a Kaggle notebook cell (`!curl -fsSL https://raw.githubusercontent.com/fantastic25hippo/kaggle/main/kaggle/bootstrap.sh | bash`) and run `kgrun serve` (or `kgrun up --skip-bootstrap`).

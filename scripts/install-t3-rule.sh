@@ -73,6 +73,8 @@ const BLOCK = [
   '- Never pass Kaggle URLs or tokens in CLI argv, files, logs, or commits.',
   '- If the user pasted a Kaggle URL, pipe it via `stdin`: `printf \'%s\\n\' \'<URL>\' | kgrun up`.',
   '- If the user said `"Kaggle GPU is up"` (URL on clipboard), run `kgrun up --from-clipboard` (reads & immediately clears clipboard, auto-bootstraps Kaggle if needed, starts detached proxy on `127.0.0.1:18080`).',
+  '- To save a valid Kaggle URL into RAM-only `$XDG_RUNTIME_DIR/kgrun.url` (`0600` perms, never `/tmp` or `$HOME`), run `kgrun save-url` (reads from env, piped `stdin`, or clipboard; clears clipboard if read from clipboard; override path with `KGRUN_URL_FILE`).',
+  '- On `kgrun up` fallback: `--from-clipboard` leaves non-URL clipboard text (such as a copied prompt) untouched and falls back cleanly to `$XDG_RUNTIME_DIR/kgrun.url`; non-clipboard `kgrun up` also falls back to `$XDG_RUNTIME_DIR/kgrun.url` when env/`stdin` are empty.',
   '- Default `mellum` runs use `64K` (`65536`) context, `16384` max tokens, and FP16 (`f16`) KV cache on `1x T4`; never use `q8_0` KV cache on T4 `sm_75`.',
   '- Opt-in manifest models: `kaggle/mellum` (`64K` / `65536` on `1x T4`) and `kaggle/qwen3.6-35b-a3b` (`128K` / `131072` on `T4 x2` with `--split-mode layer` and `cuda_visible_devices` `"0,1"`).',
   '- To boot Qwen3.6-35B-A3B on dual T4: first sync Pi via `./scripts/install-pi-provider.sh --model qwen3.6-35b-a3b --ctx 131072`, then run `kgrun up --from-clipboard --model qwen3.6-35b-a3b`.',
