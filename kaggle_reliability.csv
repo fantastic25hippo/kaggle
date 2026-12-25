@@ -2,3 +2,4 @@ ts_ist,window,accel,mode,assign_sec,censored,alive_30m,notes
 2026-12-23T23:00:00+05:30,US-peak,T4x2,interactive,TBD,false,true,hw profile + HF Xet 335-745MB/s (173.39 MiB/s wall) + SDXL Test 2 PASS (2.161x replicas, 0.003% split)
 2026-12-24T00:16:00+05:30,US-peak,T4x2,batch_save_run_all,780,false,na,Test 1 cold /kaggle/input 169.52 MiB/s (28.89s, VmHWM 0.637 GiB, RATE_LIMIT_SHIELD_ONLY) + Test 3 manifest PASS
 2026-12-25T02:34:41+05:30,US-peak,T4x2,interactive,132,false,na,G0 FAIL zero-HF-pull: engine_source=hf (kaggle_input miss: engine dataset has llama-server not tar.gz) model_source=kaggle_input; qwen3.6-35b-a3b 128K f16 layer; ready 131.8s
+2026-12-25T15:40:17+05:30,EU-peak,T4x2,interactive,112,false,na,G0 PASS zero-HF-pull engine_source=kaggle_input model_source=kaggle_input bootstrapped=true wall 115.6s ready 111.6s; qwen3.6-35b-a3b 128K f16 layer T4x2; short/med-cold/med-warm tg 64.35/60.16/60.09 tok/s

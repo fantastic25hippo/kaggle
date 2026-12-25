@@ -2,10 +2,10 @@
   "schema_version": 1,
   "default_model": "mellum",
   "engine": {
-    "url": "https://huggingface.co/avgrocketman/colab-compile-cache/resolve/165e20b760de22163de47254fe7f63515e57f23e/cpp/llamacpp/7de1119f/t4-sm_75-cu130/llama-server-t4-sm_75-cu130-7de1119f.tar.gz",
-    "sha256": "83d7c9d3e5573cdd4f9f95fb008a881c49b95aa0fa4741fc21f40d68a8850867",
-    "binary_sha256": "8d012e741b69e4e1635a67b21673fdca86bd89df16c3e8c11e5e7a2b114d98b1",
-    "kaggle_input_path": "datasets/zainzulu/kgrun-engine-t4/llama-server-t4-sm_75-cu130-7de1119f.tar.gz",
+    "url": "https://huggingface.co/avgrocketman/colab-compile-cache/resolve/cf10fabb5c4f0b6b4fafe3ff6257c810902efa83/cpp/llamacpp/5090ef2/t4-sm_75-cu130/llama-server-t4-sm_75-cu130-5090ef2.tar.gz",
+    "sha256": "d2e6b5a1e331d0db81199222dbd9a8ed2ad6d7817e2dbdffbe24aa8dfffc19f3",
+    "binary_sha256": "7712c567c230d2f9f0caf95860c8bd8c087df28367b96ead6c55f13181223e2f",
+    "kaggle_input_path": "datasets/zainzulu/kgrun-engine-t4/llama-server-t4-sm_75-cu130-5090ef2.tar.gz",
     "kaggle_binary_path": "datasets/zainzulu/kgrun-engine-t4/llama-server",
     "kaggle_dataset": "zainzulu/kgrun-engine-t4"
   },
@@ -23,7 +23,7 @@
       "kv_type": "f16",
       "reasoning": true,
       "input": ["text"],
-      "extra_args": ["--jinja"]
+      "extra_args": ["--jinja", "--metrics"]
     },
     {
       "id": "qwen3.6-35b-a3b",
@@ -40,7 +40,7 @@
       "kv_type": "f16",
       "reasoning": true,
       "input": ["text"],
-      "extra_args": ["--jinja", "-np", "1"]
+      "extra_args": ["--jinja", "-np", "1", "--flash-attn", "on", "--metrics", "--spec-type", "ngram-mod"]
     }
   ]
 }

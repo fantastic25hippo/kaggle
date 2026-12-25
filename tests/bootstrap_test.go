@@ -23,11 +23,11 @@ import (
 )
 
 const (
-	wantEngineURL          = "https://huggingface.co/avgrocketman/colab-compile-cache/resolve/165e20b760de22163de47254fe7f63515e57f23e/cpp/llamacpp/7de1119f/t4-sm_75-cu130/llama-server-t4-sm_75-cu130-7de1119f.tar.gz"
-	wantEngineSHA256       = "83d7c9d3e5573cdd4f9f95fb008a881c49b95aa0fa4741fc21f40d68a8850867"
-	wantEngineBinarySHA256 = "8d012e741b69e4e1635a67b21673fdca86bd89df16c3e8c11e5e7a2b114d98b1"
+	wantEngineURL          = "https://huggingface.co/avgrocketman/colab-compile-cache/resolve/cf10fabb5c4f0b6b4fafe3ff6257c810902efa83/cpp/llamacpp/5090ef2/t4-sm_75-cu130/llama-server-t4-sm_75-cu130-5090ef2.tar.gz"
+	wantEngineSHA256       = "d2e6b5a1e331d0db81199222dbd9a8ed2ad6d7817e2dbdffbe24aa8dfffc19f3"
+	wantEngineBinarySHA256 = "7712c567c230d2f9f0caf95860c8bd8c087df28367b96ead6c55f13181223e2f"
 	wantEngineDataset      = "zainzulu/kgrun-engine-t4"
-	wantEngineInputPath    = "datasets/zainzulu/kgrun-engine-t4/llama-server-t4-sm_75-cu130-7de1119f.tar.gz"
+	wantEngineInputPath    = "datasets/zainzulu/kgrun-engine-t4/llama-server-t4-sm_75-cu130-5090ef2.tar.gz"
 	wantEngineBinaryPath   = "datasets/zainzulu/kgrun-engine-t4/llama-server"
 	wantModelURL           = "https://huggingface.co/avgrocketman/Mellum2.1-12B-A2.5B-Thinking-GGUF/resolve/c5575f4ff6969b858a1c1c80b78a32c987aa99d9/Mellum2.1-12B-A2.5B-Thinking-Q4_K_M.gguf"
 	wantModelSHA256        = "ecc4d5b8107fc219e23c494b2d107552137637b6c6002ee713e0ba8af7fa2755"
@@ -91,7 +91,7 @@ func defaultTestModel() manifestModel {
 		KVType:          "f16",
 		Reasoning:       true,
 		Input:           []string{"text"},
-		ExtraArgs:       []string{"--jinja"},
+		ExtraArgs:       []string{"--jinja", "--metrics"},
 	}
 }
 
@@ -111,7 +111,7 @@ func qwenTestModel() manifestModel {
 		KVType:          "f16",
 		Reasoning:       true,
 		Input:           []string{"text"},
-		ExtraArgs:       []string{"--jinja", "-np", "1"},
+		ExtraArgs:       []string{"--jinja", "-np", "1", "--flash-attn", "on", "--metrics", "--spec-type", "ngram-mod"},
 	}
 }
 
@@ -1001,7 +1001,7 @@ func TestBootstrapKaggleInputLocalFirst(t *testing.T) {
 		h := newBootstrapHarness(t)
 		inputDir := filepath.Join(h.root, "kaggle-input-nested")
 		// Not at the exact kaggle_input_path; discovered by basename under datasets/models nesting.
-		writeKaggleInputFile(t, inputDir, "datasets/owner/engine/llama-server-t4-sm_75-cu130-7de1119f.tar.gz", h.engineBytes)
+		writeKaggleInputFile(t, inputDir, "datasets/owner/engine/llama-server-t4-sm_75-cu130-5090ef2.tar.gz", h.engineBytes)
 		modelPath := writeKaggleInputFile(t, inputDir, "models/owner/slug/Mellum2.1-12B-A2.5B-Thinking-Q4_K_M.gguf", h.modelBytes)
 
 		out, err := h.runEnv("KAGGLE_INPUT_DIR=" + inputDir)
@@ -2519,4 +2519,325 @@ func TestBootstrapFastLocalGGUFVerificationAndTimings(t *testing.T) {
 			t.Fatalf("expected server NOT launched on strict SHA mismatch, got %d", len(launches))
 		}
 	})
+}
+
+type telemetryGPUEntry struct {
+	Index        int    `json:"index"`
+	Name         string `json:"name"`
+	VRAMUsedMiB  int    `json:"vram_used_mib"`
+	VRAMFreeMiB  int    `json:"vram_free_mib"`
+	VRAMTotalMiB int    `json:"vram_total_mib"`
+	Driver       string `json:"driver"`
+	CUDA         string `json:"cuda"`
+}
+
+func assertTelemetryBootRequiredKeys(t *testing.T, raw []byte) map[string]json.RawMessage {
+	t.Helper()
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		t.Fatalf("telemetry_boot.json is not valid JSON: %v\n%s", err, string(raw))
+	}
+	assertJSONKeys(t, "telemetry_boot.json", obj,
+		"ts_utc",
+		"model_id",
+		"n_ctx",
+		"kv_type",
+		"split_mode",
+		"cuda_visible_devices",
+		"engine_source",
+		"model_source",
+		"engine_ms",
+		"model_resolve_ms",
+		"model_verify_ms",
+		"llama_ready_ms",
+		"total_ms",
+		"flash_attn",
+		"spec_type",
+		"metrics_enabled",
+		"gpus",
+	)
+	return obj
+}
+
+func assertNoTelemetryTempFiles(t *testing.T, dir string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("readdir %s: %v", dir, err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".telemetry_boot.json.tmp.") {
+			t.Fatalf("leftover telemetry temp file: %s", e.Name())
+		}
+	}
+}
+
+func TestBootstrapTelemetryBootJSON(t *testing.T) {
+	t.Run("with_nvidia_smi", func(t *testing.T) {
+		h := newBootstrapHarness(t)
+		fakeSMI := `#!/usr/bin/env bash
+set -euo pipefail
+if [[ $# -eq 0 ]]; then
+  printf '| NVIDIA-SMI 570.124.06    Driver Version: 570.124.06    CUDA Version: 13.0 |\n'
+  exit 0
+fi
+case "$*" in
+  *--query-gpu*)
+    count_file="$STATE_DIR/vram.count"
+    n=0
+    if [[ -f "$count_file" ]]; then n="$(cat "$count_file")"; fi
+    n=$((n + 1))
+    printf '%s\n' "$n" > "$count_file"
+    if [[ "$n" -eq 1 ]]; then
+      printf '0, Tesla T4, 128, 15360, 570.124.06, 15232\n'
+      printf '1, Tesla T4, 64, 15360, 570.124.06, 15296\n'
+    else
+      printf '0, Tesla T4, 12645, 15360, 570.124.06, 2715\n'
+      printf '1, Tesla T4, 12097, 15360, 570.124.06, 3263\n'
+    fi
+    ;;
+esac
+`
+		if err := os.WriteFile(filepath.Join(h.binDir, "nvidia-smi"), []byte(fakeSMI), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		manifest := writeModifiedManifest(t, func(m *manifestSpec) {
+			m.Models[0].ExtraArgs = []string{"--jinja", "--flash-attn", "on", "--metrics", "--spec-type", "ngram-mod"}
+		})
+
+		out, err := h.runEnv("KGRUN_MANIFEST_FILE=" + manifest)
+		if err != nil {
+			t.Fatalf("run failed: %v\noutput:\n%s", err, out)
+		}
+		assertNoTelemetryTempFiles(t, h.kgrunDir)
+
+		raw, err := os.ReadFile(filepath.Join(h.kgrunDir, "telemetry_boot.json"))
+		if err != nil {
+			t.Fatalf("read telemetry_boot.json: %v", err)
+		}
+		obj := assertTelemetryBootRequiredKeys(t, raw)
+
+		var modelID, kvType, splitMode, flashAttn, specType string
+		var nCtx int
+		var metricsEnabled bool
+		var gpus []telemetryGPUEntry
+		if err := json.Unmarshal(obj["model_id"], &modelID); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(obj["n_ctx"], &nCtx); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(obj["kv_type"], &kvType); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(obj["split_mode"], &splitMode); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(obj["flash_attn"], &flashAttn); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(obj["spec_type"], &specType); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(obj["metrics_enabled"], &metricsEnabled); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(obj["gpus"], &gpus); err != nil {
+			t.Fatalf("unmarshal gpus: %v", err)
+		}
+		if modelID != "mellum" || nCtx != 65536 || kvType != "f16" || splitMode != "none" {
+			t.Fatalf("unexpected boot metadata: model=%s n_ctx=%d kv=%s split=%s", modelID, nCtx, kvType, splitMode)
+		}
+		if flashAttn != "on" || specType != "ngram-mod" || !metricsEnabled {
+			t.Fatalf("unexpected telemetry flags: flash_attn=%q spec_type=%q metrics_enabled=%v", flashAttn, specType, metricsEnabled)
+		}
+		if len(gpus) != 2 {
+			t.Fatalf("expected 2 gpu entries, got %d: %+v", len(gpus), gpus)
+		}
+		wantGPU0 := telemetryGPUEntry{Index: 0, Name: "Tesla T4", VRAMUsedMiB: 12645, VRAMFreeMiB: 2715, VRAMTotalMiB: 15360, Driver: "570.124.06", CUDA: "13.0"}
+		wantGPU1 := telemetryGPUEntry{Index: 1, Name: "Tesla T4", VRAMUsedMiB: 12097, VRAMFreeMiB: 3263, VRAMTotalMiB: 15360, Driver: "570.124.06", CUDA: "13.0"}
+		if gpus[0] != wantGPU0 || gpus[1] != wantGPU1 {
+			t.Fatalf("unexpected gpus:\n got: %+v\nwant: %+v %+v", gpus, wantGPU0, wantGPU1)
+		}
+	})
+
+	t.Run("without_nvidia_smi", func(t *testing.T) {
+		h := newBootstrapHarness(t)
+		restricted := restrictedPathWithoutNvidiaSmi(t, h)
+		manifest := writeModifiedManifest(t, func(m *manifestSpec) {
+			m.Models[0].ExtraArgs = []string{"--jinja"}
+		})
+
+		out, err := h.runEnv("PATH="+restricted, "KGRUN_MANIFEST_FILE="+manifest)
+		if err != nil {
+			t.Fatalf("run without nvidia-smi failed: %v\noutput:\n%s", err, out)
+		}
+		assertNoTelemetryTempFiles(t, h.kgrunDir)
+
+		raw, err := os.ReadFile(filepath.Join(h.kgrunDir, "telemetry_boot.json"))
+		if err != nil {
+			t.Fatalf("read telemetry_boot.json: %v", err)
+		}
+		obj := assertTelemetryBootRequiredKeys(t, raw)
+
+		var gpus []telemetryGPUEntry
+		if err := json.Unmarshal(obj["gpus"], &gpus); err != nil {
+			t.Fatalf("unmarshal gpus: %v", err)
+		}
+		if gpus == nil || len(gpus) != 0 {
+			t.Fatalf("expected empty JSON array gpus=[], got raw=%s", string(obj["gpus"]))
+		}
+		var flashAttn, specType string
+		var metricsEnabled bool
+		if err := json.Unmarshal(obj["flash_attn"], &flashAttn); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(obj["spec_type"], &specType); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(obj["metrics_enabled"], &metricsEnabled); err != nil {
+			t.Fatal(err)
+		}
+		if flashAttn != "auto" || specType != "none" || !metricsEnabled {
+			t.Fatalf("unexpected defaults: flash_attn=%q spec_type=%q metrics_enabled=%v", flashAttn, specType, metricsEnabled)
+		}
+	})
+}
+
+func countArgToken(argsStr, token string) int {
+	n := 0
+	for _, tok := range strings.Fields(argsStr) {
+		if tok == token {
+			n++
+		}
+	}
+	return n
+}
+
+func TestBootstrapMetricsFlagDeduplication(t *testing.T) {
+	cases := []struct {
+		name      string
+		extraArgs []string
+	}{
+		{name: "already_in_extra_args", extraArgs: []string{"--jinja", "--metrics"}},
+		{name: "omitted_from_extra_args", extraArgs: []string{"--jinja"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newBootstrapHarness(t)
+			manifest := writeModifiedManifest(t, func(m *manifestSpec) {
+				m.Models[0].ExtraArgs = tc.extraArgs
+			})
+			out, err := h.runEnv("KGRUN_MANIFEST_FILE=" + manifest)
+			if err != nil {
+				t.Fatalf("run failed: %v\noutput:\n%s", err, out)
+			}
+			argsStr := h.serverArgs()
+			if got := countArgToken(argsStr, "--metrics"); got != 1 {
+				t.Fatalf("expected --metrics exactly once in server args, got %d: %s", got, argsStr)
+			}
+		})
+	}
+}
+
+func TestBootstrapDmonLoggerLifecycleAndRotation(t *testing.T) {
+	h := newBootstrapHarness(t)
+	dmonPIDLog := filepath.Join(h.stateDir, "dmon.pids.log")
+	dmonPIDFile := filepath.Join(h.kgrunDir, "dmon.pid")
+	dmonCSV := filepath.Join(h.kgrunDir, "dmon.csv")
+
+	t.Cleanup(func() {
+		if data, err := os.ReadFile(dmonPIDFile); err == nil {
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil && pid > 0 {
+				_ = syscall.Kill(pid, syscall.SIGKILL)
+			}
+		}
+		if lines := readLines(t, dmonPIDLog); len(lines) > 0 {
+			for _, ln := range lines {
+				if pid, err := strconv.Atoi(strings.TrimSpace(ln)); err == nil && pid > 0 {
+					_ = syscall.Kill(pid, syscall.SIGKILL)
+				}
+			}
+		}
+	})
+
+	fakeSMI := `#!/usr/bin/env bash
+set -euo pipefail
+if [[ $# -eq 0 ]]; then
+  printf '| NVIDIA-SMI 570.124.06    Driver Version: 570.124.06    CUDA Version: 13.0 |\n'
+  exit 0
+fi
+case "${1:-}" in
+  dmon)
+    printf '%s\n' "$$" >> "$STATE_DIR/dmon.pids.log"
+    printf '0 65 59 62 35 42\n'
+    exec -a nvidia-smi sleep 300
+    ;;
+esac
+case "$*" in
+  *--query-gpu*)
+    printf '0, Tesla T4, 128, 15360, 570.124.06, 15232\n'
+    ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(h.binDir, "nvidia-smi"), []byte(fakeSMI), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pre-seed dmon.csv slightly over 5 MiB to verify rotation.
+	if err := os.MkdirAll(h.kgrunDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	oversized := bytes.Repeat([]byte("old\n"), (5242880/4)+16)
+	if err := os.WriteFile(dmonCSV, oversized, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := h.runEnv("KGRUN_TELEMETRY=1")
+	if err != nil {
+		t.Fatalf("run with KGRUN_TELEMETRY=1 failed: %v\noutput:\n%s", err, out)
+	}
+
+	rotInfo, err := os.Stat(dmonCSV + ".1")
+	if err != nil {
+		t.Fatalf("expected rotated dmon.csv.1: %v", err)
+	}
+	if rotInfo.Size() != int64(len(oversized)) {
+		t.Fatalf("rotated dmon.csv.1 size = %d, want %d", rotInfo.Size(), len(oversized))
+	}
+
+	pidData, err := os.ReadFile(dmonPIDFile)
+	if err != nil {
+		t.Fatalf("expected dmon.pid: %v", err)
+	}
+	dmonPID, err := strconv.Atoi(strings.TrimSpace(string(pidData)))
+	if err != nil || dmonPID <= 0 {
+		t.Fatalf("invalid dmon.pid %q: %v", string(pidData), err)
+	}
+	assertPIDAlive(t, dmonPID)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if data, err := os.ReadFile(dmonCSV); err == nil && strings.Contains(string(data), "0 65 59 62 35 42") {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	csvData, err := os.ReadFile(dmonCSV)
+	if err != nil || !strings.Contains(string(csvData), "0 65 59 62 35 42") {
+		t.Fatalf("expected dmon.csv sample row, err=%v data=%q", err, string(csvData))
+	}
+
+	// Reconfigure server with KGRUN_TELEMETRY=0: old dmon PID must be terminated and dmon.pid removed.
+	out, err = h.runEnv("KGRUN_CTX=131072", "KGRUN_TELEMETRY=0")
+	if err != nil {
+		t.Fatalf("reconfigure run failed: %v\noutput:\n%s", err, out)
+	}
+	waitPIDGone(t, dmonPID)
+	if _, err := os.Stat(dmonPIDFile); !os.IsNotExist(err) {
+		t.Fatalf("expected dmon.pid removed after reconfigure stop")
+	}
+	if pids := readLines(t, dmonPIDLog); len(pids) != 1 {
+		t.Fatalf("expected no new dmon launch when KGRUN_TELEMETRY=0, got pids=%v", pids)
+	}
 }
