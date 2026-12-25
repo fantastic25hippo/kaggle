@@ -304,6 +304,8 @@ func setupMockEnv(t *testing.T, eagerFallback bool) (kgrunDir, manifest, stubDir
 		t.Fatal(err)
 	}
 
+	readyFile := filepath.Join(stateDir, "server.ready")
+
 	// Fake llama-server
 	writeExec(t, filepath.Join(binDir, "llama-server"), fmt.Sprintf(`#!/usr/bin/env bash
 echo "$$" >> %q
@@ -311,9 +313,10 @@ echo "llm_load_print_meta: flash_attn = 1"
 echo "llama_kv_cache_init: kv buffer size = 512.00 MiB (f16)"
 echo "llama_model_load: split-mode layer across 2 GPUs"
 echo "speculative: disabled (no draft model)"
-trap 'exit 0' TERM INT
+touch %q
+trap 'rm -f %q; exit 0' TERM INT
 while true; do sleep 0.2; done
-`, pidFile))
+`, pidFile, readyFile, readyFile))
 
 	// Fake curl handling /health, /metrics, and /v1/chat/completions
 	writeExec(t, filepath.Join(stubDir, "curl"), fmt.Sprintf(`#!/usr/bin/env bash
@@ -325,6 +328,9 @@ for a in "$@"; do
 done
 case "$url" in
   */health)
+    if [[ ! -f %q ]]; then
+      exit 22
+    fi
     printf '{"status":"ok"}\n'
     ;;
   */metrics)
@@ -359,19 +365,19 @@ case "$url" in
     exit 1
     ;;
 esac
-`, filepath.Join(stateDir, "metrics_count"), filepath.Join(stateDir, "chat_count")))
+`, readyFile, filepath.Join(stateDir, "metrics_count"), filepath.Join(stateDir, "chat_count")))
 
 	// Fake nvidia-smi supporting --query-gpu and dmon -s pucm -d 1
 	writeExec(t, filepath.Join(stubDir, "nvidia-smi"), fmt.Sprintf(`#!/usr/bin/env bash
 if [[ "${1:-}" == "dmon" ]]; then
   echo "$$" >> %q
   cat <<'DMON'
-# gpu   pwr  gtemp  mtemp     sm    mem    enc    dec  mclk  pclk   fb  bar1
-# Idx     W      C      C      %%      %%      %%      %%   MHz   MHz   MB    MB
-    0    60     55      -     50     30      0      0  5001  1200 12000   10
-    0    80     58      -     70     50      0      0  5001  1400 12500   10
-    1    50     52      -     40     20      0      0  5001  1100 11000   10
-    1    70     54      -     60     40      0      0  5001  1300 11500   10
+# gpu   pwr  gtemp  mtemp     sm    mem    enc    dec    jpg    ofa   mclk   pclk     fb   bar1
+# Idx     W      C      C      %%      %%      %%      %%      %%      %%    MHz    MHz     MB     MB
+    0    60     55      -     50     30      0      0      0      0   5001   1200  12000     10
+    0    80     58      -     70     50      0      0      0      0   5001   1400  12500     10
+    1    50     52      -     40     20      0      0      0      0   5001   1100  11000     10
+    1    70     54      -     60     40      0      0      0      0   5001   1300  11500     10
 DMON
   exec sleep 300
 fi
