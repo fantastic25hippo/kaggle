@@ -3152,3 +3152,155 @@ esac
 		}
 	})
 }
+
+func TestBootstrapFlashAttnLogFallback(t *testing.T) {
+	cases := []struct {
+		name     string
+		logLines string
+		want     string
+	}{
+		{
+			name:     "offloaded_and_offset_with_auto",
+			logLines: "llama_model_load: offloaded 41/41 layers to GPU\nllama_init: offset=16\ncommon_init_from_params: flash_attn_type = auto\n",
+			want:     "on",
+		},
+		{
+			name:     "offloaded_with_enabled",
+			logLines: "llama_model_load: offloaded 41/41 layers to GPU\ncommon_init_from_params: flash_attn = enabled\n",
+			want:     "on",
+		},
+		{
+			name:     "explicit_off",
+			logLines: "common_init_from_params: flash_attn = off\n",
+			want:     "off",
+		},
+		{
+			name:     "explicit_zero",
+			logLines: "common_init_from_params: flash_attn = 0\n",
+			want:     "off",
+		},
+		{
+			name:     "explicit_disabled",
+			logLines: "common_init_from_params: flash_attn_type = disabled\n",
+			want:     "off",
+		},
+		{
+			name:     "auto_disabled",
+			logLines: "common_init_from_params: flash_attn_type = auto (disabled)\n",
+			want:     "off",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newBootstrapHarness(t)
+			logScript := `#!/usr/bin/env bash
+set -euo pipefail
+printf 'launch\n' >> "$STATE_DIR/server.launches"
+printf '%s\n' "$$" > "$STATE_DIR/server.pid"
+printf 'CUDA_VISIBLE_DEVICES=%s\nLD_LIBRARY_PATH=%s\n' "${CUDA_VISIBLE_DEVICES:-}" "${LD_LIBRARY_PATH:-}" > "$STATE_DIR/server.env"
+printf '%s\n' "$*" > "$STATE_DIR/server.args"
+cat << 'EOF_LOG'
+` + tc.logLines + `EOF_LOG
+touch "$STATE_DIR/server.ready"
+exec -a llama-server sleep 300
+`
+			tarBytes := makeTarballWithLlamaServer(t, logScript)
+			engineRealHex := sha256Hex(tarBytes)
+			if err := os.WriteFile(filepath.Join(h.fixtureDir, "engine.tar.gz"), tarBytes, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			modelRealHex := sha256Hex(h.modelBytes)
+			mockSHA := `#!/usr/bin/env bash
+set -euo pipefail
+actual="$("$REAL_SHA256SUM" | awk 'NR==1 {print $1}')"
+if [[ "$actual" == "` + engineRealHex + `" ]]; then
+  printf '` + wantEngineSHA256 + `  -\n'
+elif [[ "$actual" == "` + modelRealHex + `" ]]; then
+  printf '` + wantModelSHA256 + `  -\n'
+else
+  printf '0000000000000000000000000000000000000000000000000000000000000000  -\n'
+fi
+`
+			if err := os.WriteFile(filepath.Join(h.binDir, "sha256sum"), []byte(mockSHA), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			manifest := writeModifiedManifest(t, func(m *manifestSpec) {
+				m.Models[0].ExtraArgs = []string{"--jinja"}
+			})
+
+			out, err := h.runEnv("KGRUN_MANIFEST_FILE=" + manifest)
+			if err != nil {
+				t.Fatalf("run failed: %v\noutput:\n%s", err, out)
+			}
+			raw, err := os.ReadFile(filepath.Join(h.kgrunDir, "telemetry_boot.json"))
+			if err != nil {
+				t.Fatalf("read telemetry_boot.json: %v", err)
+			}
+			obj := assertTelemetryBootRequiredKeys(t, raw)
+			var got string
+			if err := json.Unmarshal(obj["flash_attn"], &got); err != nil {
+				t.Fatal(err)
+			}
+			if got != tc.want {
+				t.Fatalf("flash_attn = %q, want %q (log=%q)", got, tc.want, tc.logLines)
+			}
+		})
+	}
+}
+
+func TestBootstrapDmonRotatorNoOrphanOnImmediateExit(t *testing.T) {
+	h := newBootstrapHarness(t)
+	dmonCSV := filepath.Join(h.kgrunDir, "dmon.csv")
+	dmonPIDFile := filepath.Join(h.kgrunDir, "dmon.pid")
+	rotatorPIDFile := filepath.Join(h.kgrunDir, "dmon-rotator.pid")
+	dmonFIFO := filepath.Join(h.kgrunDir, ".dmon.fifo")
+
+	t.Cleanup(func() {
+		for _, pf := range []string{dmonPIDFile, rotatorPIDFile} {
+			if data, err := os.ReadFile(pf); err == nil {
+				if pid, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil && pid > 0 {
+					_ = syscall.Kill(pid, syscall.SIGKILL)
+				}
+			}
+		}
+	})
+
+	fakeSMI := `#!/usr/bin/env bash
+set -euo pipefail
+if [[ $# -eq 0 ]]; then
+  printf '| NVIDIA-SMI 570.124.06    Driver Version: 570.124.06    CUDA Version: 13.0 |\n'
+  exit 0
+fi
+if [[ "${1:-}" == "dmon" ]]; then
+  exit 0
+fi
+case "$*" in
+  *--query-gpu*)
+    printf '0, Tesla T4, 128, 15360, 570.124.06, 15232\n'
+    ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(h.binDir, "nvidia-smi"), []byte(fakeSMI), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := h.runEnv("KGRUN_TELEMETRY=1")
+	if err != nil {
+		t.Fatalf("run with immediate-exit dmon failed: %v\noutput:\n%s", err, out)
+	}
+	if _, err := os.Stat(rotatorPIDFile); err != nil {
+		t.Fatalf("expected dmon-rotator.pid created by start_dmon_logger: %v", err)
+	}
+
+	out, err = h.runEnv("KGRUN_CTX=131072", "KGRUN_TELEMETRY=0")
+	if err != nil {
+		t.Fatalf("reconfigure stop failed: %v\noutput:\n%s", err, out)
+	}
+	waitNoDmonRotatorFor(t, dmonCSV)
+	for _, p := range []string{dmonPIDFile, rotatorPIDFile, dmonFIFO} {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Fatalf("expected %s removed after stop_dmon_logger", p)
+		}
+	}
+}

@@ -47,6 +47,7 @@ LOG_FILE="${KGRUN_DIR}/llama-server.log"
 TELEMETRY_BOOT_FILE="${KGRUN_DIR}/telemetry_boot.json"
 DMON_CSV="${KGRUN_DIR}/dmon.csv"
 DMON_PID_FILE="${KGRUN_DIR}/dmon.pid"
+DMON_ROTATOR_PID_FILE="${KGRUN_DIR}/dmon-rotator.pid"
 DMON_FIFO="${KGRUN_DIR}/.dmon.fifo"
 DMON_MAX_BYTES="${KGRUN_DMON_MAX_BYTES:-5242880}"
 if [[ ! "$DMON_MAX_BYTES" =~ ^[0-9]+$ ]] || (( 10#$DMON_MAX_BYTES <= 0 )); then
@@ -549,8 +550,19 @@ is_dmon_pid() {
   [[ "$cmdline" == *nvidia-smi* || "$comm" == *nvidia-smi* ]]
 }
 
+is_dmon_rotator_pid() {
+  local pid="$1" cmdline
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  cmdline=""
+  if [[ -r "/proc/$pid/cmdline" ]]; then
+    cmdline="$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)"
+  fi
+  [[ "$cmdline" == *kgrun-dmon-rotator* ]]
+}
+
 stop_dmon_logger() {
-  local dpid="" i
+  local dpid="" rpid="" i
   if [[ -f "$DMON_PID_FILE" ]]; then
     dpid="$(cat "$DMON_PID_FILE" 2>/dev/null || true)"
     dpid="${dpid//[[:space:]]/}"
@@ -570,6 +582,25 @@ stop_dmon_logger() {
     fi
     rm -f "$DMON_PID_FILE"
   fi
+  if [[ -f "$DMON_ROTATOR_PID_FILE" ]]; then
+    rpid="$(cat "$DMON_ROTATOR_PID_FILE" 2>/dev/null || true)"
+    rpid="${rpid//[[:space:]]/}"
+    if [[ -n "$rpid" ]] && is_dmon_rotator_pid "$rpid"; then
+      kill -TERM "$rpid" 2>/dev/null || true
+      i=0
+      while (( i < 25 )); do
+        if ! is_dmon_rotator_pid "$rpid"; then
+          break
+        fi
+        sleep 0.1
+        i=$((i + 1))
+      done
+      if is_dmon_rotator_pid "$rpid"; then
+        kill -KILL "$rpid" 2>/dev/null || true
+      fi
+    fi
+    rm -f "$DMON_ROTATOR_PID_FILE"
+  fi
   rm -f "$DMON_FIFO"
 }
 
@@ -577,7 +608,7 @@ start_dmon_logger() {
   [[ "$KGRUN_TELEMETRY" == "1" ]] || return 0
   command -v nvidia-smi >/dev/null 2>&1 || return 0
   stop_dmon_logger
-  local size=0 init_bytes=0 tmp_pid
+  local size=0 init_bytes=0 tmp_pid tmp_rpid
   if [[ -f "$DMON_CSV" ]]; then
     size="$(stat -Lc '%s' "$DMON_CSV" 2>/dev/null || true)"
     if [[ "$size" =~ ^[0-9]+$ ]] && (( size >= DMON_MAX_BYTES )); then
@@ -599,6 +630,9 @@ start_dmon_logger() {
       fi
     done < "$fifo"
   ' kgrun-dmon-rotator "$DMON_CSV" "${DMON_CSV}.1" "$DMON_MAX_BYTES" "$init_bytes" "$DMON_FIFO" </dev/null >/dev/null 2>&1 &
+  tmp_rpid="${KGRUN_DIR}/.dmon-rotator.pid.tmp.$$"
+  printf '%s\n' "$!" > "$tmp_rpid"
+  mv -f "$tmp_rpid" "$DMON_ROTATOR_PID_FILE"
   nohup nvidia-smi dmon -s pucm -d 1 -o DT </dev/null > "$DMON_FIFO" 2>/dev/null &
   tmp_pid="${KGRUN_DIR}/.dmon.pid.tmp.$$"
   printf '%s\n' "$!" > "$tmp_pid"
@@ -1114,13 +1148,14 @@ parse_server_telemetry_flags() {
     FLASH_ATTN="$(awk '
       {
         line = tolower($0)
-        if (line ~ /flash[_ -]?attn(_type)?/) {
-          if (line ~ /auto[[:space:]]*\(disabled\)|off|disabled|false|flash[_ -]?attn(_type)?[[:space:]]*[:=][[:space:]]*0([^0-9]|$)|flash[_ -]?attn(_type)?[[:space:]]+0([^0-9]|$)/) {
-            print "off"; found = 1; exit
-          }
-          if (line ~ /auto[[:space:]]*\(enabled\)|on|enabled|true|flash[_ -]?attn(_type)?[[:space:]]*[:=][[:space:]]*1([^0-9]|$)|flash[_ -]?attn(_type)?[[:space:]]+1([^0-9]|$)/) {
-            print "on"; found = 1; exit
-          }
+        if (line ~ /flash[_ -]?attn(_type)?[[:space:]]*[:=][[:space:]]*(0|false|off|disabled)([^a-z0-9]|$)/) {
+          print "off"; found = 1; exit
+        }
+        if (line ~ /flash[_ -]?attn(_type)?[[:space:]]*[:=][[:space:]]*auto[[:space:]]*\(disabled\)([^a-z0-9]|$)/) {
+          print "off"; found = 1; exit
+        }
+        if (line ~ /flash[_ -]?attn(_type)?[[:space:]]*[:=][[:space:]]*(1|true|on|enabled|auto)([^a-z0-9]|$)/) {
+          print "on"; found = 1; exit
         }
       }
       END { if (!found) print "auto" }
