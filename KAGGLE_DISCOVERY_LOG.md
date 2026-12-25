@@ -1,6 +1,6 @@
-# Kaggle `T4 x2` & `TPU v5e-8` Discovery Log (`2026-12-23`)
+# Kaggle `T4 x2` & `TPU v5e-8` Discovery Log (`2026-12-23` – `2026-12-25`)
 
-> **Status:** Preliminary baseline + Test 1/Test 3/Batch Control #1 complete (`0` Colab CU spent; `0` files touched in `fantastic25hippo/colab`).  
+> **Status:** Preliminary baseline + Test 1/Test 3/Batch Control #1 + Phase 0 (`0a`–`0d`) + PRs `#10`–`#14` (`main @ 944e559`), Session 1 `G0 PASS`, locked `b13710` (`5090ef2`) T4 `sm_75` engine, and live `nsys`/`dmon` profile complete (`0` Colab CU spent; `0` files touched in `fantastic25hippo/colab`).  
 > **Decision Gate:** 3-day reliability protocol active through **Sat 2026-12-26 05:30 IST** (`00:00 UTC` quota reset). Hermetic `kgrun` and the opt-in Pi `kaggle` provider are authorized pre-Q1; Pi/T3 default wiring and live automation remain gated behind `Q1 = GO`.
 
 ---
@@ -132,15 +132,65 @@ Detail log: [2026-12-24-discovery.md](2026-12-24-discovery.md). No JWE URLs, tok
 
 ---
 
-## 7. Remaining Probes & Reliability Ledger
+## 7. Dec 25 T4 x2 Engine, Shootout, Live Profile & Tooling (`2026-12-25`)
+
+### 7.1 Locked T4 `sm_75` Engine Build (`llama.cpp` `b13710` / `5090ef2`)
+- **Build spec (`DOCUMENTED` / `MEASURED`):** `ggml-org/llama.cpp` tag `b13710` (`5090ef2`), zero patches, `GGML_CUDA=ON`, `CMAKE_CUDA_ARCHITECTURES=75`, `GGML_NATIVE=OFF` (`AVX`/`AVX2`/`FMA`/`F16C` for Kaggle + Colab CPU portability), `GGML_CUDA_FA=ON`, `GGML_CUDA_FA_QUANTS="f16-f16"`, `GGML_CUDA_GRAPHS=ON`, `GGML_CUDA_FORCE_MMQ=OFF`, `GGML_CUDA_NCCL=OFF`, `BUILD_SHARED_LIBS=OFF`.
+- **ABI gates (`MEASURED`):** `GLIBC_2.38` (`<= 2.39`), `GLIBCXX_3.4.32` (`<= 3.4.32`), links `libcudart.so.13` / `libcublas.so.13` / `libcublasLt.so.13`, zero `libnccl.so`, `cuobjdump` `sm_75` ELF verified. Kaggle CPU image has no `nvcc` (`MEASURED`), so CUDA builds require a GPU session.
+- **Published artifacts (`DOCUMENTED`, `kaggle/models.json`):**
+  - Kaggle Dataset: `zainzulu/kgrun-engine-t4` (`datasets/zainzulu/kgrun-engine-t4/llama-server-t4-sm_75-cu130-5090ef2.tar.gz`, extracted binary `datasets/zainzulu/kgrun-engine-t4/llama-server`).
+  - HF mirror: `avgrocketman/colab-compile-cache @ cf10fabb5c4f0b6b4fafe3ff6257c810902efa83` — `cpp/llamacpp/5090ef2/t4-sm_75-cu130/llama-server-t4-sm_75-cu130-5090ef2.tar.gz`.
+  - Checksums: `tar_sha256: d2e6b5a1e331d0db81199222dbd9a8ed2ad6d7817e2dbdffbe24aa8dfffc19f3`; `binary_sha256: 7712c567c230d2f9f0caf95860c8bd8c087df28367b96ead6c55f13181223e2f`. Replaced old `7de1119f` T4; L4 untouched.
+  - `qwen3.6-35b-a3b` manifest flags (`DOCUMENTED`, `kaggle/models.json`): `gguf_size_bytes: 22134528992`, `cuda_visible_devices: "0,1"`, `split_mode: "layer"`, `n_ctx: 131072`, `kv_type: "f16"`, `extra_args`: `["--jinja", "-np", "1", "--flash-attn", "on", "--metrics", "--spec-type", "ngram-mod"]`.
+
+### 7.2 Zero-HF Boot & `Qwen3.6-35B-A3B` Single-Agent Shootout (`MEASURED`, `128K` FP16 KV, `--split-mode layer`, `-np 1`)
+- **Session 1 `G0 PASS` (`MEASURED`, `2026-12-25T15:40:17+05:30`, `EU-peak`):** Zero-HF boot (`engine_source=kaggle_input`, `model_source=kaggle_input`, `bootstrapped=true`), wall `115.6s`, ready `111.6s` (engine `6.5s`, resolve `2.8s`, verify `0.22s`, `llama_ready` `101.4s`), VRAM `12,645 + 12,097 MiB`. *(Prior `2026-12-25T02:34:41+05:30` `US-peak` `G0 FAIL` fell back to `engine_source=hf` because the engine dataset held extracted `llama-server` instead of the manifest `.tar.gz`; fixed in PR `#10`.)*
+- **Pre-`b13710` Baseline (`7de1119f`, `MEASURED` / `DERIVED`):** short (`509` tok) `pp 583.24` / `tg 64.35` tok/s; med-cold (`11,349` tok) `pp 1,894.22` / `tg 60.16` tok/s; med-warm (`f_keep 0.99965`) `tg 60.09` tok/s; GPU0/1 SM `59/62%`, power `64.7/68.3W`, Mem `35/42%`; `DERIVED` MBU `~17.8–19.1%`.
+- **`b13710` T4 x2 Shootout (`MEASURED`):**
+
+| Config | Warm Decode | Result / Verdict | Notes |
+| --- | --- | --- | --- |
+| `--flash-attn off` | — | **OOM** | `--flash-attn on` mandatory on `128K` FP16 KV |
+| `--flash-attn on` | `61.5 tok/s` | Baseline | Clean `b13710` reference |
+| `--spec-type ngram-mod` | **`75.5 tok/s`** | **PROMOTED** | **`+23%`**, `0` extra VRAM, exact parity PASS |
+| MTP (`mtp_n2`) | `79.6 tok/s` | **REJECTED** | `-24%` prefill regression, only `1,373 MiB` free VRAM (`unsloth/Qwen3.6-35B-A3B-MTP-GGUF` staged separately in `zainzulu/qwen3-6-35b-a3b-mtp-gguf`; working dataset untouched) |
+| `--split-mode tensor` / `-sm row` | — | **NO-GO** | PCIe `PHB`; `llama-bench -sm row` returned `0` rows; 4 open `llama.cpp` bugs (`#29466`/`#30075`/`#23294`/`#27110`) + `-40%` PCIe all-reduce penalty; `TestStaticToSLint` guard kept |
+| `-ub` sweep (`512` / `1024` / `2048`) | — | **`-ub 512` winner** | `1024`/`2048` burn VRAM for minimal prefill gain |
+
+### 7.3 Live `profile.sh` Hardware, `dmon`, and Isolated `nsys` Ground Truth (`MEASURED`, `e0d83d4` + `944e559`)
+- **Hardware & Memory Layout (`MEASURED`):** `GPU0 <-> GPU1 = PHB`, PCIe Gen 3 x16, `70.0W` TDP, `1590 MHz` max SM, `5001 MHz` max Mem, 4-core Xeon @ `2.00GHz`, `32,098 MiB` RAM; `41/41` layers offloaded (`CUDA0`: `10,545.58 MiB` model + `1,280.00 MiB` KV + `33.50 MiB` RS; `CUDA1`: `10,037.76 MiB` model + `1,280.00 MiB` KV + `29.31 MiB` RS; `USE_GRAPHS=1`, `FA_QUANTS=f16-f16`).
+- **Active `dmon` (`MEASURED`):** `81–83%` SM avg (`100%` peak), `96.6%` active duty, `61.5–61.9W` avg (`73–74W` peak), `66–70°C`, SM clocks dropping to `1143–1195 MHz` (`mclk` locked at `5000 MHz`) → **70W TDP power-cap throttled, NOT thermal**.
+- **Isolated `nsys` (`launch`/`start`/`stop`, zero load noise, `MEASURED`):** `81.3%` GPU-busy prefill; **`82.3%` GPU-busy decode** — `Q8_0` `mul_mat_vec_q` `42.6%`, `Q6_K` `lm_head` `12.5%` (`2.73 ms/tok`), `Q4_K` `10.1%`, `Q5_K` `7.8%`, `gated_delta_net` `3.2%`, `flash_attn` `1.2%`, `dtod 0 ns`, `279` CUDA graph launches.
+
+### 7.4 Tooling Landed (`PRs #10`–`#14`, `main @ 944e559`) & Kaggle Operational Gotchas (`MEASURED` / `DOCUMENTED`)
+- **Tooling summary (`DOCUMENTED`, `888/900` Go LOC):**
+  - PR `#10` (`3672ce8`): RAM-only `$XDG_RUNTIME_DIR/kgrun.url` + `save-url`; fast `/kaggle/input` GGUF byte-size + 4-byte magic verify (`<0.05s`; `KGRUN_STRICT_LOCAL_SHA=1` for full SHA-256).
+  - PR `#11` (`1d3c14a`): pinned `b13710` + `--flash-attn on --metrics --spec-type ngram-mod`, `telemetry_boot.json` + bounded `dmon` FIFO rotator (`KGRUN_TELEMETRY=1`), initial `kaggle/profile.sh`, Session 1 `G0 PASS` CSV row.
+  - PRs `#12` (`8880edc`), `#13` (`e0d83d4`), `#14` (`944e559`): reusable pure-Bash+awk `kaggle/profile.sh` with read-only `/kaggle/input` staging, `b13710` `/metrics` names, `dmon_active` vs `dmon_overall`, isolated `nsys` prefill/decode, unified `hardware_profile` in `bootstrap.sh` + `profile.sh`, and `-lv 4` `log_hints`.
+- **5 Operational Gotchas (do NOT re-hit):**
+  1. `/kaggle/input` mounts `0444`/read-only — binaries must be staged into `/tmp/kgrun/bin` with `chmod +x`.
+  2. `b13710` renamed Prometheus speculative counters to `llamacpp:spec_decode_num_draft_tokens_total` / `llamacpp:spec_decode_num_accepted_tokens_total`.
+  3. `b13710` requires `-lv 4` to emit startup KV/layer-split/FA/CUDA-graph lines parsed by `log_hints`.
+  4. Kaggle driver `580.178.04` requires `clocks.max.memory`, `clocks.current.memory`, and `clocks_event_reasons.*` (`clocks.*.mem` and `clocks_throttle_reasons.*` fail/return empty).
+  5. Kaggle CUDA 13.0 `nvidia-smi dmon` includes extra columns (`jpg`/`ofa`), requiring header-driven column mapping rather than fixed indices.
+
+---
+
+## 8. Remaining Probes, Open Threads & Reliability Ledger
 1. ~~**Test 1**~~ — **DONE** (`RATE_LIMIT_SHIELD_ONLY`, see §5).
 2. ~~**Test 2**~~ — **DONE** (PASS, see §3.2). **Test 2b (Optional):** repeat Test 2 with a quantized `<= 14B` Milestone 2 I2V checkpoint (e.g., `Wan2.2-Animate-2-14B` INT4/FP16).
 3. ~~**Test 3**~~ — **DONE** (Kaggle-side and local sha256 verified).
-4. **Remaining sampling through Sat 2026-12-26 05:30 IST:** `8` interactive and `2` headless batch slots.
+4. **Remaining sampling through Sat 2026-12-26 05:30 IST:** `6` interactive (`3/9` logged: Dec 23 + Dec 25 `02:34` + Dec 25 `15:40`) and `2` headless batch (`1/3` logged: Dec 24 `00:16`).
+5. **Open Threads (`GAP`):**
+   1. Session 2 E2E reliability run on `main @ 944e559` (`kgrun up` + Pi/T3, verifying `telemetry_boot.json` `hardware_profile.gpus`, logging CSV row).
+   2. Next performance direction given `nsys` ground truth (decode is `82.3%` GPU-busy and memory-bandwidth-bound on `Q8_0` matvecs + `Q6_K` `lm_head` under a `70W` power cap—not PCIe/attention/CUDA-graph bound; remaining headroom requires quant/model changes or TPU `v5e-8`).
+   3. Optional test hygiene: add a negative assertion in fake `nvidia-smi` stubs (`tests/bootstrap_test.go`, `tests/profile_test.go`) rejecting `clocks.current.mem`.
 
 ### `kaggle_reliability.csv`
 ```csv
 ts_ist,window,accel,mode,assign_sec,censored,alive_30m,notes
 2026-12-23T23:00:00+05:30,US-peak,T4x2,interactive,TBD,false,true,hw profile + HF Xet 335-745MB/s (173.39 MiB/s wall) + SDXL Test 2 PASS (2.161x replicas, 0.003% split)
 2026-12-24T00:16:00+05:30,US-peak,T4x2,batch_save_run_all,780,false,na,Test 1 cold /kaggle/input 169.52 MiB/s (28.89s, VmHWM 0.637 GiB, RATE_LIMIT_SHIELD_ONLY) + Test 3 manifest PASS
+2026-12-25T02:34:41+05:30,US-peak,T4x2,interactive,132,false,na,G0 FAIL zero-HF-pull: engine_source=hf (kaggle_input miss: engine dataset has llama-server not tar.gz) model_source=kaggle_input; qwen3.6-35b-a3b 128K f16 layer; ready 131.8s
+2026-12-25T15:40:17+05:30,EU-peak,T4x2,interactive,112,false,na,G0 PASS zero-HF-pull engine_source=kaggle_input model_source=kaggle_input bootstrapped=true wall 115.6s ready 111.6s; qwen3.6-35b-a3b 128K f16 layer T4x2; short/med-cold/med-warm tg 64.35/60.16/60.09 tok/s
 ```
