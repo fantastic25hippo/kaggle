@@ -411,6 +411,129 @@ log_vram_snapshot() {
   return 0
 }
 
+LAST_HARDWARE_PROFILE_JSON='{"nvidia_smi_available":false,"topo_matrix":"","topo_links":[],"gpus":[],"host":{"cpu_cores":0,"cpu_model":"","ram_total_mib":0,"ram_available_mib":0}}'
+
+capture_hardware_profile_json() {
+  local cpu_cores=0 cpu_model="" mem_total_mib=0 mem_avail_mib=0
+  local host_json topo_raw topo_clean topo_esc topo_links hw_raw hw_gpus
+
+  if [[ -r /proc/cpuinfo ]]; then
+    cpu_model="$(awk -F ':' '/^model name[[:space:]]*:/ { v=$2; sub(/^[[:space:]]+/, "", v); sub(/[[:space:]]+$/, "", v); print v; exit }' /proc/cpuinfo 2>/dev/null || true)"
+  fi
+  cpu_cores="$(nproc 2>/dev/null || true)"
+  if [[ ! "$cpu_cores" =~ ^[0-9]+$ ]] && [[ -r /proc/cpuinfo ]]; then
+    cpu_cores="$(awk '/^processor[[:space:]]*:/ { c++ } END { print c+0 }' /proc/cpuinfo 2>/dev/null || printf '0')"
+  fi
+  cpu_cores="$(json_num_or_zero "$cpu_cores")"
+
+  if [[ -r /proc/meminfo ]]; then
+    mem_total_mib="$(awk '/^MemTotal:/ { printf "%d", int($2 / 1024); exit }' /proc/meminfo 2>/dev/null || printf '0')"
+    mem_avail_mib="$(awk '/^MemAvailable:/ { printf "%d", int($2 / 1024); exit }' /proc/meminfo 2>/dev/null || printf '0')"
+  fi
+  mem_total_mib="$(json_num_or_zero "$mem_total_mib")"
+  mem_avail_mib="$(json_num_or_zero "$mem_avail_mib")"
+
+  host_json="{\"cpu_cores\":${cpu_cores},\"cpu_model\":\"$(json_escape "$cpu_model")\",\"ram_total_mib\":${mem_total_mib},\"ram_available_mib\":${mem_avail_mib}}"
+
+  if ! command -v nvidia-smi >/dev/null 2>&1; then
+    LAST_HARDWARE_PROFILE_JSON="{\"nvidia_smi_available\":false,\"topo_matrix\":\"\",\"topo_links\":[],\"gpus\":[],\"host\":${host_json}}"
+    return 0
+  fi
+
+  topo_raw="$(nvidia-smi topo -m 2>/dev/null || true)"
+  topo_clean="$(printf '%s' "$topo_raw" | awk '{ gsub(/\033\[[0-9;]*[A-Za-z]/, ""); gsub(/\r/, ""); print }')"
+  topo_esc="$(json_escape "$topo_clean")"
+
+  topo_links="$(printf '%s\n' "$topo_clean" | awk '
+    /^Legend:/ { exit }
+    {
+      if (!saw_header && $1 ~ /^GPU[0-9]+$/) {
+        if (NF >= 2 && $2 ~ /^GPU[0-9]+$/) {
+          saw_header = 1
+          for (i = 1; i <= NF; i++) {
+            if ($i ~ /^GPU[0-9]+$/) {
+              col_gpu[i + 1] = substr($i, 4) + 0
+            }
+          }
+          next
+        } else if (NF == 1) {
+          next
+        }
+      }
+      if ($1 ~ /^GPU[0-9]+$/) {
+        row_idx = substr($1, 4) + 0
+        for (i = 2; i <= NF; i++) {
+          if (i in col_gpu) {
+            col_idx = col_gpu[i]
+            if (col_idx > row_idx) {
+              link = $i
+              gsub(/^[[:space:]]+|[[:space:]]+$/, "", link)
+              if (link != "" && link != "X") {
+                gsub(/\\/, "\\\\", link)
+                gsub(/"/, "\\\"", link)
+                printf "%s{\"gpu_a\":%d,\"gpu_b\":%d,\"link\":\"%s\"}", sep, row_idx, col_idx, link
+                sep = ","
+              }
+            }
+          }
+        }
+      }
+    }')"
+
+  hw_raw="$(nvidia-smi --query-gpu=index,name,pci.bus_id,pcie.link.gen.current,pcie.link.gen.max,pcie.link.width.current,pcie.link.width.max,power.limit,power.default_limit,clocks.max.sm,clocks.max.mem,clocks.current.sm,clocks.current.mem,temperature.gpu,clocks_throttle_reasons.active,clocks_throttle_reasons.sw_power_cap,clocks_throttle_reasons.hw_thermal_slowdown,clocks_throttle_reasons.hw_power_brake_slowdown --format=csv,noheader,nounits 2>/dev/null || true)"
+
+  hw_gpus="$(printf '%s\n' "$hw_raw" | awk -F ',' '
+    function trim(s) {
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", s)
+      return s
+    }
+    function num_or_zero(v) {
+      if (v ~ /^-?[0-9]+(\.[0-9]+)?$/) return v
+      return "0"
+    }
+    function bool_active(v) {
+      if (tolower(v) == "active") return "true"
+      return "false"
+    }
+    function json_str(v) {
+      if (v == "[N/A]" || v == "[Not Supported]" || v == "N/A") return ""
+      gsub(/\\/, "\\\\", v)
+      gsub(/"/, "\\\"", v)
+      gsub(/\r/, "\\r", v)
+      gsub(/\t/, "\\t", v)
+      return v
+    }
+    /^[[:space:]]*$/ { next }
+    NF >= 18 {
+      for (i = 1; i <= 18; i++) f[i] = trim($i)
+      printf "%s{\"index\":%s,\"name\":\"%s\",\"pci_bus_id\":\"%s\",\"pcie_gen_current\":%s,\"pcie_gen_max\":%s,\"pcie_width_current\":%s,\"pcie_width_max\":%s,\"power_limit_w\":%s,\"power_default_limit_w\":%s,\"clocks_max_sm_mhz\":%s,\"clocks_max_mem_mhz\":%s,\"clocks_current_sm_mhz\":%s,\"clocks_current_mem_mhz\":%s,\"temp_gpu_c\":%s,\"throttle_reasons_active\":\"%s\",\"throttle_sw_power_cap\":%s,\"throttle_hw_thermal\":%s,\"throttle_hw_power_brake\":%s}",
+        sep,
+        num_or_zero(f[1]),
+        json_str(f[2]),
+        json_str(f[3]),
+        num_or_zero(f[4]),
+        num_or_zero(f[5]),
+        num_or_zero(f[6]),
+        num_or_zero(f[7]),
+        num_or_zero(f[8]),
+        num_or_zero(f[9]),
+        num_or_zero(f[10]),
+        num_or_zero(f[11]),
+        num_or_zero(f[12]),
+        num_or_zero(f[13]),
+        num_or_zero(f[14]),
+        json_str(f[15]),
+        bool_active(f[16]),
+        bool_active(f[17]),
+        bool_active(f[18])
+      sep = ","
+    }')"
+
+  LAST_HARDWARE_PROFILE_JSON="{\"nvidia_smi_available\":true,\"topo_matrix\":\"${topo_esc}\",\"topo_links\":[${topo_links}],\"gpus\":[${hw_gpus}],\"host\":${host_json}}"
+  return 0
+}
+
+
 is_dmon_pid() {
   local pid="$1" cmdline comm
   [[ "$pid" =~ ^[0-9]+$ ]] || return 1
@@ -476,7 +599,7 @@ start_dmon_logger() {
       fi
     done < "$fifo"
   ' kgrun-dmon-rotator "$DMON_CSV" "${DMON_CSV}.1" "$DMON_MAX_BYTES" "$init_bytes" "$DMON_FIFO" </dev/null >/dev/null 2>&1 &
-  nohup nvidia-smi dmon -s pucm -d 1 </dev/null > "$DMON_FIFO" 2>/dev/null &
+  nohup nvidia-smi dmon -s pucm -d 1 -o DT </dev/null > "$DMON_FIFO" 2>/dev/null &
   tmp_pid="${KGRUN_DIR}/.dmon.pid.tmp.$$"
   printf '%s\n' "$!" > "$tmp_pid"
   mv -f "$tmp_pid" "$DMON_PID_FILE"
@@ -989,10 +1112,16 @@ parse_server_telemetry_flags() {
   done
   if [[ -z "$FLASH_ATTN" ]]; then
     FLASH_ATTN="$(awk '
-      BEGIN { IGNORECASE = 1 }
-      /flash[_ -]?attn/ {
-        if ($0 ~ /off|disabled|false/) { print "off"; found = 1; exit }
-        if ($0 ~ /on|enabled|true/) { print "on"; found = 1; exit }
+      {
+        line = tolower($0)
+        if (line ~ /flash[_ -]?attn(_type)?/) {
+          if (line ~ /auto[[:space:]]*\(disabled\)|off|disabled|false|flash[_ -]?attn(_type)?[[:space:]]*[:=][[:space:]]*0([^0-9]|$)|flash[_ -]?attn(_type)?[[:space:]]+0([^0-9]|$)/) {
+            print "off"; found = 1; exit
+          }
+          if (line ~ /auto[[:space:]]*\(enabled\)|on|enabled|true|flash[_ -]?attn(_type)?[[:space:]]*[:=][[:space:]]*1([^0-9]|$)|flash[_ -]?attn(_type)?[[:space:]]+1([^0-9]|$)/) {
+            print "on"; found = 1; exit
+          }
+        }
       }
       END { if (!found) print "auto" }
     ' "$LOG_FILE" 2>/dev/null || printf 'auto')"
@@ -1005,8 +1134,10 @@ parse_server_telemetry_flags() {
 write_telemetry_boot() {
   local ts="$1"
   local tmp="${KGRUN_DIR}/.telemetry_boot.json.tmp.$$"
+  local hw_fallback='{"nvidia_smi_available":false,"topo_matrix":"","topo_links":[],"gpus":[],"host":{"cpu_cores":0,"cpu_model":"","ram_total_mib":0,"ram_available_mib":0}}'
   parse_server_telemetry_flags
-  printf '{"ts_utc":"%s","model_id":"%s","n_ctx":%s,"kv_type":"%s","split_mode":"%s","cuda_visible_devices":"%s","engine_source":"%s","model_source":"%s","engine_ms":%s,"model_resolve_ms":%s,"model_verify_ms":%s,"llama_ready_ms":%s,"total_ms":%s,"flash_attn":"%s","spec_type":"%s","metrics_enabled":true,"gpus":%s}\n' \
+  capture_hardware_profile_json
+  printf '{"ts_utc":"%s","model_id":"%s","n_ctx":%s,"kv_type":"%s","split_mode":"%s","cuda_visible_devices":"%s","engine_source":"%s","model_source":"%s","engine_ms":%s,"model_resolve_ms":%s,"model_verify_ms":%s,"llama_ready_ms":%s,"total_ms":%s,"flash_attn":"%s","spec_type":"%s","metrics_enabled":true,"gpus":%s,"hardware_profile":%s}\n' \
     "$(json_escape "$ts")" \
     "$(json_escape "$MODEL_ID")" \
     "$(json_num_or_zero "$EFFECTIVE_CTX")" \
@@ -1022,7 +1153,8 @@ write_telemetry_boot() {
     "$(json_num_or_zero "$TOTAL_MS")" \
     "$(json_escape "$FLASH_ATTN")" \
     "$(json_escape "$SPEC_TYPE")" \
-    "${LAST_GPUS_JSON:-[]}" > "$tmp"
+    "${LAST_GPUS_JSON:-[]}" \
+    "${LAST_HARDWARE_PROFILE_JSON:-$hw_fallback}" > "$tmp"
   mv -f "$tmp" "$TELEMETRY_BOOT_FILE"
 }
 
