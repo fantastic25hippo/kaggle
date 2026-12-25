@@ -165,7 +165,11 @@ fi
 
 SERVER_PID=""
 DMON_PID=""
+DMON_CUR_PHASE=""
+DMON_CUR_ACTIVE=0
 NSYS_PID=""
+NSYS_SESSION=""
+NSYS_SESSION_ACTIVE=0
 TMP_DIR=""
 
 stop_pid() {
@@ -193,6 +197,12 @@ stop_pid() {
 
 cleanup() {
   local rc=$?
+  if [[ "${NSYS_SESSION_ACTIVE:-0}" -eq 1 && -n "${NSYS_SESSION:-}" ]]; then
+    if command -v nsys >/dev/null 2>&1; then
+      nsys shutdown --session="$NSYS_SESSION" --kill=sigterm >/dev/null 2>&1 || true
+    fi
+    NSYS_SESSION_ACTIVE=0
+  fi
   stop_pid "$NSYS_PID"
   NSYS_PID=""
   stop_pid "$SERVER_PID"
@@ -563,7 +573,11 @@ mkdir -p "$KGRUN_DIR"
 mkdir -p "$(dirname "$OUT_PATH")"
 TMP_DIR="$(mktemp -d "${KGRUN_DIR}/.profile.XXXXXX")"
 
-DMON_LOG="${TMP_DIR}/dmon.log"
+DMON_BOOT_LOG="${TMP_DIR}/dmon_boot.log"
+DMON_ACTIVE_PHASE="${TMP_DIR}/dmon_active_phase.log"
+DMON_ACTIVE_LOG="${TMP_DIR}/dmon_active.log"
+DMON_OVERALL_LOG="${TMP_DIR}/dmon_overall.log"
+DMON_NSYS_LOG="${TMP_DIR}/dmon_nsys.log"
 SERVER_LOG="${TMP_DIR}/llama-server.log"
 FIRST_LOG="${TMP_DIR}/llama-server-first.log"
 NSYS_SERVER_LOG="${TMP_DIR}/nsys-server.log"
@@ -571,11 +585,18 @@ METRICS_FILE="${TMP_DIR}/metrics.txt"
 REQ_FILE="${TMP_DIR}/req.json"
 RESP_FILE="${TMP_DIR}/resp.json"
 BENCH_JSONL="${TMP_DIR}/benchmarks.jsonl"
-NSYS_REP_BASE="${TMP_DIR}/profile"
-NSYS_REP="${NSYS_REP_BASE}.nsys-rep"
-NSYS_CSV="${TMP_DIR}/nsys_stats.csv"
+NSYS_PREFILL_BASE="${TMP_DIR}/profile_prefill"
+NSYS_PREFILL_REP="${NSYS_PREFILL_BASE}.nsys-rep"
+NSYS_PREFILL_CSV="${TMP_DIR}/nsys_prefill_stats.csv"
+NSYS_DECODE_BASE="${TMP_DIR}/profile_decode"
+NSYS_DECODE_REP="${NSYS_DECODE_BASE}.nsys-rep"
+NSYS_DECODE_CSV="${TMP_DIR}/nsys_decode_stats.csv"
 
-: > "$DMON_LOG"
+: > "$DMON_BOOT_LOG"
+: > "$DMON_ACTIVE_PHASE"
+: > "$DMON_ACTIVE_LOG"
+: > "$DMON_OVERALL_LOG"
+: > "$DMON_NSYS_LOG"
 : > "$BENCH_JSONL"
 : > "$FIRST_LOG"
 
@@ -610,6 +631,34 @@ json_escape() {
       printf "%s", $0
     }
   '
+}
+
+start_dmon_phase() {
+  local phase_file="$1" is_active="${2:-0}"
+  stop_dmon_phase
+  if ! command -v nvidia-smi >/dev/null 2>&1; then
+    return 0
+  fi
+  : > "$phase_file"
+  DMON_CUR_PHASE="$phase_file"
+  DMON_CUR_ACTIVE="$is_active"
+  nvidia-smi dmon -s pucm -d 1 > "$phase_file" 2>&1 &
+  DMON_PID=$!
+}
+
+stop_dmon_phase() {
+  if [[ -n "$DMON_PID" ]]; then
+    stop_pid "$DMON_PID"
+    DMON_PID=""
+  fi
+  if [[ -n "$DMON_CUR_PHASE" && -s "$DMON_CUR_PHASE" ]]; then
+    cat "$DMON_CUR_PHASE" >> "$DMON_OVERALL_LOG"
+    if [[ "${DMON_CUR_ACTIVE:-0}" -eq 1 ]]; then
+      cat "$DMON_CUR_PHASE" >> "$DMON_ACTIVE_LOG"
+    fi
+  fi
+  DMON_CUR_PHASE=""
+  DMON_CUR_ACTIVE=0
 }
 
 capture_vram_json() {
@@ -665,6 +714,141 @@ capture_free_vram_array_json() {
     }
     END { printf "]" }
   '
+}
+
+capture_hw_gpus_json() {
+  if ! command -v nvidia-smi >/dev/null 2>&1; then
+    printf '[]'
+    return 0
+  fi
+  local raw
+  raw="$(nvidia-smi --query-gpu=index,name,pci.bus_id,pcie.link.gen.current,pcie.link.gen.max,pcie.link.width.current,pcie.link.width.max,power.limit,power.default_limit,clocks.max.sm,clocks.max.mem,clocks.current.sm,clocks.current.mem,temperature.gpu,clocks_throttle_reasons.active,clocks_throttle_reasons.sw_power_cap,clocks_throttle_reasons.hw_thermal_slowdown,clocks_throttle_reasons.hw_power_brake_slowdown --format=csv,noheader,nounits 2>/dev/null || true)"
+  if [[ -z "$raw" ]]; then
+    printf '[]'
+    return 0
+  fi
+  printf '%s\n' "$raw" | awk -F ',' '
+    function trim(s) { gsub(/^[[:space:]]+|[[:space:]]+$/, "", s); gsub(/\r/, "", s); return s }
+    function esc(s) { gsub(/\\/, "\\\\", s); gsub(/"/, "\\\"", s); return s }
+    function str_val(s,   t) {
+      t = trim(s)
+      if (tolower(t) ~ /^\[(n\/a|not supported)\]/) return ""
+      return esc(t)
+    }
+    function int_val(s,   t) {
+      t = trim(s)
+      if (t ~ /^[0-9]+(\.[0-9]+)?$/) return int(t + 0)
+      return 0
+    }
+    function flt_val(s,   t) {
+      t = trim(s)
+      if (t ~ /^[0-9]+(\.[0-9]+)?$/) return sprintf("%.2f", t + 0)
+      return "0"
+    }
+    function bool_val(s,   t) {
+      t = tolower(trim(s))
+      if (t == "active" || t == "true" || t == "1") return "true"
+      return "false"
+    }
+    BEGIN { printf "["; count = 0 }
+    /^[[:space:]]*$/ { next }
+    NF >= 18 {
+      if (count > 0) printf ","
+      printf "{\"gpu\":%d,\"name\":\"%s\",\"pci_bus_id\":\"%s\",\"pcie_gen_current\":%d,\"pcie_gen_max\":%d,\"pcie_width_current\":%d,\"pcie_width_max\":%d,\"power_limit_w\":%s,\"power_default_limit_w\":%s,\"sm_clock_max_mhz\":%d,\"mem_clock_max_mhz\":%d,\"sm_clock_current_mhz\":%d,\"mem_clock_current_mhz\":%d,\"temp_c\":%d,\"throttle_active\":\"%s\",\"throttle_sw_power_cap\":%s,\"throttle_hw_thermal\":%s,\"throttle_hw_power_brake\":%s}",
+        int_val($1), str_val($2), str_val($3),
+        int_val($4), int_val($5), int_val($6), int_val($7),
+        flt_val($8), flt_val($9),
+        int_val($10), int_val($11), int_val($12), int_val($13),
+        int_val($14), str_val($15),
+        bool_val($16), bool_val($17), bool_val($18)
+      count++
+    }
+    END { printf "]" }
+  '
+}
+
+capture_topo_json() {
+  if ! command -v nvidia-smi >/dev/null 2>&1; then
+    printf '{"topo_matrix":"","topo_links":[]}'
+    return 0
+  fi
+  local raw clean links_json matrix_esc
+  raw="$(nvidia-smi topo -m 2>/dev/null || true)"
+  if [[ -z "$raw" ]]; then
+    printf '{"topo_matrix":"","topo_links":[]}'
+    return 0
+  fi
+  clean="$(printf '%s\n' "$raw" | awk '{ gsub(/\033\[[0-9;]*[A-Za-z]/, ""); gsub(/\r/, ""); print }')"
+  links_json="$(printf '%s\n' "$clean" | awk '
+    BEGIN { printf "["; hdr = 0; count = 0; ng = 0 }
+    {
+      if (!hdr) {
+        found = 0
+        for (i = 1; i <= NF; i++) {
+          if ($i ~ /^GPU[0-9]+$/) {
+            found = 1
+          }
+        }
+        if (found) {
+          hdr = 1
+          for (i = 1; i <= NF; i++) {
+            if ($i ~ /^GPU[0-9]+$/) {
+              ng++
+              gcol[ng] = i + 1
+              gname[ng] = $i
+              idx = $i
+              sub(/^GPU/, "", idx)
+              gidx[ng] = idx + 0
+            }
+          }
+        }
+        next
+      }
+      if ($1 ~ /^GPU[0-9]+$/) {
+        src = $1
+        src_idx = src
+        sub(/^GPU/, "", src_idx)
+        src_idx = src_idx + 0
+        for (k = 1; k <= ng; k++) {
+          if (gidx[k] > src_idx && gcol[k] <= NF) {
+            lk = $(gcol[k])
+            if (lk != "" && lk != "X") {
+              gsub(/\\/, "\\\\", lk)
+              gsub(/"/, "\\\"", lk)
+              if (count > 0) printf ","
+              printf "{\"src\":\"%s\",\"dst\":\"%s\",\"link\":\"%s\"}", src, gname[k], lk
+              count++
+            }
+          }
+        }
+      }
+    }
+    END { printf "]" }
+  ')"
+  matrix_esc="$(json_escape "$clean")"
+  printf '{"topo_matrix":"%s","topo_links":%s}' "$matrix_esc" "$links_json"
+}
+
+capture_host_json() {
+  local cpu_model="" cpu_cores=0 ram_total_mib=0 ram_avail_mib=0
+  if [[ -r /proc/cpuinfo ]]; then
+    cpu_model="$(awk -F ':' '/^model name[[:space:]]*:/ { sub(/^[[:space:]]+/, "", $2); print $2; exit }' /proc/cpuinfo 2>/dev/null || true)"
+  fi
+  if command -v nproc >/dev/null 2>&1; then
+    cpu_cores="$(nproc 2>/dev/null || echo 0)"
+  fi
+  if [[ ! "$cpu_cores" =~ ^[0-9]+$ || "$cpu_cores" -eq 0 ]] && [[ -r /proc/cpuinfo ]]; then
+    cpu_cores="$(awk '/^processor[[:space:]]*:/ { c++ } END { print c + 0 }' /proc/cpuinfo 2>/dev/null || echo 0)"
+  fi
+  [[ "$cpu_cores" =~ ^[0-9]+$ ]] || cpu_cores=0
+  if [[ -r /proc/meminfo ]]; then
+    ram_total_mib="$(awk '/^MemTotal:/ { print int(($2 + 0) / 1024); exit }' /proc/meminfo 2>/dev/null || echo 0)"
+    ram_avail_mib="$(awk '/^MemAvailable:/ { print int(($2 + 0) / 1024); exit }' /proc/meminfo 2>/dev/null || echo 0)"
+  fi
+  [[ "$ram_total_mib" =~ ^[0-9]+$ ]] || ram_total_mib=0
+  [[ "$ram_avail_mib" =~ ^[0-9]+$ ]] || ram_avail_mib=0
+  printf '{"cpu_model":"%s","cpu_cores":%d,"ram_total_mib":%d,"ram_available_mib":%d}' \
+    "$(json_escape "$cpu_model")" "$cpu_cores" "$ram_total_mib" "$ram_avail_mib"
 }
 
 HEALTH_URL="http://127.0.0.1:${KGRUN_PORT}/health"
@@ -759,8 +943,12 @@ read_spec_metrics() {
 }
 
 write_prompt_payload() {
-  local target_ctx="$1" max_tokens="$2" out_file="$3"
-  awk -v model="$MODEL_ID" -v ctx="$target_ctx" -v max_tok="$max_tokens" '
+  local target_ctx="$1" max_tokens="$2" out_file="$3" cache_prompt="${4:-true}"
+  local cp_json="true"
+  if [[ "$cache_prompt" == "false" || "$cache_prompt" == "0" ]]; then
+    cp_json="false"
+  fi
+  awk -v model="$MODEL_ID" -v ctx="$target_ctx" -v max_tok="$max_tokens" -v cp="$cp_json" '
     function esc(s) { gsub(/\\/, "\\\\", s); gsub(/"/, "\\\"", s); return s }
     BEGIN {
       snippet = "func sumInts(xs []int) int { total := 0; for _, v := range xs { total += v }; return total } "
@@ -774,19 +962,15 @@ write_prompt_payload() {
       if (length(prompt) > target_bytes) {
         prompt = substr(prompt, 1, target_bytes)
       }
-      printf "{\"model\":\"%s\",\"messages\":[{\"role\":\"user\",\"content\":\"%s\"}],\"temperature\":0,\"seed\":42,\"cache_prompt\":true,\"max_tokens\":%d}\n",
-        esc(model), esc(prompt), max_tok
+      printf "{\"model\":\"%s\",\"messages\":[{\"role\":\"user\",\"content\":\"%s\"}],\"temperature\":0,\"seed\":42,\"cache_prompt\":%s,\"max_tokens\":%d}\n",
+        esc(model), esc(prompt), cp, max_tok
     }
   ' > "$out_file"
 }
 
-# Start background nvidia-smi dmon when available.
-if command -v nvidia-smi >/dev/null 2>&1; then
-  nvidia-smi dmon -s pucm -d 1 > "$DMON_LOG" 2>&1 &
-  DMON_PID=$!
-fi
-
 STARTUP_VRAM_JSON="[]"
+HW_PRE_GPUS_JSON="[]"
+HW_POST_GPUS_JSON="[]"
 FIRST_CAPTURE_DONE=0
 
 run_context_point() {
@@ -830,39 +1014,56 @@ run_context_point() {
 }
 
 if [[ ${#UBATCHES[@]} -eq 0 ]]; then
+  start_dmon_phase "$DMON_BOOT_LOG" 0
   start_server "" "$SERVER_LOG"
-  cp "$SERVER_LOG" "$FIRST_LOG"
+  stop_dmon_phase
   STARTUP_VRAM_JSON="$(capture_vram_json)"
-  FIRST_CAPTURE_DONE=1
+  HW_PRE_GPUS_JSON="$(capture_hw_gpus_json)"
+  start_dmon_phase "$DMON_ACTIVE_PHASE" 1
   for ctx in "${CONTEXTS[@]}"; do
     run_context_point "$ctx" ""
   done
+  stop_dmon_phase
+  HW_POST_GPUS_JSON="$(capture_hw_gpus_json)"
   stop_server
+  cp "$SERVER_LOG" "$FIRST_LOG"
+  FIRST_CAPTURE_DONE=1
 else
   for ub in "${UBATCHES[@]}"; do
+    start_dmon_phase "$DMON_BOOT_LOG" 0
     start_server "$ub" "$SERVER_LOG"
+    stop_dmon_phase
     if [[ $FIRST_CAPTURE_DONE -eq 0 ]]; then
-      cp "$SERVER_LOG" "$FIRST_LOG"
       STARTUP_VRAM_JSON="$(capture_vram_json)"
-      FIRST_CAPTURE_DONE=1
+      HW_PRE_GPUS_JSON="$(capture_hw_gpus_json)"
     fi
+    start_dmon_phase "$DMON_ACTIVE_PHASE" 1
     for ctx in "${CONTEXTS[@]}"; do
       run_context_point "$ctx" "$ub"
     done
+    stop_dmon_phase
+    HW_POST_GPUS_JSON="$(capture_hw_gpus_json)"
     stop_server
+    if [[ $FIRST_CAPTURE_DONE -eq 0 ]]; then
+      cp "$SERVER_LOG" "$FIRST_LOG"
+      FIRST_CAPTURE_DONE=1
+    fi
   done
 fi
 
 parse_log_hints_json() {
   local log_file="$1"
-  awk -v extra_fa="$(printf '%s ' "${EXTRA_ARGS[@]:-}")" '
+  awk -v extra_fa="$(printf '%s ' "${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}")" '
     function trim(s) { gsub(/^[[:space:]]+|[[:space:]]+$/, "", s); return s }
     function esc(s) { gsub(/\\/, "\\\\", s); gsub(/"/, "\\\"", s); return s }
     BEGIN {
       fa = "false"
+      spec_cli = ""
+      raw_n = split(trim(extra_fa), rtoks, /[[:space:]]+/)
       n_toks = split(tolower(trim(extra_fa)), toks, /[[:space:]]+/)
       for (i = 1; i <= n_toks; i++) {
         t = toks[i]
+        rt = rtoks[i]
         if (t == "--flash-attn" || t == "-fa") {
           nxt = (i < n_toks ? toks[i + 1] : "")
           if (nxt == "off" || nxt == "0" || nxt == "false" || nxt == "disabled") {
@@ -876,31 +1077,51 @@ parse_log_hints_json() {
           val = substr(t, index(t, "=") + 1)
           if (val == "off" || val == "0" || val == "false" || val == "disabled") fa = "false"
           else fa = "true"
+        } else if (t == "--spec-type") {
+          rnxt = (i < raw_n ? rtoks[i + 1] : "")
+          if (rnxt != "") {
+            spec_cli = "cli:--spec-type=" rnxt
+            i++
+          }
+        } else if (t ~ /^--spec-type=/) {
+          rval = substr(rt, index(rt, "=") + 1)
+          if (rval != "") spec_cli = "cli:--spec-type=" rval
         }
       }
-      kv = ""
-      ls = ""
-      spec = ""
+      kv = ""; kv_cnt = 0
+      ls = ""; ls_cnt = 0
+      spec = ""; spec_cnt = 0
+      cg = ""; cg_cnt = 0
     }
     {
-      low = tolower($0)
-      if (low ~ /flash[_ ]attn/) {
-        if (low ~ /(flash[_ ]attn[[:space:]]*[:=][[:space:]]*(1|true|on|enabled))/) fa = "true"
-        else if (low ~ /(flash[_ ]attn[[:space:]]*[:=][[:space:]]*(0|false|off|disabled))/) fa = "false"
+      line = trim($0)
+      if (line == "") next
+      low = tolower(line)
+      if (low ~ /flash[_ -]?attn/) {
+        if (low ~ /flash[_ -]?attn(_type)?[[:space:]]*[:=][[:space:]]*(1|true|on|enabled|auto[[:space:]]*\(enabled\))/) fa = "true"
+        else if (low ~ /flash[_ -]?attn(_type)?[[:space:]]*[:=][[:space:]]*(0|false|off|disabled|auto[[:space:]]*\(disabled\))/) fa = "false"
       }
-      if (kv == "" && low ~ /(kv buffer|kv_cache|kv cache|cache_type|-ctk)/) {
-        kv = trim($0)
+      if (kv_cnt < 4 && low ~ /(kv buffer|kv_cache|kv cache|cache_type|-ctk|type_k[[:space:]]*=|llama_memory_hybrid|llama_memory_recurrent|llama_memory_breakdown_print|rs buffer|kv self)/) {
+        kv = (kv == "" ? line : kv " | " line)
+        kv_cnt++
       }
-      if (ls == "" && low ~ /(split[-_ ]mode|layer split|offloaded|pipeline)/) {
-        ls = trim($0)
+      if (ls_cnt < 4 && low ~ /(split[-_ ]mode|layer split|offloaded|pipeline|model buffer size|ggml_cuda_init: found|device [0-9]+:)/) {
+        ls = (ls == "" ? line : ls " | " line)
+        ls_cnt++
       }
-      if (spec == "" && low ~ /(speculative|draft|nextn|mtp)/) {
-        spec = trim($0)
+      if (spec_cnt < 2 && low ~ /(speculative|spec_type|ngram[-_ ]mod|ngram[-_ ]cache|draft|nextn|mtp)/) {
+        spec = (spec == "" ? line : spec " | " line)
+        spec_cnt++
+      }
+      if (cg_cnt < 2 && low ~ /(cuda[_ ]graph|use_graphs|graph_reserve|compute buffer size)/) {
+        cg = (cg == "" ? line : cg " | " line)
+        cg_cnt++
       }
     }
     END {
-      printf "{\"flash_attn\":%s,\"kv_cache\":\"%s\",\"layer_split\":\"%s\",\"speculative_init\":\"%s\"}",
-        fa, esc(kv), esc(ls), esc(spec)
+      if (spec == "" && spec_cli != "") spec = spec_cli
+      printf "{\"flash_attn\":%s,\"kv_cache\":\"%s\",\"layer_split\":\"%s\",\"speculative_init\":\"%s\",\"cuda_graphs\":\"%s\"}",
+        fa, esc(kv), esc(ls), esc(spec), esc(cg)
     }
   ' "$log_file"
 }
@@ -909,7 +1130,8 @@ LOG_HINTS_JSON="$(parse_log_hints_json "$FIRST_LOG")"
 
 # Parse nsys stats CSV output with pure awk.
 parse_nsys_csv_json() {
-  local csv_file="$1" rep_path="$2"
+  local csv_file="$1" rep_path="$2" wall_ms="${3:-0}"
+  [[ "$wall_ms" =~ ^[0-9]+$ ]] || wall_ms=0
   local kernels_tsv="${TMP_DIR}/nsys_kernels.tsv"
   local meta_file="${TMP_DIR}/nsys_meta.tsv"
   : > "$kernels_tsv"
@@ -961,6 +1183,7 @@ parse_nsys_csv_json() {
       col_pct = 0; col_tot = 0; col_inst = 0; col_name = 0; col_op = 0
       htod = 0; dtoh = 0; dtod = 0
       graph_calls = 0; launch_calls = 0
+      kern_sum = 0
     }
     {
       line = $0
@@ -1000,6 +1223,7 @@ parse_nsys_csv_json() {
       if (section == "kern" && col_name > 0) {
         name = f[col_name]
         gsub(/\t/, " ", name)
+        kern_sum += tot
         printf "%.0f\t%.2f\t%.0f\t%s\n", tot, pct, inst, name > kout
       } else if (section == "mem" && col_op > 0) {
         op = tolower(f[col_op])
@@ -1013,22 +1237,28 @@ parse_nsys_csv_json() {
       }
     }
     END {
-      printf "%.0f\t%.0f\t%.0f\t%.0f\t%.0f\n", htod, dtoh, dtod, graph_calls, launch_calls > mout
+      printf "%.0f\t%.0f\t%.0f\t%.0f\t%.0f\t%.0f\n", htod, dtoh, dtod, graph_calls, launch_calls, kern_sum > mout
     }
   ' "$csv_file"
 
-  local htod dtoh dtod graph_calls launch_calls ratio eager top_kernels_json
-  IFS=$'\t' read -r htod dtoh dtod graph_calls launch_calls < "$meta_file"
+  local htod dtoh dtod graph_calls launch_calls kern_sum ratio kw_ratio eager top_kernels_json
+  IFS=$'\t' read -r htod dtoh dtod graph_calls launch_calls kern_sum < "$meta_file"
   htod="${htod:-0}"
   dtoh="${dtoh:-0}"
   dtod="${dtod:-0}"
   graph_calls="${graph_calls:-0}"
   launch_calls="${launch_calls:-0}"
+  kern_sum="${kern_sum:-0}"
 
   if (( launch_calls > 0 )); then
     ratio="$(awk -v g="$graph_calls" -v l="$launch_calls" 'BEGIN { printf "%.4f", g / l }')"
   else
     ratio="0"
+  fi
+  if (( wall_ms > 0 )); then
+    kw_ratio="$(awk -v k="$kern_sum" -v w="$wall_ms" 'BEGIN { printf "%.4f", k / (w * 1000000.0) }')"
+  else
+    kw_ratio="0"
   fi
   if (( graph_calls == 0 && launch_calls > 0 )); then
     eager="true"
@@ -1051,8 +1281,8 @@ parse_nsys_csv_json() {
     top_kernels_json="[]"
   fi
 
-  printf '{"enabled":true,"report_path":"%s","top_kernels":%s,"memory_transfers":{"htod_ns":%s,"dtoh_ns":%s,"dtod_ns":%s},"cuda_graphs":{"cuda_graph_launch_calls":%s,"cuda_launch_kernel_calls":%s,"graph_to_kernel_ratio":%s,"eager_fallback":%s}}' \
-    "$(json_escape "$rep_path")" "$top_kernels_json" "$htod" "$dtoh" "$dtod" "$graph_calls" "$launch_calls" "$ratio" "$eager"
+  printf '{"enabled":true,"report_path":"%s","capture_wall_ms":%s,"gpu_kernel_sum_ns":%s,"kernel_to_wall_ratio":%s,"top_kernels":%s,"memory_transfers":{"htod_ns":%s,"dtoh_ns":%s,"dtod_ns":%s},"cuda_graphs":{"cuda_graph_launch_calls":%s,"cuda_launch_kernel_calls":%s,"graph_to_kernel_ratio":%s,"eager_fallback":%s}}' \
+    "$(json_escape "$rep_path")" "$wall_ms" "$kern_sum" "$kw_ratio" "$top_kernels_json" "$htod" "$dtoh" "$dtod" "$graph_calls" "$launch_calls" "$ratio" "$eager"
 }
 
 NSYS_JSON=""
@@ -1078,41 +1308,90 @@ esac
 
 if [[ $run_nsys -eq 1 ]]; then
   stop_server
+  start_dmon_phase "$DMON_NSYS_LOG" 0
   nsys_ub=""
   if [[ ${#UBATCHES[@]} -gt 0 ]]; then
     nsys_ub="${UBATCHES[0]}"
   fi
   build_server_args "$nsys_ub"
   : > "$NSYS_SERVER_LOG"
+  NSYS_SESSION="kgrun-prof-$$"
+  NSYS_SESSION_ACTIVE=1
   env CUDA_VISIBLE_DEVICES="${CUDA_DEVS:-0}" \
-    nsys profile --cuda-graph-trace=node --kill=sigterm --force-overwrite=true -o "$NSYS_REP_BASE" \
+    nsys launch --trace=cuda --cuda-graph-trace=node --session-new="$NSYS_SESSION" \
     "$LLAMA_BIN" "${SERVER_ARGS[@]}" </dev/null >> "$NSYS_SERVER_LOG" 2>&1 &
   NSYS_PID=$!
 
+  prefill_wall_ms=0
+  decode_wall_ms=0
   if wait_for_health "$NSYS_PID" "$NSYS_SERVER_LOG"; then
-    write_prompt_payload 512 16 "$REQ_FILE"
+    # Warmup excludes model load and CUDA graph capture from subsequent nsys windows.
+    write_prompt_payload 128 4 "$REQ_FILE" "true"
     curl -fsS --max-time 60 -H "Content-Type: application/json" -d @"$REQ_FILE" "$CHAT_URL" >/dev/null 2>&1 || true
+
+    # Isolated prefill capture (uncached prompt, 1 output token).
+    write_prompt_payload 512 1 "$REQ_FILE" "false"
+    nsys start --session="$NSYS_SESSION" --force-overwrite=true -o "$NSYS_PREFILL_BASE" >/dev/null 2>&1 || true
+    p_t0="$(now_ms)"
+    curl -fsS --max-time 60 -H "Content-Type: application/json" -d @"$REQ_FILE" "$CHAT_URL" >/dev/null 2>&1 || true
+    p_t1="$(now_ms)"
+    prefill_wall_ms="$(elapsed_ms "$p_t0" "$p_t1")"
+    nsys stop --session="$NSYS_SESSION" >/dev/null 2>&1 || true
+
+    # Isolated decode capture (cached prompt, 32 output tokens).
+    write_prompt_payload 512 32 "$REQ_FILE" "true"
+    nsys start --session="$NSYS_SESSION" --force-overwrite=true -o "$NSYS_DECODE_BASE" >/dev/null 2>&1 || true
+    d_t0="$(now_ms)"
+    curl -fsS --max-time 60 -H "Content-Type: application/json" -d @"$REQ_FILE" "$CHAT_URL" >/dev/null 2>&1 || true
+    d_t1="$(now_ms)"
+    decode_wall_ms="$(elapsed_ms "$d_t0" "$d_t1")"
+    nsys stop --session="$NSYS_SESSION" >/dev/null 2>&1 || true
   fi
 
+  nsys shutdown --session="$NSYS_SESSION" --kill=sigterm >/dev/null 2>&1 || true
+  NSYS_SESSION_ACTIVE=0
   stop_pid "$NSYS_PID" 250
   NSYS_PID=""
+  stop_dmon_phase
 
-  if [[ -f "$NSYS_REP" ]]; then
-    if nsys stats --report cuda_gpu_kern_sum,cuda_gpu_mem_time_sum,cuda_api_sum --format csv "$NSYS_REP" > "$NSYS_CSV" 2>/dev/null; then
-      NSYS_JSON="$(parse_nsys_csv_json "$NSYS_CSV" "$NSYS_REP")"
+  prefill_ok=0
+  prefill_json='{"enabled":false,"reason":"nsys_report_missing"}'
+  if [[ -f "$NSYS_PREFILL_REP" ]]; then
+    if nsys stats --report cuda_gpu_kern_sum,cuda_gpu_mem_time_sum,cuda_api_sum --format csv "$NSYS_PREFILL_REP" > "$NSYS_PREFILL_CSV" 2>/dev/null; then
+      prefill_json="$(parse_nsys_csv_json "$NSYS_PREFILL_CSV" "$NSYS_PREFILL_REP" "$prefill_wall_ms")"
+      prefill_ok=1
     else
-      NSYS_JSON="$(printf '{"enabled":false,"reason":"nsys_stats_failed"}')"
+      prefill_json='{"enabled":false,"reason":"nsys_stats_failed"}'
     fi
+  fi
+
+  decode_ok=0
+  decode_json='{"enabled":false,"reason":"nsys_report_missing"}'
+  if [[ -f "$NSYS_DECODE_REP" ]]; then
+    if nsys stats --report cuda_gpu_kern_sum,cuda_gpu_mem_time_sum,cuda_api_sum --format csv "$NSYS_DECODE_REP" > "$NSYS_DECODE_CSV" 2>/dev/null; then
+      decode_json="$(parse_nsys_csv_json "$NSYS_DECODE_CSV" "$NSYS_DECODE_REP" "$decode_wall_ms")"
+      decode_ok=1
+    else
+      decode_json='{"enabled":false,"reason":"nsys_stats_failed"}'
+    fi
+  fi
+
+  if [[ $decode_ok -eq 1 ]]; then
+    primary_inner="${decode_json#\{}"
+    primary_inner="${primary_inner%\}}"
+    NSYS_JSON="$(printf '{"capture_mode":"interactive_isolated",%s,"prefill":%s,"decode":%s}' "$primary_inner" "$prefill_json" "$decode_json")"
+  elif [[ $prefill_ok -eq 1 ]]; then
+    primary_inner="${prefill_json#\{}"
+    primary_inner="${primary_inner%\}}"
+    NSYS_JSON="$(printf '{"capture_mode":"interactive_isolated",%s,"prefill":%s,"decode":%s}' "$primary_inner" "$prefill_json" "$decode_json")"
   else
-    NSYS_JSON="$(printf '{"enabled":false,"reason":"nsys_report_missing"}')"
+    NSYS_JSON="$(printf '{"enabled":false,"capture_mode":"interactive_isolated","reason":"nsys_report_missing","prefill":%s,"decode":%s}' "$prefill_json" "$decode_json")"
   fi
 else
-  NSYS_JSON="$(printf '{"enabled":false,"reason":"%s"}' "$(json_escape "$nsys_skip_reason")")"
+  NSYS_JSON="$(printf '{"enabled":false,"capture_mode":"interactive_isolated","reason":"%s"}' "$(json_escape "$nsys_skip_reason")")"
 fi
 
-# Stop nvidia-smi dmon and aggregate per-GPU metrics.
-stop_pid "$DMON_PID"
-DMON_PID=""
+stop_dmon_phase
 
 parse_dmon_json() {
   local dfile="$1"
@@ -1122,8 +1401,7 @@ parse_dmon_json() {
   fi
   awk '
     BEGIN {
-      col_gpu = 1; col_pwr = 2; col_sm = 5; col_mem = 6; col_clk = 10
-      header_seen = 0
+      col_gpu = 1; col_pwr = 2; col_gtemp = 3; col_sm = 5; col_mem = 6; col_mclk = 11; col_clk = 12
     }
     /^[[:space:]]*#/ {
       hdr = $0
@@ -1131,34 +1409,40 @@ parse_dmon_json() {
       gsub(/^[[:space:]]+|[[:space:]]+$/, "", hdr)
       if (tolower(hdr) ~ /^gpu[[:space:]]+/) {
         nh = split(tolower(hdr), hcols, /[[:space:]]+/)
-        cg = 0; cp = 0; cs = 0; cm = 0; cc = 0
+        cg = 0; cp = 0; ct = 0; cs = 0; cm = 0; cmc = 0; cc = 0
         for (i = 1; i <= nh; i++) {
           if (hcols[i] == "gpu") cg = i
           else if (hcols[i] == "pwr") cp = i
+          else if (hcols[i] == "gtemp") ct = i
           else if (hcols[i] == "sm") cs = i
           else if (hcols[i] == "mem") cm = i
+          else if (hcols[i] == "mclk") cmc = i
           else if (hcols[i] == "pclk") cc = i
         }
         if (cg > 0) col_gpu = cg
         if (cp > 0) col_pwr = cp
+        if (ct > 0) col_gtemp = ct
         if (cs > 0) col_sm = cs
         if (cm > 0) col_mem = cm
+        if (cmc > 0) col_mclk = cmc
         if (cc > 0) col_clk = cc
-        header_seen = 1
       }
       next
     }
     /^[[:space:]]*$/ { next }
     NF >= col_gpu && $(col_gpu) ~ /^[0-9]+$/ {
       g = $(col_gpu) + 0
-      pwr = (col_pwr <= NF && $(col_pwr) ~ /^[0-9]+(\.[0-9]+)?$/ ? $(col_pwr) + 0 : -1)
-      sm  = (col_sm  <= NF && $(col_sm)  ~ /^[0-9]+(\.[0-9]+)?$/ ? $(col_sm)  + 0 : -1)
-      mem = (col_mem <= NF && $(col_mem) ~ /^[0-9]+(\.[0-9]+)?$/ ? $(col_mem) + 0 : -1)
-      clk = (col_clk <= NF && $(col_clk) ~ /^[0-9]+(\.[0-9]+)?$/ ? $(col_clk) + 0 : -1)
+      pwr  = (col_pwr   <= NF && $(col_pwr)   ~ /^[0-9]+(\.[0-9]+)?$/ ? $(col_pwr)   + 0 : -1)
+      gt   = (col_gtemp <= NF && $(col_gtemp) ~ /^[0-9]+(\.[0-9]+)?$/ ? $(col_gtemp) + 0 : -1)
+      sm   = (col_sm    <= NF && $(col_sm)    ~ /^[0-9]+(\.[0-9]+)?$/ ? $(col_sm)    + 0 : -1)
+      mem  = (col_mem   <= NF && $(col_mem)   ~ /^[0-9]+(\.[0-9]+)?$/ ? $(col_mem)   + 0 : -1)
+      mclk = (col_mclk  <= NF && $(col_mclk)  ~ /^[0-9]+(\.[0-9]+)?$/ ? $(col_mclk)  + 0 : -1)
+      clk  = (col_clk   <= NF && $(col_clk)   ~ /^[0-9]+(\.[0-9]+)?$/ ? $(col_clk)   + 0 : -1)
       seen[g] = 1
       cnt[g]++
       if (sm >= 0) {
         sm_sum[g] += sm; sm_cnt[g]++
+        if (sm > 0) sm_act[g]++
         if (!sm_has[g] || sm > sm_pk[g]) { sm_pk[g] = sm; sm_has[g] = 1 }
       }
       if (mem >= 0) {
@@ -1172,6 +1456,14 @@ parse_dmon_json() {
       if (clk >= 0) {
         clk_sum[g] += clk; clk_cnt[g]++
         if (!clk_has[g] || clk > clk_pk[g]) { clk_pk[g] = clk; clk_has[g] = 1 }
+      }
+      if (gt >= 0) {
+        gt_sum[g] += gt; gt_cnt[g]++
+        if (!gt_has[g] || gt > gt_pk[g]) { gt_pk[g] = gt; gt_has[g] = 1 }
+      }
+      if (mclk >= 0) {
+        mclk_sum[g] += mclk; mclk_cnt[g]++
+        if (!mclk_has[g] || mclk > mclk_pk[g]) { mclk_pk[g] = mclk; mclk_has[g] = 1 }
       }
     }
     END {
@@ -1191,15 +1483,36 @@ parse_dmon_json() {
         mem_avg = (mem_cnt[g] > 0 ? mem_sum[g] / mem_cnt[g] : 0)
         pwr_avg = (pwr_cnt[g] > 0 ? pwr_sum[g] / pwr_cnt[g] : 0)
         clk_avg = (clk_cnt[g] > 0 ? clk_sum[g] / clk_cnt[g] : 0)
-        printf "{\"gpu\":%d,\"sm_avg_pct\":%.2f,\"sm_peak_pct\":%.2f,\"mem_avg_pct\":%.2f,\"mem_peak_pct\":%.2f,\"power_avg_w\":%.2f,\"power_peak_w\":%.2f,\"sm_clock_avg_mhz\":%.2f,\"sm_clock_peak_mhz\":%.2f,\"samples\":%d}",
-          g, sm_avg, sm_pk[g] + 0, mem_avg, mem_pk[g] + 0, pwr_avg, pwr_pk[g] + 0, clk_avg, clk_pk[g] + 0, cnt[g]
+        gt_avg = (gt_cnt[g] > 0 ? gt_sum[g] / gt_cnt[g] : 0)
+        mclk_avg = (mclk_cnt[g] > 0 ? mclk_sum[g] / mclk_cnt[g] : 0)
+        act_cnt = sm_act[g] + 0
+        act_duty = (cnt[g] > 0 ? (100.0 * act_cnt / cnt[g]) : 0)
+        printf "{\"gpu\":%d,\"sm_avg_pct\":%.2f,\"sm_peak_pct\":%.2f,\"mem_avg_pct\":%.2f,\"mem_peak_pct\":%.2f,\"power_avg_w\":%.2f,\"power_peak_w\":%.2f,\"sm_clock_avg_mhz\":%.2f,\"sm_clock_peak_mhz\":%.2f,\"gtemp_avg_c\":%.2f,\"gtemp_peak_c\":%.2f,\"mclk_avg_mhz\":%.2f,\"mclk_peak_mhz\":%.2f,\"active_samples\":%d,\"active_duty_pct\":%.2f,\"samples\":%d}",
+          g, sm_avg, sm_pk[g] + 0, mem_avg, mem_pk[g] + 0, pwr_avg, pwr_pk[g] + 0, clk_avg, clk_pk[g] + 0, gt_avg, gt_pk[g] + 0, mclk_avg, mclk_pk[g] + 0, act_cnt, act_duty, cnt[g]
       }
       printf "]"
     }
   ' "$dfile"
 }
 
-DMON_JSON="$(parse_dmon_json "$DMON_LOG")"
+DMON_ACTIVE_JSON="$(parse_dmon_json "$DMON_ACTIVE_LOG")"
+DMON_OVERALL_JSON="$(parse_dmon_json "$DMON_OVERALL_LOG")"
+if [[ "$DMON_ACTIVE_JSON" != "[]" ]]; then
+  DMON_JSON="$DMON_ACTIVE_JSON"
+else
+  DMON_JSON="$DMON_OVERALL_JSON"
+fi
+
+NVSMI_AVAIL="false"
+if command -v nvidia-smi >/dev/null 2>&1; then
+  NVSMI_AVAIL="true"
+fi
+TOPO_JSON="$(capture_topo_json)"
+HOST_JSON="$(capture_host_json)"
+TOPO_INNER="${TOPO_JSON#\{}"
+TOPO_INNER="${TOPO_INNER%\}}"
+HARDWARE_PROFILE_JSON="$(printf '{"nvidia_smi_available":%s,%s,"host":%s,"pre_bench":%s,"post_bench":%s}' \
+  "$NVSMI_AVAIL" "$TOPO_INNER" "$HOST_JSON" "$HW_PRE_GPUS_JSON" "$HW_POST_GPUS_JSON")"
 
 BENCH_ARRAY_JSON="$(awk '
   BEGIN { printf "["; c = 0 }
@@ -1213,7 +1526,7 @@ BENCH_ARRAY_JSON="$(awk '
 
 TIMESTAMP_UTC="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
 OUT_TMP="${OUT_PATH}.tmp.$$"
-printf '{"timestamp_utc":"%s","model_id":"%s","model_name":"%s","split_mode":"%s","kv_type":"%s","n_ctx":%s,"cuda_visible_devices":"%s","startup_vram":%s,"log_hints":%s,"benchmarks":%s,"nsys":%s,"dmon":%s}\n' \
+printf '{"timestamp_utc":"%s","model_id":"%s","model_name":"%s","split_mode":"%s","kv_type":"%s","n_ctx":%s,"cuda_visible_devices":"%s","startup_vram":%s,"log_hints":%s,"benchmarks":%s,"nsys":%s,"dmon":%s,"dmon_active":%s,"dmon_overall":%s,"hardware_profile":%s}\n' \
   "$TIMESTAMP_UTC" \
   "$(json_escape "$MODEL_ID")" \
   "$(json_escape "$MODEL_NAME")" \
@@ -1225,7 +1538,10 @@ printf '{"timestamp_utc":"%s","model_id":"%s","model_name":"%s","split_mode":"%s
   "$LOG_HINTS_JSON" \
   "$BENCH_ARRAY_JSON" \
   "$NSYS_JSON" \
-  "$DMON_JSON" > "$OUT_TMP"
+  "$DMON_JSON" \
+  "$DMON_ACTIVE_JSON" \
+  "$DMON_OVERALL_JSON" \
+  "$HARDWARE_PROFILE_JSON" > "$OUT_TMP"
 mv -f "$OUT_TMP" "$OUT_PATH"
 
 printf 'Profile complete: model=%s out=%s\n' "$MODEL_ID" "$OUT_PATH"

@@ -2555,6 +2555,7 @@ func assertTelemetryBootRequiredKeys(t *testing.T, raw []byte) map[string]json.R
 		"spec_type",
 		"metrics_enabled",
 		"gpus",
+		"hardware_profile",
 	)
 	return obj
 }
@@ -2770,6 +2771,7 @@ fi
 case "${1:-}" in
   dmon)
     printf '%s\n' "$$" >> "$STATE_DIR/dmon.pids.log"
+    printf '%s\n' "$*" >> "$STATE_DIR/dmon.args.log"
     printf '0 65 59 62 35 42\n'
     exec -a nvidia-smi sleep 300
     ;;
@@ -2826,6 +2828,10 @@ esac
 	csvData, err := os.ReadFile(dmonCSV)
 	if err != nil || !strings.Contains(string(csvData), "0 65 59 62 35 42") {
 		t.Fatalf("expected dmon.csv sample row, err=%v data=%q", err, string(csvData))
+	}
+	dmonArgs := readLines(t, filepath.Join(h.stateDir, "dmon.args.log"))
+	if len(dmonArgs) != 1 || !strings.Contains(dmonArgs[0], "-o DT") {
+		t.Fatalf("expected nvidia-smi dmon invocation with -o DT, got %v", dmonArgs)
 	}
 
 	// Reconfigure server with KGRUN_TELEMETRY=0: old dmon PID must be terminated and dmon.pid removed.
@@ -2973,5 +2979,328 @@ esac
 	}
 	if _, err := os.Stat(dmonFIFO); !os.IsNotExist(err) {
 		t.Fatalf("expected .dmon.fifo removed after reconfigure stop")
+	}
+}
+
+type hardwareTopoLink struct {
+	GPUA int    `json:"gpu_a"`
+	GPUB int    `json:"gpu_b"`
+	Link string `json:"link"`
+}
+
+type hardwareHostInfo struct {
+	CPUCores        int    `json:"cpu_cores"`
+	CPUModel        string `json:"cpu_model"`
+	RAMTotalMiB     int    `json:"ram_total_mib"`
+	RAMAvailableMiB int    `json:"ram_available_mib"`
+}
+
+type hardwareGPUInfo struct {
+	Index                 int     `json:"index"`
+	Name                  string  `json:"name"`
+	PCIBusID              string  `json:"pci_bus_id"`
+	PCIeGenCurrent        int     `json:"pcie_gen_current"`
+	PCIeGenMax            int     `json:"pcie_gen_max"`
+	PCIeWidthCurrent      int     `json:"pcie_width_current"`
+	PCIeWidthMax          int     `json:"pcie_width_max"`
+	PowerLimitW           float64 `json:"power_limit_w"`
+	PowerDefaultLimitW    float64 `json:"power_default_limit_w"`
+	ClocksMaxSMMHz        int     `json:"clocks_max_sm_mhz"`
+	ClocksMaxMemMHz       int     `json:"clocks_max_mem_mhz"`
+	ClocksCurrentSMMHz    int     `json:"clocks_current_sm_mhz"`
+	ClocksCurrentMemMHz   int     `json:"clocks_current_mem_mhz"`
+	TempGPUC              int     `json:"temp_gpu_c"`
+	ThrottleReasonsActive string  `json:"throttle_reasons_active"`
+	ThrottleSWPowerCap    bool    `json:"throttle_sw_power_cap"`
+	ThrottleHWThermal     bool    `json:"throttle_hw_thermal"`
+	ThrottleHWPowerBrake  bool    `json:"throttle_hw_power_brake"`
+}
+
+type hardwareProfilePayload struct {
+	NvidiaSMIAvailable bool               `json:"nvidia_smi_available"`
+	TopoMatrix         string             `json:"topo_matrix"`
+	TopoLinks          []hardwareTopoLink `json:"topo_links"`
+	GPUs               []hardwareGPUInfo  `json:"gpus"`
+	Host               hardwareHostInfo   `json:"host"`
+}
+
+func TestBootstrapHardwareProfile(t *testing.T) {
+	t.Run("with_nvidia_smi", func(t *testing.T) {
+		h := newBootstrapHarness(t)
+		fakeSMI := `#!/usr/bin/env bash
+set -euo pipefail
+if [[ $# -eq 0 ]]; then
+  printf '| NVIDIA-SMI 570.124.06    Driver Version: 570.124.06    CUDA Version: 13.0 |\n'
+  exit 0
+fi
+if [[ "${1:-}" == "topo" && "${2:-}" == "-m" ]]; then
+  printf '\033[1m\tGPU0\tGPU1\tCPU Affinity\tNUMA Affinity\033[0m\n'
+  printf 'GPU0\t X \tPHB\t0-3\t0\n'
+  printf 'GPU1\tPHB\t X \t0-3\t0\n'
+  printf '\nLegend:\n  X    = Self\n  PHB  = Connection traversing PCIe as well as a PCIe Host Bridge\n'
+  exit 0
+fi
+case "$*" in
+  *pcie.link.gen.current*)
+    printf '0, Tesla T4, 00000000:00:04.0, 3, 3, 16, 16, 70.00, 70.00, 1590, 5001, 1590, 5001, 64, 0x0000000000000004, Active, Not Active, Not Active\n'
+    printf '1, Tesla T4, 00000000:00:05.0, [N/A], 3, 16, [Not Supported], 70.00, N/A, 1590, 5001, [N/A], 5001, 62, [N/A], Not Active, Not Active, Active\n'
+    ;;
+  *--query-gpu*)
+    printf '0, Tesla T4, 128, 15360, 570.124.06, 15232\n'
+    printf '1, Tesla T4, 64, 15360, 570.124.06, 15296\n'
+    ;;
+esac
+`
+		if err := os.WriteFile(filepath.Join(h.binDir, "nvidia-smi"), []byte(fakeSMI), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		out, err := h.runEnv()
+		if err != nil {
+			t.Fatalf("run failed: %v\noutput:\n%s", err, out)
+		}
+		assertNoTelemetryTempFiles(t, h.kgrunDir)
+
+		raw, err := os.ReadFile(filepath.Join(h.kgrunDir, "telemetry_boot.json"))
+		if err != nil {
+			t.Fatalf("read telemetry_boot.json: %v", err)
+		}
+		obj := assertTelemetryBootRequiredKeys(t, raw)
+
+		var hp hardwareProfilePayload
+		if err := json.Unmarshal(obj["hardware_profile"], &hp); err != nil {
+			t.Fatalf("unmarshal hardware_profile: %v\nraw=%s", err, string(obj["hardware_profile"]))
+		}
+		if !hp.NvidiaSMIAvailable {
+			t.Fatalf("expected nvidia_smi_available=true")
+		}
+		if strings.Contains(hp.TopoMatrix, "\x1b[") {
+			t.Fatalf("expected ANSI sequences stripped from topo_matrix, got %q", hp.TopoMatrix)
+		}
+		if !strings.Contains(hp.TopoMatrix, "PHB") {
+			t.Fatalf("expected PHB in topo_matrix, got %q", hp.TopoMatrix)
+		}
+		wantLinks := []hardwareTopoLink{{GPUA: 0, GPUB: 1, Link: "PHB"}}
+		if !reflect.DeepEqual(hp.TopoLinks, wantLinks) {
+			t.Fatalf("topo_links mismatch:\n got: %+v\nwant: %+v", hp.TopoLinks, wantLinks)
+		}
+		if len(hp.GPUs) != 2 {
+			t.Fatalf("expected 2 hardware gpu entries, got %d: %+v", len(hp.GPUs), hp.GPUs)
+		}
+		g0 := hp.GPUs[0]
+		if g0.Index != 0 || g0.Name != "Tesla T4" || g0.PCIBusID != "00000000:00:04.0" {
+			t.Fatalf("unexpected gpu0 identity: %+v", g0)
+		}
+		if g0.PCIeGenCurrent != 3 || g0.PCIeGenMax != 3 || g0.PCIeWidthCurrent != 16 || g0.PCIeWidthMax != 16 {
+			t.Fatalf("unexpected gpu0 PCIe: %+v", g0)
+		}
+		if g0.PowerLimitW != 70 || g0.PowerDefaultLimitW != 70 || g0.ClocksMaxSMMHz != 1590 || g0.ClocksMaxMemMHz != 5001 {
+			t.Fatalf("unexpected gpu0 power/clocks: %+v", g0)
+		}
+		if g0.ClocksCurrentSMMHz != 1590 || g0.ClocksCurrentMemMHz != 5001 || g0.TempGPUC != 64 {
+			t.Fatalf("unexpected gpu0 current clocks/temp: %+v", g0)
+		}
+		if g0.ThrottleReasonsActive != "0x0000000000000004" || !g0.ThrottleSWPowerCap || g0.ThrottleHWThermal || g0.ThrottleHWPowerBrake {
+			t.Fatalf("unexpected gpu0 throttle flags: %+v", g0)
+		}
+		// GPU 1 verifies [N/A] / [Not Supported] / N/A degradation
+		g1 := hp.GPUs[1]
+		if g1.PCIeGenCurrent != 0 || g1.PCIeWidthMax != 0 || g1.PowerDefaultLimitW != 0 || g1.ClocksCurrentSMMHz != 0 {
+			t.Fatalf("expected [N/A] numeric fields coerced to 0 on gpu1, got %+v", g1)
+		}
+		if g1.ThrottleReasonsActive != "" || g1.ThrottleSWPowerCap || g1.ThrottleHWThermal || !g1.ThrottleHWPowerBrake {
+			t.Fatalf("unexpected gpu1 throttle flags: %+v", g1)
+		}
+		if hp.Host.CPUCores <= 0 || hp.Host.RAMTotalMiB <= 0 {
+			t.Fatalf("expected positive host cpu_cores and ram_total_mib, got %+v", hp.Host)
+		}
+	})
+
+	t.Run("without_nvidia_smi", func(t *testing.T) {
+		h := newBootstrapHarness(t)
+		restricted := restrictedPathWithoutNvidiaSmi(t, h)
+		out, err := h.runEnv("PATH=" + restricted)
+		if err != nil {
+			t.Fatalf("run without nvidia-smi failed: %v\noutput:\n%s", err, out)
+		}
+		assertNoTelemetryTempFiles(t, h.kgrunDir)
+
+		raw, err := os.ReadFile(filepath.Join(h.kgrunDir, "telemetry_boot.json"))
+		if err != nil {
+			t.Fatalf("read telemetry_boot.json: %v", err)
+		}
+		obj := assertTelemetryBootRequiredKeys(t, raw)
+
+		var hp hardwareProfilePayload
+		if err := json.Unmarshal(obj["hardware_profile"], &hp); err != nil {
+			t.Fatalf("unmarshal hardware_profile: %v\nraw=%s", err, string(obj["hardware_profile"]))
+		}
+		if hp.NvidiaSMIAvailable {
+			t.Fatalf("expected nvidia_smi_available=false")
+		}
+		if hp.TopoMatrix != "" {
+			t.Fatalf("expected empty topo_matrix, got %q", hp.TopoMatrix)
+		}
+		if hp.TopoLinks == nil || len(hp.TopoLinks) != 0 {
+			t.Fatalf("expected empty topo_links array, got %+v", hp.TopoLinks)
+		}
+		if hp.GPUs == nil || len(hp.GPUs) != 0 {
+			t.Fatalf("expected empty gpus array, got %+v", hp.GPUs)
+		}
+		if hp.Host.CPUCores <= 0 || hp.Host.RAMTotalMiB <= 0 {
+			t.Fatalf("expected positive host cpu_cores and ram_total_mib without nvidia-smi, got %+v", hp.Host)
+		}
+	})
+}
+
+func TestBootstrapFlashAttnLogFallback(t *testing.T) {
+	cases := []struct {
+		name     string
+		logLines string
+		want     string
+	}{
+		{
+			name:     "offloaded_and_offset_with_auto",
+			logLines: "llama_model_load: offloaded 41/41 layers to GPU\nllama_init: offset=16\ncommon_init_from_params: flash_attn_type = auto\n",
+			want:     "on",
+		},
+		{
+			name:     "offloaded_with_enabled",
+			logLines: "llama_model_load: offloaded 41/41 layers to GPU\ncommon_init_from_params: flash_attn = enabled\n",
+			want:     "on",
+		},
+		{
+			name:     "explicit_off",
+			logLines: "common_init_from_params: flash_attn = off\n",
+			want:     "off",
+		},
+		{
+			name:     "explicit_zero",
+			logLines: "common_init_from_params: flash_attn = 0\n",
+			want:     "off",
+		},
+		{
+			name:     "explicit_disabled",
+			logLines: "common_init_from_params: flash_attn_type = disabled\n",
+			want:     "off",
+		},
+		{
+			name:     "auto_disabled",
+			logLines: "common_init_from_params: flash_attn_type = auto (disabled)\n",
+			want:     "off",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newBootstrapHarness(t)
+			logScript := `#!/usr/bin/env bash
+set -euo pipefail
+printf 'launch\n' >> "$STATE_DIR/server.launches"
+printf '%s\n' "$$" > "$STATE_DIR/server.pid"
+printf 'CUDA_VISIBLE_DEVICES=%s\nLD_LIBRARY_PATH=%s\n' "${CUDA_VISIBLE_DEVICES:-}" "${LD_LIBRARY_PATH:-}" > "$STATE_DIR/server.env"
+printf '%s\n' "$*" > "$STATE_DIR/server.args"
+cat << 'EOF_LOG'
+` + tc.logLines + `EOF_LOG
+touch "$STATE_DIR/server.ready"
+exec -a llama-server sleep 300
+`
+			tarBytes := makeTarballWithLlamaServer(t, logScript)
+			engineRealHex := sha256Hex(tarBytes)
+			if err := os.WriteFile(filepath.Join(h.fixtureDir, "engine.tar.gz"), tarBytes, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			modelRealHex := sha256Hex(h.modelBytes)
+			mockSHA := `#!/usr/bin/env bash
+set -euo pipefail
+actual="$("$REAL_SHA256SUM" | awk 'NR==1 {print $1}')"
+if [[ "$actual" == "` + engineRealHex + `" ]]; then
+  printf '` + wantEngineSHA256 + `  -\n'
+elif [[ "$actual" == "` + modelRealHex + `" ]]; then
+  printf '` + wantModelSHA256 + `  -\n'
+else
+  printf '0000000000000000000000000000000000000000000000000000000000000000  -\n'
+fi
+`
+			if err := os.WriteFile(filepath.Join(h.binDir, "sha256sum"), []byte(mockSHA), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			manifest := writeModifiedManifest(t, func(m *manifestSpec) {
+				m.Models[0].ExtraArgs = []string{"--jinja"}
+			})
+
+			out, err := h.runEnv("KGRUN_MANIFEST_FILE=" + manifest)
+			if err != nil {
+				t.Fatalf("run failed: %v\noutput:\n%s", err, out)
+			}
+			raw, err := os.ReadFile(filepath.Join(h.kgrunDir, "telemetry_boot.json"))
+			if err != nil {
+				t.Fatalf("read telemetry_boot.json: %v", err)
+			}
+			obj := assertTelemetryBootRequiredKeys(t, raw)
+			var got string
+			if err := json.Unmarshal(obj["flash_attn"], &got); err != nil {
+				t.Fatal(err)
+			}
+			if got != tc.want {
+				t.Fatalf("flash_attn = %q, want %q (log=%q)", got, tc.want, tc.logLines)
+			}
+		})
+	}
+}
+
+func TestBootstrapDmonRotatorNoOrphanOnImmediateExit(t *testing.T) {
+	h := newBootstrapHarness(t)
+	dmonCSV := filepath.Join(h.kgrunDir, "dmon.csv")
+	dmonPIDFile := filepath.Join(h.kgrunDir, "dmon.pid")
+	rotatorPIDFile := filepath.Join(h.kgrunDir, "dmon-rotator.pid")
+	dmonFIFO := filepath.Join(h.kgrunDir, ".dmon.fifo")
+
+	t.Cleanup(func() {
+		for _, pf := range []string{dmonPIDFile, rotatorPIDFile} {
+			if data, err := os.ReadFile(pf); err == nil {
+				if pid, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil && pid > 0 {
+					_ = syscall.Kill(pid, syscall.SIGKILL)
+				}
+			}
+		}
+	})
+
+	fakeSMI := `#!/usr/bin/env bash
+set -euo pipefail
+if [[ $# -eq 0 ]]; then
+  printf '| NVIDIA-SMI 570.124.06    Driver Version: 570.124.06    CUDA Version: 13.0 |\n'
+  exit 0
+fi
+if [[ "${1:-}" == "dmon" ]]; then
+  exit 0
+fi
+case "$*" in
+  *--query-gpu*)
+    printf '0, Tesla T4, 128, 15360, 570.124.06, 15232\n'
+    ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(h.binDir, "nvidia-smi"), []byte(fakeSMI), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := h.runEnv("KGRUN_TELEMETRY=1")
+	if err != nil {
+		t.Fatalf("run with immediate-exit dmon failed: %v\noutput:\n%s", err, out)
+	}
+	if _, err := os.Stat(rotatorPIDFile); err != nil {
+		t.Fatalf("expected dmon-rotator.pid created by start_dmon_logger: %v", err)
+	}
+
+	out, err = h.runEnv("KGRUN_CTX=131072", "KGRUN_TELEMETRY=0")
+	if err != nil {
+		t.Fatalf("reconfigure stop failed: %v\noutput:\n%s", err, out)
+	}
+	waitNoDmonRotatorFor(t, dmonCSV)
+	for _, p := range []string{dmonPIDFile, rotatorPIDFile, dmonFIFO} {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Fatalf("expected %s removed after stop_dmon_logger", p)
+		}
 	}
 }
