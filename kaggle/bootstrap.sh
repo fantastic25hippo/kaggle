@@ -11,8 +11,30 @@ KGRUN_MANIFEST_URL="${KGRUN_MANIFEST_URL:-https://raw.githubusercontent.com/fant
 KGRUN_MODEL="${KGRUN_MODEL:-}"
 KGRUN_CTX="${KGRUN_CTX:-}"
 KGRUN_KV_TYPE="${KGRUN_KV_TYPE:-}"
+KGRUN_STRICT_LOCAL_SHA="${KGRUN_STRICT_LOCAL_SHA:-0}"
 
 mkdir -p "$KGRUN_DIR"
+
+now_ms() {
+  local v
+  v="$(date +%s%3N 2>/dev/null || true)"
+  if [[ "$v" =~ ^[0-9]+$ ]]; then
+    printf '%s\n' "$v"
+    return 0
+  fi
+  printf '%s\n' "$(( $(date +%s) * 1000 ))"
+}
+
+elapsed_ms() {
+  local start="$1" end="$2" d
+  d=$(( end - start ))
+  if (( d < 0 )); then
+    d=0
+  fi
+  printf '%s\n' "$d"
+}
+
+T_START_MS="$(now_ms)"
 
 HEALTH_URL="http://127.0.0.1:${KGRUN_PORT}/health"
 ACTIVE_FILE="${KGRUN_DIR}/active.env"
@@ -253,6 +275,7 @@ MODEL_ID="$(manifest_get "models.${TARGET_IDX}.id")"
 MODEL_NAME="$(manifest_get "models.${TARGET_IDX}.name")"
 MODEL_URL="$(manifest_get "models.${TARGET_IDX}.gguf_url")"
 MODEL_SHA256="$(manifest_get "models.${TARGET_IDX}.gguf_sha256")"
+MODEL_SIZE_BYTES="$(manifest_get "models.${TARGET_IDX}.gguf_size_bytes")"
 MODEL_INPUT_PATH="$(manifest_get "models.${TARGET_IDX}.kaggle_input_path")"
 MODEL_KAGGLE_DATASET="$(manifest_get "models.${TARGET_IDX}.kaggle_dataset")"
 CUDA_DEVS="$(manifest_get "models.${TARGET_IDX}.cuda_visible_devices")"
@@ -262,7 +285,9 @@ MANIFEST_KV_TYPE="$(manifest_get "models.${TARGET_IDX}.kv_type")"
 
 ENGINE_URL="$(manifest_get engine.url)"
 ENGINE_SHA256="$(manifest_get engine.sha256)"
+ENGINE_BINARY_SHA256="$(manifest_get engine.binary_sha256)"
 ENGINE_INPUT_PATH="$(manifest_get engine.kaggle_input_path)"
+ENGINE_BINARY_PATH="$(manifest_get engine.kaggle_binary_path)"
 ENGINE_KAGGLE_DATASET="$(manifest_get engine.kaggle_dataset)"
 
 EXTRA_ARGS=()
@@ -564,6 +589,74 @@ resolve_local_input() {
   return 1
 }
 
+LOCAL_ENGINE_KIND=""
+LOCAL_ENGINE_PATH=""
+
+resolve_local_engine() {
+  LOCAL_ENGINE_KIND=""
+  LOCAL_ENGINE_PATH=""
+  local found="" mounted=""
+
+  if [[ -n "$ENGINE_INPUT_PATH" || -n "$ENGINE_URL" ]]; then
+    found="$(find_kaggle_input "$ENGINE_INPUT_PATH" "$ENGINE_URL" || true)"
+    if [[ -n "$found" ]]; then
+      LOCAL_ENGINE_KIND="tarball"
+      LOCAL_ENGINE_PATH="$found"
+      return 0
+    fi
+  fi
+
+  if [[ -n "$ENGINE_BINARY_PATH" ]]; then
+    found="$(find_kaggle_input "$ENGINE_BINARY_PATH" "" || true)"
+    if [[ -n "$found" ]]; then
+      LOCAL_ENGINE_KIND="binary"
+      LOCAL_ENGINE_PATH="$found"
+      return 0
+    fi
+  fi
+
+  if [[ -n "$ENGINE_KAGGLE_DATASET" ]]; then
+    mounted="$(automount_kaggle_dataset "$ENGINE_KAGGLE_DATASET" || true)"
+    if [[ -n "$mounted" ]]; then
+      if [[ -n "$ENGINE_INPUT_PATH" || -n "$ENGINE_URL" ]]; then
+        found="$(find_file_under "$mounted" "$ENGINE_INPUT_PATH" "$ENGINE_URL" || true)"
+        if [[ -n "$found" ]]; then
+          LOCAL_ENGINE_KIND="tarball"
+          LOCAL_ENGINE_PATH="$found"
+          return 0
+        fi
+      fi
+      if [[ -n "$ENGINE_BINARY_PATH" ]]; then
+        found="$(find_file_under "$mounted" "$ENGINE_BINARY_PATH" "" || true)"
+        if [[ -n "$found" ]]; then
+          LOCAL_ENGINE_KIND="binary"
+          LOCAL_ENGINE_PATH="$found"
+          return 0
+        fi
+      fi
+    fi
+
+    if [[ -n "$ENGINE_INPUT_PATH" || -n "$ENGINE_URL" ]]; then
+      found="$(find_kaggle_input "$ENGINE_INPUT_PATH" "$ENGINE_URL" || true)"
+      if [[ -n "$found" ]]; then
+        LOCAL_ENGINE_KIND="tarball"
+        LOCAL_ENGINE_PATH="$found"
+        return 0
+      fi
+    fi
+    if [[ -n "$ENGINE_BINARY_PATH" ]]; then
+      found="$(find_kaggle_input "$ENGINE_BINARY_PATH" "" || true)"
+      if [[ -n "$found" ]]; then
+        LOCAL_ENGINE_KIND="binary"
+        LOCAL_ENGINE_PATH="$found"
+        return 0
+      fi
+    fi
+  fi
+
+  return 1
+}
+
 verify_local_file() {
   local src_path="$1" expected_sha="$2" marker="$3"
   local stat_sig marker_existing actual_sha
@@ -583,17 +676,48 @@ verify_local_file() {
   printf '%s %s %s\n' "$expected_sha" "$stat_sig" "$src_path" > "$marker"
 }
 
+verify_local_gguf_fast() {
+  local src_path="$1" expected_size="$2" marker="$3"
+  local actual_size magic_hex stat_sig
+
+  if [[ -n "$expected_size" ]]; then
+    if [[ ! "$expected_size" =~ ^[0-9]+$ ]]; then
+      printf 'error: invalid gguf_size_bytes value in manifest: %s\n' "$expected_size" >&2
+      exit 1
+    fi
+    actual_size="$(stat -Lc '%s' "$src_path" 2>/dev/null || true)"
+    if [[ -z "$actual_size" || "$actual_size" != "$expected_size" ]]; then
+      printf 'error: size mismatch for %s (expected=%s actual=%s)\n' "$src_path" "$expected_size" "${actual_size:-unknown}" >&2
+      exit 1
+    fi
+  fi
+
+  if ! magic_hex="$(od -An -tx1 -N4 "$src_path" 2>/dev/null | tr -d ' \t\r\n')"; then
+    printf 'error: failed to read magic header for %s\n' "$src_path" >&2
+    exit 1
+  fi
+  if [[ "$magic_hex" != "47475546" ]]; then
+    printf 'error: invalid GGUF magic header for %s (got=%s)\n' "$src_path" "${magic_hex:-empty}" >&2
+    exit 1
+  fi
+
+  stat_sig="$(stat -Lc '%s:%Y' "$src_path" 2>/dev/null || true)"
+  mkdir -p "$(dirname "$marker")"
+  printf '%s %s %s fast\n' "$MODEL_SHA256" "$stat_sig" "$src_path" > "$marker"
+}
+
 MODEL_CACHE_DIR="${KGRUN_DIR}/models/${MODEL_ID}"
 MODEL_CACHE_PATH="${MODEL_CACHE_DIR}/model.gguf"
 MODEL_FETCH_MARKER="${MODEL_CACHE_DIR}/model.gguf.sha256"
 MODEL_INPUT_MARKER="${MODEL_CACHE_DIR}/input.verified"
 
+T_ENGINE_START_MS="$(now_ms)"
 ENGINE_SOURCE=""
 need_unpack=1
 if [[ -f "$UNPACK_MARKER" && -d "$BIN_DIR" ]]; then
   unpacked_sha="$(awk 'NR==1 {print $1}' "$UNPACK_MARKER")"
   existing_bin="$(find "$BIN_DIR" -type f -name llama-server | awk 'NR==1')"
-  if [[ "$unpacked_sha" == "$ENGINE_SHA256" && -n "$existing_bin" ]]; then
+  if [[ -n "$existing_bin" ]] && { [[ "$unpacked_sha" == "$ENGINE_SHA256" ]] || { [[ -n "$ENGINE_BINARY_SHA256" ]] && [[ "$unpacked_sha" == "$ENGINE_BINARY_SHA256" ]]; }; }; then
     need_unpack=0
     ENGINE_SOURCE="cache"
   fi
@@ -601,21 +725,45 @@ fi
 
 if [[ $need_unpack -eq 1 ]]; then
   ENGINE_TAR_SRC=""
-  local_engine="$(resolve_local_input "$ENGINE_INPUT_PATH" "$ENGINE_URL" "$ENGINE_KAGGLE_DATASET" || true)"
-  if [[ -n "$local_engine" ]]; then
+  resolve_local_engine || true
+  if [[ "$LOCAL_ENGINE_KIND" == "tarball" && -n "$LOCAL_ENGINE_PATH" ]]; then
     mkdir -p "$KGRUN_DIR"
-    verify_local_file "$local_engine" "$ENGINE_SHA256" "${KGRUN_DIR}/engine.local.verified"
-    ENGINE_TAR_SRC="$local_engine"
+    verify_local_file "$LOCAL_ENGINE_PATH" "$ENGINE_SHA256" "${KGRUN_DIR}/engine.local.verified"
+    ENGINE_TAR_SRC="$LOCAL_ENGINE_PATH"
+    ENGINE_SOURCE="kaggle_input"
+    rm -rf "$BIN_DIR"
+    mkdir -p "$BIN_DIR"
+    tar -xzf "$ENGINE_TAR_SRC" -C "$BIN_DIR"
+    printf '%s\n' "$ENGINE_SHA256" > "$UNPACK_MARKER"
+  elif [[ "$LOCAL_ENGINE_KIND" == "binary" && -n "$LOCAL_ENGINE_PATH" ]]; then
+    if [[ -z "$ENGINE_BINARY_SHA256" ]]; then
+      printf 'error: manifest missing engine.binary_sha256 for unpacked binary %s\n' "$LOCAL_ENGINE_PATH" >&2
+      exit 1
+    fi
+    mkdir -p "$KGRUN_DIR"
+    verify_local_file "$LOCAL_ENGINE_PATH" "$ENGINE_BINARY_SHA256" "${KGRUN_DIR}/engine.binary.local.verified"
+    rm -rf "$BIN_DIR"
+    mkdir -p "$BIN_DIR"
+    bin_src_dir="$(dirname "$LOCAL_ENGINE_PATH")"
+    cp -a "$LOCAL_ENGINE_PATH" "${BIN_DIR}/llama-server"
+    shopt -s nullglob
+    for so_file in "${bin_src_dir}"/*.so*; do
+      [[ -e "$so_file" || -L "$so_file" ]] || continue
+      cp -a "$so_file" "${BIN_DIR}/"
+    done
+    shopt -u nullglob
+    chmod +x "${BIN_DIR}/llama-server"
+    printf '%s\n' "$ENGINE_BINARY_SHA256" > "$UNPACK_MARKER"
     ENGINE_SOURCE="kaggle_input"
   else
     fetch_verified "$ENGINE_URL" "$ENGINE_TAR" "$ENGINE_SHA256" "$ENGINE_MARKER"
     ENGINE_TAR_SRC="$ENGINE_TAR"
     ENGINE_SOURCE="$LAST_FETCH_SOURCE"
+    rm -rf "$BIN_DIR"
+    mkdir -p "$BIN_DIR"
+    tar -xzf "$ENGINE_TAR_SRC" -C "$BIN_DIR"
+    printf '%s\n' "$ENGINE_SHA256" > "$UNPACK_MARKER"
   fi
-  rm -rf "$BIN_DIR"
-  mkdir -p "$BIN_DIR"
-  tar -xzf "$ENGINE_TAR_SRC" -C "$BIN_DIR"
-  printf '%s\n' "$ENGINE_SHA256" > "$UNPACK_MARKER"
 fi
 
 LLAMA_BIN="$(find "$BIN_DIR" -type f -name llama-server | awk 'NR==1')"
@@ -624,12 +772,23 @@ if [[ -z "$LLAMA_BIN" ]]; then
   exit 1
 fi
 chmod +x "$LLAMA_BIN"
+T_ENGINE_END_MS="$(now_ms)"
+ENGINE_MS="$(elapsed_ms "$T_ENGINE_START_MS" "$T_ENGINE_END_MS")"
 
 mkdir -p "$MODEL_CACHE_DIR"
 MODEL_SOURCE=""
+T_MODEL_RESOLVE_START_MS="$(now_ms)"
 local_model="$(resolve_local_input "$MODEL_INPUT_PATH" "$MODEL_URL" "$MODEL_KAGGLE_DATASET" || true)"
+T_MODEL_RESOLVE_END_MS="$(now_ms)"
+MODEL_RESOLVE_MS="$(elapsed_ms "$T_MODEL_RESOLVE_START_MS" "$T_MODEL_RESOLVE_END_MS")"
+
+T_MODEL_VERIFY_START_MS="$(now_ms)"
 if [[ -n "$local_model" ]]; then
-  verify_local_file "$local_model" "$MODEL_SHA256" "$MODEL_INPUT_MARKER"
+  if [[ "$KGRUN_STRICT_LOCAL_SHA" == "1" ]]; then
+    verify_local_file "$local_model" "$MODEL_SHA256" "$MODEL_INPUT_MARKER"
+  else
+    verify_local_gguf_fast "$local_model" "$MODEL_SIZE_BYTES" "$MODEL_INPUT_MARKER"
+  fi
   MODEL_PATH="$local_model"
   MODEL_SOURCE="kaggle_input"
 else
@@ -637,6 +796,8 @@ else
   MODEL_PATH="$MODEL_CACHE_PATH"
   MODEL_SOURCE="$LAST_FETCH_SOURCE"
 fi
+T_MODEL_VERIFY_END_MS="$(now_ms)"
+MODEL_VERIFY_MS="$(elapsed_ms "$T_MODEL_VERIFY_START_MS" "$T_MODEL_VERIFY_END_MS")"
 
 export LD_LIBRARY_PATH="$(dirname "$LLAMA_BIN")${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
@@ -663,6 +824,7 @@ printf '[kgrun-bootstrap] ts=%s event=startup model=%s n_ctx=%s kv_type=%s cuda_
   "$(utc_now)" "$MODEL_ID" "$EFFECTIVE_CTX" "$EFFECTIVE_KV" "$CUDA_DEVS" "$SPLIT_MODE" "$ENGINE_SOURCE" "$MODEL_SOURCE" >> "$LOG_FILE"
 log_vram_snapshot pre_launch
 
+T_LLAMA_START_MS="$(now_ms)"
 nohup env CUDA_VISIBLE_DEVICES="$CUDA_DEVS" "$LLAMA_BIN" "${SERVER_ARGS[@]}" </dev/null >> "$LOG_FILE" 2>&1 &
 SERVER_PID=$!
 
@@ -691,10 +853,13 @@ while [[ $elapsed -lt $KGRUN_HEALTH_WAIT_SECS ]]; do
     exit 1
   fi
   if health_ok; then
+    T_READY_MS="$(now_ms)"
+    LLAMA_READY_MS="$(elapsed_ms "$T_LLAMA_START_MS" "$T_READY_MS")"
+    TOTAL_MS="$(elapsed_ms "$T_START_MS" "$T_READY_MS")"
     write_active "$SERVER_PID"
     log_vram_snapshot post_health
-    printf '[kgrun-bootstrap] ts=%s event=ready model=%s n_ctx=%s kv_type=%s engine_source=%s model_source=%s\n' \
-      "$(utc_now)" "$MODEL_ID" "$EFFECTIVE_CTX" "$EFFECTIVE_KV" "$ENGINE_SOURCE" "$MODEL_SOURCE" >> "$LOG_FILE"
+    printf '[kgrun-bootstrap] ts=%s event=ready model=%s n_ctx=%s kv_type=%s engine_source=%s model_source=%s engine_ms=%s model_resolve_ms=%s model_verify_ms=%s llama_ready_ms=%s total_ms=%s\n' \
+      "$(utc_now)" "$MODEL_ID" "$EFFECTIVE_CTX" "$EFFECTIVE_KV" "$ENGINE_SOURCE" "$MODEL_SOURCE" "$ENGINE_MS" "$MODEL_RESOLVE_MS" "$MODEL_VERIFY_MS" "$LLAMA_READY_MS" "$TOTAL_MS" >> "$LOG_FILE"
     exit 0
   fi
   sleep 1
