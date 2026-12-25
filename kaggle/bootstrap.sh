@@ -12,6 +12,7 @@ KGRUN_MODEL="${KGRUN_MODEL:-}"
 KGRUN_CTX="${KGRUN_CTX:-}"
 KGRUN_KV_TYPE="${KGRUN_KV_TYPE:-}"
 KGRUN_STRICT_LOCAL_SHA="${KGRUN_STRICT_LOCAL_SHA:-0}"
+KGRUN_TELEMETRY="${KGRUN_TELEMETRY:-0}"
 
 mkdir -p "$KGRUN_DIR"
 
@@ -43,6 +44,14 @@ UNPACK_MARKER="${BIN_DIR}/.engine.unpacked"
 ENGINE_TAR="${KGRUN_DIR}/engine.tar.gz"
 ENGINE_MARKER="${KGRUN_DIR}/engine.tar.gz.sha256"
 LOG_FILE="${KGRUN_DIR}/llama-server.log"
+TELEMETRY_BOOT_FILE="${KGRUN_DIR}/telemetry_boot.json"
+DMON_CSV="${KGRUN_DIR}/dmon.csv"
+DMON_PID_FILE="${KGRUN_DIR}/dmon.pid"
+DMON_FIFO="${KGRUN_DIR}/.dmon.fifo"
+DMON_MAX_BYTES="${KGRUN_DMON_MAX_BYTES:-5242880}"
+if [[ ! "$DMON_MAX_BYTES" =~ ^[0-9]+$ ]] || (( 10#$DMON_MAX_BYTES <= 0 )); then
+  DMON_MAX_BYTES=5242880
+fi
 
 TMP_MANIFEST=""
 cleanup() {
@@ -328,9 +337,32 @@ utc_now() {
   date -u '+%Y-%m-%dT%H:%M:%SZ'
 }
 
+json_escape() {
+  local s="$1"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  s="${s//$'\r'/\\r}"
+  s="${s//$'\n'/\\n}"
+  s="${s//$'\t'/\\t}"
+  printf '%s' "$s"
+}
+
+json_num_or_zero() {
+  local v="$1"
+  if [[ "$v" =~ ^[0-9]+$ ]]; then
+    printf '%s' "$v"
+  else
+    printf '0'
+  fi
+}
+
+LAST_GPUS_JSON="[]"
+
 log_vram_snapshot() {
   local stage="$1"
-  local ts cuda raw idx name used total driver
+  local ts cuda raw idx name used total driver free
+  local gpus_json="" sep="" idx_num used_num free_num total_num name_esc driver_esc cuda_esc
+  LAST_GPUS_JSON="[]"
   ts="$(utc_now)"
 
   if ! command -v nvidia-smi >/dev/null 2>&1; then
@@ -343,23 +375,111 @@ log_vram_snapshot() {
     cuda="unknown"
   fi
 
-  raw="$(nvidia-smi --query-gpu=index,name,memory.used,memory.total,driver_version --format=csv,noheader,nounits 2>/dev/null || true)"
+  raw="$(nvidia-smi --query-gpu=index,name,memory.used,memory.total,driver_version,memory.free --format=csv,noheader,nounits 2>/dev/null || true)"
   if [[ -z "$raw" ]]; then
     printf '[kgrun-bootstrap] ts=%s event=vram_snapshot stage=%s status=unavailable\n' "$ts" "$stage" >> "$LOG_FILE"
     return 0
   fi
 
-  while IFS=$'\037' read -r idx name used total driver; do
+  cuda_esc="$(json_escape "$cuda")"
+  while IFS=$'\037' read -r idx name used total driver free; do
     [[ -n "${idx}${name}${used}${total}${driver}" ]] || continue
+    if [[ -z "$free" && "$used" =~ ^[0-9]+$ && "$total" =~ ^[0-9]+$ ]]; then
+      free=$(( total - used ))
+      if (( free < 0 )); then
+        free=0
+      fi
+    fi
     printf '[kgrun-bootstrap] ts=%s event=vram_snapshot stage=%s gpu=%s name="%s" vram_used_mib=%s vram_total_mib=%s driver=%s cuda=%s\n' \
       "$ts" "$stage" "$idx" "$name" "$used" "$total" "$driver" "$cuda" >> "$LOG_FILE"
+    idx_num="$(json_num_or_zero "$idx")"
+    used_num="$(json_num_or_zero "$used")"
+    free_num="$(json_num_or_zero "$free")"
+    total_num="$(json_num_or_zero "$total")"
+    name_esc="$(json_escape "$name")"
+    driver_esc="$(json_escape "$driver")"
+    gpus_json="${gpus_json}${sep}{\"index\":${idx_num},\"name\":\"${name_esc}\",\"vram_used_mib\":${used_num},\"vram_free_mib\":${free_num},\"vram_total_mib\":${total_num},\"driver\":\"${driver_esc}\",\"cuda\":\"${cuda_esc}\"}"
+    sep=","
   done < <(printf '%s\n' "$raw" | awk -F ',' '
     /^[[:space:]]*$/ { next }
     NF >= 5 {
-      for (i = 1; i <= 5; i++) gsub(/^[[:space:]]+|[[:space:]]+$/, "", $i)
-      printf "%s\037%s\037%s\037%s\037%s\n", $1, $2, $3, $4, $5
+      for (i = 1; i <= NF; i++) gsub(/^[[:space:]]+|[[:space:]]+$/, "", $i)
+      free = (NF >= 6 && $6 != "") ? $6 : ""
+      printf "%s\037%s\037%s\037%s\037%s\037%s\n", $1, $2, $3, $4, $5, free
     }')
+  LAST_GPUS_JSON="[${gpus_json}]"
   return 0
+}
+
+is_dmon_pid() {
+  local pid="$1" cmdline comm
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  cmdline=""
+  comm=""
+  if [[ -r "/proc/$pid/cmdline" ]]; then
+    cmdline="$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)"
+  fi
+  if [[ -r "/proc/$pid/comm" ]]; then
+    comm="$(cat "/proc/$pid/comm" 2>/dev/null || true)"
+  fi
+  [[ "$cmdline" == *nvidia-smi* || "$comm" == *nvidia-smi* ]]
+}
+
+stop_dmon_logger() {
+  local dpid="" i
+  if [[ -f "$DMON_PID_FILE" ]]; then
+    dpid="$(cat "$DMON_PID_FILE" 2>/dev/null || true)"
+    dpid="${dpid//[[:space:]]/}"
+    if [[ -n "$dpid" ]] && is_dmon_pid "$dpid"; then
+      kill -TERM "$dpid" 2>/dev/null || true
+      i=0
+      while (( i < 25 )); do
+        if ! is_dmon_pid "$dpid"; then
+          break
+        fi
+        sleep 0.1
+        i=$((i + 1))
+      done
+      if is_dmon_pid "$dpid"; then
+        kill -KILL "$dpid" 2>/dev/null || true
+      fi
+    fi
+    rm -f "$DMON_PID_FILE"
+  fi
+  rm -f "$DMON_FIFO"
+}
+
+start_dmon_logger() {
+  [[ "$KGRUN_TELEMETRY" == "1" ]] || return 0
+  command -v nvidia-smi >/dev/null 2>&1 || return 0
+  stop_dmon_logger
+  local size=0 init_bytes=0 tmp_pid
+  if [[ -f "$DMON_CSV" ]]; then
+    size="$(stat -Lc '%s' "$DMON_CSV" 2>/dev/null || true)"
+    if [[ "$size" =~ ^[0-9]+$ ]] && (( size >= DMON_MAX_BYTES )); then
+      mv -f "$DMON_CSV" "${DMON_CSV}.1"
+    elif [[ "$size" =~ ^[0-9]+$ ]]; then
+      init_bytes="$size"
+    fi
+  fi
+  rm -f "$DMON_FIFO"
+  mkfifo "$DMON_FIFO"
+  nohup bash -c '
+    out="$1"; rot="$2"; maxb="$3"; bytes="$4"; fifo="$5"
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      printf "%s\n" "$line" >> "$out"
+      bytes=$(( bytes + ${#line} + 1 ))
+      if (( bytes >= maxb )); then
+        mv -f "$out" "$rot"
+        bytes=0
+      fi
+    done < "$fifo"
+  ' kgrun-dmon-rotator "$DMON_CSV" "${DMON_CSV}.1" "$DMON_MAX_BYTES" "$init_bytes" "$DMON_FIFO" </dev/null >/dev/null 2>&1 &
+  nohup nvidia-smi dmon -s pucm -d 1 </dev/null > "$DMON_FIFO" 2>/dev/null &
+  tmp_pid="${KGRUN_DIR}/.dmon.pid.tmp.$$"
+  printf '%s\n' "$!" > "$tmp_pid"
+  mv -f "$tmp_pid" "$DMON_PID_FILE"
 }
 
 is_llama_pid() {
@@ -427,6 +547,7 @@ active_matches() {
 }
 
 stop_active_server() {
+  stop_dmon_logger
   local pid="$ACTIVE_PID" i
   if [[ -n "$pid" ]] && is_llama_pid "$pid"; then
     kill -TERM "$pid" 2>/dev/null || true
@@ -813,11 +934,97 @@ SERVER_ARGS=(
 if [[ "$SPLIT_MODE" == "layer" ]]; then
   SERVER_ARGS+=(--split-mode layer)
 fi
+has_metrics=0
 if (( ${#EXTRA_ARGS[@]} > 0 )); then
   for arg in "${EXTRA_ARGS[@]}"; do
+    if [[ "$arg" == "--metrics" ]]; then
+      if [[ $has_metrics -eq 1 ]]; then
+        continue
+      fi
+      has_metrics=1
+    fi
     SERVER_ARGS+=("$arg")
   done
 fi
+if [[ $has_metrics -eq 0 ]]; then
+  SERVER_ARGS+=(--metrics)
+fi
+
+parse_server_telemetry_flags() {
+  FLASH_ATTN=""
+  SPEC_TYPE="none"
+  local i=0 n=${#SERVER_ARGS[@]} a next
+  while (( i < n )); do
+    a="${SERVER_ARGS[$i]}"
+    case "$a" in
+      --flash-attn|-fa)
+        if (( i + 1 < n )); then
+          next="${SERVER_ARGS[$((i + 1))]}"
+          if [[ "$next" != -* ]]; then
+            FLASH_ATTN="$next"
+            i=$((i + 2))
+            continue
+          fi
+        fi
+        FLASH_ATTN="on"
+        ;;
+      --flash-attn=*)
+        FLASH_ATTN="${a#--flash-attn=}"
+        ;;
+      -fa=*)
+        FLASH_ATTN="${a#-fa=}"
+        ;;
+      --spec-type)
+        if (( i + 1 < n )); then
+          SPEC_TYPE="${SERVER_ARGS[$((i + 1))]}"
+          i=$((i + 2))
+          continue
+        fi
+        ;;
+      --spec-type=*)
+        SPEC_TYPE="${a#--spec-type=}"
+        ;;
+    esac
+    i=$((i + 1))
+  done
+  if [[ -z "$FLASH_ATTN" ]]; then
+    FLASH_ATTN="$(awk '
+      BEGIN { IGNORECASE = 1 }
+      /flash[_ -]?attn/ {
+        if ($0 ~ /off|disabled|false/) { print "off"; found = 1; exit }
+        if ($0 ~ /on|enabled|true/) { print "on"; found = 1; exit }
+      }
+      END { if (!found) print "auto" }
+    ' "$LOG_FILE" 2>/dev/null || printf 'auto')"
+    if [[ -z "$FLASH_ATTN" ]]; then
+      FLASH_ATTN="auto"
+    fi
+  fi
+}
+
+write_telemetry_boot() {
+  local ts="$1"
+  local tmp="${KGRUN_DIR}/.telemetry_boot.json.tmp.$$"
+  parse_server_telemetry_flags
+  printf '{"ts_utc":"%s","model_id":"%s","n_ctx":%s,"kv_type":"%s","split_mode":"%s","cuda_visible_devices":"%s","engine_source":"%s","model_source":"%s","engine_ms":%s,"model_resolve_ms":%s,"model_verify_ms":%s,"llama_ready_ms":%s,"total_ms":%s,"flash_attn":"%s","spec_type":"%s","metrics_enabled":true,"gpus":%s}\n' \
+    "$(json_escape "$ts")" \
+    "$(json_escape "$MODEL_ID")" \
+    "$(json_num_or_zero "$EFFECTIVE_CTX")" \
+    "$(json_escape "$EFFECTIVE_KV")" \
+    "$(json_escape "$SPLIT_MODE")" \
+    "$(json_escape "$CUDA_DEVS")" \
+    "$(json_escape "$ENGINE_SOURCE")" \
+    "$(json_escape "$MODEL_SOURCE")" \
+    "$(json_num_or_zero "$ENGINE_MS")" \
+    "$(json_num_or_zero "$MODEL_RESOLVE_MS")" \
+    "$(json_num_or_zero "$MODEL_VERIFY_MS")" \
+    "$(json_num_or_zero "$LLAMA_READY_MS")" \
+    "$(json_num_or_zero "$TOTAL_MS")" \
+    "$(json_escape "$FLASH_ATTN")" \
+    "$(json_escape "$SPEC_TYPE")" \
+    "${LAST_GPUS_JSON:-[]}" > "$tmp"
+  mv -f "$tmp" "$TELEMETRY_BOOT_FILE"
+}
 
 : > "$LOG_FILE"
 printf '[kgrun-bootstrap] ts=%s event=startup model=%s n_ctx=%s kv_type=%s cuda_visible_devices=%s split_mode=%s engine_source=%s model_source=%s\n' \
@@ -856,10 +1063,13 @@ while [[ $elapsed -lt $KGRUN_HEALTH_WAIT_SECS ]]; do
     T_READY_MS="$(now_ms)"
     LLAMA_READY_MS="$(elapsed_ms "$T_LLAMA_START_MS" "$T_READY_MS")"
     TOTAL_MS="$(elapsed_ms "$T_START_MS" "$T_READY_MS")"
+    READY_TS="$(utc_now)"
     write_active "$SERVER_PID"
     log_vram_snapshot post_health
+    write_telemetry_boot "$READY_TS"
+    start_dmon_logger
     printf '[kgrun-bootstrap] ts=%s event=ready model=%s n_ctx=%s kv_type=%s engine_source=%s model_source=%s engine_ms=%s model_resolve_ms=%s model_verify_ms=%s llama_ready_ms=%s total_ms=%s\n' \
-      "$(utc_now)" "$MODEL_ID" "$EFFECTIVE_CTX" "$EFFECTIVE_KV" "$ENGINE_SOURCE" "$MODEL_SOURCE" "$ENGINE_MS" "$MODEL_RESOLVE_MS" "$MODEL_VERIFY_MS" "$LLAMA_READY_MS" "$TOTAL_MS" >> "$LOG_FILE"
+      "$READY_TS" "$MODEL_ID" "$EFFECTIVE_CTX" "$EFFECTIVE_KV" "$ENGINE_SOURCE" "$MODEL_SOURCE" "$ENGINE_MS" "$MODEL_RESOLVE_MS" "$MODEL_VERIFY_MS" "$LLAMA_READY_MS" "$TOTAL_MS" >> "$LOG_FILE"
     exit 0
   fi
   sleep 1
