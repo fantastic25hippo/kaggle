@@ -2840,4 +2840,138 @@ esac
 	if pids := readLines(t, dmonPIDLog); len(pids) != 1 {
 		t.Fatalf("expected no new dmon launch when KGRUN_TELEMETRY=0, got pids=%v", pids)
 	}
+	if _, err := os.Stat(filepath.Join(h.kgrunDir, ".dmon.fifo")); !os.IsNotExist(err) {
+		t.Fatalf("expected .dmon.fifo removed after reconfigure stop")
+	}
+}
+
+func waitNoDmonRotatorFor(t *testing.T, dmonCSV string) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		entries, err := os.ReadDir("/proc")
+		if err != nil {
+			return
+		}
+		found := false
+		for _, e := range entries {
+			if !e.IsDir() {
+				continue
+			}
+			if _, err := strconv.Atoi(e.Name()); err != nil {
+				continue
+			}
+			cmdBytes, err := os.ReadFile(filepath.Join("/proc", e.Name(), "cmdline"))
+			if err != nil {
+				continue
+			}
+			cmdline := string(cmdBytes)
+			if strings.Contains(cmdline, "kgrun-dmon-rotator") && strings.Contains(cmdline, dmonCSV) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("orphan kgrun-dmon-rotator still alive for %s", dmonCSV)
+}
+
+func TestBootstrapDmonLoggerMidSessionRotation(t *testing.T) {
+	h := newBootstrapHarness(t)
+	dmonPIDLog := filepath.Join(h.stateDir, "dmon.pids.log")
+	dmonPIDFile := filepath.Join(h.kgrunDir, "dmon.pid")
+	dmonCSV := filepath.Join(h.kgrunDir, "dmon.csv")
+	dmonFIFO := filepath.Join(h.kgrunDir, ".dmon.fifo")
+
+	t.Cleanup(func() {
+		if data, err := os.ReadFile(dmonPIDFile); err == nil {
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil && pid > 0 {
+				_ = syscall.Kill(pid, syscall.SIGKILL)
+			}
+		}
+		if lines := readLines(t, dmonPIDLog); len(lines) > 0 {
+			for _, ln := range lines {
+				if pid, err := strconv.Atoi(strings.TrimSpace(ln)); err == nil && pid > 0 {
+					_ = syscall.Kill(pid, syscall.SIGKILL)
+				}
+			}
+		}
+	})
+
+	fakeSMI := `#!/usr/bin/env bash
+set -euo pipefail
+if [[ $# -eq 0 ]]; then
+  printf '| NVIDIA-SMI 570.124.06    Driver Version: 570.124.06    CUDA Version: 13.0 |\n'
+  exit 0
+fi
+case "${1:-}" in
+  dmon)
+    printf '%s\n' "$$" >> "$STATE_DIR/dmon.pids.log"
+    for i in 1 2 3 4 5 6 7; do
+      printf '0 65 59 62 35 42 sample-line-%d-payload-pad\n' "$i"
+    done
+    exec -a nvidia-smi sleep 300
+    ;;
+esac
+case "$*" in
+  *--query-gpu*)
+    printf '0, Tesla T4, 128, 15360, 570.124.06, 15232\n'
+    ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(h.binDir, "nvidia-smi"), []byte(fakeSMI), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := h.runEnv("KGRUN_TELEMETRY=1", "KGRUN_DMON_MAX_BYTES=128")
+	if err != nil {
+		t.Fatalf("run with KGRUN_DMON_MAX_BYTES=128 failed: %v\noutput:\n%s", err, out)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		_, rotErr := os.Stat(dmonCSV + ".1")
+		csvBytes, csvErr := os.ReadFile(dmonCSV)
+		if rotErr == nil && csvErr == nil && strings.Contains(string(csvBytes), "sample-line-7") {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	if _, err := os.Stat(dmonCSV + ".1"); err != nil {
+		t.Fatalf("expected mid-session rotated dmon.csv.1: %v", err)
+	}
+	csvInfo, err := os.Stat(dmonCSV)
+	if err != nil {
+		t.Fatalf("expected active dmon.csv: %v", err)
+	}
+	if csvInfo.Size() > 160 {
+		t.Fatalf("expected bounded active dmon.csv after mid-session rotation, got %d bytes", csvInfo.Size())
+	}
+
+	pidData, err := os.ReadFile(dmonPIDFile)
+	if err != nil {
+		t.Fatalf("expected dmon.pid: %v", err)
+	}
+	dmonPID, err := strconv.Atoi(strings.TrimSpace(string(pidData)))
+	if err != nil || dmonPID <= 0 {
+		t.Fatalf("invalid dmon.pid %q: %v", string(pidData), err)
+	}
+	assertPIDAlive(t, dmonPID)
+
+	out, err = h.runEnv("KGRUN_CTX=131072", "KGRUN_TELEMETRY=0")
+	if err != nil {
+		t.Fatalf("reconfigure stop failed: %v\noutput:\n%s", err, out)
+	}
+	waitPIDGone(t, dmonPID)
+	waitNoDmonRotatorFor(t, dmonCSV)
+	if _, err := os.Stat(dmonPIDFile); !os.IsNotExist(err) {
+		t.Fatalf("expected dmon.pid removed after reconfigure stop")
+	}
+	if _, err := os.Stat(dmonFIFO); !os.IsNotExist(err) {
+		t.Fatalf("expected .dmon.fifo removed after reconfigure stop")
+	}
 }
