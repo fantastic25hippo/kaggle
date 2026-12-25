@@ -70,6 +70,8 @@ type profileNsysPhase struct {
 	CaptureWallMS     int64                `json:"capture_wall_ms"`
 	GPUKernelSumNS    int64                `json:"gpu_kernel_sum_ns"`
 	KernelToWallRatio float64              `json:"kernel_to_wall_ratio"`
+	PromptN           int                  `json:"prompt_n"`
+	CacheN            int                  `json:"cache_n"`
 	TopKernels        []profileKernel      `json:"top_kernels"`
 	MemoryTransfers   profileMemTransfers  `json:"memory_transfers"`
 	CUDAGraphs        profileCUDAGraphInfo `json:"cuda_graphs"`
@@ -83,6 +85,8 @@ type profileNsys struct {
 	CaptureWallMS     int64                `json:"capture_wall_ms"`
 	GPUKernelSumNS    int64                `json:"gpu_kernel_sum_ns"`
 	KernelToWallRatio float64              `json:"kernel_to_wall_ratio"`
+	PromptN           int                  `json:"prompt_n"`
+	CacheN            int                  `json:"cache_n"`
 	TopKernels        []profileKernel      `json:"top_kernels"`
 	MemoryTransfers   profileMemTransfers  `json:"memory_transfers"`
 	CUDAGraphs        profileCUDAGraphInfo `json:"cuda_graphs"`
@@ -130,8 +134,8 @@ type profileDmonEntry struct {
 }
 
 type profileTopoLink struct {
-	Src  string `json:"src"`
-	Dst  string `json:"dst"`
+	GPUA int    `json:"gpu_a"`
+	GPUB int    `json:"gpu_b"`
 	Link string `json:"link"`
 }
 
@@ -143,30 +147,31 @@ type profileHostInfo struct {
 }
 
 type profileHWGPU struct {
-	GPU                  int     `json:"gpu"`
-	Name                 string  `json:"name"`
-	PCIBusID             string  `json:"pci_bus_id"`
-	PCIeGenCurrent       int     `json:"pcie_gen_current"`
-	PCIeGenMax           int     `json:"pcie_gen_max"`
-	PCIeWidthCurrent     int     `json:"pcie_width_current"`
-	PCIeWidthMax         int     `json:"pcie_width_max"`
-	PowerLimitW          float64 `json:"power_limit_w"`
-	PowerDefaultLimitW   float64 `json:"power_default_limit_w"`
-	SMClockMaxMHz        int     `json:"sm_clock_max_mhz"`
-	MemClockMaxMHz       int     `json:"mem_clock_max_mhz"`
-	SMClockCurrentMHz    int     `json:"sm_clock_current_mhz"`
-	MemClockCurrentMHz   int     `json:"mem_clock_current_mhz"`
-	TempC                int     `json:"temp_c"`
-	ThrottleActive       string  `json:"throttle_active"`
-	ThrottleSWPowerCap   bool    `json:"throttle_sw_power_cap"`
-	ThrottleHWThermal    bool    `json:"throttle_hw_thermal"`
-	ThrottleHWPowerBrake bool    `json:"throttle_hw_power_brake"`
+	Index                 int     `json:"index"`
+	Name                  string  `json:"name"`
+	PCIBusID              string  `json:"pci_bus_id"`
+	PCIeGenCurrent        int     `json:"pcie_gen_current"`
+	PCIeGenMax            int     `json:"pcie_gen_max"`
+	PCIeWidthCurrent      int     `json:"pcie_width_current"`
+	PCIeWidthMax          int     `json:"pcie_width_max"`
+	PowerLimitW           float64 `json:"power_limit_w"`
+	PowerDefaultLimitW    float64 `json:"power_default_limit_w"`
+	ClocksMaxSMMHz        int     `json:"clocks_max_sm_mhz"`
+	ClocksMaxMemMHz       int     `json:"clocks_max_mem_mhz"`
+	ClocksCurrentSMMHz    int     `json:"clocks_current_sm_mhz"`
+	ClocksCurrentMemMHz   int     `json:"clocks_current_mem_mhz"`
+	TempGPUC              int     `json:"temp_gpu_c"`
+	ThrottleReasonsActive string  `json:"throttle_reasons_active"`
+	ThrottleSWPowerCap    bool    `json:"throttle_sw_power_cap"`
+	ThrottleHWThermal     bool    `json:"throttle_hw_thermal"`
+	ThrottleHWPowerBrake  bool    `json:"throttle_hw_power_brake"`
 }
 
 type profileHardwareProfile struct {
 	NvidiaSmiAvailable bool              `json:"nvidia_smi_available"`
 	TopoMatrix         string            `json:"topo_matrix"`
 	TopoLinks          []profileTopoLink `json:"topo_links"`
+	GPUs               []profileHWGPU    `json:"gpus"`
 	Host               profileHostInfo   `json:"host"`
 	PreBench           []profileHWGPU    `json:"pre_bench"`
 	PostBench          []profileHWGPU    `json:"post_bench"`
@@ -463,11 +468,20 @@ case "$url" in
     if [[ -f "$req_file" ]]; then rc="$(cat "$req_file")"; fi
     rc=$((rc + 1))
     echo "$rc" > "$req_file"
-    if [[ "$rc" -eq 1 ]]; then
-      printf '{"choices":[{"message":{"content":"ok"}}],"timings":{"prompt_per_second":512.5,"predicted_per_second":64.25}}\n'
-    else
-      printf '{"choices":[{"message":{"content":"ok"}}],"timings":{"prompt_per_second":1024.75,"predicted_per_second":58.5}}\n'
-    fi
+    case "$rc" in
+      1)
+        printf '{"choices":[{"message":{"content":"ok"}}],"timings":{"prompt_per_second":512.5,"predicted_per_second":64.25,"prompt_n":512,"cache_n":0}}\n'
+        ;;
+      2)
+        printf '{"choices":[{"message":{"content":"ok"}}],"timings":{"prompt_per_second":1024.75,"predicted_per_second":58.5,"prompt_n":128,"cache_n":0}}\n'
+        ;;
+      3)
+        printf '{"choices":[{"message":{"content":"ok"}}],"timings":{"prompt_per_second":1024.75,"predicted_per_second":58.5,"prompt_n":512,"cache_n":0}}\n'
+        ;;
+      *)
+        printf '{"choices":[{"message":{"content":"ok"}}],"timings":{"prompt_per_second":1024.75,"predicted_per_second":58.5,"prompt_n":1,"cache_n":511}}\n'
+        ;;
+    esac
     ;;
   *)
     exit 1
@@ -1314,12 +1328,152 @@ func TestProfileNsysIsolatedPrefillDecode(t *testing.T) {
 	if rep.Nsys.Prefill.MemoryTransfers.HtoDNS != 12000000 || rep.Nsys.Decode.MemoryTransfers.HtoDNS != 4000000 {
 		t.Fatalf("unexpected HtoD separation: prefill=%d decode=%d", rep.Nsys.Prefill.MemoryTransfers.HtoDNS, rep.Nsys.Decode.MemoryTransfers.HtoDNS)
 	}
-	if rep.Nsys.Decode.CaptureWallMS > 0 && rep.Nsys.Decode.KernelToWallRatio <= 0 {
-		t.Fatalf("expected positive kernel_to_wall_ratio when capture_wall_ms > 0: %+v", rep.Nsys.Decode)
+	if rep.Nsys.Prefill.PromptN != 512 || rep.Nsys.Prefill.CacheN != 0 {
+		t.Fatalf("unexpected prefill timings tokens: prompt_n=%d cache_n=%d, want 512/0", rep.Nsys.Prefill.PromptN, rep.Nsys.Prefill.CacheN)
+	}
+	if rep.Nsys.Decode.PromptN != 1 || rep.Nsys.Decode.CacheN != 511 {
+		t.Fatalf("unexpected decode timings tokens: prompt_n=%d cache_n=%d, want 1/511", rep.Nsys.Decode.PromptN, rep.Nsys.Decode.CacheN)
+	}
+	if rep.Nsys.Decode.KernelToWallRatio <= 0 {
+		t.Fatalf("expected positive kernel_to_wall_ratio: %+v", rep.Nsys.Decode)
 	}
 
 	time.Sleep(100 * time.Millisecond)
 	assertNoAlivePIDs(t, pidFile)
+}
+
+func TestProfileNsysFailureModes(t *testing.T) {
+	script := profileScriptPath(t)
+
+	t.Run("nsys_start_failed", func(t *testing.T) {
+		kgrunDir, manifest, stubDir, pidFile := setupMockEnv(t, false)
+		stateDir := filepath.Join(filepath.Dir(pidFile), "state")
+		writeExec(t, filepath.Join(stubDir, "nsys"), fmt.Sprintf(`#!/usr/bin/env bash
+sub="${1:-}"
+shift || true
+state_dir=%q
+if [[ "$sub" == "launch" ]]; then
+  sess=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --session-new=*) sess="${1#*=}"; shift ;;
+      --session-new) sess="$2"; shift 2 ;;
+      --*) shift ;;
+      *) break ;;
+    esac
+  done
+  "$@" &
+  child=$!
+  echo "$child" > "${state_dir}/nsys_child_${sess}.pid"
+  trap 'kill -TERM "$child" 2>/dev/null || true; wait "$child" 2>/dev/null || true; exit 0' TERM INT
+  wait "$child" 2>/dev/null || true
+  exit 0
+fi
+if [[ "$sub" == "start" ]]; then
+  echo "simulated nsys start failure" >&2
+  exit 1
+fi
+if [[ "$sub" == "shutdown" ]]; then
+  sess=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --session=*) sess="${1#*=}"; shift ;;
+      --session) sess="$2"; shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  cpid_file="${state_dir}/nsys_child_${sess}.pid"
+  if [[ -f "$cpid_file" ]]; then
+    kill -TERM "$(cat "$cpid_file")" 2>/dev/null || true
+    rm -f "$cpid_file"
+  fi
+  exit 0
+fi
+exit 0
+`, stateDir))
+
+		outPath := filepath.Join(kgrunDir, "nsys_start_fail.json")
+		cmd := exec.Command("bash", script, "--manifest", manifest, "--contexts", "512", "--nsys", "on", "--out", outPath)
+		cmd.Env = append(os.Environ(), "KGRUN_DIR="+kgrunDir, "KGRUN_HEALTH_WAIT_SECS=10", "PATH="+stubDir+":"+os.Getenv("PATH"))
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("profile.sh should degrade cleanly on nsys start failure: %v\n%s", err, out)
+		}
+		raw, err := os.ReadFile(outPath)
+		if err != nil {
+			t.Fatalf("read output JSON: %v", err)
+		}
+		var rep profileReport
+		if err := json.Unmarshal(raw, &rep); err != nil {
+			t.Fatalf("unmarshal output JSON: %v\nraw:\n%s", err, raw)
+		}
+		if rep.Nsys.Enabled || rep.Nsys.Reason != "nsys_start_failed" {
+			t.Fatalf("expected nsys_start_failed, got %+v", rep.Nsys)
+		}
+		if rep.Nsys.Prefill.Reason != "nsys_start_failed" || rep.Nsys.Decode.Reason != "nsys_start_failed" {
+			t.Fatalf("expected both phases nsys_start_failed, got prefill=%+v decode=%+v", rep.Nsys.Prefill, rep.Nsys.Decode)
+		}
+		time.Sleep(100 * time.Millisecond)
+		assertNoAlivePIDs(t, pidFile)
+	})
+
+	t.Run("nsys_request_failed", func(t *testing.T) {
+		kgrunDir, manifest, stubDir, pidFile := setupMockEnv(t, false)
+		stateDir := filepath.Join(filepath.Dir(pidFile), "state")
+		readyFile := filepath.Join(stateDir, "server.ready")
+		writeExec(t, filepath.Join(stubDir, "curl"), fmt.Sprintf(`#!/usr/bin/env bash
+url=""
+for a in "$@"; do
+  case "$a" in
+    http://*|https://*) url="$a" ;;
+  esac
+done
+case "$url" in
+  */health)
+    if [[ ! -f %q ]]; then exit 22; fi
+    printf '{"status":"ok"}\n'
+    ;;
+  */metrics)
+    printf 'llamacpp:draft_tokens_total 0\nllamacpp:draft_tokens_accepted_total 0\n'
+    ;;
+  */v1/chat/completions)
+    req_file=%q
+    rc=0
+    if [[ -f "$req_file" ]]; then rc="$(cat "$req_file")"; fi
+    rc=$((rc + 1))
+    echo "$rc" > "$req_file"
+    if [[ "$rc" -ge 3 ]]; then
+      echo "simulated chat failure" >&2
+      exit 52
+    fi
+    printf '{"choices":[{"message":{"content":"ok"}}],"timings":{"prompt_per_second":512.5,"predicted_per_second":64.25,"prompt_n":512,"cache_n":0}}\n'
+    ;;
+  *) exit 1 ;;
+esac
+`, readyFile, filepath.Join(stateDir, "chat_fail_count")))
+
+		outPath := filepath.Join(kgrunDir, "nsys_req_fail.json")
+		cmd := exec.Command("bash", script, "--manifest", manifest, "--contexts", "512", "--nsys", "on", "--out", outPath)
+		cmd.Env = append(os.Environ(), "KGRUN_DIR="+kgrunDir, "KGRUN_HEALTH_WAIT_SECS=10", "PATH="+stubDir+":"+os.Getenv("PATH"))
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("profile.sh should degrade cleanly on nsys curl failure: %v\n%s", err, out)
+		}
+		raw, err := os.ReadFile(outPath)
+		if err != nil {
+			t.Fatalf("read output JSON: %v", err)
+		}
+		var rep profileReport
+		if err := json.Unmarshal(raw, &rep); err != nil {
+			t.Fatalf("unmarshal output JSON: %v\nraw:\n%s", err, raw)
+		}
+		if rep.Nsys.Enabled || rep.Nsys.Reason != "nsys_request_failed" {
+			t.Fatalf("expected nsys_request_failed, got %+v", rep.Nsys)
+		}
+		if rep.Nsys.Prefill.Reason != "nsys_request_failed" || rep.Nsys.Decode.Reason != "nsys_request_failed" {
+			t.Fatalf("expected both phases nsys_request_failed, got prefill=%+v decode=%+v", rep.Nsys.Prefill, rep.Nsys.Decode)
+		}
+		time.Sleep(100 * time.Millisecond)
+		assertNoAlivePIDs(t, pidFile)
+	})
 }
 
 func TestProfileHardwareProfileAndDegradation(t *testing.T) {
@@ -1357,19 +1511,19 @@ func TestProfileHardwareProfileAndDegradation(t *testing.T) {
 		if !hw.NvidiaSmiAvailable {
 			t.Fatalf("expected nvidia_smi_available=true")
 		}
-		if len(hw.TopoLinks) != 1 || hw.TopoLinks[0].Src != "GPU0" || hw.TopoLinks[0].Dst != "GPU1" || hw.TopoLinks[0].Link != "PHB" {
+		if len(hw.TopoLinks) != 1 || hw.TopoLinks[0].GPUA != 0 || hw.TopoLinks[0].GPUB != 1 || hw.TopoLinks[0].Link != "PHB" {
 			t.Fatalf("unexpected topo_links: %+v", hw.TopoLinks)
 		}
-		if len(hw.PreBench) != 2 || len(hw.PostBench) != 2 {
-			t.Fatalf("expected 2 pre_bench and 2 post_bench GPUs, got %d/%d", len(hw.PreBench), len(hw.PostBench))
+		if len(hw.GPUs) != 2 || len(hw.PreBench) != 2 || len(hw.PostBench) != 2 {
+			t.Fatalf("expected 2 gpus/pre_bench/post_bench GPUs, got %d/%d/%d", len(hw.GPUs), len(hw.PreBench), len(hw.PostBench))
 		}
 		pre := hw.PreBench[0]
-		if pre.PCIeGenCurrent != 3 || pre.PCIeWidthCurrent != 16 || pre.PowerLimitW != 70 || pre.SMClockMaxMHz != 1590 || pre.ThrottleSWPowerCap {
+		if pre.Index != 0 || pre.PCIeGenCurrent != 3 || pre.PCIeWidthCurrent != 16 || pre.PowerLimitW != 70 || pre.ClocksMaxSMMHz != 1590 || pre.TempGPUC != 52 || pre.ThrottleSWPowerCap {
 			t.Fatalf("unexpected pre_bench[0]: %+v", pre)
 		}
 		post := hw.PostBench[0]
-		if !post.ThrottleSWPowerCap {
-			t.Fatalf("expected post_bench[0].throttle_sw_power_cap=true, got %+v", post)
+		if !post.ThrottleSWPowerCap || post.TempGPUC != 68 {
+			t.Fatalf("expected post_bench[0].throttle_sw_power_cap=true temp_gpu_c=68, got %+v", post)
 		}
 		if hw.Host.CPUCores <= 0 {
 			t.Fatalf("expected host.cpu_cores > 0, got %+v", hw.Host)
@@ -1429,8 +1583,8 @@ func TestProfileHardwareProfileAndDegradation(t *testing.T) {
 		if hw.NvidiaSmiAvailable {
 			t.Fatalf("expected nvidia_smi_available=false")
 		}
-		if len(hw.TopoLinks) != 0 || len(hw.PreBench) != 0 || len(hw.PostBench) != 0 {
-			t.Fatalf("expected empty topo_links/pre_bench/post_bench, got %+v", hw)
+		if len(hw.TopoLinks) != 0 || len(hw.GPUs) != 0 || len(hw.PreBench) != 0 || len(hw.PostBench) != 0 {
+			t.Fatalf("expected empty topo_links/gpus/pre_bench/post_bench, got %+v", hw)
 		}
 		if hw.Host.CPUCores <= 0 {
 			t.Fatalf("expected host.cpu_cores > 0 even without nvidia-smi, got %+v", hw.Host)

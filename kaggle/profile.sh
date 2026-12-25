@@ -168,18 +168,26 @@ DMON_PID=""
 DMON_CUR_PHASE=""
 DMON_CUR_ACTIVE=0
 NSYS_PID=""
+NSYS_PID_IS_PG=0
 NSYS_SESSION=""
 NSYS_SESSION_ACTIVE=0
 TMP_DIR=""
 
 stop_pid() {
-  local pid="${1:-}" max_wait_iters="${2:-25}" i=0
+  local pid="${1:-}" max_wait_iters="${2:-25}" is_pg="${3:-0}" i=0
   [[ -n "$pid" && "$pid" =~ ^[0-9]+$ ]] || return 0
   if ! kill -0 "$pid" 2>/dev/null; then
+    if [[ "$is_pg" -eq 1 ]]; then
+      kill -TERM -- "-$pid" 2>/dev/null || true
+    fi
     wait "$pid" 2>/dev/null || true
     return 0
   fi
-  kill -TERM "$pid" 2>/dev/null || true
+  if [[ "$is_pg" -eq 1 ]]; then
+    kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+  else
+    kill -TERM "$pid" 2>/dev/null || true
+  fi
   while (( i < max_wait_iters )); do
     if ! kill -0 "$pid" 2>/dev/null; then
       wait "$pid" 2>/dev/null || true
@@ -188,7 +196,9 @@ stop_pid() {
     sleep 0.2
     i=$((i + 1))
   done
-  if kill -0 "$pid" 2>/dev/null; then
+  if [[ "$is_pg" -eq 1 ]]; then
+    kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
+  elif kill -0 "$pid" 2>/dev/null; then
     kill -KILL "$pid" 2>/dev/null || true
   fi
   wait "$pid" 2>/dev/null || true
@@ -199,12 +209,13 @@ cleanup() {
   local rc=$?
   if [[ "${NSYS_SESSION_ACTIVE:-0}" -eq 1 && -n "${NSYS_SESSION:-}" ]]; then
     if command -v nsys >/dev/null 2>&1; then
-      nsys shutdown --session="$NSYS_SESSION" --kill=sigterm >/dev/null 2>&1 || true
+      nsys shutdown --session="$NSYS_SESSION" --kill=sigterm >> "${NSYS_SERVER_LOG:-/dev/null}" 2>&1 || true
     fi
     NSYS_SESSION_ACTIVE=0
   fi
-  stop_pid "$NSYS_PID"
+  stop_pid "$NSYS_PID" 25 "${NSYS_PID_IS_PG:-0}"
   NSYS_PID=""
+  NSYS_PID_IS_PG=0
   stop_pid "$SERVER_PID"
   SERVER_PID=""
   stop_pid "$DMON_PID"
@@ -573,11 +584,9 @@ mkdir -p "$KGRUN_DIR"
 mkdir -p "$(dirname "$OUT_PATH")"
 TMP_DIR="$(mktemp -d "${KGRUN_DIR}/.profile.XXXXXX")"
 
-DMON_BOOT_LOG="${TMP_DIR}/dmon_boot.log"
-DMON_ACTIVE_PHASE="${TMP_DIR}/dmon_active_phase.log"
+DMON_PHASE_LOG="${TMP_DIR}/dmon_phase.log"
 DMON_ACTIVE_LOG="${TMP_DIR}/dmon_active.log"
 DMON_OVERALL_LOG="${TMP_DIR}/dmon_overall.log"
-DMON_NSYS_LOG="${TMP_DIR}/dmon_nsys.log"
 SERVER_LOG="${TMP_DIR}/llama-server.log"
 FIRST_LOG="${TMP_DIR}/llama-server-first.log"
 NSYS_SERVER_LOG="${TMP_DIR}/nsys-server.log"
@@ -592,11 +601,9 @@ NSYS_DECODE_BASE="${TMP_DIR}/profile_decode"
 NSYS_DECODE_REP="${NSYS_DECODE_BASE}.nsys-rep"
 NSYS_DECODE_CSV="${TMP_DIR}/nsys_decode_stats.csv"
 
-: > "$DMON_BOOT_LOG"
-: > "$DMON_ACTIVE_PHASE"
+: > "$DMON_PHASE_LOG"
 : > "$DMON_ACTIVE_LOG"
 : > "$DMON_OVERALL_LOG"
-: > "$DMON_NSYS_LOG"
 : > "$BENCH_JSONL"
 : > "$FIRST_LOG"
 
@@ -642,7 +649,11 @@ start_dmon_phase() {
   : > "$phase_file"
   DMON_CUR_PHASE="$phase_file"
   DMON_CUR_ACTIVE="$is_active"
-  nvidia-smi dmon -s pucm -d 1 > "$phase_file" 2>&1 &
+  if command -v stdbuf >/dev/null 2>&1; then
+    stdbuf -oL nvidia-smi dmon -s pucm -d 1 > "$phase_file" 2>&1 &
+  else
+    nvidia-smi dmon -s pucm -d 1 > "$phase_file" 2>&1 &
+  fi
   DMON_PID=$!
 }
 
@@ -754,7 +765,7 @@ capture_hw_gpus_json() {
     /^[[:space:]]*$/ { next }
     NF >= 18 {
       if (count > 0) printf ","
-      printf "{\"gpu\":%d,\"name\":\"%s\",\"pci_bus_id\":\"%s\",\"pcie_gen_current\":%d,\"pcie_gen_max\":%d,\"pcie_width_current\":%d,\"pcie_width_max\":%d,\"power_limit_w\":%s,\"power_default_limit_w\":%s,\"sm_clock_max_mhz\":%d,\"mem_clock_max_mhz\":%d,\"sm_clock_current_mhz\":%d,\"mem_clock_current_mhz\":%d,\"temp_c\":%d,\"throttle_active\":\"%s\",\"throttle_sw_power_cap\":%s,\"throttle_hw_thermal\":%s,\"throttle_hw_power_brake\":%s}",
+      printf "{\"index\":%d,\"name\":\"%s\",\"pci_bus_id\":\"%s\",\"pcie_gen_current\":%d,\"pcie_gen_max\":%d,\"pcie_width_current\":%d,\"pcie_width_max\":%d,\"power_limit_w\":%s,\"power_default_limit_w\":%s,\"clocks_max_sm_mhz\":%d,\"clocks_max_mem_mhz\":%d,\"clocks_current_sm_mhz\":%d,\"clocks_current_mem_mhz\":%d,\"temp_gpu_c\":%d,\"throttle_reasons_active\":\"%s\",\"throttle_sw_power_cap\":%s,\"throttle_hw_thermal\":%s,\"throttle_hw_power_brake\":%s}",
         int_val($1), str_val($2), str_val($3),
         int_val($4), int_val($5), int_val($6), int_val($7),
         flt_val($8), flt_val($9),
@@ -781,6 +792,7 @@ capture_topo_json() {
   clean="$(printf '%s\n' "$raw" | awk '{ gsub(/\033\[[0-9;]*[A-Za-z]/, ""); gsub(/\r/, ""); print }')"
   links_json="$(printf '%s\n' "$clean" | awk '
     BEGIN { printf "["; hdr = 0; count = 0; ng = 0 }
+    /^Legend:/ { exit }
     {
       if (!hdr) {
         found = 0
@@ -795,7 +807,6 @@ capture_topo_json() {
             if ($i ~ /^GPU[0-9]+$/) {
               ng++
               gcol[ng] = i + 1
-              gname[ng] = $i
               idx = $i
               sub(/^GPU/, "", idx)
               gidx[ng] = idx + 0
@@ -805,8 +816,7 @@ capture_topo_json() {
         next
       }
       if ($1 ~ /^GPU[0-9]+$/) {
-        src = $1
-        src_idx = src
+        src_idx = $1
         sub(/^GPU/, "", src_idx)
         src_idx = src_idx + 0
         for (k = 1; k <= ng; k++) {
@@ -816,7 +826,7 @@ capture_topo_json() {
               gsub(/\\/, "\\\\", lk)
               gsub(/"/, "\\\"", lk)
               if (count > 0) printf ","
-              printf "{\"src\":\"%s\",\"dst\":\"%s\",\"link\":\"%s\"}", src, gname[k], lk
+              printf "{\"gpu_a\":%d,\"gpu_b\":%d,\"link\":\"%s\"}", src_idx, gidx[k], lk
               count++
             }
           }
@@ -1014,12 +1024,12 @@ run_context_point() {
 }
 
 if [[ ${#UBATCHES[@]} -eq 0 ]]; then
-  start_dmon_phase "$DMON_BOOT_LOG" 0
+  start_dmon_phase "$DMON_PHASE_LOG" 0
   start_server "" "$SERVER_LOG"
   stop_dmon_phase
   STARTUP_VRAM_JSON="$(capture_vram_json)"
   HW_PRE_GPUS_JSON="$(capture_hw_gpus_json)"
-  start_dmon_phase "$DMON_ACTIVE_PHASE" 1
+  start_dmon_phase "$DMON_PHASE_LOG" 1
   for ctx in "${CONTEXTS[@]}"; do
     run_context_point "$ctx" ""
   done
@@ -1030,14 +1040,14 @@ if [[ ${#UBATCHES[@]} -eq 0 ]]; then
   FIRST_CAPTURE_DONE=1
 else
   for ub in "${UBATCHES[@]}"; do
-    start_dmon_phase "$DMON_BOOT_LOG" 0
+    start_dmon_phase "$DMON_PHASE_LOG" 0
     start_server "$ub" "$SERVER_LOG"
     stop_dmon_phase
     if [[ $FIRST_CAPTURE_DONE -eq 0 ]]; then
       STARTUP_VRAM_JSON="$(capture_vram_json)"
       HW_PRE_GPUS_JSON="$(capture_hw_gpus_json)"
     fi
-    start_dmon_phase "$DMON_ACTIVE_PHASE" 1
+    start_dmon_phase "$DMON_PHASE_LOG" 1
     for ctx in "${CONTEXTS[@]}"; do
       run_context_point "$ctx" "$ub"
     done
@@ -1128,10 +1138,31 @@ parse_log_hints_json() {
 
 LOG_HINTS_JSON="$(parse_log_hints_json "$FIRST_LOG")"
 
+read_timings_tokens() {
+  local resp_file="$1" idx pn cn
+  if [[ ! -s "$resp_file" ]]; then
+    printf '0\t0\n'
+    return 0
+  fi
+  idx="$(parse_json_file "$resp_file" 2>/dev/null || true)"
+  if [[ -z "$idx" ]]; then
+    printf '0\t0\n'
+    return 0
+  fi
+  pn="$(json_get "$idx" "timings.prompt_n")"
+  cn="$(json_get "$idx" "timings.cache_n")"
+  [[ "$pn" =~ ^[0-9]+$ ]] || pn=0
+  [[ "$cn" =~ ^[0-9]+$ ]] || cn=0
+  printf '%d\t%d\n' "$pn" "$cn"
+}
+
 # Parse nsys stats CSV output with pure awk.
 parse_nsys_csv_json() {
-  local csv_file="$1" rep_path="$2" wall_ms="${3:-0}"
-  [[ "$wall_ms" =~ ^[0-9]+$ ]] || wall_ms=0
+  local csv_file="$1" rep_path="$2" wall_ms="${3:-1}" prompt_n="${4:-0}" cache_n="${5:-0}"
+  [[ "$wall_ms" =~ ^[0-9]+$ ]] || wall_ms=1
+  if (( wall_ms < 1 )); then wall_ms=1; fi
+  [[ "$prompt_n" =~ ^[0-9]+$ ]] || prompt_n=0
+  [[ "$cache_n" =~ ^[0-9]+$ ]] || cache_n=0
   local kernels_tsv="${TMP_DIR}/nsys_kernels.tsv"
   local meta_file="${TMP_DIR}/nsys_meta.tsv"
   : > "$kernels_tsv"
@@ -1255,11 +1286,7 @@ parse_nsys_csv_json() {
   else
     ratio="0"
   fi
-  if (( wall_ms > 0 )); then
-    kw_ratio="$(awk -v k="$kern_sum" -v w="$wall_ms" 'BEGIN { printf "%.4f", k / (w * 1000000.0) }')"
-  else
-    kw_ratio="0"
-  fi
+  kw_ratio="$(awk -v k="$kern_sum" -v w="$wall_ms" 'BEGIN { printf "%.4f", k / (w * 1000000.0) }')"
   if (( graph_calls == 0 && launch_calls > 0 )); then
     eager="true"
   else
@@ -1281,8 +1308,8 @@ parse_nsys_csv_json() {
     top_kernels_json="[]"
   fi
 
-  printf '{"enabled":true,"report_path":"%s","capture_wall_ms":%s,"gpu_kernel_sum_ns":%s,"kernel_to_wall_ratio":%s,"top_kernels":%s,"memory_transfers":{"htod_ns":%s,"dtoh_ns":%s,"dtod_ns":%s},"cuda_graphs":{"cuda_graph_launch_calls":%s,"cuda_launch_kernel_calls":%s,"graph_to_kernel_ratio":%s,"eager_fallback":%s}}' \
-    "$(json_escape "$rep_path")" "$wall_ms" "$kern_sum" "$kw_ratio" "$top_kernels_json" "$htod" "$dtoh" "$dtod" "$graph_calls" "$launch_calls" "$ratio" "$eager"
+  printf '{"enabled":true,"report_path":"%s","capture_wall_ms":%s,"gpu_kernel_sum_ns":%s,"kernel_to_wall_ratio":%s,"prompt_n":%d,"cache_n":%d,"top_kernels":%s,"memory_transfers":{"htod_ns":%s,"dtoh_ns":%s,"dtod_ns":%s},"cuda_graphs":{"cuda_graph_launch_calls":%s,"cuda_launch_kernel_calls":%s,"graph_to_kernel_ratio":%s,"eager_fallback":%s}}' \
+    "$(json_escape "$rep_path")" "$wall_ms" "$kern_sum" "$kw_ratio" "$prompt_n" "$cache_n" "$top_kernels_json" "$htod" "$dtoh" "$dtod" "$graph_calls" "$launch_calls" "$ratio" "$eager"
 }
 
 NSYS_JSON=""
@@ -1308,7 +1335,7 @@ esac
 
 if [[ $run_nsys -eq 1 ]]; then
   stop_server
-  start_dmon_phase "$DMON_NSYS_LOG" 0
+  start_dmon_phase "$DMON_PHASE_LOG" 0
   nsys_ub=""
   if [[ ${#UBATCHES[@]} -gt 0 ]]; then
     nsys_ub="${UBATCHES[0]}"
@@ -1317,63 +1344,115 @@ if [[ $run_nsys -eq 1 ]]; then
   : > "$NSYS_SERVER_LOG"
   NSYS_SESSION="kgrun-prof-$$"
   NSYS_SESSION_ACTIVE=1
-  env CUDA_VISIBLE_DEVICES="${CUDA_DEVS:-0}" \
-    nsys launch --trace=cuda --cuda-graph-trace=node --session-new="$NSYS_SESSION" \
-    "$LLAMA_BIN" "${SERVER_ARGS[@]}" </dev/null >> "$NSYS_SERVER_LOG" 2>&1 &
-  NSYS_PID=$!
+  if command -v setsid >/dev/null 2>&1; then
+    setsid env CUDA_VISIBLE_DEVICES="${CUDA_DEVS:-0}" \
+      nsys launch --trace=cuda --cuda-graph-trace=node --session-new="$NSYS_SESSION" \
+      "$LLAMA_BIN" "${SERVER_ARGS[@]}" </dev/null >> "$NSYS_SERVER_LOG" 2>&1 &
+    NSYS_PID=$!
+    NSYS_PID_IS_PG=1
+  else
+    env CUDA_VISIBLE_DEVICES="${CUDA_DEVS:-0}" \
+      nsys launch --trace=cuda --cuda-graph-trace=node --session-new="$NSYS_SESSION" \
+      "$LLAMA_BIN" "${SERVER_ARGS[@]}" </dev/null >> "$NSYS_SERVER_LOG" 2>&1 &
+    NSYS_PID=$!
+    NSYS_PID_IS_PG=0
+  fi
 
-  prefill_wall_ms=0
-  decode_wall_ms=0
+  prefill_wall_ms=1
+  decode_wall_ms=1
+  prefill_prompt_n=0
+  prefill_cache_n=0
+  decode_prompt_n=0
+  decode_cache_n=0
+  prefill_err=""
+  decode_err=""
   if wait_for_health "$NSYS_PID" "$NSYS_SERVER_LOG"; then
     # Warmup excludes model load and CUDA graph capture from subsequent nsys windows.
     write_prompt_payload 128 4 "$REQ_FILE" "true"
-    curl -fsS --max-time 60 -H "Content-Type: application/json" -d @"$REQ_FILE" "$CHAT_URL" >/dev/null 2>&1 || true
+    : > "$RESP_FILE"
+    curl -fsS --max-time 120 -H "Content-Type: application/json" -d @"$REQ_FILE" "$CHAT_URL" > "$RESP_FILE" 2>> "$NSYS_SERVER_LOG" || true
 
     # Isolated prefill capture (uncached prompt, 1 output token).
     write_prompt_payload 512 1 "$REQ_FILE" "false"
-    nsys start --session="$NSYS_SESSION" --force-overwrite=true -o "$NSYS_PREFILL_BASE" >/dev/null 2>&1 || true
-    p_t0="$(now_ms)"
-    curl -fsS --max-time 60 -H "Content-Type: application/json" -d @"$REQ_FILE" "$CHAT_URL" >/dev/null 2>&1 || true
-    p_t1="$(now_ms)"
-    prefill_wall_ms="$(elapsed_ms "$p_t0" "$p_t1")"
-    nsys stop --session="$NSYS_SESSION" >/dev/null 2>&1 || true
+    : > "$RESP_FILE"
+    if nsys start --session="$NSYS_SESSION" --force-overwrite=true -o "$NSYS_PREFILL_BASE" >> "$NSYS_SERVER_LOG" 2>&1; then
+      p_t0="$(now_ms)"
+      if ! curl -fsS --max-time 120 -H "Content-Type: application/json" -d @"$REQ_FILE" "$CHAT_URL" > "$RESP_FILE" 2>> "$NSYS_SERVER_LOG"; then
+        prefill_err="nsys_request_failed"
+      fi
+      p_t1="$(now_ms)"
+      prefill_wall_ms="$(elapsed_ms "$p_t0" "$p_t1")"
+      if (( prefill_wall_ms < 1 )); then prefill_wall_ms=1; fi
+      IFS=$'\t' read -r prefill_prompt_n prefill_cache_n <<< "$(read_timings_tokens "$RESP_FILE")"
+      if ! nsys stop --session="$NSYS_SESSION" >> "$NSYS_SERVER_LOG" 2>&1; then
+        if [[ -z "$prefill_err" ]]; then prefill_err="nsys_stop_failed"; fi
+      fi
+    else
+      prefill_err="nsys_start_failed"
+    fi
 
     # Isolated decode capture (cached prompt, 32 output tokens).
     write_prompt_payload 512 32 "$REQ_FILE" "true"
-    nsys start --session="$NSYS_SESSION" --force-overwrite=true -o "$NSYS_DECODE_BASE" >/dev/null 2>&1 || true
-    d_t0="$(now_ms)"
-    curl -fsS --max-time 60 -H "Content-Type: application/json" -d @"$REQ_FILE" "$CHAT_URL" >/dev/null 2>&1 || true
-    d_t1="$(now_ms)"
-    decode_wall_ms="$(elapsed_ms "$d_t0" "$d_t1")"
-    nsys stop --session="$NSYS_SESSION" >/dev/null 2>&1 || true
+    : > "$RESP_FILE"
+    if nsys start --session="$NSYS_SESSION" --force-overwrite=true -o "$NSYS_DECODE_BASE" >> "$NSYS_SERVER_LOG" 2>&1; then
+      d_t0="$(now_ms)"
+      if ! curl -fsS --max-time 120 -H "Content-Type: application/json" -d @"$REQ_FILE" "$CHAT_URL" > "$RESP_FILE" 2>> "$NSYS_SERVER_LOG"; then
+        decode_err="nsys_request_failed"
+      fi
+      d_t1="$(now_ms)"
+      decode_wall_ms="$(elapsed_ms "$d_t0" "$d_t1")"
+      if (( decode_wall_ms < 1 )); then decode_wall_ms=1; fi
+      IFS=$'\t' read -r decode_prompt_n decode_cache_n <<< "$(read_timings_tokens "$RESP_FILE")"
+      if ! nsys stop --session="$NSYS_SESSION" >> "$NSYS_SERVER_LOG" 2>&1; then
+        if [[ -z "$decode_err" ]]; then decode_err="nsys_stop_failed"; fi
+      fi
+    else
+      decode_err="nsys_start_failed"
+    fi
+  else
+    prefill_err="nsys_health_failed"
+    decode_err="nsys_health_failed"
   fi
 
-  nsys shutdown --session="$NSYS_SESSION" --kill=sigterm >/dev/null 2>&1 || true
+  nsys shutdown --session="$NSYS_SESSION" --kill=sigterm >> "$NSYS_SERVER_LOG" 2>&1 || true
   NSYS_SESSION_ACTIVE=0
-  stop_pid "$NSYS_PID" 250
+  stop_pid "$NSYS_PID" 250 "$NSYS_PID_IS_PG"
   NSYS_PID=""
+  NSYS_PID_IS_PG=0
   stop_dmon_phase
 
   prefill_ok=0
-  prefill_json='{"enabled":false,"reason":"nsys_report_missing"}'
-  if [[ -f "$NSYS_PREFILL_REP" ]]; then
-    if nsys stats --report cuda_gpu_kern_sum,cuda_gpu_mem_time_sum,cuda_api_sum --format csv "$NSYS_PREFILL_REP" > "$NSYS_PREFILL_CSV" 2>/dev/null; then
-      prefill_json="$(parse_nsys_csv_json "$NSYS_PREFILL_CSV" "$NSYS_PREFILL_REP" "$prefill_wall_ms")"
+  if [[ -n "$prefill_err" ]]; then
+    prefill_json="$(printf '{"enabled":false,"reason":"%s","prompt_n":%d,"cache_n":%d}' "$(json_escape "$prefill_err")" "$prefill_prompt_n" "$prefill_cache_n")"
+    tail -n 20 "$NSYS_SERVER_LOG" >&2 || true
+  elif [[ -f "$NSYS_PREFILL_REP" ]]; then
+    if nsys stats --report cuda_gpu_kern_sum,cuda_gpu_mem_time_sum,cuda_api_sum --format csv "$NSYS_PREFILL_REP" > "$NSYS_PREFILL_CSV" 2>> "$NSYS_SERVER_LOG"; then
+      prefill_json="$(parse_nsys_csv_json "$NSYS_PREFILL_CSV" "$NSYS_PREFILL_REP" "$prefill_wall_ms" "$prefill_prompt_n" "$prefill_cache_n")"
       prefill_ok=1
     else
-      prefill_json='{"enabled":false,"reason":"nsys_stats_failed"}'
+      prefill_json="$(printf '{"enabled":false,"reason":"nsys_stats_failed","prompt_n":%d,"cache_n":%d}' "$prefill_prompt_n" "$prefill_cache_n")"
+      tail -n 20 "$NSYS_SERVER_LOG" >&2 || true
     fi
+  else
+    prefill_json="$(printf '{"enabled":false,"reason":"nsys_report_missing","prompt_n":%d,"cache_n":%d}' "$prefill_prompt_n" "$prefill_cache_n")"
+    tail -n 20 "$NSYS_SERVER_LOG" >&2 || true
   fi
 
   decode_ok=0
-  decode_json='{"enabled":false,"reason":"nsys_report_missing"}'
-  if [[ -f "$NSYS_DECODE_REP" ]]; then
-    if nsys stats --report cuda_gpu_kern_sum,cuda_gpu_mem_time_sum,cuda_api_sum --format csv "$NSYS_DECODE_REP" > "$NSYS_DECODE_CSV" 2>/dev/null; then
-      decode_json="$(parse_nsys_csv_json "$NSYS_DECODE_CSV" "$NSYS_DECODE_REP" "$decode_wall_ms")"
+  if [[ -n "$decode_err" ]]; then
+    decode_json="$(printf '{"enabled":false,"reason":"%s","prompt_n":%d,"cache_n":%d}' "$(json_escape "$decode_err")" "$decode_prompt_n" "$decode_cache_n")"
+    tail -n 20 "$NSYS_SERVER_LOG" >&2 || true
+  elif [[ -f "$NSYS_DECODE_REP" ]]; then
+    if nsys stats --report cuda_gpu_kern_sum,cuda_gpu_mem_time_sum,cuda_api_sum --format csv "$NSYS_DECODE_REP" > "$NSYS_DECODE_CSV" 2>> "$NSYS_SERVER_LOG"; then
+      decode_json="$(parse_nsys_csv_json "$NSYS_DECODE_CSV" "$NSYS_DECODE_REP" "$decode_wall_ms" "$decode_prompt_n" "$decode_cache_n")"
       decode_ok=1
     else
-      decode_json='{"enabled":false,"reason":"nsys_stats_failed"}'
+      decode_json="$(printf '{"enabled":false,"reason":"nsys_stats_failed","prompt_n":%d,"cache_n":%d}' "$decode_prompt_n" "$decode_cache_n")"
+      tail -n 20 "$NSYS_SERVER_LOG" >&2 || true
     fi
+  else
+    decode_json="$(printf '{"enabled":false,"reason":"nsys_report_missing","prompt_n":%d,"cache_n":%d}' "$decode_prompt_n" "$decode_cache_n")"
+    tail -n 20 "$NSYS_SERVER_LOG" >&2 || true
   fi
 
   if [[ $decode_ok -eq 1 ]]; then
@@ -1385,7 +1464,8 @@ if [[ $run_nsys -eq 1 ]]; then
     primary_inner="${primary_inner%\}}"
     NSYS_JSON="$(printf '{"capture_mode":"interactive_isolated",%s,"prefill":%s,"decode":%s}' "$primary_inner" "$prefill_json" "$decode_json")"
   else
-    NSYS_JSON="$(printf '{"enabled":false,"capture_mode":"interactive_isolated","reason":"nsys_report_missing","prefill":%s,"decode":%s}' "$prefill_json" "$decode_json")"
+    fail_reason="${decode_err:-${prefill_err:-nsys_report_missing}}"
+    NSYS_JSON="$(printf '{"enabled":false,"capture_mode":"interactive_isolated","reason":"%s","prefill":%s,"decode":%s}' "$(json_escape "$fail_reason")" "$prefill_json" "$decode_json")"
   fi
 else
   NSYS_JSON="$(printf '{"enabled":false,"capture_mode":"interactive_isolated","reason":"%s"}' "$(json_escape "$nsys_skip_reason")")"
@@ -1407,7 +1487,7 @@ parse_dmon_json() {
       hdr = $0
       sub(/^[[:space:]]*#+[[:space:]]*/, "", hdr)
       gsub(/^[[:space:]]+|[[:space:]]+$/, "", hdr)
-      if (tolower(hdr) ~ /^gpu[[:space:]]+/) {
+      if (tolower(hdr) ~ /(^|[[:space:]])gpu[[:space:]]+/) {
         nh = split(tolower(hdr), hcols, /[[:space:]]+/)
         cg = 0; cp = 0; ct = 0; cs = 0; cm = 0; cmc = 0; cc = 0
         for (i = 1; i <= nh; i++) {
@@ -1511,8 +1591,8 @@ TOPO_JSON="$(capture_topo_json)"
 HOST_JSON="$(capture_host_json)"
 TOPO_INNER="${TOPO_JSON#\{}"
 TOPO_INNER="${TOPO_INNER%\}}"
-HARDWARE_PROFILE_JSON="$(printf '{"nvidia_smi_available":%s,%s,"host":%s,"pre_bench":%s,"post_bench":%s}' \
-  "$NVSMI_AVAIL" "$TOPO_INNER" "$HOST_JSON" "$HW_PRE_GPUS_JSON" "$HW_POST_GPUS_JSON")"
+HARDWARE_PROFILE_JSON="$(printf '{"nvidia_smi_available":%s,%s,"gpus":%s,"host":%s,"pre_bench":%s,"post_bench":%s}' \
+  "$NVSMI_AVAIL" "$TOPO_INNER" "$HW_PRE_GPUS_JSON" "$HOST_JSON" "$HW_PRE_GPUS_JSON" "$HW_POST_GPUS_JSON")"
 
 BENCH_ARRAY_JSON="$(awk '
   BEGIN { printf "["; c = 0 }
