@@ -169,14 +169,14 @@ NSYS_PID=""
 TMP_DIR=""
 
 stop_pid() {
-  local pid="${1:-}" i=0
+  local pid="${1:-}" max_wait_iters="${2:-25}" i=0
   [[ -n "$pid" && "$pid" =~ ^[0-9]+$ ]] || return 0
   if ! kill -0 "$pid" 2>/dev/null; then
     wait "$pid" 2>/dev/null || true
     return 0
   fi
   kill -TERM "$pid" 2>/dev/null || true
-  while (( i < 25 )); do
+  while (( i < max_wait_iters )); do
     if ! kill -0 "$pid" 2>/dev/null; then
       wait "$pid" 2>/dev/null || true
       return 0
@@ -824,7 +824,24 @@ parse_log_hints_json() {
     function esc(s) { gsub(/\\/, "\\\\", s); gsub(/"/, "\\\"", s); return s }
     BEGIN {
       fa = "false"
-      if (tolower(extra_fa) ~ /--flash-attn|-fa/) fa = "true"
+      n_toks = split(tolower(trim(extra_fa)), toks, /[[:space:]]+/)
+      for (i = 1; i <= n_toks; i++) {
+        t = toks[i]
+        if (t == "--flash-attn" || t == "-fa") {
+          nxt = (i < n_toks ? toks[i + 1] : "")
+          if (nxt == "off" || nxt == "0" || nxt == "false" || nxt == "disabled") {
+            fa = "false"
+            i++
+          } else {
+            fa = "true"
+            if (nxt == "on" || nxt == "1" || nxt == "true" || nxt == "enabled") i++
+          }
+        } else if (t ~ /^(--flash-attn|-fa)=/) {
+          val = substr(t, index(t, "=") + 1)
+          if (val == "off" || val == "0" || val == "false" || val == "disabled") fa = "false"
+          else fa = "true"
+        }
+      }
       kv = ""
       ls = ""
       spec = ""
@@ -927,11 +944,10 @@ parse_nsys_csv_json() {
           else if (f[i] == "Operation") col_op = i
         }
         if (col_op > 0) section = "mem"
-        else if (col_name > 0) {
-          if (prev_section == "kern" || f[col_inst] == "Instances") section = "kern"
-          else if (f[col_inst] == "Num Calls") section = "api"
-          else section = "kern"
-        }
+        else if (col_inst > 0 && f[col_inst] == "Instances") section = "kern"
+        else if (col_inst > 0 && f[col_inst] == "Num Calls") section = "api"
+        else if (prev_section != "") section = prev_section
+        else if (col_name > 0) section = "kern"
         next
       }
       if (line ~ /cuda_gpu_kern_sum/) { prev_section = "kern"; next }
@@ -1033,7 +1049,7 @@ if [[ $run_nsys -eq 1 ]]; then
   build_server_args "$nsys_ub"
   : > "$NSYS_SERVER_LOG"
   env CUDA_VISIBLE_DEVICES="${CUDA_DEVS:-0}" \
-    nsys profile --cuda-graph-trace=node --force-overwrite=true -o "$NSYS_REP_BASE" \
+    nsys profile --cuda-graph-trace=node --kill=sigterm --force-overwrite=true -o "$NSYS_REP_BASE" \
     "$LLAMA_BIN" "${SERVER_ARGS[@]}" </dev/null >> "$NSYS_SERVER_LOG" 2>&1 &
   NSYS_PID=$!
 
@@ -1042,7 +1058,7 @@ if [[ $run_nsys -eq 1 ]]; then
     curl -fsS --max-time 60 -H "Content-Type: application/json" -d @"$REQ_FILE" "$CHAT_URL" >/dev/null 2>&1 || true
   fi
 
-  stop_pid "$NSYS_PID"
+  stop_pid "$NSYS_PID" 250
   NSYS_PID=""
 
   if [[ -f "$NSYS_REP" ]]; then
@@ -1069,13 +1085,40 @@ parse_dmon_json() {
     return 0
   fi
   awk '
-    /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
-    NF >= 10 && $1 ~ /^[0-9]+$/ {
-      g = $1 + 0
-      pwr = ($2 ~ /^[0-9]+(\.[0-9]+)?$/ ? $2 + 0 : -1)
-      sm  = ($5 ~ /^[0-9]+(\.[0-9]+)?$/ ? $5 + 0 : -1)
-      mem = ($6 ~ /^[0-9]+(\.[0-9]+)?$/ ? $6 + 0 : -1)
-      clk = ($10 ~ /^[0-9]+(\.[0-9]+)?$/ ? $10 + 0 : -1)
+    BEGIN {
+      col_gpu = 1; col_pwr = 2; col_sm = 5; col_mem = 6; col_clk = 10
+      header_seen = 0
+    }
+    /^[[:space:]]*#/ {
+      hdr = $0
+      sub(/^[[:space:]]*#+[[:space:]]*/, "", hdr)
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", hdr)
+      if (tolower(hdr) ~ /^gpu[[:space:]]+/) {
+        nh = split(tolower(hdr), hcols, /[[:space:]]+/)
+        cg = 0; cp = 0; cs = 0; cm = 0; cc = 0
+        for (i = 1; i <= nh; i++) {
+          if (hcols[i] == "gpu") cg = i
+          else if (hcols[i] == "pwr") cp = i
+          else if (hcols[i] == "sm") cs = i
+          else if (hcols[i] == "mem") cm = i
+          else if (hcols[i] == "pclk") cc = i
+        }
+        if (cg > 0) col_gpu = cg
+        if (cp > 0) col_pwr = cp
+        if (cs > 0) col_sm = cs
+        if (cm > 0) col_mem = cm
+        if (cc > 0) col_clk = cc
+        header_seen = 1
+      }
+      next
+    }
+    /^[[:space:]]*$/ { next }
+    NF >= col_gpu && $(col_gpu) ~ /^[0-9]+$/ {
+      g = $(col_gpu) + 0
+      pwr = (col_pwr <= NF && $(col_pwr) ~ /^[0-9]+(\.[0-9]+)?$/ ? $(col_pwr) + 0 : -1)
+      sm  = (col_sm  <= NF && $(col_sm)  ~ /^[0-9]+(\.[0-9]+)?$/ ? $(col_sm)  + 0 : -1)
+      mem = (col_mem <= NF && $(col_mem) ~ /^[0-9]+(\.[0-9]+)?$/ ? $(col_mem) + 0 : -1)
+      clk = (col_clk <= NF && $(col_clk) ~ /^[0-9]+(\.[0-9]+)?$/ ? $(col_clk) + 0 : -1)
       seen[g] = 1
       cnt[g]++
       if (sm >= 0) {
