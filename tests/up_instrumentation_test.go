@@ -205,16 +205,24 @@ func TestKgrunUpInstrumentationAndRunLogPersistence(t *testing.T) {
 		t.Fatalf("expected 1 run dir after run 1, got %d", len(entries1))
 	}
 	runDir1 := filepath.Join(runsDir, entries1[0].Name())
-	if fi, err := os.Stat(runDir1); err != nil {
-		t.Fatalf("stat runDir1: %v", err)
-	} else if fi.Mode().Perm() != 0o700 {
-		t.Fatalf("runDir1 mode=%o, want 0700", fi.Mode().Perm())
+	if fi, err := os.Lstat(runDir1); err != nil {
+		t.Fatalf("lstat runDir1: %v", err)
+	} else {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			t.Fatalf("runDir1 must not be a symlink: mode=%v", fi.Mode())
+		}
+		if fi.Mode().Perm() != 0o700 {
+			t.Fatalf("runDir1 mode=%o, want 0700", fi.Mode().Perm())
+		}
 	}
 	for _, name := range []string{"up.json", "engine_startup.log"} {
 		p := filepath.Join(runDir1, name)
-		fi, err := os.Stat(p)
+		fi, err := os.Lstat(p)
 		if err != nil {
-			t.Fatalf("stat %s: %v", p, err)
+			t.Fatalf("lstat %s: %v", p, err)
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			t.Fatalf("%s must not be a symlink: mode=%v", name, fi.Mode())
 		}
 		if fi.Mode().Perm() != 0o600 {
 			t.Fatalf("%s mode=%o, want 0600", name, fi.Mode().Perm())
