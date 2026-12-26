@@ -162,8 +162,8 @@ func TestProbeRunHealthyAndUnreachable(t *testing.T) {
 		t.Fatalf("parse dead: %v", err)
 	}
 	bad := probe.Run(context.Background(), deadSec, nil)
-	if bad.OK || !bad.Kernels.SessionExpired || !bad.Health.SessionExpired {
-		t.Fatalf("expected expired report on unreachable server, got %+v", bad)
+	if bad.OK || bad.Class != probe.ClassTransport || bad.Kernels.Class != probe.ClassTransport || bad.Health.Class != probe.ClassTransport || bad.Kernels.SessionExpired || bad.Health.SessionExpired {
+		t.Fatalf("expected transport error report on unreachable server, got %+v", bad)
 	}
 	if strings.Contains(bad.Kernels.Error, testJWE) || strings.Contains(bad.Health.Error, testJWE) ||
 		strings.Contains(bad.Kernels.Error, deadURL) || strings.Contains(bad.Health.Error, deadURL) {
@@ -243,7 +243,11 @@ func TestCLIProbeExpiredCases(t *testing.T) {
 			if err := json.Unmarshal([]byte(stdout), &rep); err != nil {
 				t.Fatalf("invalid json %q: %v", stdout, err)
 			}
-			if rep.OK || !rep.Kernels.SessionExpired || !rep.Health.SessionExpired {
+			if tc.close {
+				if rep.OK || rep.Class != probe.ClassTransport || rep.Kernels.SessionExpired || rep.Health.SessionExpired {
+					t.Fatalf("expected class=transport session_expired=false, got %+v", rep)
+				}
+			} else if rep.OK || !rep.Kernels.SessionExpired || !rep.Health.SessionExpired {
 				t.Fatalf("expected session_expired=true, got %+v", rep)
 			}
 			assertNoSecretLeak(t, rawURL, stdout, stderr)
