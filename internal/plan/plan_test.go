@@ -365,6 +365,50 @@ func TestCompileValidationErrors(t *testing.T) {
 	}
 }
 
+func TestRepoConfigsIntegration(t *testing.T) {
+	configsDir := filepath.Join("..", "..", "configs")
+	bundle, err := config.Load(configsDir, config.LoadOptions{IncludeArchived: false})
+	if err != nil {
+		t.Fatalf("Load(%q, IncludeArchived=false): %v", configsDir, err)
+	}
+	if bundle.Defaults.DefaultModel != nil {
+		t.Fatalf("expected default_model to be null prior to live promotion, got %q", *bundle.Defaults.DefaultModel)
+	}
+	if len(bundle.Models) == 0 {
+		t.Fatalf("expected at least one non-archived model in %s", configsDir)
+	}
+	for id, m := range bundle.Models {
+		if m.Status == "archived" {
+			t.Fatalf("archived model %q should be excluded by default", id)
+		}
+		pFalse, err := plan.Compile(bundle, plan.Request{ModelID: id, LiveP2P: false})
+		if err != nil {
+			t.Fatalf("Compile(%q, LiveP2P=false): %v", id, err)
+		}
+		pTrue, err := plan.Compile(bundle, plan.Request{ModelID: id, LiveP2P: true})
+		if err != nil {
+			t.Fatalf("Compile(%q, LiveP2P=true): %v", id, err)
+		}
+		if pFalse.PlanSHA256 == "" || pTrue.PlanSHA256 == "" || pFalse.PlanSHA256 == pTrue.PlanSHA256 {
+			t.Fatalf("expected distinct non-empty plan_sha256 for live_p2p toggle: false=%q true=%q", pFalse.PlanSHA256, pTrue.PlanSHA256)
+		}
+		if len(pFalse.Argv) == 0 || pFalse.StderrSink != "file" {
+			t.Fatalf("unexpected compiled plan for %q: argv=%v stderr_sink=%q", id, pFalse.Argv, pFalse.StderrSink)
+		}
+		if pFalse.VRAMSafetyCeilingMiB != 14336 || pFalse.ExperimentalVRAMBarMiB != 14000 {
+			t.Fatalf("unexpected VRAM limits for %q: safety=%d exp=%d", id, pFalse.VRAMSafetyCeilingMiB, pFalse.ExperimentalVRAMBarMiB)
+		}
+	}
+
+	withArchived, err := config.Load(configsDir, config.LoadOptions{IncludeArchived: true})
+	if err != nil {
+		t.Fatalf("Load(%q, IncludeArchived=true): %v", configsDir, err)
+	}
+	if len(withArchived.Models) <= len(bundle.Models) {
+		t.Fatalf("expected IncludeArchived=true to load archived models (%d <= %d)", len(withArchived.Models), len(bundle.Models))
+	}
+}
+
 func countArg(argv []string, target string) int {
 	n := 0
 	for _, a := range argv {

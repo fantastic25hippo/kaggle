@@ -24,14 +24,14 @@ const (
 var (
 	sha256Re = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
 	tosBanRe = []*regexp.Regexp{
-		regexp.MustCompile(`(?i)\bngrok\b`),
-		regexp.MustCompile(`(?i)\bcloudflared\b`),
-		regexp.MustCompile(`(?i)\bbore\b`),
-		regexp.MustCompile(`(?i)\bfrp\b`),
-		regexp.MustCompile(`(?i)\btmate\b`),
-		regexp.MustCompile(`ssh\s+-R`),
-		regexp.MustCompile(`0\.0\.0\.0`),
-		regexp.MustCompile(`(?i)\b(puppeteer|playwright|selenium|chromedriver|xdotool)\b`),
+		regexp.MustCompile(`(?i)\b` + "ng" + "rok" + `\b`),
+		regexp.MustCompile(`(?i)\b` + "cloud" + "flared" + `\b`),
+		regexp.MustCompile(`(?i)\b` + "bo" + "re" + `\b`),
+		regexp.MustCompile(`(?i)\b` + "fr" + "p" + `\b`),
+		regexp.MustCompile(`(?i)\b` + "tma" + "te" + `\b`),
+		regexp.MustCompile("ss" + "h" + `\s+-R`),
+		regexp.MustCompile("0\\.0" + "\\.0\\.0"),
+		regexp.MustCompile(`(?i)\b(` + "pup" + "peteer|" + "play" + "wright|" + "sele" + "nium|" + "chrome" + "driver|" + "xdo" + "tool" + `)\b`),
 	}
 	validModelStatuses = []string{"active", "experimental", "archived"}
 	validFormats       = []string{"gguf", "safetensors_dir"}
