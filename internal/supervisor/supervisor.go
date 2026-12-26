@@ -35,23 +35,24 @@ const (
 var Script string
 
 // PrewarmScript is the staged Python 3 serial N=32 separate-fd /kaggle/input prewarmer.
-const PrewarmScript = `import ctypes, mmap, os, sys
-from concurrent.futures import ThreadPoolExecutor
+const PrewarmScript = `import ctypes, mmap, os, sys; from concurrent.futures import ThreadPoolExecutor
 def main():
     path, sz = sys.argv[1], os.path.getsize(sys.argv[1])
     if sz <= 0: return
-    headroom, avails = int(os.environ.get("KGRUN_PREWARM_HEADROOM_BYTES", 5 << 30)), []
+    headroom, avails, inact = int(os.environ.get("KGRUN_PREWARM_HEADROOM_BYTES", 5 << 30)), [], 0
+    try:
+        with open("/sys/fs/cgroup/memory.stat") as f: inact = sum(int(ln.split()[1]) for ln in f if ln.startswith("inactive_file "))
+    except Exception: pass
     try:
         with open("/sys/fs/cgroup/memory.max") as f1, open("/sys/fs/cgroup/memory.current") as f2: cm, cc = f1.read().strip(), f2.read().strip()
-        if cm.isdigit() and cc.isdigit(): avails.append(max(0, int(cm) - int(cc)))
+        if cm.isdigit() and cc.isdigit(): avails.append(max(0, int(cm) - max(0, int(cc) - inact)))
     except Exception: pass
     try:
         with open("/proc/meminfo") as f: avails += [int(ln.split()[1]) * 1024 for ln in f if ln.startswith("MemAvailable:")][:1]
     except Exception: pass
     if (min(avails) if avails else 0) < sz + headroom: return
     pg = mmap.PAGESIZE; pages = (sz + pg - 1) // pg; n = min(16, pages); libc = ctypes.CDLL(None)
-    libc.mmap.restype, libc.mmap.argtypes = ctypes.c_void_p, [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int64]
-    libc.mincore.argtypes, libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p], [ctypes.c_void_p, ctypes.c_size_t]
+    libc.mmap.restype, libc.mmap.argtypes = ctypes.c_void_p, [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int64]; libc.mincore.argtypes, libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p], [ctypes.c_void_p, ctypes.c_size_t]
     bad, vec, res, fd = ctypes.c_void_p(-1).value, ctypes.create_string_buffer(1), 0, os.open(path, os.O_RDONLY)
     try:
         for i in range(n):
