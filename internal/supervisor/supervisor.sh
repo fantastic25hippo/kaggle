@@ -58,10 +58,7 @@ json_esc() {
   printf '%s' "$s"
 }
 query_vram_json() {
-  if ! command -v nvidia-smi >/dev/null 2>&1; then
-    printf '[]'
-    return 0
-  fi
+  command -v nvidia-smi >/dev/null 2>&1 || { printf '[]'; return 0; }
   local raw out=""
   raw="$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null || true)"
   while IFS= read -r line; do
@@ -72,18 +69,11 @@ query_vram_json() {
   done <<< "$raw"
   printf '[%s]' "$out"
 }
-query_clock_sanity() {
-  if command -v nvidia-smi >/dev/null 2>&1; then
-    nvidia-smi --query-gpu=clocks.current.memory,clocks_event_reasons.active --format=csv,noheader,nounits >/dev/null 2>&1 || true
-  fi
-}
 write_boot_json() {
   local state="$1"
   local total_ms=$(( $(now_ms) - START_MS ))
   local err_tail=""
-  if [[ "$state" == "FAILED" && -f "$ENGINE_ERR" ]]; then
-    err_tail="$(tail -c 4096 "$ENGINE_ERR" 2>/dev/null || true)"
-  fi
+  [[ "$state" == "FAILED" && -f "$ENGINE_ERR" ]] && err_tail="$(tail -c 4096 "$ENGINE_ERR" 2>/dev/null || true)"
   (
     exec 9>"$LOCK_FILE"
     flock -x 9
@@ -110,7 +100,6 @@ write_boot_json() {
       "$(json_esc "$LAST_ERR")" \
       "$(json_esc "$err_tail")" > "$tmp"
     chmod 0600 "$tmp"
-    sync "$tmp" 2>/dev/null || sync
     mv -f "$tmp" "$BOOT_JSON"
   )
 }
@@ -121,14 +110,11 @@ fail_boot() {
   exit 1
 }
 read_pid_starttime() {
-  local p="$1"
+  local p="$1" rest
   if [[ -r "/proc/${p}/stat" ]]; then
-    local rest
     rest="$(sed 's/.*) //' "/proc/${p}/stat" 2>/dev/null || true)"
     read -r -a flds <<< "$rest"
-    if (( ${#flds[@]} >= 20 )); then
-      printf '%s' "${flds[19]}"
-    fi
+    (( ${#flds[@]} >= 20 )) && printf '%s' "${flds[19]}"
   fi
 }
 verify_sha256() {
@@ -224,10 +210,8 @@ resolve_model() {
   fi
   fail_boot "no model artifact source available"
 }
-write_boot_json "IDLE"
 write_boot_json "PROBING"
 t0="$(now_ms)"
-query_clock_sanity
 VRAM_PRE="$(query_vram_json)"
 T_PROBE_MS=$(( $(now_ms) - t0 ))
 write_boot_json "STAGING"
@@ -236,7 +220,6 @@ resolve_engine
 resolve_model
 if [[ ( -z "${MODEL_SIZE_BYTES:-}" || "$MODEL_SIZE_BYTES" == "0" ) && -f "${MODEL_PATH:-}" ]]; then MODEL_SIZE_BYTES="$(stat -c %s "$MODEL_PATH" 2>/dev/null || echo 0)"; fi
 T_STAGE_MS=$(( $(now_ms) - t0 ))
-write_boot_json "STARTING"
 t0="$(now_ms)"
 mapfile -t RAW_ARGV < "$ARGV_FILE"
 ENGINE_ARGV=()
@@ -248,16 +231,10 @@ done
 : > "$ENGINE_ERR"
 if [[ -f "$DMON_PID_FILE" ]]; then
   old_dmon="$(cat "$DMON_PID_FILE" 2>/dev/null || true)"
-  if [[ "$old_dmon" =~ ^[0-9]+$ ]] && kill -0 "$old_dmon" 2>/dev/null; then
-    old_cmd="$(tr '\0' ' ' < "/proc/$old_dmon/cmdline" 2>/dev/null || true)"
-    if [[ "$old_cmd" == *nvidia-smi* ]]; then
-      kill -TERM "$old_dmon" 2>/dev/null || true
-      for _ in 1 2 3 4 5; do
-        kill -0 "$old_dmon" 2>/dev/null || break
-        sleep 0.1
-      done
-      kill -0 "$old_dmon" 2>/dev/null && kill -KILL "$old_dmon" 2>/dev/null || true
-    fi
+  if [[ "$old_dmon" =~ ^[0-9]+$ ]] && kill -0 "$old_dmon" 2>/dev/null && [[ "$(tr '\0' ' ' < "/proc/$old_dmon/cmdline" 2>/dev/null || true)" == *nvidia-smi* ]]; then
+    kill -TERM "$old_dmon" 2>/dev/null || true
+    for _ in 1 2 3 4 5; do kill -0 "$old_dmon" 2>/dev/null || break; sleep 0.1; done
+    kill -0 "$old_dmon" 2>/dev/null && kill -KILL "$old_dmon" 2>/dev/null || true
   fi
 fi
 : > "$DMON_LOG"
@@ -274,9 +251,7 @@ PGID="$(ps -o pgid= -p "$PID" 2>/dev/null | tr -d '[:space:]' || echo "$PID")"
 PID_STARTTIME="$(read_pid_starttime "$PID")"
 if (( DMON_PID > 0 )); then
   DMON_STARTTIME="$(read_pid_starttime "$DMON_PID")"
-  if [[ -z "$DMON_STARTTIME" ]]; then
-    DMON_PID=0
-  fi
+  [[ -z "$DMON_STARTTIME" ]] && DMON_PID=0
 fi
 write_boot_json "STARTING"
 deadline=$(( $(date +%s) + HEALTH_TIMEOUT_S ))
@@ -291,6 +266,6 @@ while (( $(date +%s) < deadline )); do
     cat "$BOOT_JSON"
     exit 0
   fi
-  sleep 1
+  sleep 0.2
 done
 fail_boot "timed out waiting for engine health"
