@@ -227,3 +227,31 @@ func TestLocalBenchPythonSoakTimeoutClassification(t *testing.T) {
 		}
 	}
 }
+
+func TestParsePeakVRAMPerGPU(t *testing.T) {
+	peaks, err := ParsePeakVRAMPerGPU("11000,11500\n\n12500,12400\n12300,12600\nbad,1\n1,2,3\n")
+	if err != nil {
+		t.Fatalf("ParsePeakVRAMPerGPU: %v", err)
+	}
+	if !reflect.DeepEqual(peaks, []int{12500, 12600}) {
+		t.Fatalf("peaks=%v, want [12500 12600]", peaks)
+	}
+	if _, err := ParsePeakVRAMPerGPU("\n  \nnot-a-number\n"); err == nil {
+		t.Fatalf("expected error when no valid VRAM samples")
+	}
+}
+
+func TestVRAMSamplerScripts(t *testing.T) {
+	start := vramSamplerStartScript
+	for _, want := range []string{"nohup", "nvidia-smi --query-gpu=memory.used", "paste -sd, -", "/tmp/kgrun/state/vram_peak.log", "/tmp/kgrun/state/vram_peak.pid"} {
+		if !strings.Contains(start, want) {
+			t.Fatalf("VRAM sampler start script missing %q", want)
+		}
+	}
+	if !strings.Contains(vramSamplerStopScript, "/tmp/kgrun/state/vram_peak.pid") || !strings.Contains(vramSamplerStopScript, "kill") {
+		t.Fatalf("VRAM sampler stop script must safely kill sampler via pidfile")
+	}
+	if !strings.Contains(vramSamplerReadScript, "/tmp/kgrun/state/vram_peak.log") {
+		t.Fatalf("VRAM sampler read script must cat vram_peak.log")
+	}
+}

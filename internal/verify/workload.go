@@ -4,6 +4,7 @@ type WorkloadMetrics struct {
 	ShortRawTGTokS     float64  `json:"short_raw_tg_tok_s"`
 	Cold16KPPTokS      float64  `json:"cold_16k_pp_tok_s"`
 	Cold16KTTFTMS      float64  `json:"cold_16k_ttft_ms"`
+	Cold16KTGTokS      float64  `json:"cold_16k_tg_tok_s"`
 	Warm16KPPTokS      float64  `json:"warm_16k_pp_tok_s"`
 	Warm16KTTFTMS      float64  `json:"warm_16k_ttft_ms"`
 	Warm16KTGTokS      float64  `json:"warm_16k_tg_tok_s"`
@@ -42,12 +43,12 @@ type MultiTurnSoakGate struct {
 }
 
 type PiE2EGate struct {
-	OK                bool    `json:"ok"`
-	ColdMS            float64 `json:"cold_ms"`
-	WarmMS            float64 `json:"warm_ms"`
-	ProxyTTFTDeltaMS  float64 `json:"proxy_ttft_delta_ms"`
+	OK                 bool    `json:"ok"`
+	ColdMS             float64 `json:"cold_ms"`
+	WarmMS             float64 `json:"warm_ms"`
+	ProxyTTFTDeltaMS   float64 `json:"proxy_ttft_delta_ms"`
 	MaxInterTokenGapMS float64 `json:"max_inter_token_gap_ms"`
-	ToolCallsOK       bool    `json:"tool_calls_ok"`
+	ToolCallsOK        bool    `json:"tool_calls_ok"`
 }
 
 type VRAMHeadroomGate struct {

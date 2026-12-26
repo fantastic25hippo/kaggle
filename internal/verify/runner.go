@@ -201,11 +201,51 @@ func Run(ctx context.Context, deps RunDeps, opts RunOptions) (*VerifyResult, err
 	}
 
 	// 1. Collect GPU/host telemetry via JWS.
-	if gpuArt, gerr := collect.CollectGPU(ctx, deps.JWS, deps.KernelID, collect.GPUCollectOptions{
-		RunID:      runID,
-		PlanSHA256: planSHA,
-	}); gerr == nil && gpuArt != nil {
-		res.GPU = gpuArt
+	var gpuArt *collect.GPUArtifact
+	if art, gerr := collect.CollectGPU(ctx, deps.JWS, deps.KernelID, collect.GPUCollectOptions{
+		RunID:       runID,
+		PlanSHA256:  planSHA,
+		DmonLogPath: "/tmp/kgrun/state/dmon.log",
+	}); gerr == nil && art != nil {
+		gpuArt = art
+		res.GPU = art
+	}
+
+	// 1b. Assemble live boot artifact from remote state when a model plan is effective.
+	effectiveModelID := opts.ModelID
+	if effectiveModelID == "" && bundle.Defaults.DefaultModel != nil {
+		effectiveModelID = *bundle.Defaults.DefaultModel
+	}
+	if effectiveModelID != "" {
+		rp, perr := plan.Compile(bundle, plan.Request{
+			HardwareID: hwID,
+			EngineID:   engID,
+			ModelID:    effectiveModelID,
+			SuiteID:    suiteID,
+			LiveP2P:    gpuArt.LiveP2P(),
+		})
+		if perr != nil {
+			return nil, perr
+		}
+		planSHA = rp.PlanSHA256
+		res.Boot.PlanSHA256 = planSHA
+		res.GPU.PlanSHA256 = planSHA
+		res.Workload.PlanSHA256 = planSHA
+
+		if bootRes, berr := deps.JWS.ExecShell(ctx, deps.KernelID, "cat /tmp/kgrun/state/boot.json 2>/dev/null || true", 15*time.Second); berr == nil && bootRes != nil {
+			bootRaw := strings.TrimSpace(bootRes.Stdout)
+			if bootRaw != "" {
+				engineLogTail := ""
+				if logRes, lerr := deps.JWS.ExecShell(ctx, deps.KernelID, "tail -c 65536 /tmp/kgrun/state/engine.stdout.log 2>/dev/null || true", 15*time.Second); lerr == nil && logRes != nil {
+					engineLogTail = logRes.Stdout
+				}
+				bootArt, aerr := collect.AssembleBoot(rp, []byte(bootRaw), engineLogTail, runID)
+				if aerr != nil {
+					return nil, fmt.Errorf("assemble live boot artifact: %w", aerr)
+				}
+				res.Boot = bootArt
+			}
+		}
 	}
 
 	// 2. Run direct localhost (127.0.0.1:8080) coding fixture over JWS.
@@ -216,6 +256,21 @@ func Run(ctx context.Context, deps RunDeps, opts RunOptions) (*VerifyResult, err
 		"soak_turns":  fx.SoakTurns,
 	})
 	pyCmd := "import io, sys\nsys.stdin = io.StringIO(" + quotePythonString(string(payload)) + ")\n" + localBenchPython
+
+	// Start per-GPU peak VRAM sampler; stop it on every exit path to avoid orphans.
+	_, _ = deps.JWS.ExecShell(ctx, deps.KernelID, vramSamplerStartScript, 15*time.Second)
+	samplerStopped := false
+	stopSampler := func() {
+		if samplerStopped {
+			return
+		}
+		samplerStopped = true
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer cancel()
+		_, _ = deps.JWS.ExecShell(cctx, deps.KernelID, vramSamplerStopScript, 15*time.Second)
+	}
+	defer stopSampler()
+
 	execRes, err := deps.JWS.ExecPython(ctx, deps.KernelID, pyCmd, 10*time.Minute)
 	if err != nil {
 		return nil, fmt.Errorf("live localhost bench failed: %w", err)
@@ -237,10 +292,26 @@ func Run(ctx context.Context, deps RunDeps, opts RunOptions) (*VerifyResult, err
 	if jerr := json.Unmarshal([]byte(lastJSONLine(execRes.Stdout)), &bench); jerr != nil {
 		return nil, fmt.Errorf("parse localhost bench JSON: %w", jerr)
 	}
+
+	// Stop sampler and parse per-GPU peak VRAM from samples collected during bench.
+	stopSampler()
+	vramRaw := ""
+	if vres, verr := deps.JWS.ExecShell(ctx, deps.KernelID, vramSamplerReadScript, 15*time.Second); verr == nil && vres != nil {
+		vramRaw = vres.Stdout
+	}
+	peakVRAM, verr := ParsePeakVRAMPerGPU(vramRaw)
+	if verr != nil {
+		return nil, fmt.Errorf("live bench VRAM sampler: %w", verr)
+	}
+	res.Workload.Metrics.PeakVRAMPerGPUMiB = peakVRAM
+
 	res.Workload.Metrics.Cold16KTTFTMS = bench.Cold.MS
 	res.Workload.Metrics.Warm16KTTFTMS = bench.Warm.MS
 	if v, ok := bench.Cold.Timings["prompt_per_second"]; ok {
 		res.Workload.Metrics.Cold16KPPTokS = v
+	}
+	if v, ok := bench.Cold.Timings["predicted_per_second"]; ok {
+		res.Workload.Metrics.Cold16KTGTokS = v
 	}
 	if v, ok := bench.Warm.Timings["prompt_per_second"]; ok {
 		res.Workload.Metrics.Warm16KPPTokS = v
@@ -341,12 +412,12 @@ func runProxyE2E(ctx context.Context, hc *http.Client, baseURL string, localhost
 	coldMS, ok1 := call()
 	warmMS, ok2 := call()
 	return PiE2EGate{
-		OK:                ok1 && ok2,
-		ColdMS:            coldMS,
-		WarmMS:            warmMS,
-		ProxyTTFTDeltaMS:  round2(warmMS - localhostTTFTMS),
+		OK:                 ok1 && ok2,
+		ColdMS:             coldMS,
+		WarmMS:             warmMS,
+		ProxyTTFTDeltaMS:   round2(warmMS - localhostTTFTMS),
 		MaxInterTokenGapMS: 0,
-		ToolCallsOK:       ok1 && ok2,
+		ToolCallsOK:        ok1 && ok2,
 	}
 }
 
