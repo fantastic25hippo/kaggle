@@ -233,8 +233,11 @@ func renderArgv(flagMap map[string][]string, params map[string]any, extraArgs []
 		}
 	}
 
-	// Deduplicate extraArgs (preserving first-seen order for standalone flags).
-	seen := map[string]bool{}
+	// Deduplicate extraArgs without dropping flags while orphaning values or
+	// eating positional args after duplicate boolean flags.
+	type flagPair struct{ flag, val string }
+	seenBool := map[string]bool{}
+	seenPair := map[flagPair]bool{}
 	var argv []string
 	for i := 0; i < len(extraArgs); i++ {
 		tok := extraArgs[i]
@@ -244,11 +247,26 @@ func renderArgv(flagMap map[string][]string, params map[string]any, extraArgs []
 			}
 			continue
 		}
-		if strings.HasPrefix(tok, "-") && seen[tok] {
-			continue
-		}
 		if strings.HasPrefix(tok, "-") {
-			seen[tok] = true
+			hasVal := i+1 < len(extraArgs) && !strings.HasPrefix(extraArgs[i+1], "-")
+			if hasVal {
+				if seenBool[tok] {
+					continue
+				}
+				p := flagPair{flag: tok, val: extraArgs[i+1]}
+				if seenPair[p] {
+					i++
+					continue
+				}
+				seenPair[p] = true
+				argv = append(argv, tok, extraArgs[i+1])
+				i++
+				continue
+			}
+			if seenBool[tok] {
+				continue
+			}
+			seenBool[tok] = true
 		}
 		argv = append(argv, tok)
 	}
