@@ -391,6 +391,7 @@ func TestFetchEngineStderrSnippetFakeJWS(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	var forceRC int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasSuffix(r.URL.Path, "/channels") {
 			http.NotFound(w, r)
@@ -458,10 +459,14 @@ func TestFetchEngineStderrSnippetFakeJWS(t *testing.T) {
 				inner = string(decoded)
 			}
 		}
-		out, _ := exec.Command("bash", "-c", inner).CombinedOutput()
-		stdout := string(out)
+		var stdout string
+		rc := forceRC
+		if rc == 0 {
+			out, _ := exec.Command("bash", "-c", inner).CombinedOutput()
+			stdout = string(out)
+		}
 		if marker != "" {
-			stdout += "\n" + marker + "0\n"
+			stdout += "\n" + marker + strconv.Itoa(rc) + "\n"
 		}
 		writeMsg := func(channel, msgType string, content map[string]any) {
 			b, _ := json.Marshal(map[string]any{
@@ -505,6 +510,33 @@ func TestFetchEngineStderrSnippetFakeJWS(t *testing.T) {
 	}
 	if !strings.HasPrefix(snippet, "HEAD_ERR_") || !strings.HasSuffix(snippet, "_TAIL_ERR") || !strings.Contains(snippet, "... [truncated] ...") {
 		t.Fatalf("unexpected snippet: %q", snippet)
+	}
+
+	// Symlinked engine.stderr.log must not be read.
+	symDir := t.TempDir()
+	symState := filepath.Join(symDir, "state")
+	if err := os.MkdirAll(symState, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	secretFile := filepath.Join(symDir, "secret.txt")
+	if err := os.WriteFile(secretFile, []byte("DO_NOT_LEAK"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secretFile, filepath.Join(symState, "engine.stderr.log")); err != nil {
+		t.Fatal(err)
+	}
+	gotSym, err := supervisor.FetchEngineStderrSnippet(context.Background(), client, "kern-err", symDir, 80)
+	if err != nil {
+		t.Fatalf("FetchEngineStderrSnippet symlink: %v", err)
+	}
+	if gotSym != "" {
+		t.Fatalf("expected empty snippet for symlinked log, got %q", gotSym)
+	}
+
+	// Non-zero remote exit code must return an error.
+	forceRC = 2
+	if _, err := supervisor.FetchEngineStderrSnippet(context.Background(), client, "kern-err", remoteDir, 80); err == nil {
+		t.Fatalf("expected error on non-zero remote exit code")
 	}
 }
 
