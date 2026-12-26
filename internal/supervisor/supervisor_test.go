@@ -1056,14 +1056,24 @@ func TestStageAndStartSingleShotAndFallback(t *testing.T) {
 		if bs.State != "READY" || bs.Reused {
 			t.Fatalf("unexpected BootState: %+v", bs)
 		}
-		for _, name := range []string{"supervisor.sh", "plan.env", "argv", "plan.json"} {
-			if _, err := os.Stat(filepath.Join(remoteDir, name)); err != nil {
-				t.Fatalf("missing staged file %s: %v", name, err)
+		totalB64 := 0
+		for _, name := range []string{"supervisor.sh", "prewarm.py", "plan.env", "argv", "plan.json"} {
+			data, rerr := os.ReadFile(filepath.Join(remoteDir, name))
+			if rerr != nil {
+				t.Fatalf("missing staged file %s: %v", name, rerr)
 			}
+			totalB64 += len(base64.StdEncoding.EncodeToString(data))
+		}
+		if totalB64 > supervisor.DefaultChunkBytes {
+			t.Fatalf("total base64 staged bytes %d exceeds DefaultChunkBytes %d", totalB64, supervisor.DefaultChunkBytes)
 		}
 		gotSup, _ := os.ReadFile(filepath.Join(remoteDir, "supervisor.sh"))
 		if !bytes.Equal(gotSup, []byte(supervisor.Script)) {
 			t.Fatalf("staged supervisor.sh mismatch")
+		}
+		gotPrewarm, _ := os.ReadFile(filepath.Join(remoteDir, "prewarm.py"))
+		if !bytes.Equal(gotPrewarm, []byte(supervisor.PrewarmScript)) {
+			t.Fatalf("staged prewarm.py mismatch")
 		}
 	})
 
@@ -1172,6 +1182,112 @@ func TestStageAndStartSingleShotAndFallback(t *testing.T) {
 		}
 		if testPidRunning(bs1.PID) {
 			t.Fatalf("previous engine pid %d still running after re-boot", bs1.PID)
+		}
+	})
+}
+
+func TestPrewarmScriptGuardsAndBehavior(t *testing.T) {
+	lines := strings.Split(strings.TrimRight(supervisor.PrewarmScript, "\n"), "\n")
+	if len(lines) > 40 {
+		t.Fatalf("PrewarmScript has %d lines (max 40)", len(lines))
+	}
+	for _, want := range []string{"8 << 20", "min(32,", "5 << 30", "os.pread", "mincore", "def work("} {
+		if !strings.Contains(supervisor.PrewarmScript, want) {
+			t.Fatalf("PrewarmScript missing %q", want)
+		}
+	}
+	workerIdx := strings.Index(supervisor.PrewarmScript, "def work(")
+	if !strings.Contains(supervisor.PrewarmScript[workerIdx:], "os.open(path, os.O_RDONLY)") {
+		t.Fatalf("PrewarmScript must open per-worker fd inside worker function")
+	}
+
+	if py, err := exec.LookPath("python3"); err == nil {
+		tmp := t.TempDir()
+		pwPath := filepath.Join(tmp, "prewarm.py")
+		if err := os.WriteFile(pwPath, []byte(supervisor.PrewarmScript), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		dataPath := filepath.Join(tmp, "sample.bin")
+		if err := os.WriteFile(dataPath, bytes.Repeat([]byte{0x42}, 64<<10), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runPy := func(env []string, args ...string) {
+			t.Helper()
+			cmd := exec.Command(py, append([]string{pwPath}, args...)...)
+			cmd.Env = append(os.Environ(), env...)
+			if out, rerr := cmd.CombinedOutput(); rerr != nil {
+				t.Fatalf("python3 prewarm.py %v failed: %v\n%s", args, rerr, string(out))
+			}
+		}
+		// Headroom skip.
+		runPy([]string{"KGRUN_PREWARM_HEADROOM_BYTES=999999999999999"}, dataPath)
+		// Already-warm fast-skip on freshly written file.
+		runPy([]string{"KGRUN_PREWARM_HEADROOM_BYTES=0"}, dataPath)
+		// Cold prewarm after DONTNEED eviction (best effort on host FS).
+		evict := exec.Command(py, "-c", "import os,sys; fd=os.open(sys.argv[1],os.O_RDONLY); os.posix_fadvise(fd,0,0,os.POSIX_FADV_DONTNEED); os.close(fd)", dataPath)
+		_ = evict.Run()
+		runPy([]string{"KGRUN_PREWARM_HEADROOM_BYTES=0"}, dataPath)
+		// Fail-open on missing file and empty args.
+		runPy(nil, filepath.Join(tmp, "does-not-exist.bin"))
+		runPy(nil)
+	} else {
+		t.Log("python3 not found; skipping direct PrewarmScript runtime checks")
+	}
+
+	t.Run("supervisor_serial_kaggle_input_vs_cache", func(t *testing.T) {
+		if _, err := exec.LookPath("python3"); err != nil {
+			t.Skip("python3 not available")
+		}
+		env := newLocalSupervisorEnv(t)
+		orderFile := filepath.Join(env.remoteDir, "order.log")
+		engineBody := []byte("#!/usr/bin/env bash\necho engine >> '" + orderFile + "'\ntrap 'exit 0' TERM INT\nwhile true; do sleep 0.1; done\n")
+		markerPy := "open(" + strconv.Quote(orderFile) + ", 'a').write('prewarm\\n')\n"
+		if err := os.WriteFile(filepath.Join(env.remoteDir, "prewarm.py"), []byte(markerPy), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		stageLocalInputs(t, env, 0o666, engineBody, "")
+		out, err := runLocalSupervisor(t, env)
+		if err != nil {
+			t.Fatalf("supervisor kaggle_input start failed: %v\n%s", err, out)
+		}
+		bs := readLocalBootState(t, env.remoteDir)
+		t.Cleanup(func() { killBootProcesses(bs) })
+		if bs.ModelSource != "kaggle_input" || bs.TimingsMS.Prewarm < 0 {
+			t.Fatalf("unexpected kaggle_input boot state: %+v", bs)
+		}
+		ord, err := os.ReadFile(orderFile)
+		if err != nil || strings.TrimSpace(string(ord)) != "prewarm\nengine" {
+			t.Fatalf("expected serial prewarm before engine, got %q (err=%v)", string(ord), err)
+		}
+
+		// Cache model source must skip prewarm.py.
+		env2 := newLocalSupervisorEnv(t)
+		orderFile2 := filepath.Join(env2.remoteDir, "order.log")
+		engineBody2 := []byte("#!/usr/bin/env bash\necho engine >> '" + orderFile2 + "'\ntrap 'exit 0' TERM INT\nwhile true; do sleep 0.1; done\n")
+		markerPy2 := "open(" + strconv.Quote(orderFile2) + ", 'a').write('prewarm\\n')\n"
+		if err := os.WriteFile(filepath.Join(env2.remoteDir, "prewarm.py"), []byte(markerPy2), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		stageLocalInputs(t, env2, 0o666, engineBody2, "")
+		modelData := []byte("GGUF-LOCAL-MODEL-DATA")
+		if err := os.WriteFile(filepath.Join(env2.remoteDir, "cache", "models", "m.gguf"), modelData, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(filepath.Join(env2.inputRoot, "models", "m.gguf")); err != nil {
+			t.Fatal(err)
+		}
+		out2, err := runLocalSupervisor(t, env2)
+		if err != nil {
+			t.Fatalf("supervisor cache start failed: %v\n%s", err, out2)
+		}
+		bs2 := readLocalBootState(t, env2.remoteDir)
+		t.Cleanup(func() { killBootProcesses(bs2) })
+		if bs2.ModelSource != "cache" || bs2.TimingsMS.Prewarm != 0 {
+			t.Fatalf("expected cache source with prewarm=0, got %+v", bs2)
+		}
+		ord2, err := os.ReadFile(orderFile2)
+		if err != nil || strings.TrimSpace(string(ord2)) != "engine" {
+			t.Fatalf("expected prewarm skipped on cache source, got %q (err=%v)", string(ord2), err)
 		}
 	})
 }
