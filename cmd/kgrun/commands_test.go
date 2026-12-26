@@ -141,7 +141,7 @@ func TestTightPollingIntervalsAndDeadlineClamp(t *testing.T) {
 }
 
 func TestCmdKgrunFileLineBudget(t *testing.T) {
-	for _, name := range []string{"commands.go", "up.go", "main.go", "stop_verify.go"} {
+	for _, name := range []string{"commands.go", "up.go", "runlog.go", "main.go", "stop_verify.go"} {
 		raw, err := os.ReadFile(name)
 		if err != nil {
 			t.Fatalf("read %s: %v", name, err)
