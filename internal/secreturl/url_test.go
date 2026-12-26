@@ -1,0 +1,63 @@
+package secreturl_test
+
+import (
+	"net/http"
+	"testing"
+
+	"github.com/fantastic25hippo/kaggle/internal/secreturl"
+)
+
+func TestIsSessionExpiredIncludes401And403(t *testing.T) {
+	expired := []int{
+		http.StatusUnauthorized,
+		http.StatusForbidden,
+		http.StatusNotFound,
+		http.StatusFound,
+		http.StatusTemporaryRedirect,
+	}
+	for _, code := range expired {
+		resp := &http.Response{StatusCode: code, Header: make(http.Header)}
+		if !secreturl.IsSessionExpired(resp) {
+			t.Fatalf("expected status %d to be treated as session expired", code)
+		}
+	}
+	okResp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}}
+	if secreturl.IsSessionExpired(okResp) {
+		t.Fatalf("expected 200 JSON not to be session expired")
+	}
+	badGateway := &http.Response{StatusCode: http.StatusBadGateway, Header: http.Header{"Content-Type": {"application/json"}}}
+	if secreturl.IsSessionExpired(badGateway) {
+		t.Fatalf("expected 502 not to be session expired")
+	}
+}
+
+func TestRejectExecArgs(t *testing.T) {
+	allow := [][]string{
+		{"kgrun", "exec", "--", "curl", "-fsS", "http://127.0.0.1:8080/health"},
+		{"kgrun", "exec", "--", "curl", "http://localhost:8080/v1/models"},
+		{"kgrun", "exec", "--", "curl", "http://[::1]:8080/health"},
+		{"kgrun", "exec", "--timeout", "10s", "--", "ls", "/kaggle/input"},
+	}
+	for _, args := range allow {
+		if err := secreturl.RejectExecArgs(args); err != nil {
+			t.Fatalf("expected allowed %v, got %v", args, err)
+		}
+	}
+
+	reject := [][]string{
+		{"kgrun", "exec", "--", "curl", "https://example.invalid/foo"},
+		{"kgrun", "exec", "--", "curl", "http://user:pass@127.0.0.1:8080/health"},
+		{"kgrun", "exec", "--", "curl", "http://127.0.0.1:8080/proxy/8080/health"},
+		{"kgrun", "exec", "--", "echo", "/k/12345/secret/proxy"},
+		{"kgrun", "exec", "--", "echo", "foo.kaggle.net"},
+		{"kgrun", "exec", "--", "echo", "eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2R0NNIn0..IV01.CT02.TAG03"},
+		{"kgrun", "exec", "--url", "http://127.0.0.1:8080"},
+		{"kgrun", "exec", "http://127.0.0.1:8080"},
+		{"kgrun", "exec", "--", "--token"},
+	}
+	for _, args := range reject {
+		if err := secreturl.RejectExecArgs(args); err == nil {
+			t.Fatalf("expected rejected %v", args)
+		}
+	}
+}
