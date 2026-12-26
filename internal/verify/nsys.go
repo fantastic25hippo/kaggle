@@ -100,6 +100,12 @@ func ParseNsysGPUTraceCSV(raw string, decodeSteps int) (*NsysSummary, error) {
 		if devCol >= 0 {
 			if dv, ok := parseRowInt64(row, devCol); ok {
 				dev = int(dv)
+			} else if rawDev := strings.TrimSpace(getCol(row, devCol)); strings.HasSuffix(rawDev, ")") {
+				if open := strings.LastIndex(rawDev, "("); open >= 0 {
+					if dv, err := strconv.Atoi(strings.TrimSpace(rawDev[open+1 : len(rawDev)-1])); err == nil && dv >= 0 {
+						dev = dv
+					}
+				}
 			}
 		}
 		name := strings.TrimSpace(getCol(row, nameCol))

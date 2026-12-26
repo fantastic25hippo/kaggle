@@ -283,6 +283,12 @@ func Run(ctx context.Context, deps RunDeps, opts RunOptions) (*VerifyResult, err
 	if nsysMode == "on" || nsysMode == "auto" {
 		if traceRes, terr := deps.JWS.ExecShell(ctx, deps.KernelID, "cat /tmp/kgrun/state/nsys_gpu_trace.csv 2>/dev/null || true", 30*time.Second); terr == nil && traceRes != nil && strings.TrimSpace(traceRes.Stdout) != "" {
 			if ns, perr := ParseNsysGPUTraceCSV(traceRes.Stdout, 32); perr == nil {
+				if apiRes, aerr := deps.JWS.ExecShell(ctx, deps.KernelID, "cat /tmp/kgrun/state/nsys_api_sum.csv 2>/dev/null || true", 30*time.Second); aerr == nil && apiRes != nil && strings.TrimSpace(apiRes.Stdout) != "" {
+					_ = ParseNsysAPISumCSV(apiRes.Stdout, ns, 32)
+				}
+				if memRes, merr := deps.JWS.ExecShell(ctx, deps.KernelID, "cat /tmp/kgrun/state/nsys_mem_size.csv 2>/dev/null || true", 30*time.Second); merr == nil && memRes != nil && strings.TrimSpace(memRes.Stdout) != "" {
+					_ = ParseNsysMemSizeCSV(memRes.Stdout, ns)
+				}
 				res.Workload.Nsys = ns
 			}
 		}
