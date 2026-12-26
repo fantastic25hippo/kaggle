@@ -8,21 +8,26 @@ import (
 )
 
 // inlineProbePython is kept strictly <= 40 lines for TestRepoHygiene.
-const inlineProbePython = `import ctypes, json, os, resource, time
+const inlineProbePython = `import ctypes, ctypes.util, json, os, resource, time
 res = {"p2p_matrix": [], "rlimit_memlock_bytes": resource.getrlimit(resource.RLIMIT_MEMLOCK)[0], "cuda_pinned_max_mib": 0}
-try:
-    rt = ctypes.CDLL("libcudart.so")
+rt = None
+for lib in (ctypes.util.find_library("cudart"), "libcudart.so", "libcudart.so.12", "libcudart.so.11.0"):
+    try:
+        if lib: rt = ctypes.CDLL(lib); break
+    except OSError: pass
+if rt is not None:
     try:
         n = ctypes.c_int(0)
         if rt.cudaGetDeviceCount(ctypes.byref(n)) == 0 and n.value > 0:
             can = lambda i, j: (c := ctypes.c_int(0), rt.cudaDeviceCanAccessPeer(ctypes.byref(c), i, j) == 0 and bool(c.value))[1]
             res["p2p_matrix"] = [[i == j or can(i, j) for j in range(n.value)] for i in range(n.value)]
     except Exception: pass
-    for mib in (4096, 2048, 1024, 512, 256, 64):
-        ptr = ctypes.c_void_p()
-        if rt.cudaHostAlloc(ctypes.byref(ptr), ctypes.c_size_t(mib << 20), 0) == 0 and ptr.value:
-            rt.cudaFreeHost(ptr); res["cuda_pinned_max_mib"] = mib; break
-except Exception: pass
+    try:
+        for mib in (4096, 2048, 1024, 512, 256, 64):
+            ptr = ctypes.c_void_p()
+            if rt.cudaHostAlloc(ctypes.byref(ptr), ctypes.c_size_t(mib << 20), 0) == 0 and ptr.value:
+                rt.cudaFreeHost(ptr); res["cuda_pinned_max_mib"] = mib; break
+    except Exception: pass
 if os.path.isdir("/kaggle/input"):
     target = next((os.path.join(r, f) for r, _, fs in os.walk("/kaggle/input") for f in fs if os.path.getsize(os.path.join(r, f)) >= 16 << 20), None)
     if target:
