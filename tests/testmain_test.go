@@ -17,10 +17,19 @@ var (
 )
 
 func TestMain(m *testing.M) {
+	stateDir, err := os.MkdirTemp("", "kgrun-test-state-")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "create kgrun test state dir: %v\n", err)
+		os.Exit(1)
+	}
+	_ = os.Setenv("XDG_STATE_HOME", stateDir)
+	_ = os.Setenv("KGRUN_RUNS_DIR", filepath.Join(stateDir, "runs"))
+
 	code := m.Run()
 	if sharedKgrunDir != "" {
 		_ = os.RemoveAll(sharedKgrunDir)
 	}
+	_ = os.RemoveAll(stateDir)
 	os.Exit(code)
 }
 

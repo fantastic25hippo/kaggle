@@ -31,6 +31,7 @@ HEALTH_PATH="${HEALTH_PATH:-/health}"
 HEALTH_TIMEOUT_S="${HEALTH_TIMEOUT_S:-120}"
 ENGINE_PORT="${ENGINE_PORT:-8080}"
 MODEL_VERIFY_MODE="${MODEL_VERIFY_MODE:-sha256}"
+MODEL_SIZE_BYTES="${MODEL_SIZE_BYTES:-0}"
 BOOT_ID="$(date -u +%Y%m%dT%H%M%SZ)-$$"
 START_MS="$(date +%s%3N)"
 T_PROBE_MS=0
@@ -88,7 +89,7 @@ write_boot_json() {
     flock -x 9
     local tmp
     tmp="$(mktemp "${STATE_DIR}/.boot.json.XXXXXX")"
-    printf '{"state":"%s","plan_sha256":"%s","hardware_id":"%s","engine_id":"%s","engine_version":"%s","model_id":"%s","engine_source":"%s","model_source":"%s","verify_mode":"%s","stderr_sink":"file","boot_id":"%s","pid":%d,"pgid":%d,"pid_starttime":"%s","dmon_pid":%d,"dmon_starttime":"%s","vram_pre_mib":%s,"vram_post_mib":%s,"timings_ms":{"probe":%d,"stage":%d,"launch_to_ready":%d,"total":%d},"error":"%s","stderr_tail":"%s"}\n' \
+    printf '{"state":"%s","plan_sha256":"%s","hardware_id":"%s","engine_id":"%s","engine_version":"%s","model_id":"%s","engine_source":"%s","model_source":"%s","verify_mode":"%s","model_size_bytes":%d,"stderr_sink":"file","boot_id":"%s","pid":%d,"pgid":%d,"pid_starttime":"%s","dmon_pid":%d,"dmon_starttime":"%s","vram_pre_mib":%s,"vram_post_mib":%s,"timings_ms":{"probe":%d,"stage":%d,"launch_to_ready":%d,"total":%d},"error":"%s","stderr_tail":"%s"}\n' \
       "$(json_esc "$state")" \
       "$(json_esc "${PLAN_SHA256:-}")" \
       "$(json_esc "${HARDWARE_ID:-}")" \
@@ -98,6 +99,7 @@ write_boot_json() {
       "$(json_esc "$ENGINE_SOURCE")" \
       "$(json_esc "$MODEL_SOURCE")" \
       "$(json_esc "$MODEL_VERIFY_MODE")" \
+      "${MODEL_SIZE_BYTES:-0}" \
       "$(json_esc "$BOOT_ID")" \
       "$PID" "$PGID" \
       "$(json_esc "$PID_STARTTIME")" \
@@ -232,6 +234,7 @@ write_boot_json "STAGING"
 t0="$(now_ms)"
 resolve_engine
 resolve_model
+if [[ ( -z "${MODEL_SIZE_BYTES:-}" || "$MODEL_SIZE_BYTES" == "0" ) && -f "${MODEL_PATH:-}" ]]; then MODEL_SIZE_BYTES="$(stat -c %s "$MODEL_PATH" 2>/dev/null || echo 0)"; fi
 T_STAGE_MS=$(( $(now_ms) - t0 ))
 write_boot_json "STARTING"
 t0="$(now_ms)"

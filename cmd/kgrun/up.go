@@ -140,8 +140,28 @@ type upResponse struct {
 	LiveP2P       bool                  `json:"live_p2p,omitempty"`
 	LocalBound    bool                  `json:"local_bound"`
 	UpstreamReady bool                  `json:"upstream_ready"`
+	V1ModelsReady bool                  `json:"v1_models_ready,omitempty"`
+	UpTimingsMS   upTimingsMS           `json:"up_timings_ms"`
 	Boot          *collect.BootArtifact `json:"boot,omitempty"`
 	GPU           *collect.GPUArtifact  `json:"gpu,omitempty"`
+}
+
+func populateModelLoadStats(ba *collect.BootArtifact, bundle *config.Bundle, modelID string) {
+	if ba == nil || ba.ModelSizeBytes != 0 || bundle == nil {
+		return
+	}
+	m, ok := bundle.Models[modelID]
+	if !ok {
+		return
+	}
+	var total int64
+	for _, f := range m.Artifact.Files {
+		total += f.SizeBytes
+	}
+	if total > 0 {
+		ba.ModelSizeBytes = total
+		ba.EffectiveLoadGiBS = collect.ComputeEffectiveLoadGiBS(ba.ModelSizeBytes, int64(ba.TimingsMS["launch_to_ready"]))
+	}
 }
 
 func runUp(args []string) int {
@@ -170,6 +190,10 @@ func runUp(args []string) int {
 		return die(1, err)
 	}
 	started := time.Now()
+	runID := time.Now().UTC().Format("20060102T150405.000000Z")
+	var engineLog string
+	var expectedModelID string
+
 	if err := os.MkdirAll(filepath.Dir(*logPath), 0o700); err != nil {
 		return die(1, "cannot create log dir")
 	}
@@ -205,19 +229,24 @@ func runUp(args []string) int {
 		defer cancel()
 		hc := sec.HTTPClient(nil, 30*time.Second)
 		jc := jws.New(sec, hc)
+		tPhase := time.Now()
 		kid, err := jc.EnsureKernel(ctx)
+		resp.UpTimingsMS.EnsureKernelMS = time.Since(tPhase).Milliseconds()
 		if err != nil {
 			return fail("up_bootstrap_failed", "", sec.ScrubError(err).Error(), err)
 		}
+		tPhase = time.Now()
 		bundle, err := config.Load(*configsDir, config.LoadOptions{})
+		resp.UpTimingsMS.ConfigLoadMS = time.Since(tPhase).Milliseconds()
 		if err != nil {
 			return fail("up_config_failed", "", sec.ScrubError(err).Error(), err)
 		}
-		runID := time.Now().UTC().Format("20060102T150405Z")
+		tPhase = time.Now()
 		gpuArt, gpuErr := collect.CollectGPU(ctx, jc, kid, collect.GPUCollectOptions{
 			RunID:   runID,
 			Timeout: 30 * time.Second,
 		})
+		resp.UpTimingsMS.CollectGPUMS = time.Since(tPhase).Milliseconds()
 		if gpuErr == nil {
 			resp.GPU = gpuArt
 			resp.LiveP2P = gpuArt.LiveP2P()
@@ -233,10 +262,13 @@ func runUp(args []string) int {
 		if *kvType != "" {
 			req.ParamOverrides = map[string]any{"kv_type": *kvType}
 		}
+		tPhase = time.Now()
 		rp, err := plan.Compile(bundle, req)
+		resp.UpTimingsMS.PlanCompileMS = time.Since(tPhase).Milliseconds()
 		if err != nil {
 			return fail("up_plan_failed", "", sec.ScrubError(err).Error(), err)
 		}
+		expectedModelID = cmp.Or(rp.ServedModelID, rp.ModelID)
 		resp.PlanSHA256 = rp.PlanSHA256
 		resp.HardwareID = rp.HardwareID
 		resp.EngineID = rp.EngineID
@@ -260,29 +292,48 @@ func runUp(args []string) int {
 
 		var curBoot remoteBootFile
 		var curRaw string
+		tPhase = time.Now()
 		if bRes, be := jc.ExecShell(ctx, kid, "cat /tmp/kgrun/state/boot.json 2>/dev/null || true", 15*time.Second); be == nil {
 			curRaw = strings.TrimSpace(bRes.Stdout)
 			if curRaw != "" {
 				_ = json.Unmarshal([]byte(curRaw), &curBoot)
 			}
 		}
-		if !*force && !*reconf && curBoot.State == "READY" && curBoot.PlanSHA256 == rp.PlanSHA256 && checkUpstreamHealth() {
+		reuseExisting := !*force && !*reconf && curBoot.State == "READY" && curBoot.PlanSHA256 == rp.PlanSHA256 && checkUpstreamHealth()
+		resp.UpTimingsMS.CheckExistingMS = time.Since(tPhase).Milliseconds()
+		if reuseExisting {
 			resp.Noop = true
 			resp.Bootstrapped = false
 			resp.UpstreamReady = true
-			if ba, be := collect.AssembleBoot(rp, []byte(curRaw), "", runID); be == nil {
+			if rawLog, le := supervisor.FetchEngineStderrSnippet(ctx, jc, kid, supervisor.DefaultRemoteDir, supervisor.MaxEngineStderrBytes); le == nil {
+				engineLog = sec.Scrub(rawLog)
+			} else {
+				flog.Warn("engine_stderr_fetch_failed", "event", "engine_stderr_fetch_failed", "err", sec.ScrubError(le))
+			}
+			if ba, be := collect.AssembleBoot(rp, []byte(curRaw), engineLog, runID); be == nil {
+				populateModelLoadStats(ba, bundle, rp.ModelID)
 				resp.Boot = ba
 			}
 		} else {
 			if curBoot.PID > 0 || curBoot.DmonPID > 0 {
+				tPhase = time.Now()
 				_, _ = jc.ExecShell(ctx, kid, stopRemoteScript(curBoot), 15*time.Second)
+				resp.UpTimingsMS.StopExistingMS = time.Since(tPhase).Milliseconds()
 			}
 			bs, be := supervisor.StageAndStart(ctx, jc, kid, rp, bundle, supervisor.StageConfig{})
 			if be != nil {
 				return fail("up_bootstrap_failed", "", sec.ScrubError(be).Error(), be)
 			}
+			resp.UpTimingsMS.StageFilesMS = bs.StageFilesMS
+			resp.UpTimingsMS.SupervisorStartMS = bs.SupervisorStartMS
+			if rawLog, le := supervisor.FetchEngineStderrSnippet(ctx, jc, kid, supervisor.DefaultRemoteDir, supervisor.MaxEngineStderrBytes); le == nil {
+				engineLog = sec.Scrub(rawLog)
+			} else {
+				flog.Warn("engine_stderr_fetch_failed", "event", "engine_stderr_fetch_failed", "err", sec.ScrubError(le))
+			}
 			bsBytes, _ := json.Marshal(bs)
-			if ba, ae := collect.AssembleBoot(rp, bsBytes, "", runID); ae == nil {
+			if ba, ae := collect.AssembleBoot(rp, bsBytes, engineLog, runID); ae == nil {
+				populateModelLoadStats(ba, bundle, rp.ModelID)
 				resp.Boot = ba
 			}
 			resp.Bootstrapped = true
@@ -292,6 +343,7 @@ func runUp(args []string) int {
 		resp.UpstreamReady = true
 	}
 
+	tProxy := time.Now()
 	// Acquire exclusive flock while replacing the local proxy pidfile.
 	lockPath := *pidPath + ".lock"
 	lockFile, le := openNoFollow(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
@@ -352,9 +404,20 @@ func runUp(args []string) int {
 				_ = cmd.Process.Kill()
 				return fail("up_pidfile_failed", launcher, fmt.Sprintf("cannot write pidfile: %v", err), err)
 			}
+			resp.UpTimingsMS.LocalProxyMS = time.Since(tProxy).Milliseconds()
 			resp.LocalBound = true
+			tV1 := time.Now()
+			resp.V1ModelsReady = checkV1ModelsReady(*listen, expectedModelID)
+			resp.UpTimingsMS.V1ModelsReadyMS = time.Since(tV1).Milliseconds()
 			resp.Ready = resp.LocalBound && resp.UpstreamReady
-			flog.Info("up_ready", "event", "up_ready", "listen", *listen, "model", cmp.Or(resp.ModelID, modelVal), "ctx", *ctxSize, "kv_type", kvVal, "plan_sha256", resp.PlanSHA256, "bootstrapped", resp.Bootstrapped, "noop", resp.Noop, "launcher", launcher, "duration_ms", time.Since(started).Milliseconds())
+			resp.UpTimingsMS.TotalMS = time.Since(started).Milliseconds()
+			timingsJSON, _ := json.Marshal(resp.UpTimingsMS)
+			flog.Info("up_ready", "event", "up_ready", "listen", *listen, "model", cmp.Or(resp.ModelID, modelVal), "ctx", *ctxSize, "kv_type", kvVal, "plan_sha256", resp.PlanSHA256, "bootstrapped", resp.Bootstrapped, "noop", resp.Noop, "launcher", launcher, "v1_models_ready", resp.V1ModelsReady, "up_timings_ms", string(timingsJSON), "duration_ms", resp.UpTimingsMS.TotalMS)
+			if runsDir, rerr := resolveRunsDir(); rerr != nil {
+				flog.Warn("runlog_dir_failed", "event", "runlog_dir_failed", "err", sec.ScrubError(rerr))
+			} else if _, serr := saveRunArtifacts(runsDir, runID, sec, resp, engineLog); serr != nil {
+				flog.Warn("runlog_save_failed", "event", "runlog_save_failed", "err", sec.ScrubError(serr))
+			}
 			_ = writeJSON(resp)
 			if !resp.Ready {
 				return 1
