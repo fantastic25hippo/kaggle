@@ -4,16 +4,28 @@ import (
 	"bytes"
 	"cmp"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"github.com/fantastic25hippo/kaggle/internal/secreturl"
 	"io"
 	"log/slog"
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/fantastic25hippo/kaggle/internal/secreturl"
 )
 
-const DefaultKeepAliveCommentInterval, DefaultUpstreamTimeout = 5 * time.Second, 5 * time.Minute
+const (
+	DefaultKeepAliveCommentInterval = 5 * time.Second
+	DefaultUpstreamTimeout          = 5 * time.Minute
+	MaxBodyBytes                    = 16 << 20
+
+	UpstreamUnavailableJSON = `{"error":{"code":"upstream_unavailable","message":"Upstream engine unavailable"}}`
+	RequestTooLargeJSON     = `{"error":{"code":"request_too_large","message":"Request body exceeds 16 MiB limit"}}`
+	ResponseTooLargeJSON    = `{"error":{"code":"upstream_response_too_large","message":"Upstream response body exceeds 16 MiB limit"}}`
+)
+
+var errUpstreamTooLarge = errors.New("upstream response exceeds 16 MiB limit")
 
 type Config struct {
 	Secret                   *secreturl.SecretURL
@@ -22,48 +34,112 @@ type Config struct {
 	UpstreamTimeout          time.Duration
 	OnActivity               func()
 	Logger                   *slog.Logger
+	ServedModelID            string
+	ModelAliasMap            map[string]string
 }
+
 type Handler struct {
-	s   *secreturl.SecretURL
-	c   *http.Client
-	iv  time.Duration
-	act func()
-	log *slog.Logger
+	s             *secreturl.SecretURL
+	c             *http.Client
+	iv            time.Duration
+	act           func()
+	log           *slog.Logger
+	servedModelID string
+	aliasMap      map[string]string
 }
 
 func New(cfg Config) (*Handler, error) {
 	if cfg.Secret == nil {
 		return nil, fmt.Errorf("nil SecretURL")
 	}
-	return &Handler{cfg.Secret, cmp.Or(cfg.Client, cfg.Secret.HTTPClient(nil, cmp.Or(max(0, cfg.UpstreamTimeout), DefaultUpstreamTimeout))), cmp.Or(max(0, cfg.KeepAliveCommentInterval), DefaultKeepAliveCommentInterval), cfg.OnActivity, cmp.Or(cfg.Logger, slog.Default())}, nil
+	client := cmp.Or(cfg.Client, cfg.Secret.HTTPClient(nil, cmp.Or(max(0, cfg.UpstreamTimeout), DefaultUpstreamTimeout)))
+	iv := cmp.Or(max(0, cfg.KeepAliveCommentInterval), DefaultKeepAliveCommentInterval)
+	return &Handler{
+		s:             cfg.Secret,
+		c:             client,
+		iv:            iv,
+		act:           cfg.OnActivity,
+		log:           cmp.Or(cfg.Logger, slog.Default()),
+		servedModelID: cfg.ServedModelID,
+		aliasMap:      cfg.ModelAliasMap,
+	}, nil
 }
+
 func writeJSON(w http.ResponseWriter, code int, body string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
 	_, _ = io.WriteString(w, body)
 }
-func (h *Handler) doUpstream(r *http.Request, body []byte) (int, string, []byte, bool, error) {
-	var resp *http.Response
+
+func (h *Handler) rewriteModel(path string, body []byte) []byte {
+	if path != "/v1/chat/completions" && path != "/v1/completions" {
+		return body
+	}
+	if h.servedModelID == "" && len(h.aliasMap) == 0 {
+		return body
+	}
+	var p map[string]any
+	if json.Unmarshal(body, &p) != nil {
+		return body
+	}
+	rawModel, _ := p["model"].(string)
+	target := ""
+	if rawModel != "" && len(h.aliasMap) > 0 {
+		target = h.aliasMap[rawModel]
+	}
+	if target == "" {
+		target = h.servedModelID
+	}
+	if target == "" || target == rawModel {
+		return body
+	}
+	p["model"] = target
+	out, err := json.Marshal(p)
+	if err != nil {
+		return body
+	}
+	return out
+}
+
+func (h *Handler) doUpstream(r *http.Request, body []byte) (st int, ct string, data []byte, exp bool, dur time.Duration, err error) {
+	start := time.Now()
 	req, err := h.s.NewRequest(r.Context(), r.Method, "/proxy/8080"+r.URL.Path, r.URL.RawQuery, bytes.NewReader(body))
+	var resp *http.Response
 	if err == nil {
 		req.Header.Set("Content-Type", r.Header.Get("Content-Type"))
 		req.Header.Set("Accept", r.Header.Get("Accept"))
 		resp, err = h.c.Do(req)
 	}
 	if err != nil {
-		return 0, "", nil, false, h.s.ScrubError(err)
+		return 0, "", nil, false, time.Since(start), h.s.ScrubError(err)
 	}
 	defer resp.Body.Close()
-	b, re := io.ReadAll(resp.Body)
-	return resp.StatusCode, resp.Header.Get("Content-Type"), b, secreturl.IsSessionExpired(resp), h.s.ScrubError(re)
+	data, re := io.ReadAll(io.LimitReader(resp.Body, MaxBodyBytes+1))
+	dur = time.Since(start)
+	if len(data) > MaxBodyBytes {
+		return resp.StatusCode, resp.Header.Get("Content-Type"), nil, false, dur, errUpstreamTooLarge
+	}
+	return resp.StatusCode, resp.Header.Get("Content-Type"), data, secreturl.IsSessionExpired(resp), dur, h.s.ScrubError(re)
 }
+
+func (h *Handler) logTimings(path string, status int, bytesLen int, dur time.Duration, stream bool) {
+	h.log.Info("upstream_timings",
+		"event", "upstream_timings",
+		"path", h.s.Scrub(path),
+		"status", status,
+		"bytes", bytesLen,
+		"upstream_ms", dur.Milliseconds(),
+		"stream", stream,
+	)
+}
+
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	wrote := false
 	defer func() {
 		if rec := recover(); rec != nil {
 			h.log.Error("proxy panic", "err", h.s.Scrub(fmt.Sprint(rec)))
 			if !wrote {
-				writeJSON(w, 500, `{"error":{"code":"internal_error","message":"internal proxy error"}}`)
+				writeJSON(w, http.StatusInternalServerError, `{"error":{"code":"internal_error","message":"internal proxy error"}}`)
 			}
 		}
 	}()
@@ -71,47 +147,118 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.act()
 		defer h.act()
 	}
-	if strings.Contains(r.URL.Path, "..") || (r.URL.Path != "/health" && !strings.HasPrefix(r.URL.Path, "/v1/")) {
-		writeJSON(w, 404, `{"error":{"code":"not_found","message":"route not allowed"}}`)
+	if strings.Contains(r.URL.Path, "..") || strings.Contains(strings.ToLower(r.URL.RawPath), "%2e%2e") || (r.URL.Path != "/health" && !strings.HasPrefix(r.URL.Path, "/v1/")) {
+		writeJSON(w, http.StatusNotFound, `{"error":{"code":"not_found","message":"route not allowed"}}`)
 		return
 	}
-	body, _ := io.ReadAll(r.Body)
+
+	r.Body = http.MaxBytesReader(w, r.Body, MaxBodyBytes)
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, RequestTooLargeJSON)
+			return
+		}
+		writeJSON(w, http.StatusBadRequest, `{"error":{"code":"bad_request","message":"failed to read request body"}}`)
+		return
+	}
+	body = h.rewriteModel(r.URL.Path, body)
+
 	var p map[string]any
-	if r.Method == "POST" && r.URL.Path == "/v1/chat/completions" && json.Unmarshal(body, &p) == nil && p["stream"] == true {
+	if r.Method == http.MethodPost && r.URL.Path == "/v1/chat/completions" && json.Unmarshal(body, &p) == nil && p["stream"] == true {
 		p["stream"] = false
 		delete(p, "stream_options")
 		rw, _ := json.Marshal(p)
 		h.serveSSE(w, r, rw, &wrote)
 		return
 	}
-	st, ct, b, exp, err := h.doUpstream(r, body)
-	if err != nil || exp {
+
+	st, ct, b, exp, dur, err := h.doUpstream(r, body)
+	if errors.Is(err, errUpstreamTooLarge) {
+		h.log.Warn("upstream_error", "status", http.StatusBadGateway, "code", "upstream_response_too_large", "stream", false, "path", h.s.Scrub(r.URL.Path), "upstream_status", st, "err", err.Error())
+		writeJSON(w, http.StatusBadGateway, ResponseTooLargeJSON)
+		return
+	}
+	if exp {
+		h.log.Warn("upstream_error", "status", http.StatusServiceUnavailable, "code", "kaggle_session_expired", "stream", false, "path", h.s.Scrub(r.URL.Path), "upstream_status", st, "session_expired", true, "err", "")
+		writeJSON(w, http.StatusServiceUnavailable, secreturl.SessionExpiredJSON)
+		return
+	}
+	if err != nil || st == http.StatusBadGateway {
 		errStr := ""
 		if err != nil {
 			errStr = h.s.Scrub(err.Error())
 		}
-		h.log.Warn("upstream_error", "status", http.StatusServiceUnavailable, "code", "kaggle_session_expired", "stream", false, "path", h.s.Scrub(r.URL.Path), "upstream_status", st, "session_expired", exp, "err", errStr)
-		writeJSON(w, 503, secreturl.SessionExpiredJSON)
-	} else {
-		if st >= 400 {
-			h.log.Warn("upstream_error", "status", st, "stream", false, "path", h.s.Scrub(r.URL.Path), "upstream_status", st, "session_expired", false)
-		}
-		w.Header().Set("Content-Type", ct)
-		wrote = true
-		w.WriteHeader(st)
-		_, _ = io.WriteString(w, h.s.Scrub(string(b)))
+		h.log.Warn("upstream_error", "status", http.StatusServiceUnavailable, "code", "upstream_unavailable", "stream", false, "path", h.s.Scrub(r.URL.Path), "upstream_status", st, "session_expired", false, "err", errStr)
+		writeJSON(w, http.StatusServiceUnavailable, UpstreamUnavailableJSON)
+		return
 	}
+	if st >= 400 {
+		h.log.Warn("upstream_error", "status", st, "stream", false, "path", h.s.Scrub(r.URL.Path), "upstream_status", st, "session_expired", false)
+	}
+	h.logTimings(r.URL.Path, st, len(b), dur, false)
+	w.Header().Set("Content-Type", ct)
+	wrote = true
+	w.WriteHeader(st)
+	_, _ = io.WriteString(w, h.s.Scrub(string(b)))
 }
+
 func (h *Handler) serveSSE(w http.ResponseWriter, r *http.Request, body []byte, wrote *bool) {
-	done, tk := make(chan struct{}), time.NewTicker(h.iv)
-	st, ct, b, exp, err, msg := 0, "", []byte(nil), false, error(nil), ""
+	done := make(chan struct{})
+	tk := time.NewTicker(h.iv)
 	defer tk.Stop()
-	go func() { st, ct, b, exp, err = h.doUpstream(r, body); close(done) }()
+
+	var (
+		st  int
+		ct  string
+		b   []byte
+		exp bool
+		dur time.Duration
+		err error
+		msg string
+	)
+	go func() {
+		st, ct, b, exp, dur, err = h.doUpstream(r, body)
+		close(done)
+	}()
+
 	for {
 		select {
 		case <-done:
-			if st != 200 && !exp && err == nil && !*wrote {
-				h.log.Warn("upstream_error", "status", st, "code", "", "stream", true, "path", h.s.Scrub(r.URL.Path), "upstream_status", st, "session_expired", exp, "headers_sent", *wrote, "err", "")
+			if errors.Is(err, errUpstreamTooLarge) {
+				h.log.Warn("upstream_error", "status", http.StatusBadGateway, "code", "upstream_response_too_large", "stream", true, "path", h.s.Scrub(r.URL.Path), "upstream_status", st, "headers_sent", *wrote, "err", err.Error())
+				if !*wrote {
+					writeJSON(w, http.StatusBadGateway, ResponseTooLargeJSON)
+					return
+				}
+				msg = "data: " + ResponseTooLargeJSON + "\n\n"
+				break
+			}
+			if exp {
+				h.log.Warn("upstream_error", "status", http.StatusServiceUnavailable, "code", "kaggle_session_expired", "stream", true, "path", h.s.Scrub(r.URL.Path), "upstream_status", st, "session_expired", true, "headers_sent", *wrote, "err", "")
+				if !*wrote {
+					writeJSON(w, http.StatusServiceUnavailable, secreturl.SessionExpiredJSON)
+					return
+				}
+				msg = "data: " + secreturl.SessionExpiredJSON + "\n\n"
+				break
+			}
+			if err != nil || st == http.StatusBadGateway {
+				errStr := ""
+				if err != nil {
+					errStr = h.s.Scrub(err.Error())
+				}
+				h.log.Warn("upstream_error", "status", http.StatusServiceUnavailable, "code", "upstream_unavailable", "stream", true, "path", h.s.Scrub(r.URL.Path), "upstream_status", st, "session_expired", false, "headers_sent", *wrote, "err", errStr)
+				if !*wrote {
+					writeJSON(w, http.StatusServiceUnavailable, UpstreamUnavailableJSON)
+					return
+				}
+				msg = "data: " + UpstreamUnavailableJSON + "\n\n"
+				break
+			}
+			if st != http.StatusOK && !*wrote {
+				h.log.Warn("upstream_error", "status", st, "code", "", "stream", true, "path", h.s.Scrub(r.URL.Path), "upstream_status", st, "session_expired", false, "headers_sent", *wrote, "err", "")
 				w.Header().Set("Content-Type", ct)
 				*wrote = true
 				w.WriteHeader(st)
@@ -119,21 +266,17 @@ func (h *Handler) serveSSE(w http.ResponseWriter, r *http.Request, body []byte, 
 				return
 			}
 			db, fb, ce := buildChunks(b)
-			msg = fmt.Sprintf("data: %s\n\ndata: %s\n\ndata: [DONE]\n\n", h.s.Scrub(string(db)), h.s.Scrub(string(fb)))
-			if err != nil || exp || st != 200 || ce != nil {
-				errStr := ""
-				if err != nil {
-					errStr = h.s.Scrub(err.Error())
-				} else if ce != nil {
-					errStr = h.s.Scrub(ce.Error())
-				}
-				h.log.Warn("upstream_error", "status", http.StatusServiceUnavailable, "code", "kaggle_session_expired", "stream", true, "path", h.s.Scrub(r.URL.Path), "upstream_status", st, "session_expired", exp, "headers_sent", *wrote, "err", errStr)
+			if ce != nil {
+				h.log.Warn("upstream_error", "status", http.StatusBadGateway, "code", "invalid_upstream_json", "stream", true, "path", h.s.Scrub(r.URL.Path), "upstream_status", st, "headers_sent", *wrote, "err", h.s.Scrub(ce.Error()))
 				if !*wrote {
-					writeJSON(w, 503, secreturl.SessionExpiredJSON)
+					writeJSON(w, http.StatusBadGateway, `{"error":{"code":"invalid_upstream_json","message":"Invalid JSON response from upstream engine"}}`)
 					return
 				}
-				msg = "data: " + secreturl.SessionExpiredJSON + "\n\n"
+				msg = `data: {"error":{"code":"invalid_upstream_json","message":"Invalid JSON response from upstream engine"}}` + "\n\n"
+				break
 			}
+			h.logTimings(r.URL.Path, st, len(b), dur, true)
+			msg = fmt.Sprintf("data: %s\n\ndata: %s\n\ndata: [DONE]\n\n", h.s.Scrub(string(db)), h.s.Scrub(string(fb)))
 		case <-tk.C:
 			msg = ": keep-alive\n\n"
 		case <-r.Context().Done():
@@ -142,7 +285,7 @@ func (h *Handler) serveSSE(w http.ResponseWriter, r *http.Request, body []byte, 
 		if !*wrote {
 			w.Header().Set("Content-Type", "text/event-stream")
 			w.Header().Set("Cache-Control", "no-cache")
-			w.WriteHeader(200)
+			w.WriteHeader(http.StatusOK)
 			*wrote = true
 		}
 		_, _ = io.WriteString(w, msg)
@@ -152,31 +295,53 @@ func (h *Handler) serveSSE(w http.ResponseWriter, r *http.Request, body []byte, 
 		}
 	}
 }
+
 func buildChunks(raw []byte) ([]byte, []byte, error) {
 	var c map[string]any
 	if err := json.Unmarshal(raw, &c); err != nil {
 		return nil, nil, err
 	}
 	choices, _ := c["choices"].([]any)
-	dcs, fcs := make([]any, 0, len(choices)), make([]any, 0, len(choices))
+	dcs := make([]any, 0, len(choices))
+	fcs := make([]any, 0, len(choices))
 	for _, rc := range choices {
-		ch, _ := rc.(map[string]any)
+		ch, ok := rc.(map[string]any)
+		if !ok {
+			return nil, nil, errors.New("malformed choice entry")
+		}
 		msg, _ := ch["message"].(map[string]any)
-		d := map[string]any{"role": msg["role"]}
-		for _, k := range []string{"reasoning_content", "content"} {
-			if msg[k] != nil {
-				d[k] = msg[k]
+		d := map[string]any{}
+		if msg != nil {
+			d["role"] = msg["role"]
+			for _, k := range []string{"reasoning_content", "content"} {
+				if msg[k] != nil {
+					d[k] = msg[k]
+				}
+			}
+			if rawTCs, hasTC := msg["tool_calls"]; hasTC && rawTCs != nil {
+				tcs, ok := rawTCs.([]any)
+				if !ok {
+					return nil, nil, errors.New("malformed tool_calls array")
+				}
+				if len(tcs) > 0 {
+					cleanTCs := make([]any, 0, len(tcs))
+					for i, rt := range tcs {
+						tcMap, ok := rt.(map[string]any)
+						if !ok {
+							return nil, nil, errors.New("malformed tool_call entry")
+						}
+						tcMap["index"] = i
+						cleanTCs = append(cleanTCs, tcMap)
+					}
+					d["tool_calls"] = cleanTCs
+				}
 			}
 		}
-		if tcs, _ := msg["tool_calls"].([]any); len(tcs) > 0 {
-			for i, rt := range tcs {
-				rt.(map[string]any)["index"] = i
-			}
-			d["tool_calls"] = tcs
-		}
-		dcs, fcs = append(dcs, map[string]any{"index": ch["index"], "delta": d, "finish_reason": nil}), append(fcs, map[string]any{"index": ch["index"], "delta": map[string]any{}, "finish_reason": ch["finish_reason"]})
+		dcs = append(dcs, map[string]any{"index": ch["index"], "delta": d, "finish_reason": nil})
+		fcs = append(fcs, map[string]any{"index": ch["index"], "delta": map[string]any{}, "finish_reason": ch["finish_reason"]})
 	}
-	c["object"], c["choices"] = "chat.completion.chunk", dcs
+	c["object"] = "chat.completion.chunk"
+	c["choices"] = dcs
 	usage := c["usage"]
 	delete(c, "usage")
 	db, e1 := json.Marshal(c)
