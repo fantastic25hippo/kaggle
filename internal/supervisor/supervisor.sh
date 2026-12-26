@@ -131,7 +131,7 @@ read_pid_starttime() {
   local p="$1"
   if [[ -r "/proc/${p}/stat" ]]; then
     local rest
-    rest="$(sed 's/^.* ([^{)]*) //' "/proc/${p}/stat" 2>/dev/null || true)"
+    rest="$(sed 's/.*) //' "/proc/${p}/stat" 2>/dev/null || true)"
     read -r -a flds <<< "$rest"
     if (( ${#flds[@]} >= 20 )); then
       printf '%s' "${flds[19]}"

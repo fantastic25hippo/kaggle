@@ -15,26 +15,29 @@ try:
     res["p2p_matrix"] = [[bool(i == j or torch.cuda.can_device_access_peer(i, j)) for j in range(n)] for i in range(n)]
 except Exception:
     pass
-for path in ["/kaggle/input"]:
-    if os.path.isdir(path):
-        target = None
-        for r, _, fs in os.walk(path):
-            for f in fs:
-                p = os.path.join(r, f)
-                if os.path.getsize(p) >= 16 * 1024 * 1024:
-                    target = p
-                    break
-            if target:
-                break
-        if target:
-            with open(target, "rb") as fh:
-                for label, sz, cnt in [("input_rand_4k_mib_s", 4096, 64), ("input_rand_256k_mib_s", 262144, 16)]:
-                    t0 = time.monotonic()
-                    for i in range(cnt):
-                        fh.seek((i * 1048576) % (16 * 1024 * 1024 - sz))
-                        fh.read(sz)
-                    dt = max(time.monotonic() - t0, 1e-6)
-                    res[label] = round((sz * cnt / 1048576.0) / dt, 2)
+try:
+    rt = ctypes.CDLL("libcudart.so")
+    for mib in (4096, 2048, 1024, 512, 256, 64):
+        ptr = ctypes.c_void_p()
+        if rt.cudaHostAlloc(ctypes.byref(ptr), ctypes.c_size_t(mib << 20), 0) == 0 and ptr.value:
+            rt.cudaFreeHost(ptr)
+            res["cuda_pinned_max_mib"] = mib
+            break
+except Exception:
+    pass
+if os.path.isdir("/kaggle/input"):
+    target = next((os.path.join(r, f) for r, _, fs in os.walk("/kaggle/input") for f in fs if os.path.getsize(os.path.join(r, f)) >= 16 << 20), None)
+    if target:
+        with open(target, "rb") as fh:
+            t0 = time.monotonic()
+            data = fh.read(16 << 20)
+            res["input_seq_read_mib_s"] = round((len(data) / 1048576.0) / max(time.monotonic() - t0, 1e-6), 2)
+            for label, sz, cnt in [("input_rand_4k_mib_s", 4096, 64), ("input_rand_256k_mib_s", 262144, 16)]:
+                t0 = time.monotonic()
+                for i in range(cnt):
+                    fh.seek((i * 1048576) % ((16 << 20) - sz))
+                    fh.read(sz)
+                res[label] = round((sz * cnt / 1048576.0) / max(time.monotonic() - t0, 1e-6), 2)
 print(json.dumps(res))`
 
 type probeOutput struct {
