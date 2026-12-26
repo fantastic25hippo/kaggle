@@ -409,6 +409,66 @@ func TestRepoConfigsIntegration(t *testing.T) {
 	}
 }
 
+func TestRenderArgvDuplicateRawFlags(t *testing.T) {
+	dir := makeBundleDir(t)
+	bundle, err := config.Load(dir, config.LoadOptions{})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	// Duplicate raw --flag val pair NOT in flag_map must never drop --flag while
+	// leaving its value as a stray positional token.
+	rpPair, err := plan.Compile(bundle, plan.Request{
+		ModelID:   "m1",
+		ExtraArgs: []string{"--custom-opt", "alpha", "--custom-opt", "beta"},
+	})
+	if err != nil {
+		t.Fatalf("Compile pair: %v", err)
+	}
+	if countArg(rpPair.Argv, "--custom-opt") != 2 || countArg(rpPair.Argv, "alpha") != 1 || countArg(rpPair.Argv, "beta") != 1 {
+		t.Fatalf("duplicate raw --flag val pair corrupted argv: %v", rpPair.Argv)
+	}
+
+	// Identical raw --flag val pair deduplicates cleanly.
+	rpPairDup, err := plan.Compile(bundle, plan.Request{
+		ModelID:   "m1",
+		ExtraArgs: []string{"--custom-opt", "alpha", "--custom-opt", "alpha"},
+	})
+	if err != nil {
+		t.Fatalf("Compile identical pair: %v", err)
+	}
+	if countArg(rpPairDup.Argv, "--custom-opt") != 1 || countArg(rpPairDup.Argv, "alpha") != 1 {
+		t.Fatalf("identical raw --flag val pair not deduplicated: %v", rpPairDup.Argv)
+	}
+
+	// Duplicate boolean flag followed by positional arg must not eat the positional arg.
+	rpBoolPos, err := plan.Compile(bundle, plan.Request{
+		ModelID:   "m1",
+		ExtraArgs: []string{"--jinja", "pos1", "--jinja", "pos2"},
+	})
+	if err != nil {
+		t.Fatalf("Compile bool+pos: %v", err)
+	}
+	if countArg(rpBoolPos.Argv, "pos1") != 1 || countArg(rpBoolPos.Argv, "pos2") != 1 {
+		t.Fatalf("duplicate boolean flag ate positional arg: %v", rpBoolPos.Argv)
+	}
+	if countArg(rpBoolPos.Argv, "--jinja") != 1 {
+		t.Fatalf("expected --jinja deduplicated cleanly while preserving positional args: %v", rpBoolPos.Argv)
+	}
+
+	// Standalone duplicate boolean flag deduplicates without eating a later positional arg.
+	rpBoolStandalone, err := plan.Compile(bundle, plan.Request{
+		ModelID:   "m1",
+		ExtraArgs: []string{"--jinja", "--jinja", "trailing-pos"},
+	})
+	if err != nil {
+		t.Fatalf("Compile standalone bool: %v", err)
+	}
+	if countArg(rpBoolStandalone.Argv, "--jinja") != 1 || countArg(rpBoolStandalone.Argv, "trailing-pos") != 1 {
+		t.Fatalf("standalone duplicate bool corrupted argv: %v", rpBoolStandalone.Argv)
+	}
+}
+
 func countArg(argv []string, target string) int {
 	n := 0
 	for _, a := range argv {
