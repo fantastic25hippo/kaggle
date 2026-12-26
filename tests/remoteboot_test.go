@@ -288,7 +288,7 @@ func TestEnsureHealthyFullBootstrapWS(t *testing.T) {
 }
 
 func TestEnsureHealthyReconfigureBypassesHealthAndForwardsEnv(t *testing.T) {
-	wantEnvCmd := "!curl -fsSL https://raw.githubusercontent.com/fantastic25hippo/kaggle/main/kaggle/bootstrap.sh | env KGRUN_MODEL=mellum KGRUN_CTX=131072 KGRUN_KV_TYPE=f16 bash"
+	wantEnvCmd := "!env KGRUN_MODEL=mellum KGRUN_CTX=131072 KGRUN_KV_TYPE=f16 true"
 	cases := []struct {
 		name    string
 		opts    remoteboot.Options

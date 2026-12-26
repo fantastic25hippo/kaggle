@@ -20,7 +20,9 @@ import (
 	"time"
 )
 
-const DefaultBootstrapTimeout, DefaultBootstrapCmd = 3 * time.Minute, "!curl -fsSL https://raw.githubusercontent.com/fantastic25hippo/kaggle/main/kaggle/bootstrap.sh | bash"
+// DefaultBootstrapCmd intentionally carries no hardcoded raw GitHub URL;
+// v1 uses the //go:embed supervisor in internal/supervisor.
+const DefaultBootstrapTimeout, DefaultBootstrapCmd = 3 * time.Minute, "!true"
 
 type Options struct {
 	Client                *http.Client
