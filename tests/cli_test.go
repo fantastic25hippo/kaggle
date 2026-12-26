@@ -38,12 +38,21 @@ func baseEnvWithoutURL() []string {
 			strings.HasPrefix(kv, "KGRUN_URL_FILE=") ||
 			strings.HasPrefix(kv, "XDG_RUNTIME_DIR=") ||
 			strings.HasPrefix(kv, "DBUS_SESSION_BUS_ADDRESS=") ||
-			strings.HasPrefix(kv, "KGRUN_NO_SYSTEMD=") {
+			strings.HasPrefix(kv, "KGRUN_NO_SYSTEMD=") ||
+			strings.HasPrefix(kv, "XDG_STATE_HOME=") ||
+			strings.HasPrefix(kv, "KGRUN_RUNS_DIR=") {
 			continue
 		}
 		env = append(env, kv)
 	}
-	return append(env, "KGRUN_NO_SYSTEMD=1")
+	env = append(env, "KGRUN_NO_SYSTEMD=1")
+	if stateHome := os.Getenv("XDG_STATE_HOME"); stateHome != "" {
+		env = append(env, "XDG_STATE_HOME="+stateHome)
+	}
+	if runsDir := os.Getenv("KGRUN_RUNS_DIR"); runsDir != "" {
+		env = append(env, "KGRUN_RUNS_DIR="+runsDir)
+	}
+	return env
 }
 
 func TestBaseEnvWithoutURLIsolatesURLEnv(t *testing.T) {

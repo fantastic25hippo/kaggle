@@ -32,6 +32,7 @@ type fakeJWSServer struct {
 	kernelID    string
 	healthCode  int
 	kernelsCode int
+	modelsBody  string
 	interrupts  int
 	lastCode    string
 	handler     func(code string) (stdout, stderr string, delay time.Duration)
@@ -43,6 +44,7 @@ func newFakeJWSServer(t *testing.T, fn func(code string) (string, string, time.D
 		kernelID:    "kern-pr2-test",
 		healthCode:  http.StatusOK,
 		kernelsCode: http.StatusOK,
+		modelsBody:  `{"data":[{"id":"model-alpha"},{"id":"model-beta"}]}`,
 		handler:     fn,
 	}
 	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -70,6 +72,13 @@ func newFakeJWSServer(t *testing.T, fn func(code string) (string, string, time.D
 			if hc == http.StatusOK {
 				_, _ = w.Write([]byte(`{"status":"ok"}`))
 			}
+		case strings.HasSuffix(r.URL.Path, "/proxy/8080/v1/models") && r.Method == http.MethodGet:
+			f.mu.Lock()
+			body := f.modelsBody
+			f.mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(body))
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -252,13 +261,15 @@ func buildKgrunBin(t *testing.T) string {
 
 func runKgrunCmd(bin, urlFile, stdin string, args ...string) (stdout, stderr string, ec int) {
 	cmd := exec.Command(bin, args...)
-	env := make([]string, 0, len(os.Environ())+2)
+	env := make([]string, 0, len(os.Environ())+4)
 	for _, kv := range os.Environ() {
 		if strings.HasPrefix(kv, "KAGGLE_JUPYTER_URL=") ||
 			strings.HasPrefix(kv, "KGRUN_URL_FILE=") ||
 			strings.HasPrefix(kv, "XDG_RUNTIME_DIR=") ||
 			strings.HasPrefix(kv, "DBUS_SESSION_BUS_ADDRESS=") ||
-			strings.HasPrefix(kv, "KGRUN_NO_SYSTEMD=") {
+			strings.HasPrefix(kv, "KGRUN_NO_SYSTEMD=") ||
+			strings.HasPrefix(kv, "XDG_STATE_HOME=") ||
+			strings.HasPrefix(kv, "KGRUN_RUNS_DIR=") {
 			continue
 		}
 		env = append(env, kv)
@@ -266,6 +277,12 @@ func runKgrunCmd(bin, urlFile, stdin string, args ...string) (stdout, stderr str
 	env = append(env, "KGRUN_NO_SYSTEMD=1")
 	if urlFile != "" {
 		env = append(env, "KGRUN_URL_FILE="+urlFile)
+	}
+	if stateHome := os.Getenv("XDG_STATE_HOME"); stateHome != "" {
+		env = append(env, "XDG_STATE_HOME="+stateHome)
+	}
+	if runsDir := os.Getenv("KGRUN_RUNS_DIR"); runsDir != "" {
+		env = append(env, "KGRUN_RUNS_DIR="+runsDir)
 	}
 	cmd.Env = env
 	if stdin != "" {
