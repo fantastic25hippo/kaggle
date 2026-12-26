@@ -7,7 +7,7 @@
   "vram_safety_headroom_mib": 1024,
   "tdp_w": 70,
   "idle_vram_tolerance_mib": 256,
-  "host_ram_ceiling_mib": null,
+  "host_ram_ceiling_mib": 30720,
   "host_ram_headroom_mib": 5120,
   "defaults": {
     "cuda_visible_devices": "0,1"

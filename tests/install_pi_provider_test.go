@@ -169,6 +169,7 @@ func readKaggleProvider(t *testing.T, modelsFile string) (any, map[string]any) {
 }
 
 func TestInstallPiProviderStatic(t *testing.T) {
+	t.Parallel()
 	script := installScriptPath(t)
 
 	info, err := os.Stat(script)
@@ -209,6 +210,7 @@ func TestInstallPiProviderStatic(t *testing.T) {
 }
 
 func TestInstallPiProviderFreshAndIdempotent(t *testing.T) {
+	t.Parallel()
 	script := installScriptPath(t)
 	manifest := writeCanonicalManifest(t)
 
@@ -218,6 +220,7 @@ func TestInstallPiProviderFreshAndIdempotent(t *testing.T) {
 	}
 
 	t.Run("fresh_missing_parent_dir", func(t *testing.T) {
+		t.Parallel()
 		agentDir := filepath.Join(t.TempDir(), "nested", "agent")
 		modelsFile := filepath.Join(agentDir, "models.json")
 
@@ -268,6 +271,7 @@ func TestInstallPiProviderFreshAndIdempotent(t *testing.T) {
 	})
 
 	t.Run("merge_preserve_backup_and_idempotent", func(t *testing.T) {
+		t.Parallel()
 		agentDir := t.TempDir()
 		modelsFile := filepath.Join(agentDir, "models.json")
 		const placeholderKey = "placeholder-keep-secret"
@@ -350,6 +354,7 @@ func TestInstallPiProviderFreshAndIdempotent(t *testing.T) {
 	})
 
 	t.Run("malformed_json_fails_without_overwrite", func(t *testing.T) {
+		t.Parallel()
 		agentDir := t.TempDir()
 		modelsFile := filepath.Join(agentDir, "models.json")
 		badContent := []byte("{ not valid json\n")
@@ -403,6 +408,7 @@ func installEnvWithout(keys ...string) []string {
 }
 
 func TestInstallPiProviderAutoRegistersT3Profiles(t *testing.T) {
+	t.Parallel()
 	script := installScriptPath(t)
 	manifest := writeCanonicalManifest(t)
 
@@ -600,6 +606,7 @@ func TestInstallPiProviderAutoRegistersT3Profiles(t *testing.T) {
 }
 
 func TestInstallPiProviderMultiModelAndOverrides(t *testing.T) {
+	t.Parallel()
 	script := installScriptPath(t)
 	manifest := writeMultiModelManifest(t)
 
@@ -765,6 +772,7 @@ func TestInstallPiProviderMultiModelAndOverrides(t *testing.T) {
 	}
 	for _, tc := range rejectCases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			out, err := runInstallScript(t, script, tc.args)
 			if err == nil {
 				t.Fatalf("expected non-zero exit for args %v:\n%s", tc.args, out)
@@ -788,11 +796,13 @@ func TestInstallPiProviderMultiModelAndOverrides(t *testing.T) {
 }
 
 func TestInstallPiProviderRejectsInvalidFlagsAndManifest(t *testing.T) {
+	t.Parallel()
 	script := installScriptPath(t)
 
 	validManifest := writeCanonicalManifest(t)
 
 	t.Run("invalid_manifest_cases", func(t *testing.T) {
+		t.Parallel()
 		targetDir := t.TempDir()
 		target := filepath.Join(targetDir, "models.json")
 		initial := []byte("{\"providers\":{\"keep\":{\"baseUrl\":\"https://keep.invalid/v1\",\"apiKey\":\"placeholder-keep\",\"api\":\"openai-completions\",\"models\":[]}}}\n")
@@ -901,6 +911,7 @@ func TestInstallPiProviderRejectsInvalidFlagsAndManifest(t *testing.T) {
 
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
 				mf := writeManifestFixture(t, tc.manifest)
 				out, err := runInstallScript(t, script, []string{"--models-file", target, "--manifest", mf})
 				if err == nil {
@@ -925,6 +936,7 @@ func TestInstallPiProviderRejectsInvalidFlagsAndManifest(t *testing.T) {
 	})
 
 	t.Run("invalid_flag_cases", func(t *testing.T) {
+		t.Parallel()
 		target := filepath.Join(t.TempDir(), "models.json")
 		initial := []byte("{\"providers\":{\"keep\":{\"baseUrl\":\"https://keep.invalid/v1\",\"apiKey\":\"placeholder-keep\",\"api\":\"openai-completions\",\"models\":[]}}}\n")
 		if err := os.WriteFile(target, initial, 0o600); err != nil {
@@ -952,6 +964,7 @@ func TestInstallPiProviderRejectsInvalidFlagsAndManifest(t *testing.T) {
 
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
 				out, err := runInstallScript(t, script, tc.args)
 				if err == nil {
 					t.Fatalf("expected non-zero exit for %s:\n%s", tc.name, out)
@@ -972,6 +985,7 @@ func TestInstallPiProviderRejectsInvalidFlagsAndManifest(t *testing.T) {
 	})
 
 	t.Run("help_lists_new_flags", func(t *testing.T) {
+		t.Parallel()
 		out, err := runInstallScript(t, script, []string{"--help"})
 		if err != nil {
 			t.Fatalf("--help failed: %v\n%s", err, out)
@@ -986,6 +1000,7 @@ func TestInstallPiProviderRejectsInvalidFlagsAndManifest(t *testing.T) {
 }
 
 func TestInstallPiProviderConfigsExportPi(t *testing.T) {
+	t.Parallel()
 	script := installScriptPath(t)
 	tmp := t.TempDir()
 	homeDir := filepath.Join(tmp, "home")

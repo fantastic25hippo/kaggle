@@ -19,15 +19,28 @@ type WorkloadMetrics struct {
 	PeakHostRSSMiB     int      `json:"peak_host_rss_mib"`
 }
 
+type ToolCallFailure struct {
+	CaseID       string            `json:"case_id"`
+	FailureKind  string            `json:"failure_kind"`
+	Reason       string            `json:"reason"`
+	ExpectedTool string            `json:"expected_tool,omitempty"`
+	ActualTool   string            `json:"actual_tool,omitempty"`
+	ExpectedArgs map[string]string `json:"expected_args,omitempty"`
+	ActualArgs   map[string]any    `json:"actual_args,omitempty"`
+	RawArguments string            `json:"raw_arguments,omitempty"`
+	FinishReason string            `json:"finish_reason,omitempty"`
+}
+
 type ToolCallParityGate struct {
-	Passed               int  `json:"passed"`
-	Total                int  `json:"total"`
-	MaxTokens            int  `json:"max_tokens"`
-	Temp                 int  `json:"temp"`
-	SchemaFailures       int  `json:"schema_failures"`
-	ArgFailures          int  `json:"arg_failures"`
-	FinishReasonFailures int  `json:"finish_reason_failures"`
-	Pass                 bool `json:"pass"`
+	Passed               int               `json:"passed"`
+	Total                int               `json:"total"`
+	MaxTokens            int               `json:"max_tokens"`
+	Temp                 int               `json:"temp"`
+	SchemaFailures       int               `json:"schema_failures"`
+	ArgFailures          int               `json:"arg_failures"`
+	FinishReasonFailures int               `json:"finish_reason_failures"`
+	Failures             []ToolCallFailure `json:"failures,omitempty"`
+	Pass                 bool              `json:"pass"`
 }
 
 type MultiTurnSoakGate struct {

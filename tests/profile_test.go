@@ -9,6 +9,7 @@ import (
 // TestProfileScriptDeleted verifies legacy kaggle/profile.sh was deleted in PR 4
 // and replaced by the Go stdlib internal/verify package.
 func TestProfileScriptDeleted(t *testing.T) {
+	t.Parallel()
 	root := repoRoot(t)
 	legacy := filepath.Join(root, "kaggle", "profile.sh")
 	if _, err := os.Stat(legacy); !os.IsNotExist(err) {

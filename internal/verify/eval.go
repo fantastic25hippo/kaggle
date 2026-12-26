@@ -20,11 +20,58 @@ type ToolResponse struct {
 }
 
 type ToolEvalResult struct {
-	Pass              bool   `json:"pass"`
-	SchemaFailure     bool   `json:"schema_failure"`
-	ArgFailure        bool   `json:"arg_failure"`
-	FinishReasonFail  bool   `json:"finish_reason_failure"`
-	Reason            string `json:"reason,omitempty"`
+	Pass             bool             `json:"pass"`
+	SchemaFailure    bool             `json:"schema_failure"`
+	ArgFailure       bool             `json:"arg_failure"`
+	FinishReasonFail bool             `json:"finish_reason_failure"`
+	Reason           string           `json:"reason,omitempty"`
+	Failure          *ToolCallFailure `json:"failure,omitempty"`
+}
+
+const maxToolRawArguments = 512
+
+func capToolRawArguments(s string) string {
+	if len(s) <= maxToolRawArguments {
+		return s
+	}
+	return s[:maxToolRawArguments]
+}
+
+func makeToolCallFailure(tc ToolCase, resp ToolResponse, kind, reason string) *ToolCallFailure {
+	f := &ToolCallFailure{
+		CaseID:       tc.ID,
+		FailureKind:  kind,
+		Reason:       reason,
+		ExpectedTool: tc.ExpectedTool,
+		ExpectedArgs: tc.RequiredArgs,
+		FinishReason: resp.FinishReason,
+	}
+	if len(resp.ToolCalls) > 0 {
+		call := resp.ToolCalls[0]
+		f.ActualTool = call.Name
+		f.RawArguments = capToolRawArguments(call.Arguments)
+		var args map[string]any
+		if err := json.Unmarshal([]byte(call.Arguments), &args); err == nil {
+			f.ActualArgs = args
+		}
+	}
+	return f
+}
+
+func failToolCall(tc ToolCase, resp ToolResponse, kind, reason string) ToolEvalResult {
+	res := ToolEvalResult{
+		Reason:  reason,
+		Failure: makeToolCallFailure(tc, resp, kind, reason),
+	}
+	switch kind {
+	case "arg":
+		res.ArgFailure = true
+	case "finish_reason":
+		res.FinishReasonFail = true
+	default:
+		res.SchemaFailure = true
+	}
+	return res
 }
 
 // EvaluateToolCall verifies finish_reason, JSON arguments schema, and required semantic args.
@@ -34,30 +81,20 @@ func EvaluateToolCall(tc ToolCase, resp ToolResponse) ToolEvalResult {
 		wantFinish = "tool_calls"
 	}
 	if resp.FinishReason != wantFinish {
-		return ToolEvalResult{
-			FinishReasonFail: true,
-			Reason:           fmt.Sprintf("finish_reason=%q, want %q", resp.FinishReason, wantFinish),
-		}
+		return failToolCall(tc, resp, "finish_reason",
+			fmt.Sprintf("finish_reason=%q, want %q", resp.FinishReason, wantFinish))
 	}
 	if len(resp.ToolCalls) == 0 {
-		return ToolEvalResult{
-			SchemaFailure: true,
-			Reason:        "missing tool_calls",
-		}
+		return failToolCall(tc, resp, "schema", "missing tool_calls")
 	}
 	call := resp.ToolCalls[0]
 	if call.Name != tc.ExpectedTool {
-		return ToolEvalResult{
-			SchemaFailure: true,
-			Reason:        fmt.Sprintf("tool name=%q, want %q", call.Name, tc.ExpectedTool),
-		}
+		return failToolCall(tc, resp, "schema",
+			fmt.Sprintf("tool name=%q, want %q", call.Name, tc.ExpectedTool))
 	}
 	var args map[string]any
 	if err := json.Unmarshal([]byte(call.Arguments), &args); err != nil {
-		return ToolEvalResult{
-			SchemaFailure: true,
-			Reason:        fmt.Sprintf("invalid JSON arguments: %v", err),
-		}
+		return failToolCall(tc, resp, "schema", fmt.Sprintf("invalid JSON arguments: %v", err))
 	}
 	for key, wantType := range tc.ArgSchema {
 		val, exists := args[key]
@@ -65,28 +102,66 @@ func EvaluateToolCall(tc ToolCase, resp ToolResponse) ToolEvalResult {
 			continue
 		}
 		if !matchesSchemaType(val, wantType) {
-			return ToolEvalResult{
-				SchemaFailure: true,
-				Reason:        fmt.Sprintf("arg %q failed schema type %q", key, wantType),
-			}
+			return failToolCall(tc, resp, "schema",
+				fmt.Sprintf("arg %q failed schema type %q", key, wantType))
 		}
 	}
 	for key, wantVal := range tc.RequiredArgs {
 		got, exists := args[key]
 		if !exists {
-			return ToolEvalResult{
-				ArgFailure: true,
-				Reason:     fmt.Sprintf("missing required arg %q", key),
-			}
+			return failToolCall(tc, resp, "arg", fmt.Sprintf("missing required arg %q", key))
 		}
 		if wantVal != "" && wantVal != "*" && fmt.Sprint(got) != wantVal {
-			return ToolEvalResult{
-				ArgFailure: true,
-				Reason:     fmt.Sprintf("arg %q=%v, want %q", key, got, wantVal),
-			}
+			return failToolCall(tc, resp, "arg",
+				fmt.Sprintf("arg %q=%v, want %q", key, got, wantVal))
 		}
 	}
 	return ToolEvalResult{Pass: true}
+}
+
+func evaluateToolCallParity(cases []ToolCase, responses []ToolResponse) ToolCallParityGate {
+	gate := ToolCallParityGate{Total: len(cases)}
+	for i, tc := range cases {
+		if i >= len(responses) {
+			gate.SchemaFailures++
+			gate.Failures = append(gate.Failures, ToolCallFailure{
+				CaseID:       tc.ID,
+				FailureKind:  "schema",
+				Reason:       "missing response",
+				ExpectedTool: tc.ExpectedTool,
+				ExpectedArgs: tc.RequiredArgs,
+			})
+			continue
+		}
+		ev := EvaluateToolCall(tc, responses[i])
+		if ev.Pass {
+			gate.Passed++
+		}
+		if ev.SchemaFailure {
+			gate.SchemaFailures++
+		}
+		if ev.ArgFailure {
+			gate.ArgFailures++
+		}
+		if ev.FinishReasonFail {
+			gate.FinishReasonFailures++
+		}
+		if !ev.Pass {
+			if ev.Failure != nil {
+				gate.Failures = append(gate.Failures, *ev.Failure)
+			} else {
+				gate.Failures = append(gate.Failures, ToolCallFailure{
+					CaseID:       tc.ID,
+					FailureKind:  "schema",
+					Reason:       ev.Reason,
+					ExpectedTool: tc.ExpectedTool,
+					ExpectedArgs: tc.RequiredArgs,
+					FinishReason: responses[i].FinishReason,
+				})
+			}
+		}
+	}
+	return gate
 }
 
 func matchesSchemaType(val any, wantType string) bool {

@@ -149,6 +149,7 @@ func writePR3TestConfigs(t *testing.T) (string, string) {
 }
 
 func TestKgrunPR3UpIdempotentNoopAndHotSwap(t *testing.T) {
+	t.Parallel()
 	bin := buildKgrunBin(t)
 	cfgDir, alphaSHA := writePR3TestConfigs(t)
 	rtDir := t.TempDir()
@@ -230,7 +231,7 @@ func TestKgrunPR3UpIdempotentNoopAndHotSwap(t *testing.T) {
 		srv.mu.Lock()
 		srv.healthCode = http.StatusServiceUnavailable
 		srv.mu.Unlock()
-		_, _, _ = runKgrunCmd(bin, urlFile, "", "stop", "--pidfile", pidFile, "--vram-timeout", "1s", "--allow-empty-vram")
+		_, _, _ = runKgrunCmd(bin, urlFile, "", "stop", "--pidfile", pidFile, "--vram-timeout", "300ms", "--allow-empty-vram")
 	})
 
 	// 2. Local-bind vs upstream readiness split: even with --skip-bootstrap, local_bound is verified via TCP dial.
@@ -255,6 +256,7 @@ func TestKgrunPR3UpIdempotentNoopAndHotSwap(t *testing.T) {
 }
 
 func TestKgrunPR3StopEmptyVRAMGateAndPOSIXQuoting(t *testing.T) {
+	t.Parallel()
 	bin := buildKgrunBin(t)
 	urlFile := filepath.Join(t.TempDir(), "kgrun.url")
 	pidFile := filepath.Join(t.TempDir(), "kgrun.pid")
@@ -286,7 +288,7 @@ func TestKgrunPR3StopEmptyVRAMGateAndPOSIXQuoting(t *testing.T) {
 	}
 
 	// Default stop rejects empty VRAM reading.
-	out, _, ec := runKgrunCmd(bin, urlFile, "", "stop", "--keep-proxy", "--pidfile", pidFile, "--vram-timeout", "400ms")
+	out, _, ec := runKgrunCmd(bin, urlFile, "", "stop", "--keep-proxy", "--pidfile", pidFile, "--vram-timeout", "100ms")
 	if ec == 0 || !strings.Contains(out, `"stopped":false`) {
 		t.Fatalf("expected stop to fail on empty VRAM reading without --allow-empty-vram, got ec=%d out=%q", ec, out)
 	}
@@ -300,7 +302,7 @@ func TestKgrunPR3StopEmptyVRAMGateAndPOSIXQuoting(t *testing.T) {
 	}
 
 	// --allow-empty-vram passes on empty nvidia-smi output.
-	out, _, ec = runKgrunCmd(bin, urlFile, "", "stop", "--keep-proxy", "--allow-empty-vram", "--pidfile", pidFile, "--vram-timeout", "400ms")
+	out, _, ec = runKgrunCmd(bin, urlFile, "", "stop", "--keep-proxy", "--allow-empty-vram", "--pidfile", pidFile, "--vram-timeout", "100ms")
 	if ec != 0 || !strings.Contains(out, `"stopped":true`) {
 		t.Fatalf("expected stop --allow-empty-vram to succeed, got ec=%d out=%q", ec, out)
 	}
@@ -345,6 +347,7 @@ func handleFakeStageScript(script string, b64Buf map[string]string, files map[st
 }
 
 func TestKgrunPR3HotSwapAndChunkedStaging(t *testing.T) {
+	t.Parallel()
 	bin := buildKgrunBin(t)
 	cfgDir, alphaSHA := writePR3TestConfigs(t)
 	bundle, err := config.Load(cfgDir, config.LoadOptions{})
@@ -425,12 +428,12 @@ func TestKgrunPR3HotSwapAndChunkedStaging(t *testing.T) {
 		srv.mu.Lock()
 		srv.healthCode = http.StatusServiceUnavailable
 		srv.mu.Unlock()
-		_, _, _ = runKgrunCmd(bin, urlFile, "", "stop", "--pidfile", pidFile, "--vram-timeout", "1s", "--allow-empty-vram")
+		_, _, _ = runKgrunCmd(bin, urlFile, "", "stop", "--pidfile", pidFile, "--vram-timeout", "300ms", "--allow-empty-vram")
 	})
 	proxyPID := readPidfile(t, pidFile)
 
 	// 2. Same-VM stop --keep-proxy preserves local proxy PID and verifies VRAM <= 256 MiB.
-	stopOut, stopErr, ec := runKgrunCmd(bin, urlFile, "", "stop", "--keep-proxy", "--pidfile", pidFile, "--vram-timeout", "2s")
+	stopOut, stopErr, ec := runKgrunCmd(bin, urlFile, "", "stop", "--keep-proxy", "--pidfile", pidFile, "--vram-timeout", "300ms")
 	if ec != 0 || !strings.Contains(stopOut, `"stopped":true`) || !strings.Contains(stopOut, `"kept_proxy":true`) {
 		t.Fatalf("stop --keep-proxy failed ec=%d out=%q err=%q", ec, stopOut, stopErr)
 	}

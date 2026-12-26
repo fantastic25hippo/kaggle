@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/fantastic25hippo/kaggle/internal/config"
@@ -45,6 +46,59 @@ func TestEvaluateToolCall(t *testing.T) {
 	}
 }
 
+func TestEvaluateToolCallFailureDetails(t *testing.T) {
+	tc := verify.ToolCase{
+		ID:                   "tc-arg",
+		ExpectedTool:         "read_file",
+		ArgSchema:            map[string]string{"path": "string", "line": "number"},
+		RequiredArgs:         map[string]string{"path": "main.go"},
+		ExpectedFinishReason: "tool_calls",
+	}
+	ok := verify.EvaluateToolCall(tc, verify.ToolResponse{
+		FinishReason: "tool_calls",
+		ToolCalls:    []verify.ToolCallPayload{{Name: "read_file", Arguments: `{"path":"main.go","line":10}`}},
+	})
+	if !ok.Pass || ok.Failure != nil {
+		t.Fatalf("expected clean pass with nil Failure, got %+v", ok)
+	}
+
+	finish := verify.EvaluateToolCall(tc, verify.ToolResponse{
+		FinishReason: "length",
+		ToolCalls:    []verify.ToolCallPayload{{Name: "read_file", Arguments: `{"path":"main.go"}`}},
+	})
+	if !finish.FinishReasonFail || finish.Failure == nil {
+		t.Fatalf("expected finish_reason failure with details, got %+v", finish)
+	}
+	ff := finish.Failure
+	if ff.CaseID != "tc-arg" || ff.FailureKind != "finish_reason" || ff.FinishReason != "length" ||
+		ff.ExpectedTool != "read_file" || ff.ActualTool != "read_file" || ff.ExpectedArgs["path"] != "main.go" {
+		t.Fatalf("unexpected finish_reason failure details: %+v", ff)
+	}
+
+	schema := verify.EvaluateToolCall(tc, verify.ToolResponse{
+		FinishReason: "tool_calls",
+		ToolCalls:    []verify.ToolCallPayload{{Name: "write_file", Arguments: `{"path":"main.go"}`}},
+	})
+	if !schema.SchemaFailure || schema.Failure == nil || schema.Failure.FailureKind != "schema" ||
+		schema.Failure.ActualTool != "write_file" || schema.Failure.FinishReason != "tool_calls" {
+		t.Fatalf("unexpected schema failure details: %+v", schema)
+	}
+
+	longRaw := `{"path":"other.go","line":10,"pad":"` + strings.Repeat("x", 900) + `"}`
+	arg := verify.EvaluateToolCall(tc, verify.ToolResponse{
+		FinishReason: "tool_calls",
+		ToolCalls:    []verify.ToolCallPayload{{Name: "read_file", Arguments: longRaw}},
+	})
+	if !arg.ArgFailure || arg.Failure == nil {
+		t.Fatalf("expected arg failure with details, got %+v", arg)
+	}
+	af := arg.Failure
+	if af.CaseID != "tc-arg" || af.FailureKind != "arg" || af.ExpectedArgs["path"] != "main.go" ||
+		af.ActualArgs["path"] != "other.go" || af.RawArguments == "" || len(af.RawArguments) > 512 {
+		t.Fatalf("unexpected arg failure details: %+v", af)
+	}
+}
+
 func TestEvaluateWorkloadGates(t *testing.T) {
 	hw := &config.Hardware{VRAMPerGPUMiB: 15360, VRAMSafetyHeadroomMiB: 1024}
 	suite := &config.Suite{MinToolParity: "30/30", MinSoakTurns: 105, ExperimentalVRAMBarMiB: 14000}
@@ -73,6 +127,77 @@ func TestEvaluateWorkloadGates(t *testing.T) {
 	badVRAM.Metrics.PeakVRAMPerGPUMiB = []int{14337, 12000}
 	if verify.EvaluateWorkloadGates(&badVRAM, suite, hw) || badVRAM.Gates.VRAMHeadroom.SafetyOK {
 		t.Fatalf("expected FAIL when VRAM > 14336")
+	}
+}
+
+func TestSearchSymbolScopeSchemaDocumented(t *testing.T) {
+	fx, _, err := verify.LoadFixture()
+	if err != nil {
+		t.Fatalf("LoadFixture: %v", err)
+	}
+	const wantDesc = "Bare package name without the word 'package' (e.g. auth, planner)."
+	count := 0
+	for _, tc := range fx.ToolCases {
+		if tc.ExpectedTool != "search_symbol" {
+			continue
+		}
+		count++
+		if len(tc.Tools) == 0 {
+			t.Fatalf("%s: missing tools", tc.ID)
+		}
+		fn, ok := tc.Tools[0]["function"].(map[string]any)
+		if !ok {
+			t.Fatalf("%s: missing function schema", tc.ID)
+		}
+		params, ok := fn["parameters"].(map[string]any)
+		if !ok {
+			t.Fatalf("%s: missing parameters schema", tc.ID)
+		}
+		props, ok := params["properties"].(map[string]any)
+		if !ok {
+			t.Fatalf("%s: missing parameters.properties", tc.ID)
+		}
+		scope, ok := props["scope"].(map[string]any)
+		if !ok {
+			t.Fatalf("%s: missing parameters.properties.scope", tc.ID)
+		}
+		if got, _ := scope["description"].(string); got != wantDesc {
+			t.Fatalf("%s: scope.description=%q, want %q", tc.ID, got, wantDesc)
+		}
+	}
+	if count != 6 {
+		t.Fatalf("expected 6 search_symbol cases, got %d", count)
+	}
+}
+
+func TestSearchSymbolScopeStrictArgMatch(t *testing.T) {
+	fx, _, err := verify.LoadFixture()
+	if err != nil {
+		t.Fatalf("LoadFixture: %v", err)
+	}
+	var authCase *verify.ToolCase
+	for i := range fx.ToolCases {
+		if fx.ToolCases[i].ID == "tc-12-search_symbol-auth" {
+			authCase = &fx.ToolCases[i]
+			break
+		}
+	}
+	if authCase == nil {
+		t.Fatal("missing tc-12-search_symbol-auth")
+	}
+	bad := verify.EvaluateToolCall(*authCase, verify.ToolResponse{
+		FinishReason: "tool_calls",
+		ToolCalls:    []verify.ToolCallPayload{{Name: "search_symbol", Arguments: `{"symbol":"Handlekey_rotation","scope":"package auth"}`}},
+	})
+	if bad.Pass || !bad.ArgFailure {
+		t.Fatalf("expected strict arg failure for scope='package auth', got %+v", bad)
+	}
+	good := verify.EvaluateToolCall(*authCase, verify.ToolResponse{
+		FinishReason: "tool_calls",
+		ToolCalls:    []verify.ToolCallPayload{{Name: "search_symbol", Arguments: `{"symbol":"Handlekey_rotation","scope":"auth"}`}},
+	})
+	if !good.Pass {
+		t.Fatalf("expected pass for scope='auth', got %+v", good)
 	}
 }
 

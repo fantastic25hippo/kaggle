@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
 set -euo pipefail
-
 BASE_DIR="${KGRUN_REMOTE_DIR:-/tmp/kgrun}"
 STATE_DIR="${BASE_DIR}/state"
 CACHE_DIR="${BASE_DIR}/cache"
@@ -12,9 +11,7 @@ ENGINE_OUT="${STATE_DIR}/engine.stdout.log"
 ENGINE_ERR="${STATE_DIR}/engine.stderr.log"
 DMON_LOG="${STATE_DIR}/dmon.log"
 DMON_PID_FILE="${STATE_DIR}/dmon.pid"
-
 mkdir -p "$STATE_DIR" "$CACHE_DIR/engine" "$CACHE_DIR/models"
-
 CMD="${1:-start}"
 if [[ "$CMD" == "status" ]]; then
   if [[ -f "$BOOT_JSON" ]]; then
@@ -24,15 +21,12 @@ if [[ "$CMD" == "status" ]]; then
   printf '{"state":"IDLE","stderr_sink":"file"}\n'
   exit 0
 fi
-
 if [[ ! -f "$PLAN_ENV" || ! -f "$ARGV_FILE" ]]; then
   printf 'missing plan.env or argv in %s\n' "$BASE_DIR" >&2
   exit 2
 fi
-
 # shellcheck disable=SC1090
 source "$PLAN_ENV"
-
 HEALTH_PATH="${HEALTH_PATH:-/health}"
 HEALTH_TIMEOUT_S="${HEALTH_TIMEOUT_S:-120}"
 ENGINE_PORT="${ENGINE_PORT:-8080}"
@@ -49,10 +43,10 @@ VRAM_POST="[]"
 PID=0
 PGID=0
 PID_STARTTIME=""
+DMON_PID=0
+DMON_STARTTIME=""
 LAST_ERR=""
-
 now_ms() { date +%s%3N; }
-
 json_esc() {
   local s="${1-}"
   s="${s//\\/\\\\}"
@@ -62,7 +56,6 @@ json_esc() {
   s="${s//$'\t'/\\t}"
   printf '%s' "$s"
 }
-
 query_vram_json() {
   if ! command -v nvidia-smi >/dev/null 2>&1; then
     printf '[]'
@@ -78,13 +71,11 @@ query_vram_json() {
   done <<< "$raw"
   printf '[%s]' "$out"
 }
-
 query_clock_sanity() {
   if command -v nvidia-smi >/dev/null 2>&1; then
     nvidia-smi --query-gpu=clocks.current.memory,clocks_event_reasons.active --format=csv,noheader,nounits >/dev/null 2>&1 || true
   fi
 }
-
 write_boot_json() {
   local state="$1"
   local total_ms=$(( $(now_ms) - START_MS ))
@@ -97,7 +88,7 @@ write_boot_json() {
     flock -x 9
     local tmp
     tmp="$(mktemp "${STATE_DIR}/.boot.json.XXXXXX")"
-    printf '{"state":"%s","plan_sha256":"%s","hardware_id":"%s","engine_id":"%s","engine_version":"%s","model_id":"%s","engine_source":"%s","model_source":"%s","verify_mode":"%s","stderr_sink":"file","boot_id":"%s","pid":%d,"pgid":%d,"pid_starttime":"%s","vram_pre_mib":%s,"vram_post_mib":%s,"timings_ms":{"probe":%d,"stage":%d,"launch_to_ready":%d,"total":%d},"error":"%s","stderr_tail":"%s"}\n' \
+    printf '{"state":"%s","plan_sha256":"%s","hardware_id":"%s","engine_id":"%s","engine_version":"%s","model_id":"%s","engine_source":"%s","model_source":"%s","verify_mode":"%s","stderr_sink":"file","boot_id":"%s","pid":%d,"pgid":%d,"pid_starttime":"%s","dmon_pid":%d,"dmon_starttime":"%s","vram_pre_mib":%s,"vram_post_mib":%s,"timings_ms":{"probe":%d,"stage":%d,"launch_to_ready":%d,"total":%d},"error":"%s","stderr_tail":"%s"}\n' \
       "$(json_esc "$state")" \
       "$(json_esc "${PLAN_SHA256:-}")" \
       "$(json_esc "${HARDWARE_ID:-}")" \
@@ -110,6 +101,8 @@ write_boot_json() {
       "$(json_esc "$BOOT_ID")" \
       "$PID" "$PGID" \
       "$(json_esc "$PID_STARTTIME")" \
+      "$DMON_PID" \
+      "$(json_esc "$DMON_STARTTIME")" \
       "$VRAM_PRE" "$VRAM_POST" \
       "$T_PROBE_MS" "$T_STAGE_MS" "$T_START_MS" "$total_ms" \
       "$(json_esc "$LAST_ERR")" \
@@ -119,14 +112,12 @@ write_boot_json() {
     mv -f "$tmp" "$BOOT_JSON"
   )
 }
-
 fail_boot() {
   LAST_ERR="$1"
   write_boot_json "FAILED"
   cat "$BOOT_JSON"
   exit 1
 }
-
 read_pid_starttime() {
   local p="$1"
   if [[ -r "/proc/${p}/stat" ]]; then
@@ -138,7 +129,6 @@ read_pid_starttime() {
     fi
   fi
 }
-
 verify_sha256() {
   local path="$1" want="$2"
   [[ -z "$want" ]] && return 0
@@ -146,7 +136,6 @@ verify_sha256() {
   got="$(sha256sum "$path" | cut -d' ' -f1)"
   [[ "${got,,}" == "${want,,}" ]]
 }
-
 verify_model() {
   local path="$1"
   [[ -f "$path" ]] || return 1
@@ -165,18 +154,20 @@ verify_model() {
   fi
   verify_sha256 "$path" "${MODEL_SHA256:-}"
 }
-
 resolve_engine() {
   local bin_name="${ENGINE_BIN_NAME:-engine}"
   local in_bin="/kaggle/input/${ENGINE_INPUT_BIN:-}"
   local in_arc="/kaggle/input/${ENGINE_INPUT_ARCHIVE:-}"
   local cached_bin="${CACHE_DIR}/engine/${bin_name}"
   local cached_arc="${CACHE_DIR}/engine/archive.tar.gz"
-
-  if [[ -n "${ENGINE_INPUT_BIN:-}" && -x "$in_bin" ]]; then
+  if [[ -n "${ENGINE_INPUT_BIN:-}" && -f "$in_bin" ]]; then
+    if [[ ! -x "$cached_bin" ]] || ! verify_sha256 "$cached_bin" "${ENGINE_BINARY_SHA256:-}"; then
+      cp "$in_bin" "$cached_bin" || fail_boot "engine binary copy failed"
+      chmod +x "$cached_bin" || fail_boot "engine binary chmod failed"
+    fi
+    verify_sha256 "$cached_bin" "${ENGINE_BINARY_SHA256:-}" || fail_boot "engine binary sha256 mismatch"
     ENGINE_SOURCE="kaggle_input"
-    verify_sha256 "$in_bin" "${ENGINE_BINARY_SHA256:-}" || fail_boot "engine binary sha256 mismatch"
-    ENGINE_BIN="$in_bin"
+    ENGINE_BIN="$cached_bin"
     return 0
   fi
   if [[ -n "${ENGINE_INPUT_ARCHIVE:-}" && -r "$in_arc" ]]; then
@@ -206,12 +197,10 @@ resolve_engine() {
   fi
   fail_boot "no engine artifact source available"
 }
-
 resolve_model() {
   local fname="${MODEL_FILE_NAME:-model.bin}"
   local in_path="/kaggle/input/${MODEL_INPUT_PATH:-}"
   local cached="${CACHE_DIR}/models/${fname}"
-
   if [[ -n "${MODEL_INPUT_PATH:-}" && -r "$in_path" ]]; then
     MODEL_SOURCE="kaggle_input"
     verify_model "$in_path" || fail_boot "model verification failed on kaggle_input"
@@ -233,20 +222,17 @@ resolve_model() {
   fi
   fail_boot "no model artifact source available"
 }
-
 write_boot_json "IDLE"
 write_boot_json "PROBING"
 t0="$(now_ms)"
 query_clock_sanity
 VRAM_PRE="$(query_vram_json)"
 T_PROBE_MS=$(( $(now_ms) - t0 ))
-
 write_boot_json "STAGING"
 t0="$(now_ms)"
 resolve_engine
 resolve_model
 T_STAGE_MS=$(( $(now_ms) - t0 ))
-
 write_boot_json "STARTING"
 t0="$(now_ms)"
 mapfile -t RAW_ARGV < "$ARGV_FILE"
@@ -255,22 +241,41 @@ for a in "${RAW_ARGV[@]}"; do
   a="${a//__MODEL_PATH__/$MODEL_PATH}"
   ENGINE_ARGV+=("$a")
 done
-
 : > "$ENGINE_OUT"
 : > "$ENGINE_ERR"
+if [[ -f "$DMON_PID_FILE" ]]; then
+  old_dmon="$(cat "$DMON_PID_FILE" 2>/dev/null || true)"
+  if [[ "$old_dmon" =~ ^[0-9]+$ ]] && kill -0 "$old_dmon" 2>/dev/null; then
+    old_cmd="$(tr '\0' ' ' < "/proc/$old_dmon/cmdline" 2>/dev/null || true)"
+    if [[ "$old_cmd" == *nvidia-smi* ]]; then
+      kill -TERM "$old_dmon" 2>/dev/null || true
+      for _ in 1 2 3 4 5; do
+        kill -0 "$old_dmon" 2>/dev/null || break
+        sleep 0.1
+      done
+      kill -0 "$old_dmon" 2>/dev/null && kill -KILL "$old_dmon" 2>/dev/null || true
+    fi
+  fi
+fi
+: > "$DMON_LOG"
 if command -v nvidia-smi >/dev/null 2>&1; then
   nohup nvidia-smi dmon -s puctm -d 1 </dev/null >>"$DMON_LOG" 2>&1 &
-  echo $! > "$DMON_PID_FILE"
+  DMON_PID=$!
+  echo "$DMON_PID" > "$DMON_PID_FILE"
 fi
-
 # File-backed stderr invariant: NEVER attach engine stderr to a PIPE.
 setsid "$ENGINE_BIN" "${ENGINE_ARGV[@]}" </dev/null >>"$ENGINE_OUT" 2>>"$ENGINE_ERR" &
 PID=$!
 sleep 0.05
 PGID="$(ps -o pgid= -p "$PID" 2>/dev/null | tr -d '[:space:]' || echo "$PID")"
 PID_STARTTIME="$(read_pid_starttime "$PID")"
+if (( DMON_PID > 0 )); then
+  DMON_STARTTIME="$(read_pid_starttime "$DMON_PID")"
+  if [[ -z "$DMON_STARTTIME" ]]; then
+    DMON_PID=0
+  fi
+fi
 write_boot_json "STARTING"
-
 deadline=$(( $(date +%s) + HEALTH_TIMEOUT_S ))
 while (( $(date +%s) < deadline )); do
   if ! kill -0 "$PID" 2>/dev/null; then
@@ -285,5 +290,4 @@ while (( $(date +%s) < deadline )); do
   fi
   sleep 1
 done
-
 fail_boot "timed out waiting for engine health"

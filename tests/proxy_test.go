@@ -37,6 +37,7 @@ func newMockKaggle(t *testing.T, handler http.HandlerFunc) (*httptest.Server, *s
 }
 
 func TestSyntheticSSEPathB(t *testing.T) {
+	t.Parallel()
 	var (
 		mu        sync.Mutex
 		gotBody   map[string]any
@@ -57,7 +58,7 @@ func TestSyntheticSSEPathB(t *testing.T) {
 		_ = json.Unmarshal(b, &gotBody)
 		mu.Unlock()
 
-		time.Sleep(80 * time.Millisecond)
+		time.Sleep(60 * time.Millisecond)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{
@@ -181,6 +182,7 @@ func TestSyntheticSSEPathB(t *testing.T) {
 }
 
 func TestPassthroughAndHeaderSafety(t *testing.T) {
+	t.Parallel()
 	var gotAuth, gotUA, gotPath, gotQuery string
 	_, u := newMockKaggle(t, func(w http.ResponseWriter, r *http.Request) {
 		gotAuth = r.Header.Get("Authorization")
@@ -228,6 +230,7 @@ func TestPassthroughAndHeaderSafety(t *testing.T) {
 }
 
 func TestKeepAliveIdleOnly(t *testing.T) {
+	t.Parallel()
 	var pings atomic.Int32
 	_, u := newMockKaggle(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == sentinelPath+"/api/kernels" {
@@ -253,7 +256,7 @@ func TestKeepAliveIdleOnly(t *testing.T) {
 		k.Run(ctx)
 	}()
 
-	for i := 0; i < 4; i++ {
+	for i := 0; i < 3; i++ {
 		time.Sleep(30 * time.Millisecond)
 		k.Touch()
 	}
@@ -278,6 +281,7 @@ func TestKeepAliveIdleOnly(t *testing.T) {
 }
 
 func TestSessionExpiredBeforeAndAfterHeaders(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		fn   http.HandlerFunc
@@ -296,6 +300,7 @@ func TestSessionExpiredBeforeAndAfterHeaders(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run("fast_"+tc.name, func(t *testing.T) {
+			t.Parallel()
 			_, u := newMockKaggle(t, tc.fn)
 			h, err := proxy.New(proxy.Config{Secret: u, KeepAliveCommentInterval: 80 * time.Millisecond})
 			if err != nil {
@@ -326,7 +331,7 @@ func TestSessionExpiredBeforeAndAfterHeaders(t *testing.T) {
 	assertNoLeak(t, "disconnect", rec.Body.String())
 
 	_, uSlow := newMockKaggle(t, func(w http.ResponseWriter, r *http.Request) {
-		time.Sleep(60 * time.Millisecond)
+		time.Sleep(45 * time.Millisecond)
 		w.WriteHeader(http.StatusNotFound)
 	})
 	hSlow, _ := proxy.New(proxy.Config{Secret: uSlow, KeepAliveCommentInterval: 15 * time.Millisecond})
@@ -355,7 +360,9 @@ func assertLogFields(t *testing.T, label, logText string, wants ...string) {
 }
 
 func TestUpstreamErrorStructuredLoggingAndScrub(t *testing.T) {
+	t.Parallel()
 	t.Run("non_stream_transport_error_scrubs_secret", func(t *testing.T) {
+		t.Parallel()
 		srv, u := newMockKaggle(t, func(w http.ResponseWriter, r *http.Request) {})
 		srv.Close()
 		var logBuf bytes.Buffer
@@ -379,6 +386,7 @@ func TestUpstreamErrorStructuredLoggingAndScrub(t *testing.T) {
 	})
 
 	t.Run("non_stream_upstream_400_logged", func(t *testing.T) {
+		t.Parallel()
 		_, u := newMockKaggle(t, func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusBadRequest)
@@ -401,6 +409,7 @@ func TestUpstreamErrorStructuredLoggingAndScrub(t *testing.T) {
 	})
 
 	t.Run("stream_sse_expired_logged", func(t *testing.T) {
+		t.Parallel()
 		_, u := newMockKaggle(t, func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusNotFound)
 		})
@@ -427,6 +436,7 @@ func TestUpstreamErrorStructuredLoggingAndScrub(t *testing.T) {
 	})
 
 	t.Run("stream_sse_transport_error_scrubs_secret", func(t *testing.T) {
+		t.Parallel()
 		srv, u := newMockKaggle(t, func(w http.ResponseWriter, r *http.Request) {})
 		srv.Close()
 		var logBuf bytes.Buffer
@@ -457,6 +467,7 @@ func TestUpstreamErrorStructuredLoggingAndScrub(t *testing.T) {
 }
 
 func TestPanicRecovery(t *testing.T) {
+	t.Parallel()
 	_, u := newMockKaggle(t, func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})

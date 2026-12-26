@@ -371,8 +371,14 @@ func TestRepoConfigsIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load(%q, IncludeArchived=false): %v", configsDir, err)
 	}
-	if bundle.Defaults.DefaultModel != nil {
-		t.Fatalf("expected default_model to be null prior to live promotion, got %q", *bundle.Defaults.DefaultModel)
+	if bundle.Defaults.DefaultModel == nil || *bundle.Defaults.DefaultModel != "qwen3.6-35b-a3b-ud-q4km" {
+		t.Fatalf("expected promoted default_model qwen3.6-35b-a3b-ud-q4km, got %v", bundle.Defaults.DefaultModel)
+	}
+	if m := bundle.Models["qwen3.6-35b-a3b-ud-q4km"]; m.Status != "active" {
+		t.Fatalf("expected promoted model status active, got %q", m.Status)
+	}
+	if hw := bundle.Hardware["t4x2"]; hw.HostRAMCeilingMiB == nil || *hw.HostRAMCeilingMiB != 30720 {
+		t.Fatalf("expected t4x2 host_ram_ceiling_mib 30720, got %v", hw.HostRAMCeilingMiB)
 	}
 	if len(bundle.Models) == 0 {
 		t.Fatalf("expected at least one non-archived model in %s", configsDir)

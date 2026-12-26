@@ -136,13 +136,17 @@ func Run(ctx context.Context, deps RunDeps, opts RunOptions) (*VerifyResult, err
 		planSHA = rp.PlanSHA256
 	}
 
+	bootState := "DRY_RUN"
+	if !opts.DryRun {
+		bootState = "UNKNOWN"
+	}
 	res := &VerifyResult{
 		Boot: &collect.BootArtifact{
 			SchemaVersion: config.SchemaVersion,
 			RunID:         runID,
 			TSUTC:         ts,
 			PlanSHA256:    planSHA,
-			State:         "DRY_RUN",
+			State:         bootState,
 			HardwareID:    hwID,
 			EngineID:      engID,
 			ModelID:       opts.ModelID,
@@ -232,20 +236,19 @@ func Run(ctx context.Context, deps RunDeps, opts RunOptions) (*VerifyResult, err
 		res.GPU.PlanSHA256 = planSHA
 		res.Workload.PlanSHA256 = planSHA
 
-		if bootRes, berr := deps.JWS.ExecShell(ctx, deps.KernelID, "cat /tmp/kgrun/state/boot.json 2>/dev/null || true", 15*time.Second); berr == nil && bootRes != nil {
-			bootRaw := strings.TrimSpace(bootRes.Stdout)
-			if bootRaw != "" {
-				engineLogTail := ""
-				if logRes, lerr := deps.JWS.ExecShell(ctx, deps.KernelID, "tail -c 65536 /tmp/kgrun/state/engine.stdout.log 2>/dev/null || true", 15*time.Second); lerr == nil && logRes != nil {
-					engineLogTail = logRes.Stdout
-				}
-				bootArt, aerr := collect.AssembleBoot(rp, []byte(bootRaw), engineLogTail, runID)
-				if aerr != nil {
-					return nil, fmt.Errorf("assemble live boot artifact: %w", aerr)
-				}
-				res.Boot = bootArt
-			}
+		bootRaw, berr := fetchRemoteBootJSON(ctx, deps.JWS, deps.KernelID)
+		if berr != nil {
+			return nil, fmt.Errorf("fetch live boot.json: %w", berr)
 		}
+		engineLogTail := ""
+		if logRes, lerr := deps.JWS.ExecShell(ctx, deps.KernelID, "tail -c 65536 /tmp/kgrun/state/engine.stdout.log 2>/dev/null || true", 15*time.Second); lerr == nil && logRes != nil {
+			engineLogTail = logRes.Stdout
+		}
+		bootArt, aerr := collect.AssembleBoot(rp, []byte(bootRaw), engineLogTail, runID)
+		if aerr != nil {
+			return nil, fmt.Errorf("assemble live boot artifact: %w", aerr)
+		}
+		res.Boot = bootArt
 	}
 
 	// 2. Run direct localhost (127.0.0.1:8080) coding fixture over JWS.
@@ -305,6 +308,9 @@ func Run(ctx context.Context, deps RunDeps, opts RunOptions) (*VerifyResult, err
 	}
 	res.Workload.Metrics.PeakVRAMPerGPUMiB = peakVRAM
 
+	// Refresh GPU dmon telemetry after the live bench so gpu.json reflects active inference.
+	refreshDmonAfterBench(ctx, deps.JWS, deps.KernelID, res.GPU, "/tmp/kgrun/state/dmon.log")
+
 	res.Workload.Metrics.Cold16KTTFTMS = bench.Cold.MS
 	res.Workload.Metrics.Warm16KTTFTMS = bench.Warm.MS
 	if v, ok := bench.Cold.Timings["prompt_per_second"]; ok {
@@ -327,28 +333,15 @@ func Run(ctx context.Context, deps RunDeps, opts RunOptions) (*VerifyResult, err
 		}
 	}
 
-	// Evaluate tool-call parity.
+	// Evaluate tool-call parity with per-case failure diagnostics.
 	parity := &res.Workload.Gates.ToolCallParity
-	parity.Total = len(fx.ToolCases)
-	for i, tc := range fx.ToolCases {
-		if i >= len(bench.Tools) {
-			parity.SchemaFailures++
-			continue
-		}
-		ev := EvaluateToolCall(tc, bench.Tools[i])
-		if ev.Pass {
-			parity.Passed++
-		}
-		if ev.SchemaFailure {
-			parity.SchemaFailures++
-		}
-		if ev.ArgFailure {
-			parity.ArgFailures++
-		}
-		if ev.FinishReasonFail {
-			parity.FinishReasonFailures++
-		}
-	}
+	evaluated := evaluateToolCallParity(fx.ToolCases, bench.Tools)
+	parity.Passed = evaluated.Passed
+	parity.Total = evaluated.Total
+	parity.SchemaFailures = evaluated.SchemaFailures
+	parity.ArgFailures = evaluated.ArgFailures
+	parity.FinishReasonFailures = evaluated.FinishReasonFailures
+	parity.Failures = evaluated.Failures
 
 	// Record soak gate.
 	soak := &res.Workload.Gates.MultiTurnSoak
@@ -358,20 +351,10 @@ func Run(ctx context.Context, deps RunDeps, opts RunOptions) (*VerifyResult, err
 	soak.HTTPErrors = bench.SoakHTTPErr
 	soak.TimeoutCount = bench.SoakTimeout
 
-	// 3. Optional windowed nsys CSV extraction.
+	// 3. Optional windowed nsys CSV extraction via chunked gzip+base64 transfer.
 	nsysMode := strings.ToLower(strings.TrimSpace(opts.NsysMode))
 	if nsysMode == "on" || nsysMode == "auto" {
-		if traceRes, terr := deps.JWS.ExecShell(ctx, deps.KernelID, "cat /tmp/kgrun/state/nsys_gpu_trace.csv 2>/dev/null || true", 30*time.Second); terr == nil && traceRes != nil && strings.TrimSpace(traceRes.Stdout) != "" {
-			if ns, perr := ParseNsysGPUTraceCSV(traceRes.Stdout, 32); perr == nil {
-				if apiRes, aerr := deps.JWS.ExecShell(ctx, deps.KernelID, "cat /tmp/kgrun/state/nsys_api_sum.csv 2>/dev/null || true", 30*time.Second); aerr == nil && apiRes != nil && strings.TrimSpace(apiRes.Stdout) != "" {
-					_ = ParseNsysAPISumCSV(apiRes.Stdout, ns, 32)
-				}
-				if memRes, merr := deps.JWS.ExecShell(ctx, deps.KernelID, "cat /tmp/kgrun/state/nsys_mem_size.csv 2>/dev/null || true", 30*time.Second); merr == nil && memRes != nil && strings.TrimSpace(memRes.Stdout) != "" {
-					_ = ParseNsysMemSizeCSV(memRes.Stdout, ns)
-				}
-				res.Workload.Nsys = ns
-			}
-		}
+		collectRemoteNsys(ctx, deps.JWS, deps.KernelID, res.Workload, 32)
 	}
 
 	// 4. Laptop-side Pi E2E via loopback proxy.
@@ -440,6 +423,21 @@ func writeArtifacts(outDir string, res *VerifyResult) error {
 		}
 	}
 	return nil
+}
+
+func refreshDmonAfterBench(ctx context.Context, client *jws.Client, kernelID string, gpu *collect.GPUArtifact, logPath string) {
+	if client == nil || gpu == nil || logPath == "" {
+		return
+	}
+	cmd := fmt.Sprintf("cat '%s' 2>/dev/null || true", strings.ReplaceAll(logPath, "'", "'\\''"))
+	res, err := client.ExecShell(ctx, kernelID, cmd, 15*time.Second)
+	if err != nil || res == nil || strings.TrimSpace(res.Stdout) == "" {
+		return
+	}
+	if act, ov, perr := collect.ParseDmon(res.Stdout, 0); perr == nil {
+		gpu.DmonActive = act
+		gpu.DmonOverall = ov
+	}
 }
 
 func lastJSONLine(s string) string {

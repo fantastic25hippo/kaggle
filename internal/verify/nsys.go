@@ -47,32 +47,23 @@ func ParseNsysGPUTraceCSV(raw string, decodeSteps int) (*NsysSummary, error) {
 		Mode:         "cuda_gpu_trace",
 		MemSizeBytes: map[string]int64{},
 	}
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
+	if strings.TrimSpace(raw) == "" {
 		return nil, fmt.Errorf("empty nsys cuda_gpu_trace CSV")
 	}
-	r := csv.NewReader(strings.NewReader(trimmed))
-	r.FieldsPerRecord = -1
-	rows, err := r.ReadAll()
+	match := func(colIdx map[string]int) bool {
+		return findCol(colIdx, "start (ns)", "start_ns", "start") >= 0 &&
+			findCol(colIdx, "duration (ns)", "duration_ns", "duration") >= 0 &&
+			findCol(colIdx, "name", "kernel") >= 0
+	}
+	rows, colIdx, err := scanNsysCSV(raw, match, "nsys cuda_gpu_trace CSV missing required start/duration/name columns")
 	if err != nil {
 		return nil, fmt.Errorf("parse nsys cuda_gpu_trace CSV: %w", err)
-	}
-	if len(rows) < 2 {
-		return nil, fmt.Errorf("nsys cuda_gpu_trace CSV has no data rows")
-	}
-
-	colIdx := map[string]int{}
-	for i, h := range rows[0] {
-		colIdx[strings.ToLower(strings.TrimSpace(h))] = i
 	}
 	startCol := findCol(colIdx, "start (ns)", "start_ns", "start")
 	durCol := findCol(colIdx, "duration (ns)", "duration_ns", "duration")
 	devCol := findCol(colIdx, "device id", "device_id", "device", "gpu")
 	nameCol := findCol(colIdx, "name", "kernel")
 	opCol := findCol(colIdx, "memory op", "mem_op", "operation", "type")
-	if startCol < 0 || durCol < 0 || nameCol < 0 {
-		return nil, fmt.Errorf("nsys cuda_gpu_trace CSV missing required start/duration/name columns")
-	}
 
 	byGPU := map[int][]interval{}
 	kernAgg := map[string]*KernelStat{}
@@ -83,7 +74,7 @@ func ParseNsysGPUTraceCSV(raw string, decodeSteps int) (*NsysSummary, error) {
 		winEnd        int64 = math.MinInt64
 	)
 
-	for _, row := range rows[1:] {
+	for _, row := range rows {
 		st, ok1 := parseRowInt64(row, startCol)
 		dur, ok2 := parseRowInt64(row, durCol)
 		if !ok1 || !ok2 || dur < 0 {
@@ -205,15 +196,16 @@ func ParseNsysAPISumCSV(raw string, s *NsysSummary, decodeSteps int) error {
 	if s == nil {
 		return fmt.Errorf("nil NsysSummary")
 	}
-	rows, colIdx, err := parseCSVWithHeader(raw)
+	match := func(colIdx map[string]int) bool {
+		return findCol(colIdx, "name") >= 0 &&
+			findCol(colIdx, "num calls", "calls", "count") >= 0
+	}
+	rows, colIdx, err := scanNsysCSV(raw, match, "nsys cuda_api_sum CSV missing name/calls columns")
 	if err != nil {
 		return err
 	}
 	nameCol := findCol(colIdx, "name")
 	callsCol := findCol(colIdx, "num calls", "calls", "count")
-	if nameCol < 0 || callsCol < 0 {
-		return fmt.Errorf("nsys cuda_api_sum CSV missing name/calls columns")
-	}
 	for _, row := range rows {
 		name := strings.TrimSpace(getCol(row, nameCol))
 		calls, ok := parseRowInt64(row, callsCol)
@@ -241,21 +233,21 @@ func ParseNsysMemSizeCSV(raw string, s *NsysSummary) error {
 	if s.MemSizeBytes == nil {
 		s.MemSizeBytes = map[string]int64{}
 	}
-	rows, colIdx, err := parseCSVWithHeader(raw)
+	totalCandidates := []string{
+		"total (bytes)", "total_bytes", "total (b)", "total (kb)",
+		"total (mb)", "total (gb)", "total", "size",
+	}
+	match := func(colIdx map[string]int) bool {
+		return findCol(colIdx, "operation", "name", "memory op") >= 0 &&
+			findCol(colIdx, totalCandidates...) >= 0
+	}
+	rows, colIdx, err := scanNsysCSV(raw, match, "nsys cuda_gpu_mem_size_sum CSV missing operation/total columns")
 	if err != nil {
 		return err
 	}
 	opCol := findCol(colIdx, "operation", "name", "memory op")
-	totalCol := findCol(colIdx, "total (mb)", "total (bytes)", "total_bytes", "total", "size")
-	if opCol < 0 || totalCol < 0 {
-		return fmt.Errorf("nsys cuda_gpu_mem_size_sum CSV missing operation/total columns")
-	}
-	isMB := false
-	for k := range colIdx {
-		if colIdx[k] == totalCol && strings.Contains(k, "(mb)") {
-			isMB = true
-		}
-	}
+	totalCol, totalName := findColWithName(colIdx, totalCandidates...)
+	mult := memSizeMultiplier(totalName)
 	for _, row := range rows {
 		op := strings.TrimSpace(getCol(row, opCol))
 		valStr := strings.ReplaceAll(strings.TrimSpace(getCol(row, totalCol)), ",", "")
@@ -266,11 +258,7 @@ func ParseNsysMemSizeCSV(raw string, s *NsysSummary) error {
 		if err != nil {
 			continue
 		}
-		if isMB {
-			s.MemSizeBytes[op] = int64(f * 1024 * 1024)
-		} else {
-			s.MemSizeBytes[op] = int64(f)
-		}
+		s.MemSizeBytes[op] = int64(f * mult)
 	}
 	return nil
 }
@@ -328,6 +316,46 @@ func totalDuration(in []interval) int64 {
 	return sum
 }
 
+func parseCSVLine(line string) ([]string, error) {
+	r := csv.NewReader(strings.NewReader(strings.TrimRight(line, "\r")))
+	r.FieldsPerRecord = -1
+	return r.Read()
+}
+
+func buildColIdx(header []string) map[string]int {
+	colIdx := make(map[string]int, len(header))
+	for i, h := range header {
+		colIdx[strings.ToLower(strings.TrimSpace(h))] = i
+	}
+	return colIdx
+}
+
+// scanNsysCSV scans forward line-by-line to skip nsys stats preamble lines
+// (SQLite generation, Processing [...], blank/warning lines) until it finds the
+// actual CSV header row matching the required columns.
+func scanNsysCSV(raw string, match func(map[string]int) bool, missingMsg string) ([][]string, map[string]int, error) {
+	lines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
+	for i, line := range lines {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		rec, err := parseCSVLine(line)
+		if err != nil {
+			continue
+		}
+		colIdx := buildColIdx(rec)
+		if !match(colIdx) {
+			continue
+		}
+		rows, parsedColIdx, err := parseCSVWithHeader(strings.Join(lines[i:], "\n"))
+		if err != nil {
+			return nil, nil, err
+		}
+		return rows, parsedColIdx, nil
+	}
+	return nil, nil, fmt.Errorf("%s", missingMsg)
+}
+
 func parseCSVWithHeader(raw string) ([][]string, map[string]int, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -342,20 +370,34 @@ func parseCSVWithHeader(raw string) ([][]string, map[string]int, error) {
 	if len(rows) < 2 {
 		return nil, nil, fmt.Errorf("CSV has no data rows")
 	}
-	colIdx := map[string]int{}
-	for i, h := range rows[0] {
-		colIdx[strings.ToLower(strings.TrimSpace(h))] = i
-	}
-	return rows[1:], colIdx, nil
+	return rows[1:], buildColIdx(rows[0]), nil
 }
 
 func findCol(colIdx map[string]int, candidates ...string) int {
+	idx, _ := findColWithName(colIdx, candidates...)
+	return idx
+}
+
+func findColWithName(colIdx map[string]int, candidates ...string) (int, string) {
 	for _, c := range candidates {
 		if idx, ok := colIdx[c]; ok {
-			return idx
+			return idx, c
 		}
 	}
-	return -1
+	return -1, ""
+}
+
+func memSizeMultiplier(col string) float64 {
+	switch {
+	case strings.Contains(col, "(gb)"):
+		return 1024 * 1024 * 1024
+	case strings.Contains(col, "(mb)"):
+		return 1024 * 1024
+	case strings.Contains(col, "(kb)"):
+		return 1024
+	default:
+		return 1
+	}
 }
 
 func getCol(row []string, idx int) string {

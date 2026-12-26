@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -91,6 +92,45 @@ func writeServerTextFrame(w io.Writer, msg any) error {
 	return err
 }
 
+func acceptWS(w http.ResponseWriter, r *http.Request) (net.Conn, *bufio.ReadWriter, bool) {
+	hj, ok := w.(http.Hijacker)
+	if !ok {
+		return nil, nil, false
+	}
+	conn, rw, err := hj.Hijack()
+	if err != nil {
+		return nil, nil, false
+	}
+	_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + wsAccept(r.Header.Get("Sec-WebSocket-Key")) + "\r\n\r\n")
+	_ = rw.Flush()
+	return conn, rw, true
+}
+
+func readExecRequestMsgID(rw *bufio.ReadWriter) (string, error) {
+	raw, err := readClientFrame(rw.Reader)
+	if err != nil {
+		return "", err
+	}
+	var req struct {
+		Header struct {
+			MsgID string `json:"msg_id"`
+		} `json:"header"`
+	}
+	if err := json.Unmarshal(raw, &req); err != nil {
+		return "", err
+	}
+	return req.Header.MsgID, nil
+}
+
+func jupyterMsg(channel, msgType, parent string, content map[string]any) map[string]any {
+	return map[string]any{
+		"channel":       channel,
+		"header":        map[string]any{"msg_type": msgType},
+		"parent_header": map[string]any{"msg_id": parent},
+		"content":       content,
+	}
+}
+
 func TestExecShellDemuxScrubAndExitCode(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == testPath+"/api/kernels" {
@@ -156,6 +196,13 @@ func TestExecShellDemuxScrubAndExitCode(t *testing.T) {
 				"parent_header": map[string]any{"msg_id": req.Header.MsgID},
 				"content":       map[string]any{"status": "ok"},
 			})
+			// Send matching iopub status idle
+			_ = writeServerTextFrame(conn, map[string]any{
+				"channel":       "iopub",
+				"header":        map[string]any{"msg_type": "status"},
+				"parent_header": map[string]any{"msg_id": req.Header.MsgID},
+				"content":       map[string]any{"execution_state": "idle"},
+			})
 			return
 		}
 		w.WriteHeader(http.StatusNotFound)
@@ -206,7 +253,7 @@ func TestExecPythonTimeoutCallsInterrupt(t *testing.T) {
 			_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + wsAccept(r.Header.Get("Sec-WebSocket-Key")) + "\r\n\r\n")
 			_ = rw.Flush()
 			_, _ = readClientFrame(rw.Reader)
-			time.Sleep(500 * time.Millisecond)
+			time.Sleep(150 * time.Millisecond)
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -215,7 +262,7 @@ func TestExecPythonTimeoutCallsInterrupt(t *testing.T) {
 
 	sec, _ := secreturl.Parse(srv.URL + testPath)
 	client := jws.New(sec, sec.HTTPClient(nil, 5*time.Second))
-	res, err := client.ExecPython(context.Background(), "kid-1", "import time; time.sleep(10)", 100*time.Millisecond)
+	res, err := client.ExecPython(context.Background(), "kid-1", "import time; time.sleep(10)", 50*time.Millisecond)
 	if err == nil {
 		t.Fatalf("expected timeout error")
 	}
@@ -224,6 +271,150 @@ func TestExecPythonTimeoutCallsInterrupt(t *testing.T) {
 	}
 	if !interrupted.Load() {
 		t.Fatalf("expected InterruptKernel to be called on timeout")
+	}
+}
+
+func TestExecPythonCollectsLargeStdoutAfterExecuteReply(t *testing.T) {
+	const (
+		chunks    = 9
+		chunkSize = 60 * 1024 // 540 KiB total, each frame under 64 KiB
+	)
+	wantChunks := make([]string, chunks)
+	for i := range wantChunks {
+		wantChunks[i] = strings.Repeat(string(rune('a'+i)), chunkSize)
+	}
+	want := strings.Join(wantChunks, "")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.URL.Path, testPath+"/api/kernels/kid-1/channels") {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		conn, rw, ok := acceptWS(w, r)
+		if !ok {
+			return
+		}
+		defer conn.Close()
+		mid, err := readExecRequestMsgID(rw)
+		if err != nil {
+			return
+		}
+		// Separate shell/iopub sockets: execute_reply can beat the stream frames.
+		if err := writeServerTextFrame(conn, jupyterMsg("shell", "execute_reply", mid, map[string]any{"status": "ok"})); err != nil {
+			return
+		}
+		for _, chunk := range wantChunks {
+			if err := writeServerTextFrame(conn, jupyterMsg("iopub", "stream", mid, map[string]any{"name": "stdout", "text": chunk})); err != nil {
+				return
+			}
+		}
+		_ = writeServerTextFrame(conn, jupyterMsg("iopub", "status", mid, map[string]any{"execution_state": "idle"}))
+	}))
+	defer srv.Close()
+
+	sec, err := secreturl.Parse(srv.URL + testPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := jws.New(sec, sec.HTTPClient(nil, 5*time.Second))
+	res, err := client.ExecPython(context.Background(), "kid-1", "print('big')", 5*time.Second)
+	if err != nil {
+		t.Fatalf("ExecPython err: %v", err)
+	}
+	if res.Stdout != want {
+		t.Fatalf("stdout length=%d, want %d", len(res.Stdout), len(want))
+	}
+}
+
+func TestExecPythonIgnoresForeignIdleStatus(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.URL.Path, testPath+"/api/kernels/kid-1/channels") {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		conn, rw, ok := acceptWS(w, r)
+		if !ok {
+			return
+		}
+		defer conn.Close()
+		mid, err := readExecRequestMsgID(rw)
+		if err != nil {
+			return
+		}
+		_ = writeServerTextFrame(conn, jupyterMsg("iopub", "stream", mid, map[string]any{"name": "stdout", "text": "first\n"}))
+		_ = writeServerTextFrame(conn, jupyterMsg("shell", "execute_reply", mid, map[string]any{"status": "ok"}))
+		// Foreign idle status must NOT complete the wait.
+		_ = writeServerTextFrame(conn, jupyterMsg("iopub", "status", "other-execution", map[string]any{"execution_state": "idle"}))
+		_ = writeServerTextFrame(conn, jupyterMsg("iopub", "stream", mid, map[string]any{"name": "stdout", "text": "second\n"}))
+		_ = writeServerTextFrame(conn, jupyterMsg("iopub", "status", mid, map[string]any{"execution_state": "idle"}))
+	}))
+	defer srv.Close()
+
+	sec, err := secreturl.Parse(srv.URL + testPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := jws.New(sec, sec.HTTPClient(nil, 5*time.Second))
+	res, err := client.ExecPython(context.Background(), "kid-1", "print('two')", 5*time.Second)
+	if err != nil {
+		t.Fatalf("ExecPython err: %v", err)
+	}
+	if res.Stdout != "first\nsecond\n" {
+		t.Fatalf("stdout=%q, want %q", res.Stdout, "first\nsecond\n")
+	}
+}
+
+func TestExecPythonPeerCloseAfterExecuteReply(t *testing.T) {
+	cases := []struct {
+		name      string
+		status    string
+		closeWS   bool
+		wantError bool
+	}{
+		{name: "ws_close_ok_reply", status: "ok", closeWS: true},
+		{name: "tcp_eof_error_reply", status: "error", closeWS: false, wantError: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if !strings.HasPrefix(r.URL.Path, testPath+"/api/kernels/kid-1/channels") {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				conn, rw, ok := acceptWS(w, r)
+				if !ok {
+					return
+				}
+				defer conn.Close()
+				mid, err := readExecRequestMsgID(rw)
+				if err != nil {
+					return
+				}
+				content := map[string]any{"status": tc.status}
+				if tc.status != "ok" {
+					content["ename"] = "Boom"
+					content["evalue"] = "kaboom"
+				}
+				_ = writeServerTextFrame(conn, jupyterMsg("shell", "execute_reply", mid, content))
+				if tc.closeWS {
+					_, _ = conn.Write([]byte{0x88, 0x00})
+				}
+			}))
+			defer srv.Close()
+
+			sec, err := secreturl.Parse(srv.URL + testPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			client := jws.New(sec, sec.HTTPClient(nil, 5*time.Second))
+			_, err = client.ExecPython(context.Background(), "kid-1", "boom()", 2*time.Second)
+			if tc.wantError != (err != nil) {
+				t.Fatalf("err=%v, wantError=%v", err, tc.wantError)
+			}
+			if err != nil && !strings.Contains(err.Error(), "execute_reply error") {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		})
 	}
 }
 

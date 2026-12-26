@@ -28,13 +28,7 @@ const testJWE = "sent1.sent2.sent3.sent4.sent5"
 
 func buildKgrun(t *testing.T) string {
 	t.Helper()
-	bin := filepath.Join(t.TempDir(), "kgrun")
-	cmd := exec.Command("go", "build", "-o", bin, "../cmd/kgrun")
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("build kgrun failed: %v\n%s", err, out)
-	}
-	return bin
+	return sharedKgrunBin(t)
 }
 
 func baseEnvWithoutURL() []string {
@@ -42,21 +36,31 @@ func baseEnvWithoutURL() []string {
 	for _, kv := range os.Environ() {
 		if strings.HasPrefix(kv, secreturl.EnvVar+"=") ||
 			strings.HasPrefix(kv, "KGRUN_URL_FILE=") ||
-			strings.HasPrefix(kv, "XDG_RUNTIME_DIR=") {
+			strings.HasPrefix(kv, "XDG_RUNTIME_DIR=") ||
+			strings.HasPrefix(kv, "DBUS_SESSION_BUS_ADDRESS=") ||
+			strings.HasPrefix(kv, "KGRUN_NO_SYSTEMD=") {
 			continue
 		}
 		env = append(env, kv)
 	}
-	return env
+	return append(env, "KGRUN_NO_SYSTEMD=1")
 }
 
 func TestBaseEnvWithoutURLIsolatesURLEnv(t *testing.T) {
+	t.Parallel()
+	noSystemd := false
 	for _, kv := range baseEnvWithoutURL() {
-		for _, prefix := range []string{secreturl.EnvVar + "=", "KGRUN_URL_FILE=", "XDG_RUNTIME_DIR="} {
+		for _, prefix := range []string{secreturl.EnvVar + "=", "KGRUN_URL_FILE=", "XDG_RUNTIME_DIR=", "DBUS_SESSION_BUS_ADDRESS="} {
 			if strings.HasPrefix(kv, prefix) {
 				t.Fatalf("baseEnvWithoutURL leaked %q", prefix)
 			}
 		}
+		if kv == "KGRUN_NO_SYSTEMD=1" {
+			noSystemd = true
+		}
+	}
+	if !noSystemd {
+		t.Fatalf("baseEnvWithoutURL must set KGRUN_NO_SYSTEMD=1")
 	}
 }
 
@@ -149,6 +153,7 @@ func newMockCLIServer(t *testing.T, handler http.HandlerFunc) (*httptest.Server,
 }
 
 func TestProbeRunHealthyAndUnreachable(t *testing.T) {
+	t.Parallel()
 	_, rawURL := newMockCLIServer(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("User-Agent") != secreturl.UserAgent {
 			http.Error(w, "missing UA", http.StatusForbidden)
@@ -187,6 +192,7 @@ func TestProbeRunHealthyAndUnreachable(t *testing.T) {
 }
 
 func TestCLIProbeEnvAndStdin(t *testing.T) {
+	t.Parallel()
 	bin := buildKgrun(t)
 	_, rawURL := newMockCLIServer(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("User-Agent") != secreturl.UserAgent {
@@ -226,6 +232,7 @@ func TestCLIProbeEnvAndStdin(t *testing.T) {
 }
 
 func TestCLIProbeExpiredCases(t *testing.T) {
+	t.Parallel()
 	bin := buildKgrun(t)
 	cases := []struct {
 		name    string
@@ -245,6 +252,7 @@ func TestCLIProbeExpiredCases(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			srv, rawURL := newMockCLIServer(t, tc.handler)
 			if tc.close {
 				srv.Close()
@@ -271,6 +279,7 @@ func TestCLIProbeExpiredCases(t *testing.T) {
 }
 
 func TestCLIArgAndListenValidation(t *testing.T) {
+	t.Parallel()
 	bin := buildKgrun(t)
 	rawURL := "http://127.0.0.1:1/k/123/" + testJWE + "/proxy"
 	env := append(baseEnvWithoutURL(), secreturl.EnvVar+"="+rawURL)
@@ -298,12 +307,14 @@ func TestCLIArgAndListenValidation(t *testing.T) {
 }
 
 func TestCLIServeStartAndGracefulShutdown(t *testing.T) {
+	t.Parallel()
 	bin := buildKgrun(t)
 	_, rawURL := newMockCLIServer(t, func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
 	for _, sig := range []os.Signal{syscall.SIGTERM, syscall.SIGINT} {
 		t.Run(sig.String(), func(t *testing.T) {
+			t.Parallel()
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			cmd := exec.CommandContext(ctx, bin, "serve", "--listen", "127.0.0.1:0")
@@ -337,7 +348,7 @@ func TestCLIServeStartAndGracefulShutdown(t *testing.T) {
 			select {
 			case line := <-lineCh:
 				_ = serveAddrFromStartupLine(t, line)
-			case <-time.After(5 * time.Second):
+			case <-time.After(3 * time.Second):
 				_ = cmd.Process.Kill()
 				t.Fatal("timed out waiting for startup line")
 			}
@@ -353,6 +364,7 @@ func TestCLIServeStartAndGracefulShutdown(t *testing.T) {
 }
 
 func TestCLIServeEndToEndPathBSSE(t *testing.T) {
+	t.Parallel()
 	bin := buildKgrun(t)
 	var gotStream any
 	var gotHasStreamOpts bool
@@ -372,7 +384,7 @@ func TestCLIServeEndToEndPathBSSE(t *testing.T) {
 		}
 		gotStream = reqBody["stream"]
 		_, gotHasStreamOpts = reqBody["stream_options"]
-		time.Sleep(80 * time.Millisecond)
+		time.Sleep(60 * time.Millisecond)
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"id":"chatcmpl-e2e","created":1,"model":"m","system_fingerprint":"fp","choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","reasoning_content":"think","content":"hi","tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}]}}],"usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}}`))
 	})
@@ -411,7 +423,7 @@ func TestCLIServeEndToEndPathBSSE(t *testing.T) {
 	select {
 	case line := <-lineCh:
 		addr = serveAddrFromStartupLine(t, line)
-	case <-time.After(5 * time.Second):
+	case <-time.After(3 * time.Second):
 		_ = cmd.Process.Kill()
 		t.Fatal("timed out waiting for startup line")
 	}
@@ -468,21 +480,40 @@ func killPidfileOnCleanup(t *testing.T, pidfile string) {
 		}
 		if p, err := os.FindProcess(pid); err == nil {
 			_ = p.Signal(syscall.SIGTERM)
-			time.Sleep(150 * time.Millisecond)
-			_ = p.Kill()
+			deadline := time.Now().Add(150 * time.Millisecond)
+			for time.Now().Before(deadline) && isProcessAlive(pid) {
+				time.Sleep(5 * time.Millisecond)
+			}
+			if isProcessAlive(pid) {
+				_ = p.Kill()
+			}
 		}
 	})
 }
 
+var (
+	loopbackAddrMu sync.Mutex
+	loopbackAddrs  = map[string]bool{}
+)
+
 func freeLoopbackAddr(t *testing.T) string {
 	t.Helper()
-	ln, err := (&http.Server{Addr: "127.0.0.1:0"}).Addr, error(nil)
-	_ = ln
-	_ = err
-	s := httptest.NewUnstartedServer(http.NotFoundHandler())
-	addr := s.Listener.Addr().String()
-	s.Close()
-	return addr
+	loopbackAddrMu.Lock()
+	defer loopbackAddrMu.Unlock()
+	for i := 0; i < 64; i++ {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("allocate loopback addr: %v", err)
+		}
+		addr := ln.Addr().String()
+		_ = ln.Close()
+		if !loopbackAddrs[addr] {
+			loopbackAddrs[addr] = true
+			return addr
+		}
+	}
+	t.Fatalf("could not allocate unique loopback addr")
+	return ""
 }
 
 func readPidfile(t *testing.T, pidfile string) int {
@@ -510,6 +541,7 @@ func assertNoFileLeak(t *testing.T, rawURL string, paths ...string) {
 }
 
 func TestCLIServeSingleLineOpenPipe(t *testing.T) {
+	t.Parallel()
 	bin := buildKgrun(t)
 	_, rawURL := newMockCLIServer(t, func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -548,7 +580,7 @@ func TestCLIServeSingleLineOpenPipe(t *testing.T) {
 	select {
 	case line := <-lineCh:
 		addr = serveAddrFromStartupLine(t, line)
-	case <-time.After(3 * time.Second):
+	case <-time.After(2 * time.Second):
 		_ = cmd.Process.Kill()
 		t.Fatal("kgrun serve blocked waiting for EOF on stdin")
 	}
@@ -569,6 +601,7 @@ func TestCLIServeSingleLineOpenPipe(t *testing.T) {
 }
 
 func TestCLIUpStdinSkipAndFullBootstrap(t *testing.T) {
+	t.Parallel()
 	bin := buildKgrun(t)
 	cfgDir, _ := writePR3TestConfigs(t)
 	b64Buf := map[string]string{}
@@ -651,6 +684,7 @@ func TestCLIUpStdinSkipAndFullBootstrap(t *testing.T) {
 }
 
 func TestCLIUpReconfigureModelAndCtx(t *testing.T) {
+	t.Parallel()
 	bin := buildKgrun(t)
 	cfgDir, _ := writePR3TestConfigs(t)
 	b64Buf := map[string]string{}
@@ -710,6 +744,7 @@ func TestCLIUpReconfigureModelAndCtx(t *testing.T) {
 }
 
 func TestCLIUpRejectsBadReconfigureFlags(t *testing.T) {
+	t.Parallel()
 	bin := buildKgrun(t)
 	rawURL := "http://127.0.0.1:1/k/123/" + testJWE + "/proxy"
 	env := append(baseEnvWithoutURL(), secreturl.EnvVar+"="+rawURL)
@@ -732,6 +767,7 @@ func TestCLIUpRejectsBadReconfigureFlags(t *testing.T) {
 }
 
 func TestCLIUpClipboardClearedAndForeignPIDPreserved(t *testing.T) {
+	t.Parallel()
 	bin := buildKgrun(t)
 	_, rawURL := newMockCLIServer(t, func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -824,12 +860,14 @@ func envForMockSystemd(t *testing.T, mockBin string, extra ...string) []string {
 }
 
 func TestCLIUpSystemdScopeEscapeAndFallback(t *testing.T) {
+	t.Parallel()
 	bin := buildKgrun(t)
 	_, rawURL := newMockCLIServer(t, func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
 
 	t.Run("systemd_run_scope_with_stdin_secret", func(t *testing.T) {
+		t.Parallel()
 		tmp := t.TempDir()
 		argsFile := filepath.Join(tmp, "sd-args")
 		envFile := filepath.Join(tmp, "sd-env")
@@ -895,6 +933,7 @@ exec "$@"
 	})
 
 	t.Run("no_systemd_env_falls_back_to_setsid", func(t *testing.T) {
+		t.Parallel()
 		tmp := t.TempDir()
 		argsFile := filepath.Join(tmp, "sd-args")
 		mockBin := writeSystemdMock(t, tmp, fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$@\" > %q\nexit 0\n", argsFile))
@@ -923,6 +962,7 @@ exec "$@"
 	})
 
 	t.Run("failing_systemd_run_falls_back_to_setsid", func(t *testing.T) {
+		t.Parallel()
 		tmp := t.TempDir()
 		argsFile := filepath.Join(tmp, "sd-args")
 		mockBin := writeSystemdMock(t, tmp, fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$@\" > %q\nexit 1\n", argsFile))
@@ -951,6 +991,7 @@ exec "$@"
 	})
 
 	t.Run("missing_systemd_run_falls_back_to_setsid", func(t *testing.T) {
+		t.Parallel()
 		tmp := t.TempDir()
 		emptyBin := filepath.Join(tmp, "emptybin")
 		if err := os.MkdirAll(emptyBin, 0755); err != nil {
@@ -984,6 +1025,7 @@ exec "$@"
 }
 
 func TestCLIServeBindFailureStructuredUTC(t *testing.T) {
+	t.Parallel()
 	bin := buildKgrun(t)
 	_, rawURL := newMockCLIServer(t, func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -1022,6 +1064,7 @@ func TestCLIServeBindFailureStructuredUTC(t *testing.T) {
 }
 
 func TestCLIUpStructuredUTCLogging(t *testing.T) {
+	t.Parallel()
 	bin := buildKgrun(t)
 	_, rawURL := newMockCLIServer(t, func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -1071,6 +1114,7 @@ func TestCLIUpStructuredUTCLogging(t *testing.T) {
 }
 
 func TestCLIUpBootstrapFailureLoggedAndScrubbed(t *testing.T) {
+	t.Parallel()
 	bin := buildKgrun(t)
 	_, rawURL := newMockCLIServer(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
@@ -1124,6 +1168,7 @@ func envWithOverrides(overrides map[string]string) []string {
 }
 
 func TestCLISaveURLAndUpRuntimeFallback(t *testing.T) {
+	t.Parallel()
 	bin := buildKgrun(t)
 	_, rawURL := newMockCLIServer(t, func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
