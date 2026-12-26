@@ -196,8 +196,9 @@ func runUp(args []string) int {
 		return die(1, msg)
 	}
 
+	kvVal := cmp.Or(*kvType, "f16")
 	resp := upResponse{Listen: *listen}
-	flog.Info("up_start", "event", "up_start", "listen", *listen, "model", modelVal, "ctx", *ctxSize, "force", *force || *reconf, "skip_bootstrap", *skipBoot)
+	flog.Info("up_start", "event", "up_start", "listen", *listen, "model", modelVal, "ctx", *ctxSize, "kv_type", kvVal, "reconfigure", *force || *reconf, "force", *force || *reconf, "skip_bootstrap", *skipBoot)
 
 	if !*skipBoot {
 		ctx, cancel := context.WithTimeout(context.Background(), *bootTO)
@@ -206,7 +207,7 @@ func runUp(args []string) int {
 		jc := jws.New(sec, hc)
 		kid, err := jc.EnsureKernel(ctx)
 		if err != nil {
-			return fail("up_kernel_failed", "", sec.ScrubError(err).Error(), err)
+			return fail("up_bootstrap_failed", "", sec.ScrubError(err).Error(), err)
 		}
 		bundle, err := config.Load(*configsDir, config.LoadOptions{})
 		if err != nil {
@@ -353,7 +354,7 @@ func runUp(args []string) int {
 			}
 			resp.LocalBound = true
 			resp.Ready = resp.LocalBound && resp.UpstreamReady
-			flog.Info("up_ready", "event", "up_ready", "listen", *listen, "model", cmp.Or(resp.ModelID, modelVal), "plan_sha256", resp.PlanSHA256, "bootstrapped", resp.Bootstrapped, "noop", resp.Noop, "launcher", launcher, "duration_ms", time.Since(started).Milliseconds())
+			flog.Info("up_ready", "event", "up_ready", "listen", *listen, "model", cmp.Or(resp.ModelID, modelVal), "ctx", *ctxSize, "kv_type", kvVal, "plan_sha256", resp.PlanSHA256, "bootstrapped", resp.Bootstrapped, "noop", resp.Noop, "launcher", launcher, "duration_ms", time.Since(started).Milliseconds())
 			_ = writeJSON(resp)
 			if !resp.Ready {
 				return 1
