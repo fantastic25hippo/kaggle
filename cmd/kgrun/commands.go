@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -20,6 +21,7 @@ import (
 	"github.com/fantastic25hippo/kaggle/internal/jws"
 	"github.com/fantastic25hippo/kaggle/internal/probe"
 	"github.com/fantastic25hippo/kaggle/internal/secreturl"
+	"github.com/fantastic25hippo/kaggle/internal/verify"
 )
 
 func loadSecretFallback(args []string, readStdin bool) (*secreturl.SecretURL, error) {
@@ -434,6 +436,118 @@ func runModels(args []string) int {
 	}
 	if err := writeJSON(exported); err != nil {
 		return die(1, err)
+	}
+	return 0
+}
+
+func validateLoopbackURL(raw string) error {
+	if raw == "" {
+		return nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil {
+		return fmt.Errorf("proxy-url must be a loopback http/https URL without credentials")
+	}
+	if strings.Contains(u.Path, "/k/") || strings.Contains(u.Path, "/proxy") {
+		return fmt.Errorf("proxy-url must not contain Kaggle proxy paths")
+	}
+	h := strings.ToLower(u.Hostname())
+	if h != "127.0.0.1" && h != "localhost" && h != "::1" {
+		return fmt.Errorf("proxy-url host must be loopback (127.0.0.1, localhost, or ::1)")
+	}
+	return nil
+}
+
+// rejectVerifyArgs allows a validated loopback --proxy-url while enforcing RejectArgs on all other args.
+func rejectVerifyArgs(args []string) error {
+	filtered := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--proxy-url" && i+1 < len(args) {
+			if err := validateLoopbackURL(args[i+1]); err != nil {
+				return err
+			}
+			i++
+			continue
+		}
+		if strings.HasPrefix(a, "--proxy-url=") {
+			if err := validateLoopbackURL(strings.TrimPrefix(a, "--proxy-url=")); err != nil {
+				return err
+			}
+			continue
+		}
+		filtered = append(filtered, a)
+	}
+	return secreturl.RejectArgs(filtered)
+}
+
+func runVerify(fullArgs, args []string) int {
+	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
+	suiteID := fs.String("suite", "", "verification suite id (defaults to configs/defaults.json)")
+	modelID := fs.String("model", "", "model cartridge id")
+	engineID := fs.String("engine", "", "engine config id")
+	hwID := fs.String("hardware", "", "hardware config id")
+	configsDir := fs.String("configs-dir", "configs", "path to configs directory")
+	nsysMode := fs.String("nsys", "auto", "nsys profiling mode (auto|on|off)")
+	dryRun := fs.Bool("dry-run", false, "validate configs and fixture with zero GPU/network spend")
+	outDir := fs.String("out", "", "directory to write boot.json, gpu.json, workload.json")
+	proxyURL := fs.String("proxy-url", "http://127.0.0.1:18080", "loopback proxy base URL for Pi E2E")
+	_ = fs.Bool("json", true, "output JSON")
+	if err := fs.Parse(args); err != nil || fs.NArg() > 0 {
+		return die(2, "usage: kgrun verify [--suite id] [--model id] [--engine id] [--hardware id] [--configs-dir configs] [--nsys auto|on|off] [--dry-run] [--out dir] [--proxy-url http://127.0.0.1:18080] [--json]")
+	}
+	if err := validateLoopbackURL(*proxyURL); err != nil {
+		return die(2, err)
+	}
+	if *nsysMode != "auto" && *nsysMode != "on" && *nsysMode != "off" {
+		return die(2, "invalid --nsys mode (expected auto|on|off)")
+	}
+	opts := verify.RunOptions{
+		SuiteID:      *suiteID,
+		HardwareID:   *hwID,
+		EngineID:     *engineID,
+		ModelID:      *modelID,
+		ConfigsDir:   *configsDir,
+		NsysMode:     *nsysMode,
+		OutDir:       *outDir,
+		ProxyBaseURL: *proxyURL,
+		DryRun:       *dryRun,
+	}
+	if *dryRun {
+		res, err := verify.Run(context.Background(), verify.RunDeps{}, opts)
+		if err != nil {
+			return die(1, err)
+		}
+		if err := writeJSON(res); err != nil {
+			return die(1, err)
+		}
+		return 0
+	}
+	secret, err := resolveSecret(false, false)
+	if err != nil {
+		return die(1, err)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	hc := secret.HTTPClient(nil, 2*time.Minute)
+	jc := jws.New(secret, hc)
+	kid, err := jc.EnsureKernel(ctx)
+	if err != nil {
+		return die(1, secret.ScrubError(err))
+	}
+	res, err := verify.Run(ctx, verify.RunDeps{
+		JWS:        jc,
+		KernelID:   kid,
+		HTTPClient: &http.Client{Timeout: 2 * time.Minute},
+	}, opts)
+	if err != nil {
+		return die(1, secret.ScrubError(err))
+	}
+	if err := writeJSON(res); err != nil {
+		return die(1, secret.ScrubError(err))
+	}
+	if res.Workload == nil || !res.Workload.Gates.OverallPass {
+		return 1
 	}
 	return 0
 }

@@ -569,28 +569,33 @@ func TestRepoHygiene(t *testing.T) {
 	if err != nil {
 		t.Fatalf("walk hygiene: %v", err)
 	}
-	// v1 budget: raised 3200 -> 4500 (anti-golfing) for idiomatic PR 3 supervisor/collect/kgrun up.
-	maxGoLOC := 4500
+	// v1 budget: raised 4500 -> 5600 (anti-golfing) for idiomatic PR 4 verify/nsys/fixture/kgrun verify.
+	maxGoLOC := 5600
 	if totalLOC > maxGoLOC {
 		t.Fatalf("non-test Go LOC %d exceeds budget %d", totalLOC, maxGoLOC)
 	}
 
-	// Ratcheted kaggle/*.sh LOC cap (bootstrap.sh deleted in PR 3; PR 4 deletes profile.sh -> <= 300).
-	maxKaggleShLOC := 1700
+	// Final PR 4 ratchet: kaggle/*.sh <= 300 AND combined with supervisor.sh <= 300; zero awk JSON parsers.
+	maxKaggleShLOC := 300
 	shFiles, _ := filepath.Glob(filepath.Join(root, "kaggle", "*.sh"))
+	awkJSONRe := regexp.MustCompile(`(?m)\bawk\b.*json|json.*\bawk\b`)
 	totalShLOC := 0
 	for _, p := range shFiles {
 		data, err := os.ReadFile(p)
 		if err != nil {
 			t.Fatalf("read %s: %v", p, err)
 		}
-		totalShLOC += strings.Count(strings.TrimRight(string(data), "\n"), "\n") + 1
+		src := string(data)
+		totalShLOC += strings.Count(strings.TrimRight(src, "\n"), "\n") + 1
+		if awkJSONRe.MatchString(src) {
+			t.Fatalf("%s must not parse JSON with awk", p)
+		}
 	}
 	if totalShLOC > maxKaggleShLOC {
-		t.Fatalf("kaggle/*.sh LOC %d exceeds ratcheted budget %d", totalShLOC, maxKaggleShLOC)
+		t.Fatalf("kaggle/*.sh LOC %d exceeds final PR 4 budget %d", totalShLOC, maxKaggleShLOC)
 	}
 
-	// Embedded supervisor script invariants: <= 300 lines, zero awk JSON parsers, file-backed stderr.
+	// Embedded supervisor script invariants: <= 300 lines, combined <= 300, zero awk JSON parsers, file-backed stderr.
 	supPath := filepath.Join(root, "internal", "supervisor", "supervisor.sh")
 	supData, err := os.ReadFile(supPath)
 	if err != nil {
@@ -601,7 +606,10 @@ func TestRepoHygiene(t *testing.T) {
 	if supLines > 300 {
 		t.Fatalf("internal/supervisor/supervisor.sh has %d lines (max 300)", supLines)
 	}
-	if regexp.MustCompile(`(?m)\bawk\b.*json|json.*\bawk\b`).MatchString(supSrc) {
+	if totalShLOC+supLines > 300 {
+		t.Fatalf("combined kaggle/*.sh + supervisor.sh LOC %d exceeds budget 300", totalShLOC+supLines)
+	}
+	if awkJSONRe.MatchString(supSrc) {
 		t.Fatalf("internal/supervisor/supervisor.sh must not parse JSON with awk")
 	}
 	if !strings.Contains(supSrc, `2>>"$ENGINE_ERR"`) && !strings.Contains(supSrc, `2>"$ENGINE_ERR"`) {
