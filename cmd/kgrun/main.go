@@ -41,11 +41,17 @@ func run(args []string) int {
 		}
 		return runExec(args, args[2:])
 	}
+	if len(args) >= 2 && args[1] == "verify" {
+		if err := rejectVerifyArgs(args); err != nil {
+			return die(2, err)
+		}
+		return runVerify(args, args[2:])
+	}
 	if err := secreturl.RejectArgs(args); err != nil {
 		return die(2, err)
 	}
 	if len(args) < 2 {
-		return die(2, "usage: kgrun <serve|probe|up|save-url|exec|stop|status|models> [flags]")
+		return die(2, "usage: kgrun <serve|probe|up|save-url|exec|stop|status|models|verify> [flags]")
 	}
 	switch args[1] {
 	case "up":
@@ -62,7 +68,7 @@ func run(args []string) int {
 		return runModels(args[2:])
 	case "serve":
 	default:
-		return die(2, "usage: kgrun <serve|probe|up|save-url|exec|stop|status|models> [flags]")
+		return die(2, "usage: kgrun <serve|probe|up|save-url|exec|stop|status|models|verify> [flags]")
 	}
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	listen, kaInt, cInt := fs.String("listen", "127.0.0.1:18080", "loopback listen address"), fs.Duration("keepalive-interval", keepalive.DefaultInterval, "keep-alive interval"), fs.Duration("keepalive-comment-interval", proxy.DefaultKeepAliveCommentInterval, "SSE comment interval")
