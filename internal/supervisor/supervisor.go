@@ -25,7 +25,10 @@ const (
 	DefaultChunkBytes       = 32768
 	DefaultHealthTimeoutSec = 120
 	DefaultEnginePort       = 8080
+	MaxEngineStderrBytes    = 65536
 )
+
+const truncationMarker = "\n... [truncated] ...\n"
 
 //go:embed supervisor.sh
 var Script string
@@ -70,27 +73,30 @@ type TimingsMS struct {
 
 // BootState mirrors the remote supervisor boot.json state file.
 type BootState struct {
-	State         string    `json:"state"`
-	PlanSHA256    string    `json:"plan_sha256"`
-	HardwareID    string    `json:"hardware_id"`
-	EngineID      string    `json:"engine_id"`
-	EngineVersion string    `json:"engine_version"`
-	ModelID       string    `json:"model_id"`
-	EngineSource  string    `json:"engine_source"`
-	ModelSource   string    `json:"model_source"`
-	VerifyMode    string    `json:"verify_mode"`
-	StderrSink    string    `json:"stderr_sink"`
-	BootID        string    `json:"boot_id"`
-	PID           int       `json:"pid"`
-	PGID          int       `json:"pgid"`
-	PIDStarttime  string    `json:"pid_starttime"`
-	DmonPID       int       `json:"dmon_pid,omitempty"`
-	DmonStarttime string    `json:"dmon_starttime,omitempty"`
-	VRAMPreMiB    []int     `json:"vram_pre_mib"`
-	VRAMPostMiB   []int     `json:"vram_post_mib"`
-	TimingsMS     TimingsMS `json:"timings_ms"`
-	Error         string    `json:"error,omitempty"`
-	StderrTail    string    `json:"stderr_tail,omitempty"`
+	State             string    `json:"state"`
+	PlanSHA256        string    `json:"plan_sha256"`
+	HardwareID        string    `json:"hardware_id"`
+	EngineID          string    `json:"engine_id"`
+	EngineVersion     string    `json:"engine_version"`
+	ModelID           string    `json:"model_id"`
+	EngineSource      string    `json:"engine_source"`
+	ModelSource       string    `json:"model_source"`
+	VerifyMode        string    `json:"verify_mode"`
+	ModelSizeBytes    int64     `json:"model_size_bytes,omitempty"`
+	StderrSink        string    `json:"stderr_sink"`
+	BootID            string    `json:"boot_id"`
+	PID               int       `json:"pid"`
+	PGID              int       `json:"pgid"`
+	PIDStarttime      string    `json:"pid_starttime"`
+	DmonPID           int       `json:"dmon_pid,omitempty"`
+	DmonStarttime     string    `json:"dmon_starttime,omitempty"`
+	VRAMPreMiB        []int     `json:"vram_pre_mib"`
+	VRAMPostMiB       []int     `json:"vram_post_mib"`
+	TimingsMS         TimingsMS `json:"timings_ms"`
+	StageFilesMS      int64     `json:"stage_files_ms,omitempty"`
+	SupervisorStartMS int64     `json:"supervisor_start_ms,omitempty"`
+	Error             string    `json:"error,omitempty"`
+	StderrTail        string    `json:"stderr_tail,omitempty"`
 }
 
 // StageAndStart stages supervisor.sh, plan.env, argv, and plan.json in base64 chunks,
@@ -134,6 +140,7 @@ func StageAndStart(ctx context.Context, client *jws.Client, kernelID string, p *
 		{name: "plan.json", data: append(planJSON, '\n'), mode: "0600"},
 	}
 
+	tStage := time.Now()
 	if _, err := client.ExecShell(ctx, kernelID, fmt.Sprintf("mkdir -p %s/state", shellQuote(cfg.RemoteDir)), 30*time.Second); err != nil {
 		return nil, fmt.Errorf("mkdir remote dir: %w", err)
 	}
@@ -144,12 +151,15 @@ func StageAndStart(ctx context.Context, client *jws.Client, kernelID string, p *
 			return nil, fmt.Errorf("stage %s: %w", f.name, err)
 		}
 	}
+	stageFilesMS := time.Since(tStage).Milliseconds()
 
 	startCmd := fmt.Sprintf("KGRUN_REMOTE_DIR=%s bash %s start",
 		shellQuote(cfg.RemoteDir),
 		shellQuote(path.Join(cfg.RemoteDir, "supervisor.sh")),
 	)
+	tStart := time.Now()
 	res, err := client.ExecShell(ctx, kernelID, startCmd, time.Duration(cfg.HealthTimeoutSec+60)*time.Second)
+	supervisorStartMS := time.Since(tStart).Milliseconds()
 	if err != nil {
 		return nil, fmt.Errorf("exec supervisor start: %w", err)
 	}
@@ -159,6 +169,8 @@ func StageAndStart(ctx context.Context, client *jws.Client, kernelID string, p *
 	if unmarshalErr := json.Unmarshal([]byte(out), &bs); unmarshalErr != nil {
 		return nil, fmt.Errorf("invalid supervisor boot.json (exit=%d): %w (stderr=%s)", res.ExitCode, unmarshalErr, strings.TrimSpace(res.Stderr))
 	}
+	bs.StageFilesMS = stageFilesMS
+	bs.SupervisorStartMS = supervisorStartMS
 	if res.ExitCode != 0 || bs.State == "FAILED" {
 		msg := bs.Error
 		if msg == "" {
@@ -167,6 +179,50 @@ func StageAndStart(ctx context.Context, client *jws.Client, kernelID string, p *
 		return &bs, fmt.Errorf("supervisor start failed: %s", msg)
 	}
 	return &bs, nil
+}
+
+// BoundHeadTail keeps head and tail of raw within maxBytes separated by a truncation marker.
+func BoundHeadTail(raw string, maxBytes int) string {
+	if maxBytes <= 0 {
+		maxBytes = MaxEngineStderrBytes
+	}
+	if len(raw) <= maxBytes {
+		return raw
+	}
+	if maxBytes < len(truncationMarker) {
+		return raw[:maxBytes]
+	}
+	rem := maxBytes - len(truncationMarker)
+	head := rem / 2
+	tail := rem - head
+	return raw[:head] + truncationMarker + raw[len(raw)-tail:]
+}
+
+// FetchEngineStderrSnippet fetches a bounded head+tail snippet of remote engine.stderr.log.
+func FetchEngineStderrSnippet(ctx context.Context, client *jws.Client, kernelID, remoteDir string, maxBytes int) (string, error) {
+	if client == nil {
+		return "", errors.New("nil jws client")
+	}
+	if remoteDir == "" {
+		remoteDir = DefaultRemoteDir
+	}
+	if maxBytes <= 0 {
+		maxBytes = MaxEngineStderrBytes
+	}
+	half := (maxBytes - 32) / 2
+	if half < 1 {
+		half = 1
+	}
+	logPath := path.Join(remoteDir, "state", "engine.stderr.log")
+	script := fmt.Sprintf(
+		"f=%s; if [[ -f \"$f\" ]]; then sz=$(stat -c %%s \"$f\" 2>/dev/null || wc -c < \"$f\"); if (( sz <= %d )); then cat \"$f\"; else head -c %d \"$f\"; printf '\\n... [truncated] ...\\n'; tail -c %d \"$f\"; fi; fi",
+		shellQuote(logPath), maxBytes, half, half,
+	)
+	res, err := client.ExecShell(ctx, kernelID, script, 15*time.Second)
+	if err != nil {
+		return "", err
+	}
+	return BoundHeadTail(res.Stdout, maxBytes), nil
 }
 
 func stageFile(ctx context.Context, client *jws.Client, kernelID, remotePath string, data []byte, mode string, chunkBytes int) error {

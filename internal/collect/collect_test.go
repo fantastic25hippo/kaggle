@@ -125,6 +125,25 @@ oom_kill 0
 	}
 }
 
+func TestComputeEffectiveLoadGiBS(t *testing.T) {
+	if got := collect.ComputeEffectiveLoadGiBS(0, 1000); got != 0 {
+		t.Fatalf("expected 0 for zero size, got %v", got)
+	}
+	if got := collect.ComputeEffectiveLoadGiBS(-1, 1000); got != 0 {
+		t.Fatalf("expected 0 for negative size, got %v", got)
+	}
+	if got := collect.ComputeEffectiveLoadGiBS(1024, 0); got != 0 {
+		t.Fatalf("expected 0 for zero duration, got %v", got)
+	}
+	if got := collect.ComputeEffectiveLoadGiBS(1024, -5); got != 0 {
+		t.Fatalf("expected 0 for negative duration, got %v", got)
+	}
+	const twentyGiB = int64(20) * 1024 * 1024 * 1024
+	if got := collect.ComputeEffectiveLoadGiBS(twentyGiB, 10000); got != 2.0 {
+		t.Fatalf("expected 2.0 GiB/s, got %v", got)
+	}
+}
+
 func TestAssembleBoot(t *testing.T) {
 	p := &plan.RunPlan{
 		HardwareID:    "t4x2",
@@ -137,7 +156,8 @@ func TestAssembleBoot(t *testing.T) {
 		Env:           map[string]string{"CUDA_VISIBLE_DEVICES": "0,1", "SECRET_KEY_NOT_LOGGED": "hidden"},
 		Params:        map[string]any{"split_mode": "layer", "kv_type": "f16", "flash_attn": "on"},
 	}
-	remote := []byte(`{"state":"READY","engine_source":"kaggle_input","model_source":"kaggle_input","verify_mode":"fast_size_magic","vram_pre_mib":[0,0],"vram_post_mib":[12000,12000],"timings_ms":{"total":4200}}`)
+	const twentyGiB = int64(20) * 1024 * 1024 * 1024
+	remote := []byte(`{"state":"READY","engine_source":"kaggle_input","model_source":"kaggle_input","verify_mode":"fast_size_magic","model_size_bytes":21474836480,"vram_pre_mib":[0,0],"vram_post_mib":[12000,12000],"timings_ms":{"launch_to_ready":10000,"total":14200}}`)
 	art, err := collect.AssembleBoot(p, remote, "cuda graph enabled", "run-1")
 	if err != nil {
 		t.Fatalf("AssembleBoot: %v", err)
@@ -148,6 +168,9 @@ func TestAssembleBoot(t *testing.T) {
 	}
 	if art.SchemaVersion != 2 || art.State != "READY" || art.StderrSink != "file" || art.LogHints["cuda_graphs"] != true {
 		t.Fatalf("unexpected boot artifact: %+v", art)
+	}
+	if art.ModelSizeBytes != twentyGiB || art.EffectiveLoadGiBS != 2.0 {
+		t.Fatalf("unexpected load metrics: size=%d gib_s=%v", art.ModelSizeBytes, art.EffectiveLoadGiBS)
 	}
 }
 
@@ -182,7 +205,7 @@ func TestCollectGPUAndLiveP2P(t *testing.T) {
 					mi := strings.Index(req.Content.Code, "__KGRUN_EXIT_")
 					me := strings.Index(req.Content.Code[mi:], ":")
 					marker := req.Content.Code[mi : mi+me+1]
-					out = "0, Tesla T4, 580.178.04, 0000:00:04.0, 3, 16, Disabled, 70, 1590, 5001, 1470, 5000, 62, 0x0, Not Active, Not Active\n" + marker + "0\n"
+					out = "0, Tesla T4, 580.178.04, 00000000:00:04.0, 3, 16, Disabled, 70, 1590, 5001, 1470, 5000, 62, 0x0, Not Active, Not Active\n" + marker + "0\n"
 				} else {
 					out = `{"p2p_matrix":[[true,true],[true,true]],"rlimit_memlock_bytes":67108864}` + "\n"
 				}
