@@ -239,6 +239,82 @@ func TestCollectGPUAndLiveP2P(t *testing.T) {
 	}
 }
 
+func TestCollectGPUUsesCtypesCUDARTProbe(t *testing.T) {
+	var seenProbe string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, testPath+"/api/kernels/kid-1/channels") {
+			hj := w.(http.Hijacker)
+			conn, rw, err := hj.Hijack()
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			sum := sha1.Sum([]byte(r.Header.Get("Sec-WebSocket-Key") + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+			_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + base64.StdEncoding.EncodeToString(sum[:]) + "\r\n\r\n")
+			_ = rw.Flush()
+			rawReq, err := readClientFrame(rw.Reader)
+			if err != nil {
+				return
+			}
+			var req struct {
+				Header struct {
+					MsgID string `json:"msg_id"`
+				} `json:"header"`
+				Content struct {
+					Code string `json:"code"`
+				} `json:"content"`
+			}
+			_ = json.Unmarshal(rawReq, &req)
+			out := ""
+			if strings.Contains(req.Content.Code, "__KGRUN_EXIT_") {
+				mi := strings.Index(req.Content.Code, "__KGRUN_EXIT_")
+				me := strings.Index(req.Content.Code[mi:], ":")
+				marker := req.Content.Code[mi : mi+me+1]
+				out = marker + "0\n"
+			} else {
+				seenProbe = req.Content.Code
+				out = `{"p2p_matrix":[[true,true],[true,true]],"rlimit_memlock_bytes":67108864,"cuda_pinned_max_mib":512}` + "\n"
+			}
+			_ = writeServerTextFrame(conn, map[string]any{
+				"channel":       "iopub",
+				"header":        map[string]any{"msg_type": "stream"},
+				"parent_header": map[string]any{"msg_id": req.Header.MsgID},
+				"content":       map[string]any{"name": "stdout", "text": out},
+			})
+			_ = writeServerTextFrame(conn, map[string]any{
+				"channel":       "shell",
+				"header":        map[string]any{"msg_type": "execute_reply"},
+				"parent_header": map[string]any{"msg_id": req.Header.MsgID},
+				"content":       map[string]any{"status": "ok"},
+			})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	sec, _ := secreturl.Parse(srv.URL + testPath)
+	jc := jws.New(sec, sec.HTTPClient(nil, 2*time.Second))
+	art, err := collect.CollectGPU(context.Background(), jc, "kid-1", collect.GPUCollectOptions{RunID: "r2", PlanSHA256: "def"})
+	if err != nil {
+		t.Fatalf("CollectGPU: %v", err)
+	}
+	if strings.Contains(seenProbe, "import torch") {
+		t.Fatalf("inline probe must not import torch: %s", seenProbe)
+	}
+	for _, want := range []string{`ctypes.CDLL("libcudart.so")`, "cudaGetDeviceCount", "cudaDeviceCanAccessPeer", "cudaHostAlloc"} {
+		if !strings.Contains(seenProbe, want) {
+			t.Fatalf("inline probe missing %q: %s", want, seenProbe)
+		}
+	}
+	if strings.Count(seenProbe, `ctypes.CDLL("libcudart.so")`) != 1 {
+		t.Fatalf("expected single libcudart.so handle in probe: %s", seenProbe)
+	}
+	if !art.LiveP2P() || art.Host.CUDAPinnedMaxMiB != 512 {
+		t.Fatalf("unexpected GPUArtifact: liveP2P=%v pinned=%d", art.LiveP2P(), art.Host.CUDAPinnedMaxMiB)
+	}
+}
+
 func TestParseProbeOutputPinnedAndSeqRead(t *testing.T) {
 	raw := "noise line\n" + `{"p2p_matrix":[[true,false],[false,true]],"rlimit_memlock_bytes":2147483648,"cuda_pinned_max_mib":2048,"input_seq_read_mib_s":172.45,"input_rand_4k_mib_s":31.2,"input_rand_256k_mib_s":148.9}` + "\n"
 	out, err := collect.ParseProbeOutput(raw)
