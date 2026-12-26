@@ -47,6 +47,9 @@ func TestSupervisorScriptConstraints(t *testing.T) {
 	if !strings.Contains(supervisor.Script, `2>>"$ENGINE_ERR"`) || !strings.Contains(supervisor.Script, `>>"$ENGINE_OUT"`) {
 		t.Fatalf("supervisor.sh must redirect engine stdout/stderr to files")
 	}
+	if !strings.Contains(supervisor.Script, `"model_size_bytes":%d`) {
+		t.Fatalf("supervisor.sh must emit model_size_bytes in boot.json")
+	}
 	// Must never query deprecated CUDA 13 nvidia-smi field names.
 	for _, banned := range []string{"clocks.current.mem,", "clocks.current.mem ", "clocks.current.mem\n", "clocks_throttle_reasons"} {
 		if strings.Contains(supervisor.Script, banned) {
@@ -315,6 +318,9 @@ func TestStageAndStartChunkedFakeJWS(t *testing.T) {
 	if bs.State != "READY" || bs.StderrSink != "file" || bs.PID != 4242 {
 		t.Fatalf("unexpected BootState: %+v", bs)
 	}
+	if bs.StageFilesMS < 0 || bs.SupervisorStartMS < 0 {
+		t.Fatalf("expected non-negative timing fields, got stage=%d start=%d", bs.StageFilesMS, bs.SupervisorStartMS)
+	}
 
 	mu.Lock()
 	gotSup := files["supervisor.sh"]
@@ -338,6 +344,167 @@ func TestStageAndStartChunkedFakeJWS(t *testing.T) {
 	}
 	if numCmds < 10 {
 		t.Fatalf("expected multi-chunk staging commands (>=10), got %d", numCmds)
+	}
+}
+
+func TestBoundHeadTail(t *testing.T) {
+	small := "short stderr output"
+	if got := supervisor.BoundHeadTail(small, 100); got != small {
+		t.Fatalf("expected small string unchanged, got %q", got)
+	}
+	if got := supervisor.BoundHeadTail(small, 0); got != small {
+		t.Fatalf("expected maxBytes<=0 to default and preserve small string, got %q", got)
+	}
+
+	big := "HEAD_MARK_" + strings.Repeat("x", 200) + "_TAIL_MARK"
+	got := supervisor.BoundHeadTail(big, 80)
+	if len(got) > 80 {
+		t.Fatalf("expected len<=80, got %d", len(got))
+	}
+	if !strings.HasPrefix(got, "HEAD_MARK_") || !strings.HasSuffix(got, "_TAIL_MARK") {
+		t.Fatalf("expected head and tail preserved, got %q", got)
+	}
+	if !strings.Contains(got, "... [truncated] ...") {
+		t.Fatalf("expected truncation marker, got %q", got)
+	}
+
+	tiny := supervisor.BoundHeadTail(big, 5)
+	if tiny != "HEAD_" {
+		t.Fatalf("expected raw[:5] when maxBytes < marker len, got %q", tiny)
+	}
+}
+
+func TestFetchEngineStderrSnippetFakeJWS(t *testing.T) {
+	if _, err := supervisor.FetchEngineStderrSnippet(context.Background(), nil, "k", "", 0); err == nil {
+		t.Fatalf("expected error on nil client")
+	}
+
+	const jwe = "eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2R0NNIn0..TEST_IV_0001.TEST_CT_0002.TEST_TAG_0003"
+	const basePath = "/k/12345678/" + jwe + "/proxy"
+	remoteDir := t.TempDir()
+	stateDir := filepath.Join(remoteDir, "state")
+	if err := os.MkdirAll(stateDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	logContent := "HEAD_ERR_" + strings.Repeat("e", 200) + "_TAIL_ERR"
+	if err := os.WriteFile(filepath.Join(stateDir, "engine.stderr.log"), []byte(logContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/channels") {
+			http.NotFound(w, r)
+			return
+		}
+		key := r.Header.Get("Sec-WebSocket-Key")
+		sum := sha1.Sum([]byte(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+		hj := w.(http.Hijacker)
+		conn, brw, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = brw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + base64.StdEncoding.EncodeToString(sum[:]) + "\r\n\r\n")
+		_ = brw.Flush()
+
+		hdr := make([]byte, 2)
+		if _, err := io.ReadFull(brw, hdr); err != nil {
+			return
+		}
+		ln := uint64(hdr[1] & 0x7f)
+		if ln == 126 {
+			var b [2]byte
+			_, _ = io.ReadFull(brw, b[:])
+			ln = uint64(binary.BigEndian.Uint16(b[:]))
+		} else if ln == 127 {
+			var b [8]byte
+			_, _ = io.ReadFull(brw, b[:])
+			ln = binary.BigEndian.Uint64(b[:])
+		}
+		var mask [4]byte
+		if hdr[1]&0x80 != 0 {
+			_, _ = io.ReadFull(brw, mask[:])
+		}
+		payload := make([]byte, ln)
+		if _, err := io.ReadFull(brw, payload); err != nil {
+			return
+		}
+		if hdr[1]&0x80 != 0 {
+			for i := range payload {
+				payload[i] ^= mask[i%4]
+			}
+		}
+		var req struct {
+			Header struct {
+				MsgID   string `json:"msg_id"`
+				Session string `json:"session"`
+			} `json:"header"`
+			Content struct {
+				Code string `json:"code"`
+			} `json:"content"`
+		}
+		if json.Unmarshal(payload, &req) != nil {
+			return
+		}
+		nonceRe := regexp.MustCompile(`(__KGRUN_EXIT_[0-9a-f]+:)`)
+		marker := ""
+		if m := nonceRe.FindStringSubmatch(req.Content.Code); len(m) == 2 {
+			marker = m[1]
+		}
+		b64Re := regexp.MustCompile(`b64decode\('([^']+)'\)`)
+		inner := req.Content.Code
+		if m := b64Re.FindStringSubmatch(req.Content.Code); len(m) == 2 {
+			if decoded, derr := base64.StdEncoding.DecodeString(m[1]); derr == nil {
+				inner = string(decoded)
+			}
+		}
+		out, _ := exec.Command("bash", "-c", inner).CombinedOutput()
+		stdout := string(out)
+		if marker != "" {
+			stdout += "\n" + marker + "0\n"
+		}
+		writeMsg := func(channel, msgType string, content map[string]any) {
+			b, _ := json.Marshal(map[string]any{
+				"header":        map[string]any{"msg_id": "r1", "msg_type": msgType, "session": req.Header.Session, "version": "5.3"},
+				"parent_header": map[string]any{"msg_id": req.Header.MsgID},
+				"metadata":      map[string]any{},
+				"content":       content,
+				"channel":       channel,
+			})
+			var h [10]byte
+			h[0] = 0x81
+			hl := 2
+			if len(b) < 126 {
+				h[1] = byte(len(b))
+			} else if len(b) <= 0xffff {
+				h[1], hl = 126, 4
+				binary.BigEndian.PutUint16(h[2:4], uint16(len(b)))
+			} else {
+				h[1], hl = 127, 10
+				binary.BigEndian.PutUint64(h[2:10], uint64(len(b)))
+			}
+			_, _ = conn.Write(append(h[:hl], b...))
+		}
+		writeMsg("iopub", "stream", map[string]any{"name": "stdout", "text": stdout})
+		writeMsg("shell", "execute_reply", map[string]any{"status": "ok"})
+		writeMsg("iopub", "status", map[string]any{"execution_state": "idle"})
+	}))
+	defer srv.Close()
+
+	sec, err := secreturl.Parse(srv.URL + basePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := jws.New(sec, srv.Client())
+	snippet, err := supervisor.FetchEngineStderrSnippet(context.Background(), client, "kern-err", remoteDir, 80)
+	if err != nil {
+		t.Fatalf("FetchEngineStderrSnippet: %v", err)
+	}
+	if len(snippet) > 80 {
+		t.Fatalf("expected snippet len<=80, got %d: %q", len(snippet), snippet)
+	}
+	if !strings.HasPrefix(snippet, "HEAD_ERR_") || !strings.HasSuffix(snippet, "_TAIL_ERR") || !strings.Contains(snippet, "... [truncated] ...") {
+		t.Fatalf("unexpected snippet: %q", snippet)
 	}
 }
 
@@ -544,6 +711,9 @@ func TestSupervisorZeroHFBootStagesNonExecutableInput(t *testing.T) {
 		t.Cleanup(func() { killBootProcesses(bs) })
 		if bs.State != "READY" || bs.EngineSource != "kaggle_input" {
 			t.Fatalf("unexpected boot state: %+v\n%s", bs, out)
+		}
+		if bs.ModelSizeBytes != int64(len("GGUF-LOCAL-MODEL-DATA")) {
+			t.Fatalf("expected model_size_bytes=%d, got %d", len("GGUF-LOCAL-MODEL-DATA"), bs.ModelSizeBytes)
 		}
 		cached := filepath.Join(env.remoteDir, "cache", "engine", "llama-server")
 		fi, err := os.Stat(cached)

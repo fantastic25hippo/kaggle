@@ -3,6 +3,7 @@ package collect
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -12,26 +13,28 @@ import (
 )
 
 type BootArtifact struct {
-	SchemaVersion    int            `json:"schema_version"`
-	RunID            string         `json:"run_id"`
-	TSUTC            string         `json:"ts_utc"`
-	PlanSHA256       string         `json:"plan_sha256"`
-	State            string         `json:"state"`
-	HardwareID       string         `json:"hardware_id"`
-	EngineID         string         `json:"engine_id"`
-	EngineVersion    string         `json:"engine_version"`
-	ModelID          string         `json:"model_id"`
-	EngineSource     string         `json:"engine_source"`
-	ModelSource      string         `json:"model_source"`
-	VerifyMode       string         `json:"verify_mode"`
-	ResolvedArgv     []string       `json:"resolved_argv"`
-	ResolvedEnvKeys  []string       `json:"resolved_env_keys"`
-	StderrSink       string         `json:"stderr_sink"`
-	TimingsMS        map[string]int `json:"timings_ms"`
-	VRAMPreMiB       []int          `json:"vram_pre_mib"`
-	VRAMPostMiB      []int          `json:"vram_post_mib"`
-	StopVRAMAfterMiB []int          `json:"stop_vram_after_mib,omitempty"`
-	LogHints         map[string]any `json:"log_hints"`
+	SchemaVersion     int            `json:"schema_version"`
+	RunID             string         `json:"run_id"`
+	TSUTC             string         `json:"ts_utc"`
+	PlanSHA256        string         `json:"plan_sha256"`
+	State             string         `json:"state"`
+	HardwareID        string         `json:"hardware_id"`
+	EngineID          string         `json:"engine_id"`
+	EngineVersion     string         `json:"engine_version"`
+	ModelID           string         `json:"model_id"`
+	EngineSource      string         `json:"engine_source"`
+	ModelSource       string         `json:"model_source"`
+	VerifyMode        string         `json:"verify_mode"`
+	ModelSizeBytes    int64          `json:"model_size_bytes,omitempty"`
+	EffectiveLoadGiBS float64        `json:"effective_load_gib_s,omitempty"`
+	ResolvedArgv      []string       `json:"resolved_argv"`
+	ResolvedEnvKeys   []string       `json:"resolved_env_keys"`
+	StderrSink        string         `json:"stderr_sink"`
+	TimingsMS         map[string]int `json:"timings_ms"`
+	VRAMPreMiB        []int          `json:"vram_pre_mib"`
+	VRAMPostMiB       []int          `json:"vram_post_mib"`
+	StopVRAMAfterMiB  []int          `json:"stop_vram_after_mib,omitempty"`
+	LogHints          map[string]any `json:"log_hints"`
 }
 
 type remoteBootPayload struct {
@@ -44,11 +47,21 @@ type remoteBootPayload struct {
 	EngineSource     string         `json:"engine_source"`
 	ModelSource      string         `json:"model_source"`
 	VerifyMode       string         `json:"verify_mode"`
+	ModelSizeBytes   int64          `json:"model_size_bytes"`
 	StderrSink       string         `json:"stderr_sink"`
 	TimingsMS        map[string]int `json:"timings_ms"`
 	VRAMPreMiB       []int          `json:"vram_pre_mib"`
 	VRAMPostMiB      []int          `json:"vram_post_mib"`
 	StopVRAMAfterMiB []int          `json:"stop_vram_after_mib"`
+}
+
+// ComputeEffectiveLoadGiBS computes effective model load throughput in GiB/s rounded to 3 decimals.
+func ComputeEffectiveLoadGiBS(modelSizeBytes, launchToReadyMS int64) float64 {
+	if modelSizeBytes <= 0 || launchToReadyMS <= 0 {
+		return 0
+	}
+	v := (float64(modelSizeBytes) / (1024 * 1024 * 1024)) / (float64(launchToReadyMS) / 1000.0)
+	return math.Round(v*1000) / 1000
 }
 
 // AssembleBoot builds a validated schema v2 BootArtifact from a RunPlan, raw remote boot.json, and engine log hints.
@@ -86,26 +99,28 @@ func AssembleBoot(p *plan.RunPlan, remoteBootJSON []byte, engineLog, runID strin
 	hints := extractLogHints(engineLog, p.Params)
 
 	return &BootArtifact{
-		SchemaVersion:    config.SchemaVersion,
-		RunID:            runID,
-		TSUTC:            time.Now().UTC().Format(time.RFC3339),
-		PlanSHA256:       p.PlanSHA256,
-		State:            state,
-		HardwareID:       firstNonEmpty(rb.HardwareID, p.HardwareID),
-		EngineID:         firstNonEmpty(rb.EngineID, p.EngineID),
-		EngineVersion:    firstNonEmpty(rb.EngineVersion, p.EngineVersion),
-		ModelID:          firstNonEmpty(rb.ModelID, p.ModelID),
-		EngineSource:     rb.EngineSource,
-		ModelSource:      rb.ModelSource,
-		VerifyMode:       rb.VerifyMode,
-		ResolvedArgv:     append([]string(nil), p.Argv...),
-		ResolvedEnvKeys:  envKeys,
-		StderrSink:       stderrSink,
-		TimingsMS:        timings,
-		VRAMPreMiB:       rb.VRAMPreMiB,
-		VRAMPostMiB:      rb.VRAMPostMiB,
-		StopVRAMAfterMiB: rb.StopVRAMAfterMiB,
-		LogHints:         hints,
+		SchemaVersion:     config.SchemaVersion,
+		RunID:             runID,
+		TSUTC:             time.Now().UTC().Format(time.RFC3339),
+		PlanSHA256:        p.PlanSHA256,
+		State:             state,
+		HardwareID:        firstNonEmpty(rb.HardwareID, p.HardwareID),
+		EngineID:          firstNonEmpty(rb.EngineID, p.EngineID),
+		EngineVersion:     firstNonEmpty(rb.EngineVersion, p.EngineVersion),
+		ModelID:           firstNonEmpty(rb.ModelID, p.ModelID),
+		EngineSource:      rb.EngineSource,
+		ModelSource:       rb.ModelSource,
+		VerifyMode:        rb.VerifyMode,
+		ModelSizeBytes:    rb.ModelSizeBytes,
+		EffectiveLoadGiBS: ComputeEffectiveLoadGiBS(rb.ModelSizeBytes, int64(timings["launch_to_ready"])),
+		ResolvedArgv:      append([]string(nil), p.Argv...),
+		ResolvedEnvKeys:   envKeys,
+		StderrSink:        stderrSink,
+		TimingsMS:         timings,
+		VRAMPreMiB:        rb.VRAMPreMiB,
+		VRAMPostMiB:       rb.VRAMPostMiB,
+		StopVRAMAfterMiB:  rb.StopVRAMAfterMiB,
+		LogHints:          hints,
 	}, nil
 }
 
