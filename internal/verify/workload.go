@@ -4,6 +4,7 @@ type WorkloadMetrics struct {
 	ShortRawTGTokS     float64  `json:"short_raw_tg_tok_s"`
 	Cold16KPPTokS      float64  `json:"cold_16k_pp_tok_s"`
 	Cold16KTTFTMS      float64  `json:"cold_16k_ttft_ms"`
+	Cold16KTGTokS      float64  `json:"cold_16k_tg_tok_s"`
 	Warm16KPPTokS      float64  `json:"warm_16k_pp_tok_s"`
 	Warm16KTTFTMS      float64  `json:"warm_16k_ttft_ms"`
 	Warm16KTGTokS      float64  `json:"warm_16k_tg_tok_s"`
@@ -18,15 +19,28 @@ type WorkloadMetrics struct {
 	PeakHostRSSMiB     int      `json:"peak_host_rss_mib"`
 }
 
+type ToolCallFailure struct {
+	CaseID       string            `json:"case_id"`
+	FailureKind  string            `json:"failure_kind"`
+	Reason       string            `json:"reason"`
+	ExpectedTool string            `json:"expected_tool,omitempty"`
+	ActualTool   string            `json:"actual_tool,omitempty"`
+	ExpectedArgs map[string]string `json:"expected_args,omitempty"`
+	ActualArgs   map[string]any    `json:"actual_args,omitempty"`
+	RawArguments string            `json:"raw_arguments,omitempty"`
+	FinishReason string            `json:"finish_reason,omitempty"`
+}
+
 type ToolCallParityGate struct {
-	Passed               int  `json:"passed"`
-	Total                int  `json:"total"`
-	MaxTokens            int  `json:"max_tokens"`
-	Temp                 int  `json:"temp"`
-	SchemaFailures       int  `json:"schema_failures"`
-	ArgFailures          int  `json:"arg_failures"`
-	FinishReasonFailures int  `json:"finish_reason_failures"`
-	Pass                 bool `json:"pass"`
+	Passed               int               `json:"passed"`
+	Total                int               `json:"total"`
+	MaxTokens            int               `json:"max_tokens"`
+	Temp                 int               `json:"temp"`
+	SchemaFailures       int               `json:"schema_failures"`
+	ArgFailures          int               `json:"arg_failures"`
+	FinishReasonFailures int               `json:"finish_reason_failures"`
+	Failures             []ToolCallFailure `json:"failures,omitempty"`
+	Pass                 bool              `json:"pass"`
 }
 
 type MultiTurnSoakGate struct {
@@ -42,12 +56,12 @@ type MultiTurnSoakGate struct {
 }
 
 type PiE2EGate struct {
-	OK                bool    `json:"ok"`
-	ColdMS            float64 `json:"cold_ms"`
-	WarmMS            float64 `json:"warm_ms"`
-	ProxyTTFTDeltaMS  float64 `json:"proxy_ttft_delta_ms"`
+	OK                 bool    `json:"ok"`
+	ColdMS             float64 `json:"cold_ms"`
+	WarmMS             float64 `json:"warm_ms"`
+	ProxyTTFTDeltaMS   float64 `json:"proxy_ttft_delta_ms"`
 	MaxInterTokenGapMS float64 `json:"max_inter_token_gap_ms"`
-	ToolCallsOK       bool    `json:"tool_calls_ok"`
+	ToolCallsOK        bool    `json:"tool_calls_ok"`
 }
 
 type VRAMHeadroomGate struct {

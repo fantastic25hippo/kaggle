@@ -157,6 +157,13 @@ func (f *fakeJWSServer) handleWS(w http.ResponseWriter, r *http.Request) {
 			"parent_header": map[string]any{"msg_id": req.Header.MsgID},
 			"content":       map[string]any{"status": "ok"},
 		})
+		writeWSServerTextFrame(conn, map[string]any{
+			"channel":       "iopub",
+			"msg_type":      "status",
+			"header":        map[string]any{"msg_type": "status"},
+			"parent_header": map[string]any{"msg_id": req.Header.MsgID},
+			"content":       map[string]any{"execution_state": "idle"},
+		})
 	}
 }
 
@@ -240,24 +247,23 @@ func decodeExecShellScript(code string) (script, marker string) {
 
 func buildKgrunBin(t *testing.T) string {
 	t.Helper()
-	bin := filepath.Join(t.TempDir(), "kgrun")
-	cmd := exec.Command("go", "build", "-o", bin, "./cmd/kgrun")
-	cmd.Dir = repoRoot(t)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("build kgrun: %v\n%s", err, out)
-	}
-	return bin
+	return sharedKgrunBin(t)
 }
 
 func runKgrunCmd(bin, urlFile, stdin string, args ...string) (stdout, stderr string, ec int) {
 	cmd := exec.Command(bin, args...)
-	env := make([]string, 0, len(os.Environ())+1)
+	env := make([]string, 0, len(os.Environ())+2)
 	for _, kv := range os.Environ() {
-		if strings.HasPrefix(kv, "KAGGLE_JUPYTER_URL=") || strings.HasPrefix(kv, "KGRUN_URL_FILE=") {
+		if strings.HasPrefix(kv, "KAGGLE_JUPYTER_URL=") ||
+			strings.HasPrefix(kv, "KGRUN_URL_FILE=") ||
+			strings.HasPrefix(kv, "XDG_RUNTIME_DIR=") ||
+			strings.HasPrefix(kv, "DBUS_SESSION_BUS_ADDRESS=") ||
+			strings.HasPrefix(kv, "KGRUN_NO_SYSTEMD=") {
 			continue
 		}
 		env = append(env, kv)
 	}
+	env = append(env, "KGRUN_NO_SYSTEMD=1")
 	if urlFile != "" {
 		env = append(env, "KGRUN_URL_FILE="+urlFile)
 	}
@@ -280,6 +286,7 @@ func runKgrunCmd(bin, urlFile, stdin string, args ...string) (stdout, stderr str
 }
 
 func TestKgrunPR2SaveURLAndExec(t *testing.T) {
+	t.Parallel()
 	bin := buildKgrunBin(t)
 	urlFile := filepath.Join(t.TempDir(), "kgrun.url")
 
@@ -291,7 +298,7 @@ func TestKgrunPR2SaveURLAndExec(t *testing.T) {
 		seenScript = script
 		mu.Unlock()
 		if strings.Contains(script, "slow-sleep") {
-			return "", "", 3 * time.Second
+			return "", "", 600 * time.Millisecond
 		}
 		if strings.Contains(script, "fail-exit-7") {
 			return "bad\n" + marker + "7\n", "err-msg\n", 0
@@ -373,6 +380,7 @@ func TestKgrunPR2SaveURLAndExec(t *testing.T) {
 }
 
 func TestKgrunPR2StopStatusProbeAndModels(t *testing.T) {
+	t.Parallel()
 	bin := buildKgrunBin(t)
 	urlFile := filepath.Join(t.TempDir(), "kgrun.url")
 	pidFile := filepath.Join(t.TempDir(), "kgrun.pid")
@@ -395,7 +403,7 @@ func TestKgrunPR2StopStatusProbeAndModels(t *testing.T) {
 			m := mode
 			stateMu.Unlock()
 			if m == "mismatch" {
-				return "STOP_EC:3:0\n" + marker + "0\n", "", 0
+				return "STOP_EC:3:3\n" + marker + "0\n", "", 0
 			}
 			return "STOP_EC:0:0\n" + marker + "0\n", "", 0
 		case strings.Contains(script, "nvidia-smi"):
@@ -449,12 +457,12 @@ func TestKgrunPR2StopStatusProbeAndModels(t *testing.T) {
 		t.Fatalf("status failed ec=%d out=%q err=%q", ec, out, errOut)
 	}
 
-	// stop mismatch refusal
+	// stop mismatch refusal (engine and dmon both mismatched)
 	stateMu.Lock()
 	mode = "mismatch"
 	stateMu.Unlock()
-	out, _, ec = runKgrunCmd(bin, urlFile, "", "stop", "--keep-proxy", "--pidfile", pidFile, "--vram-timeout", "2s")
-	if ec == 0 || !strings.Contains(out, `"refused_mismatch":true`) || !strings.Contains(out, `"stopped":false`) {
+	out, _, ec = runKgrunCmd(bin, urlFile, "", "stop", "--keep-proxy", "--pidfile", pidFile, "--vram-timeout", "500ms")
+	if ec == 0 || !strings.Contains(out, `"refused_mismatch":true`) || !strings.Contains(out, `"stopped":false`) || !strings.Contains(out, `"killed_dmon":false`) {
 		t.Fatalf("stop mismatch expected refusal, got ec=%d out=%q", ec, out)
 	}
 
@@ -463,8 +471,8 @@ func TestKgrunPR2StopStatusProbeAndModels(t *testing.T) {
 	mode = "valid_stop"
 	pollCount = 0
 	stateMu.Unlock()
-	out, errOut, ec = runKgrunCmd(bin, urlFile, "", "stop", "--keep-proxy", "--pidfile", pidFile, "--vram-timeout", "3s")
-	if ec != 0 || !strings.Contains(out, `"stopped":true`) || !strings.Contains(out, `"kept_proxy":true`) || !strings.Contains(out, `"killed_engine":true`) {
+	out, errOut, ec = runKgrunCmd(bin, urlFile, "", "stop", "--keep-proxy", "--pidfile", pidFile, "--vram-timeout", "300ms")
+	if ec != 0 || !strings.Contains(out, `"stopped":true`) || !strings.Contains(out, `"kept_proxy":true`) || !strings.Contains(out, `"killed_engine":true`) || !strings.Contains(out, `"killed_dmon":true`) {
 		t.Fatalf("stop valid failed ec=%d out=%q err=%q", ec, out, errOut)
 	}
 	assertNoLeak(t, "stop", out+errOut)
@@ -502,6 +510,7 @@ func TestKgrunPR2StopStatusProbeAndModels(t *testing.T) {
 }
 
 func TestKgrunPR2ProxyGuardrails(t *testing.T) {
+	t.Parallel()
 	// Malformed tool_calls does not panic, returns 502 invalid_upstream_json
 	_, uMalformed := newMockKaggle(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

@@ -21,6 +21,7 @@ func installT3RuleScriptPath(t *testing.T) string {
 }
 
 func TestInstallT3RuleStatic(t *testing.T) {
+	t.Parallel()
 	script := installT3RuleScriptPath(t)
 
 	info, err := os.Stat(script)
@@ -61,9 +62,11 @@ func TestInstallT3RuleStatic(t *testing.T) {
 }
 
 func TestInstallT3RuleExplicitCwdAndReadOnlyOptMem(t *testing.T) {
+	t.Parallel()
 	script := installT3RuleScriptPath(t)
 
 	t.Run("rendered_rule_contracts", func(t *testing.T) {
+		t.Parallel()
 		dir := filepath.Join(t.TempDir(), "opencode")
 		ruleFile := filepath.Join(dir, "AGENTS.md")
 
@@ -156,6 +159,7 @@ func TestInstallT3RuleExplicitCwdAndReadOnlyOptMem(t *testing.T) {
 	})
 
 	t.Run("existing_update_preserves_utc_backup", func(t *testing.T) {
+		t.Parallel()
 		dir := t.TempDir()
 		ruleFile := filepath.Join(dir, "AGENTS.md")
 		existing := "# Existing Rules\n\nKeep this line.\n"
@@ -193,9 +197,11 @@ func TestInstallT3RuleExplicitCwdAndReadOnlyOptMem(t *testing.T) {
 }
 
 func TestInstallT3RuleFreshAndIdempotent(t *testing.T) {
+	t.Parallel()
 	script := installT3RuleScriptPath(t)
 
 	t.Run("fresh_missing_parent_dir", func(t *testing.T) {
+		t.Parallel()
 		dir := filepath.Join(t.TempDir(), "nested", "opencode")
 		ruleFile := filepath.Join(dir, "AGENTS.md")
 
@@ -305,6 +311,7 @@ func TestInstallT3RuleFreshAndIdempotent(t *testing.T) {
 	})
 
 	t.Run("existing_preserve_backup_mode_and_idempotent", func(t *testing.T) {
+		t.Parallel()
 		dir := t.TempDir()
 		ruleFile := filepath.Join(dir, "AGENTS.md")
 		existing := "# Global Rules\n\nKeep this line verbatim.\n"
@@ -368,6 +375,7 @@ func TestInstallT3RuleFreshAndIdempotent(t *testing.T) {
 	})
 
 	t.Run("update_modified_block_preserves_surrounding", func(t *testing.T) {
+		t.Parallel()
 		dir := t.TempDir()
 		ruleFile := filepath.Join(dir, "AGENTS.md")
 		prefix := "# Top Section\nDo not touch above.\n\n"
@@ -425,6 +433,7 @@ func TestInstallT3RuleFreshAndIdempotent(t *testing.T) {
 	})
 
 	t.Run("help_and_directory_error", func(t *testing.T) {
+		t.Parallel()
 		out, err := runInstallScript(t, script, []string{"--help"})
 		if err != nil {
 			t.Fatalf("--help failed: %v\n%s", err, out)

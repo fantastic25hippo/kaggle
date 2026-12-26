@@ -23,8 +23,8 @@ import (
 	"github.com/fantastic25hippo/kaggle/internal/config"
 	"github.com/fantastic25hippo/kaggle/internal/jws"
 	"github.com/fantastic25hippo/kaggle/internal/plan"
-	"github.com/fantastic25hippo/kaggle/internal/supervisor"
 	"github.com/fantastic25hippo/kaggle/internal/secreturl"
+	"github.com/fantastic25hippo/kaggle/internal/supervisor"
 )
 
 func defaultRuntimeFile(name, fallback string) string {
@@ -331,7 +331,7 @@ func runUp(args []string) int {
 		exited := make(chan error, 1)
 		go func() { exited <- cmd.Wait() }()
 		localBound, early := false, false
-		for dl := time.Now().Add(10 * time.Second); time.Now().Before(dl); time.Sleep(50 * time.Millisecond) {
+		for dl := time.Now().Add(10 * time.Second); time.Now().Before(dl); time.Sleep(tightPollInterval) {
 			select {
 			case e = <-exited:
 				early = true

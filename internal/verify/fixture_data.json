@@ -77,7 +77,8 @@
                   "type": "string"
                 },
                 "scope": {
-                  "type": "string"
+                  "type": "string",
+                  "description": "Bare package name without the word 'package' (e.g. auth, planner)."
                 }
               },
               "required": [
@@ -281,7 +282,8 @@
                   "type": "string"
                 },
                 "scope": {
-                  "type": "string"
+                  "type": "string",
+                  "description": "Bare package name without the word 'package' (e.g. auth, planner)."
                 }
               },
               "required": [
@@ -485,7 +487,8 @@
                   "type": "string"
                 },
                 "scope": {
-                  "type": "string"
+                  "type": "string",
+                  "description": "Bare package name without the word 'package' (e.g. auth, planner)."
                 }
               },
               "required": [
@@ -689,7 +692,8 @@
                   "type": "string"
                 },
                 "scope": {
-                  "type": "string"
+                  "type": "string",
+                  "description": "Bare package name without the word 'package' (e.g. auth, planner)."
                 }
               },
               "required": [
@@ -893,7 +897,8 @@
                   "type": "string"
                 },
                 "scope": {
-                  "type": "string"
+                  "type": "string",
+                  "description": "Bare package name without the word 'package' (e.g. auth, planner)."
                 }
               },
               "required": [
@@ -1097,7 +1102,8 @@
                   "type": "string"
                 },
                 "scope": {
-                  "type": "string"
+                  "type": "string",
+                  "description": "Bare package name without the word 'package' (e.g. auth, planner)."
                 }
               },
               "required": [

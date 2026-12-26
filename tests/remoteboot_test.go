@@ -138,6 +138,7 @@ func hijackUpgrade(t *testing.T, w http.ResponseWriter, r *http.Request) (net.Co
 }
 
 func TestEnsureHealthyShortCircuit(t *testing.T) {
+	t.Parallel()
 	var kernelsCalls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/api/kernels") {
@@ -172,6 +173,7 @@ func TestEnsureHealthyShortCircuit(t *testing.T) {
 }
 
 func TestEnsureHealthyFullBootstrapWS(t *testing.T) {
+	t.Parallel()
 	var healthCalls atomic.Int32
 	var created atomic.Int32
 	var gotPong atomic.Bool
@@ -253,6 +255,13 @@ func TestEnsureHealthyFullBootstrapWS(t *testing.T) {
 			rhalf := len(reply) / 2
 			_ = srvWriteFrame(rw.Writer, false, 0x1, reply[:rhalf])
 			_ = srvWriteFrame(rw.Writer, true, 0x0, reply[rhalf:])
+			idle, _ := json.Marshal(map[string]any{
+				"channel":       "iopub",
+				"header":        map[string]any{"msg_id": "io-idle", "msg_type": "status"},
+				"parent_header": map[string]any{"msg_id": msg.Header.MsgID},
+				"content":       map[string]any{"execution_state": "idle"},
+			})
+			_ = srvWriteFrame(rw.Writer, true, 0x1, idle)
 			_ = rw.Flush()
 		default:
 			http.NotFound(w, r)
@@ -288,6 +297,7 @@ func TestEnsureHealthyFullBootstrapWS(t *testing.T) {
 }
 
 func TestEnsureHealthyReconfigureBypassesHealthAndForwardsEnv(t *testing.T) {
+	t.Parallel()
 	wantEnvCmd := "!env KGRUN_MODEL=mellum KGRUN_CTX=131072 KGRUN_KV_TYPE=f16 true"
 	cases := []struct {
 		name    string
@@ -299,6 +309,7 @@ func TestEnsureHealthyReconfigureBypassesHealthAndForwardsEnv(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			var wsCalls atomic.Int32
 			cmdCh := make(chan string, 1)
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -339,6 +350,13 @@ func TestEnsureHealthyReconfigureBypassesHealthAndForwardsEnv(t *testing.T) {
 						"content":       map[string]any{"status": "ok"},
 					})
 					_ = srvWriteFrame(rw.Writer, true, 0x1, reply)
+					idle, _ := json.Marshal(map[string]any{
+						"channel":       "iopub",
+						"header":        map[string]any{"msg_id": "io-reconf", "msg_type": "status"},
+						"parent_header": map[string]any{"msg_id": msg.Header.MsgID},
+						"content":       map[string]any{"execution_state": "idle"},
+					})
+					_ = srvWriteFrame(rw.Writer, true, 0x1, idle)
 					_ = rw.Flush()
 				default:
 					http.NotFound(w, r)
@@ -380,6 +398,7 @@ func TestEnsureHealthyReconfigureBypassesHealthAndForwardsEnv(t *testing.T) {
 }
 
 func TestEnsureHealthyRejectsInvalidOptions(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		opts remoteboot.Options
@@ -393,6 +412,7 @@ func TestEnsureHealthyRejectsInvalidOptions(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			var calls atomic.Int32
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				calls.Add(1)
@@ -422,6 +442,7 @@ func TestEnsureHealthyRejectsInvalidOptions(t *testing.T) {
 }
 
 func TestEnsureHealthyExecuteReplyError(t *testing.T) {
+	t.Parallel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/proxy/8080/health"):
@@ -451,6 +472,13 @@ func TestEnsureHealthyExecuteReplyError(t *testing.T) {
 				"content":       map[string]any{"status": "error", "ename": "RuntimeError", "evalue": "boom " + rbSentinelJWE},
 			})
 			_ = srvWriteFrame(rw.Writer, true, 0x1, reply)
+			idle, _ := json.Marshal(map[string]any{
+				"channel":       "iopub",
+				"header":        map[string]any{"msg_id": "io-err", "msg_type": "status"},
+				"parent_header": map[string]any{"msg_id": msg.Header.MsgID},
+				"content":       map[string]any{"execution_state": "idle"},
+			})
+			_ = srvWriteFrame(rw.Writer, true, 0x1, idle)
 			_ = rw.Flush()
 		default:
 			http.NotFound(w, r)
@@ -474,6 +502,7 @@ func TestEnsureHealthyExecuteReplyError(t *testing.T) {
 }
 
 func TestEnsureHealthyExpiredSession(t *testing.T) {
+	t.Parallel()
 	for _, code := range []int{http.StatusNotFound, http.StatusFound} {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if strings.HasSuffix(r.URL.Path, "/api/kernels") {
@@ -500,6 +529,7 @@ func TestEnsureHealthyExpiredSession(t *testing.T) {
 }
 
 func TestSecretURLLoadSingleLineOpenPipe(t *testing.T) {
+	t.Parallel()
 	pr, pw := io.Pipe()
 	defer pr.Close()
 	defer pw.Close()

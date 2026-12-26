@@ -1,6 +1,6 @@
-# Kaggle `T4 x2` & `TPU v5e-8` Discovery Log (`2026-12-23` – `2026-12-25`)
+# Kaggle `T4 x2` & `TPU v5e-8` Discovery Log (`2026-12-23` – `2026-12-26`)
 
-> **Status:** Preliminary baseline + Test 1/Test 3/Batch Control #1 + Phase 0 (`0a`–`0d`) + PRs `#10`–`#14` (`main @ 944e559`), Session 1 `G0 PASS`, locked `b13710` (`5090ef2`) T4 `sm_75` engine, and live `nsys`/`dmon` profile complete (`0` Colab CU spent; `0` files touched in `fantastic25hippo/colab`).  
+> **Status:** Preliminary baseline + Test 1/Test 3/Batch Control #1 + Phase 0 (`0a`–`0d`) + PRs `#10`–`#14` (`main @ 944e559`), Session 1 `G0 PASS`, locked `b13710` (`5090ef2`) T4 `sm_75` engine, live `nsys`/`dmon` profile, and PR 5 live `T4 x2` verification gate PASS + model promotion (`2026-12-26`, §9) complete (`0` Colab CU spent; `0` files touched in `fantastic25hippo/colab`).
 > **Decision Gate:** 3-day reliability protocol active through **Sat 2026-12-26 05:30 IST** (`00:00 UTC` quota reset). Hermetic `kgrun` and the opt-in Pi `kaggle` provider are authorized pre-Q1; Pi/T3 default wiring and live automation remain gated behind `Q1 = GO`.
 
 ---
@@ -193,4 +193,23 @@ ts_ist,window,accel,mode,assign_sec,censored,alive_30m,notes
 2026-12-24T00:16:00+05:30,US-peak,T4x2,batch_save_run_all,780,false,na,Test 1 cold /kaggle/input 169.52 MiB/s (28.89s, VmHWM 0.637 GiB, RATE_LIMIT_SHIELD_ONLY) + Test 3 manifest PASS
 2026-12-25T02:34:41+05:30,US-peak,T4x2,interactive,132,false,na,G0 FAIL zero-HF-pull: engine_source=hf (kaggle_input miss: engine dataset has llama-server not tar.gz) model_source=kaggle_input; qwen3.6-35b-a3b 128K f16 layer; ready 131.8s
 2026-12-25T15:40:17+05:30,EU-peak,T4x2,interactive,112,false,na,G0 PASS zero-HF-pull engine_source=kaggle_input model_source=kaggle_input bootstrapped=true wall 115.6s ready 111.6s; qwen3.6-35b-a3b 128K f16 layer T4x2; short/med-cold/med-warm tg 64.35/60.16/60.09 tok/s
+2026-12-26T19:13:54+05:30,EU-peak,T4x2,interactive,na,false,na,PR5 PASS verify-1798292634+1798293299 plan fedb2c0df9b34f583b0b8aa59697af3e6a83cccc1d3e3b1d3f414e8bca45ee85 zero-HF engine_source=kaggle_input model_source=kaggle_input fast_size_magic cold 73.50s hot-swap 9.38s parity 30/30 soak 105/105 overall_pass=true peak_vram [12721 12107] MiB
 ```
+
+---
+
+## 9. PR 5 Live `T4 x2` Verification Gate & Promotion (`2026-12-26`)
+
+- **Live verify receipts (`MEASURED`, `verify-1798292634` + `verify-1798293299` on `feat/v1-pr5-live-gate-promotion`, plan `fedb2c0df9b34f583b0b8aa59697af3e6a83cccc1d3e3b1d3f414e8bca45ee85`):**
+  - **Zero-HF boot (`MEASURED`):** `engine_source: "kaggle_input"`, `model_source: "kaggle_input"`, `verify_mode: "fast_size_magic"`; cold boot `73.50 s` (`launch_to_ready: 72,302 ms`, `stage: 927 ms`, `probe: 121 ms`), warm hot-swap `9.38 s` (`launch_to_ready: 8,542–8,589 ms`, `stage: 541–569 ms`).
+  - **Live `interactive-coding` suite (`MEASURED`, `fixture_sha256: 067d304b1ec08756e76111b9940dcf19378b94d3d476933b6d2abb1976ffd25e`, `overall_pass: true`):**
+    - **Tool-call parity (`MEASURED`):** `30/30` (`schema_failures: 0`, `arg_failures: 0`, `finish_reason_failures: 0`); notes prior `29/30` `tc-12-search_symbol-auth` root cause (undescribed `scope` schema parameter -> `"package auth"` vs `"auth"`; clarified schema description while keeping strict exact evaluator) (`DOCUMENTED`).
+    - **Multi-turn soak (`MEASURED`):** `105/105` (`stderr_sink: "file"`, `0` OOM/hang/HTTP/timeout, `post_soak_vram_delta_mib: 0`).
+    - **Pi E2E via loopback proxy (`MEASURED`):** `ok: true`, `cold_ms: 1063`, `warm_ms: 569`, `tool_calls_ok: true`.
+    - **Throughput & KV reuse (`MEASURED`):** cold 16K `pp 1483.62 tok/s`, `ttft 3045.78 ms`, `tg 63.51 tok/s`; warm 16K `ttft 580.60 ms`, `tg 64.80 tok/s`, `kv_reuse_f_keep: 1.0`.
+    - **VRAM headroom (`MEASURED`):** `vram_pre_mib: [105, 3]`, `vram_post_mib: [12697, 12083]`, `peak_vram_per_gpu_mib: [12721, 12107]` (`12,721 MiB <= 14,000 MiB` experimental bar & `<= 14,336 MiB` safety ceiling).
+  - **Post-bench `dmon` (`MEASURED`):** `dmon_active` `371` samples (`100%` duty, SM avg `41.62%` / peak `100%`, mem avg `36.35%` / peak `53%`, pwr avg `62.07 W` / peak `107 W` transient, pclk avg `1497.05 MHz` / peak `1590 MHz`, mclk `5000 MHz`, temp avg `65.87°C` / peak `76°C`, asymmetry `1.96 W` / `5.43°C` / `4.99%` SM); `dmon_overall` `430` samples (`86.28%` duty).
+  - **Populated `nsys` 2025.3.1 (`MEASURED`, `cuda_gpu_trace` `11 MB` CSV via URL-safe base64 chunked transfer + preamble scanner):** `compute_ms_by_gpu: [374.31, 410.35]`, `compute_overlap_pct: 0%` (layer split), `allreduce_pct: 0%`, `idle_bubble_pct: 24.75%`, `event_sync_calls: 396`, `graph_launch_calls: 270`, `micro_graphs_per_step: 8.44`, `htod_ns: 438,873`, `dtoh_ns: 12,660,668`, `dtod_ns: 401,720`, `mem_size_bytes` HtoD `970,981 B` / DtoH `172,210,782 B` / DtoD `69,063,409 B`, top kernels Q8_0 `mul_mat_vec_q` (`23.26%` + `11.35%`), Q6_K `lm_head` (`11.37%`), Q4_K (`8.94%`), Q5_K (`6.88%`), `gated_delta_net` (`3.38%`).
+  - **Strata/Maya feasibility findings (`MEASURED`):** `cgroup_memory_max_mib: 30720 MiB` (recorded in `configs/hardware/t4x2.json`), `rlimit_memlock_bytes: 8388608` (`8 MiB`), `cuda_pinned_max_mib: 4096 MiB` (`4 GiB` pinned-memory cap), `/kaggle/input` `input_seq_read_mib_s: 1324.63–3093.25`, `input_rand_4k_mib_s: 912.56–1014.88`, `input_rand_256k_mib_s: 5359.13–6477.82`, `p2p_matrix: [[true,false],[false,true]]` (`PHB`, no direct P2P on this VM), `ecc_mode_current: Enabled` on both T4s.
+  - **Hot-swap & teardown (`MEASURED`):** `kgrun stop --keep-proxy --vram-timeout 15s` -> `killed_engine: true`, `killed_dmon: true`, `vram_used_mib: [105, 3]` (`<= 256 MiB`/GPU), `REMOTE_PS_CLEAN`; hot-swap `kgrun up` -> `READY` (`9.38 s`, `kaggle_input`); final `kgrun stop` -> `stopped_proxy: true`, `vram_used_mib: [105, 3]`, `REMOTE_PS_CLEAN`, `LOCAL_PS_CLEAN`.
+  - **Promotion (`DOCUMENTED`):** `qwen3.6-35b-a3b-ud-q4km` promoted to `status: "active"` and `configs/defaults.json` `default_model` set to `"qwen3.6-35b-a3b-ud-q4km"`.

@@ -11,6 +11,7 @@ import (
 // TestBootstrapSupervisorReplaced verifies that legacy kaggle/bootstrap.sh was
 // deleted in PR 3 and replaced by the embedded <= 300-line supervisor script.
 func TestBootstrapSupervisorReplaced(t *testing.T) {
+	t.Parallel()
 	root := repoRoot(t)
 	legacy := filepath.Join(root, "kaggle", "bootstrap.sh")
 	if _, err := os.Stat(legacy); !os.IsNotExist(err) {

@@ -60,6 +60,7 @@ func assertNoLeak(t *testing.T, label, s string) {
 }
 
 func TestParseValidation(t *testing.T) {
+	t.Parallel()
 	valid := []string{
 		sentinelURL,
 		sentinelURL + "/",
@@ -102,6 +103,7 @@ func TestParseValidation(t *testing.T) {
 }
 
 func TestSentinelZeroLeak(t *testing.T) {
+	t.Parallel()
 	u, err := secreturl.Parse(sentinelURL)
 	if err != nil {
 		t.Fatalf("Parse: %v", err)
@@ -158,6 +160,7 @@ func TestSentinelZeroLeak(t *testing.T) {
 }
 
 func TestHTTPClientGuardrails(t *testing.T) {
+	t.Parallel()
 	var gotUA string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotUA = r.Header.Get("User-Agent")
@@ -438,6 +441,7 @@ func TestRuntimeURLFileSecurity(t *testing.T) {
 }
 
 func TestValidateLoopbackListen(t *testing.T) {
+	t.Parallel()
 	accept := []string{"127.0.0.1:18080", "127.0.0.1:0", "[::1]:18080"}
 	for _, addr := range accept {
 		if err := secreturl.ValidateLoopbackListen(addr); err != nil {
@@ -463,6 +467,7 @@ func TestValidateLoopbackListen(t *testing.T) {
 }
 
 func TestStaticToSLint(t *testing.T) {
+	t.Parallel()
 	root := repoRoot(t)
 	banned := []*regexp.Regexp{
 		regexp.MustCompile(`(?i)\bngrok\b`),
@@ -529,6 +534,7 @@ func TestStaticToSLint(t *testing.T) {
 }
 
 func TestRepoHygiene(t *testing.T) {
+	t.Parallel()
 	root := repoRoot(t)
 
 	// Zero .py files & compute non-test Go LOC
@@ -547,12 +553,16 @@ func TestRepoHygiene(t *testing.T) {
 			t.Fatalf("forbidden Python file: %s", path)
 		}
 		if strings.HasSuffix(path, ".go") && !strings.HasSuffix(path, "_test.go") {
-			f, err := os.Open(path)
+			data, err := os.ReadFile(path)
 			if err != nil {
 				return err
 			}
-			defer f.Close()
-			sc := bufio.NewScanner(f)
+			// Strict per-file ceiling: raw newline count matching wc -l.
+			if lineCount := bytes.Count(data, []byte("\n")); lineCount > 500 {
+				rel, _ := filepath.Rel(root, path)
+				t.Fatalf("non-test Go file %s has %d lines (max 500)", rel, lineCount)
+			}
+			sc := bufio.NewScanner(bytes.NewReader(data))
 			for sc.Scan() {
 				line := strings.TrimSpace(sc.Text())
 				if line == "" || strings.HasPrefix(line, "//") {
@@ -569,8 +579,8 @@ func TestRepoHygiene(t *testing.T) {
 	if err != nil {
 		t.Fatalf("walk hygiene: %v", err)
 	}
-	// v1 budget: raised 4500 -> 5600 (anti-golfing) for idiomatic PR 4 verify/nsys/fixture/kgrun verify.
-	maxGoLOC := 5600
+	// v1 budget: raised 5600 -> 6200 (anti-golfing) for PR 5 hardening plus clean <=500 LOC file splits.
+	maxGoLOC := 6200
 	if totalLOC > maxGoLOC {
 		t.Fatalf("non-test Go LOC %d exceeds budget %d", totalLOC, maxGoLOC)
 	}

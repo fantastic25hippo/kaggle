@@ -84,6 +84,8 @@ type BootState struct {
 	PID           int       `json:"pid"`
 	PGID          int       `json:"pgid"`
 	PIDStarttime  string    `json:"pid_starttime"`
+	DmonPID       int       `json:"dmon_pid,omitempty"`
+	DmonStarttime string    `json:"dmon_starttime,omitempty"`
 	VRAMPreMiB    []int     `json:"vram_pre_mib"`
 	VRAMPostMiB   []int     `json:"vram_post_mib"`
 	TimingsMS     TimingsMS `json:"timings_ms"`
