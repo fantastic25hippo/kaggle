@@ -579,13 +579,13 @@ func TestRepoHygiene(t *testing.T) {
 	if err != nil {
 		t.Fatalf("walk hygiene: %v", err)
 	}
-	// v1 budget: raised 5600 -> 6200 (anti-golfing) for PR 5 hardening plus clean <=500 LOC file splits.
-	maxGoLOC := 6200
+	// Step 2 Control-Plane Collapse ratchet: permanently lowered 6200 -> 6050.
+	maxGoLOC := 6050
 	if totalLOC > maxGoLOC {
 		t.Fatalf("non-test Go LOC %d exceeds budget %d", totalLOC, maxGoLOC)
 	}
 
-	// Final PR 4 ratchet: kaggle/*.sh <= 300 AND combined with supervisor.sh <= 300; zero awk JSON parsers.
+	// Final PR 4 ratchet: kaggle/*.sh <= 300 AND combined with supervisor.sh <= 285; zero awk JSON parsers.
 	maxKaggleShLOC := 300
 	shFiles, _ := filepath.Glob(filepath.Join(root, "kaggle", "*.sh"))
 	awkJSONRe := regexp.MustCompile(`(?m)\bawk\b.*json|json.*\bawk\b`)
@@ -605,7 +605,7 @@ func TestRepoHygiene(t *testing.T) {
 		t.Fatalf("kaggle/*.sh LOC %d exceeds final PR 4 budget %d", totalShLOC, maxKaggleShLOC)
 	}
 
-	// Embedded supervisor script invariants: <= 300 lines, combined <= 300, zero awk JSON parsers, file-backed stderr.
+	// Embedded supervisor script invariants: <= 285 lines, combined <= 285, zero awk JSON parsers, file-backed stderr.
 	supPath := filepath.Join(root, "internal", "supervisor", "supervisor.sh")
 	supData, err := os.ReadFile(supPath)
 	if err != nil {
@@ -613,11 +613,11 @@ func TestRepoHygiene(t *testing.T) {
 	}
 	supSrc := string(supData)
 	supLines := strings.Count(strings.TrimRight(supSrc, "\n"), "\n") + 1
-	if supLines > 300 {
-		t.Fatalf("internal/supervisor/supervisor.sh has %d lines (max 300)", supLines)
+	if supLines > 285 {
+		t.Fatalf("internal/supervisor/supervisor.sh has %d lines (max 285)", supLines)
 	}
-	if totalShLOC+supLines > 300 {
-		t.Fatalf("combined kaggle/*.sh + supervisor.sh LOC %d exceeds budget 300", totalShLOC+supLines)
+	if totalShLOC+supLines > 285 {
+		t.Fatalf("combined kaggle/*.sh + supervisor.sh LOC %d exceeds budget 285", totalShLOC+supLines)
 	}
 	if awkJSONRe.MatchString(supSrc) {
 		t.Fatalf("internal/supervisor/supervisor.sh must not parse JSON with awk")
@@ -711,5 +711,61 @@ func TestRepoHygiene(t *testing.T) {
 	lines := strings.Count(strings.TrimRight(string(agents), "\n"), "\n") + 1
 	if lines > 15 {
 		t.Fatalf("AGENTS.md has %d lines (max 15)", lines)
+	}
+
+	// Required Executable Test #3: README.md <= 25 lines, 1:1 cmd/* & internal/* parity, valid local markdown links.
+	readmeBytes, err := os.ReadFile(filepath.Join(root, "README.md"))
+	if err != nil {
+		t.Fatalf("read README.md: %v", err)
+	}
+	readmeText := string(readmeBytes)
+	readmeLines := strings.Count(strings.TrimRight(readmeText, "\n"), "\n") + 1
+	if readmeLines > 25 {
+		t.Fatalf("README.md has %d lines (max 25)", readmeLines)
+	}
+
+	diskDirs := map[string]bool{}
+	for _, top := range []string{"cmd", "internal"} {
+		entries, err := os.ReadDir(filepath.Join(root, top))
+		if err != nil {
+			t.Fatalf("read dir %s: %v", top, err)
+		}
+		for _, e := range entries {
+			if e.IsDir() {
+				diskDirs[top+"/"+e.Name()] = true
+			}
+		}
+	}
+	readmePkgRe := regexp.MustCompile(`\b(cmd|internal)/([a-zA-Z0-9._-]+)`)
+	readmeDirs := map[string]bool{}
+	for _, m := range readmePkgRe.FindAllStringSubmatch(readmeText, -1) {
+		readmeDirs[m[1]+"/"+m[2]] = true
+	}
+	for d := range diskDirs {
+		if !readmeDirs[d] {
+			t.Errorf("README.md missing top-level package directory %s", d)
+		}
+	}
+	for d := range readmeDirs {
+		if !diskDirs[d] {
+			t.Errorf("README.md lists non-existent package directory %s", d)
+		}
+	}
+
+	mdLinkRe := regexp.MustCompile(`\[[^\]]+\]\(([^)]+)\)`)
+	for _, m := range mdLinkRe.FindAllStringSubmatch(readmeText, -1) {
+		target := strings.TrimSpace(m[1])
+		if target == "" || strings.HasPrefix(target, "http://") || strings.HasPrefix(target, "https://") || strings.HasPrefix(target, "#") {
+			continue
+		}
+		if idx := strings.IndexByte(target, '#'); idx >= 0 {
+			target = target[:idx]
+		}
+		if target == "" {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(target))); err != nil {
+			t.Errorf("README.md broken local link %q: %v", m[1], err)
+		}
 	}
 }

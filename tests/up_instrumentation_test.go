@@ -16,7 +16,7 @@ import (
 
 func runKgrunCmdWithState(bin, urlFile, stateHome, runsDir, stdin string, args ...string) (stdout, stderr string, ec int) {
 	cmd := exec.Command(bin, args...)
-	env := make([]string, 0, len(os.Environ())+4)
+	env := make([]string, 0, len(os.Environ())+5)
 	for _, kv := range os.Environ() {
 		if strings.HasPrefix(kv, "KAGGLE_JUPYTER_URL=") ||
 			strings.HasPrefix(kv, "KGRUN_URL_FILE=") ||
@@ -32,6 +32,7 @@ func runKgrunCmdWithState(bin, urlFile, stateHome, runsDir, stdin string, args .
 	env = append(env, "KGRUN_NO_SYSTEMD=1")
 	if urlFile != "" {
 		env = append(env, "KGRUN_URL_FILE="+urlFile)
+		env = append(env, "XDG_RUNTIME_DIR="+filepath.Dir(urlFile))
 	}
 	if stateHome != "" {
 		env = append(env, "XDG_STATE_HOME="+stateHome)
@@ -97,6 +98,7 @@ func TestKgrunUpInstrumentationAndRunLogPersistence(t *testing.T) {
 
 	var mu sync.Mutex
 	booted := false
+	stderrCalls := 0
 	b64Buf := map[string]string{}
 	stagedFiles := map[string][]byte{}
 	readyBootJSON := `{"state":"READY","plan_sha256":"` + alphaSHA + `","hardware_id":"hw-test","engine_id":"eng-test","engine_version":"v1","model_id":"model-alpha","engine_source":"kaggle_input","model_source":"kaggle_input","verify_mode":"fast_size_magic","stderr_sink":"file","pid":1234,"pgid":1234,"pid_starttime":"42","model_size_bytes":21474836480,"timings_ms":{"probe":10,"stage":20,"launch_to_ready":10000,"total":10030}}`
@@ -108,6 +110,17 @@ func TestKgrunUpInstrumentationAndRunLogPersistence(t *testing.T) {
 			return out + marker + strconv.Itoa(ec) + "\n", "", 0
 		}
 		switch {
+		case strings.Contains(script, "supervisor.sh") && strings.Contains(script, "start"):
+			hasReuse := strings.Contains(script, "__KGRUN_REUSED__")
+			mu.Lock()
+			isBooted := booted
+			if hasReuse && isBooted && strings.Contains(script, alphaSHA) {
+				mu.Unlock()
+				return "__KGRUN_REUSED__\n" + readyBootJSON + "\n" + marker + "0\n", "", 0
+			}
+			booted = true
+			mu.Unlock()
+			return readyBootJSON + "\n" + marker + "0\n", "", 0
 		case strings.Contains(script, "cat /tmp/kgrun/state/boot.json"):
 			mu.Lock()
 			isBooted := booted
@@ -116,12 +129,10 @@ func TestKgrunUpInstrumentationAndRunLogPersistence(t *testing.T) {
 				return marker + "1\n", "", 0
 			}
 			return readyBootJSON + "\n" + marker + "0\n", "", 0
-		case strings.Contains(script, "supervisor.sh") && strings.Contains(script, "start"):
-			mu.Lock()
-			booted = true
-			mu.Unlock()
-			return readyBootJSON + "\n" + marker + "0\n", "", 0
 		case strings.Contains(script, "engine.stderr.log"):
+			mu.Lock()
+			stderrCalls++
+			mu.Unlock()
 			return "flash_attn = on\ncuda graph enabled\nsplit_mode = layer\nleaked=" + srv.secretURL + "\n" + marker + "0\n", "", 0
 		case strings.Contains(script, "nvidia-smi --query-gpu=memory.used"):
 			return "128\n128\n" + marker + "0\n", "", 0
@@ -158,8 +169,8 @@ func TestKgrunUpInstrumentationAndRunLogPersistence(t *testing.T) {
 		} `json:"boot"`
 	}
 
-	// Run 1: cold bootstrap.
-	out1, err1, ec1 := runKgrunCmdWithState(bin, urlFile, stateHome, runsDir, "", "up", "--configs-dir", cfgDir, "--model", "model-alpha", "--listen", listen, "--pidfile", pidFile, "--log", logFile)
+	// Run 1: cold bootstrap with --save-stderr.
+	out1, err1, ec1 := runKgrunCmdWithState(bin, urlFile, stateHome, runsDir, "", "up", "--configs-dir", cfgDir, "--model", "model-alpha", "--save-stderr", "--listen", listen, "--pidfile", pidFile, "--log", logFile)
 	if ec1 != 0 {
 		t.Fatalf("up run 1 failed ec=%d out=%q err=%q", ec1, out1, err1)
 	}
@@ -240,8 +251,8 @@ func TestKgrunUpInstrumentationAndRunLogPersistence(t *testing.T) {
 		}
 	}
 
-	// Run 2: idempotent noop.
-	out2, err2, ec2 := runKgrunCmdWithState(bin, urlFile, stateHome, runsDir, "", "up", "--configs-dir", cfgDir, "--model", "model-alpha", "--listen", listen, "--pidfile", pidFile, "--log", logFile)
+	// Run 2: idempotent noop with --save-stderr.
+	out2, err2, ec2 := runKgrunCmdWithState(bin, urlFile, stateHome, runsDir, "", "up", "--configs-dir", cfgDir, "--model", "model-alpha", "--save-stderr", "--listen", listen, "--pidfile", pidFile, "--log", logFile)
 	if ec2 != 0 {
 		t.Fatalf("up run 2 failed ec=%d out=%q err=%q", ec2, out2, err2)
 	}
@@ -268,5 +279,169 @@ func TestKgrunUpInstrumentationAndRunLogPersistence(t *testing.T) {
 	}
 	if len(entries2) != 2 {
 		t.Fatalf("expected 2 run dirs after run 2, got %d", len(entries2))
+	}
+
+	// Run 3: clean READY run WITHOUT --save-stderr makes 0 engine.stderr.log JWS calls.
+	mu.Lock()
+	stderrCalls = 0
+	mu.Unlock()
+	out3, err3, ec3 := runKgrunCmdWithState(bin, urlFile, stateHome, runsDir, "", "up", "--configs-dir", cfgDir, "--model", "model-alpha", "--listen", listen, "--pidfile", pidFile, "--log", logFile)
+	if ec3 != 0 {
+		t.Fatalf("up run 3 failed ec=%d out=%q err=%q", ec3, out3, err3)
+	}
+	var r3 upResp
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out3)), &r3); err != nil {
+		t.Fatalf("decode up run 3 json: %v (%s)", err, out3)
+	}
+	if !r3.Ready || !r3.Noop || r3.Bootstrapped {
+		t.Fatalf("expected run 3 ready noop, got %+v", r3)
+	}
+	mu.Lock()
+	gotStderrCalls := stderrCalls
+	mu.Unlock()
+	if gotStderrCalls != 0 {
+		t.Fatalf("expected 0 engine.stderr.log calls without --save-stderr, got %d", gotStderrCalls)
+	}
+}
+
+// Required Executable Test #1: CollectGPU gating by --collect-gpu and non-empty p2p_overrides.
+func TestKgrunUpCollectGPUGating(t *testing.T) {
+	t.Parallel()
+	bin := buildKgrunBin(t)
+
+	cases := []struct {
+		name               string
+		nonEmptyP2P        bool
+		collectGPUFlag     bool
+		wantCollectGPUCall bool
+		wantSingleExecCall bool
+	}{
+		{
+			name:               "default_empty_p2p_skips_collect_gpu",
+			nonEmptyP2P:        false,
+			collectGPUFlag:     false,
+			wantCollectGPUCall: false,
+			wantSingleExecCall: true,
+		},
+		{
+			name:               "explicit_collect_gpu_flag_calls_probe",
+			nonEmptyP2P:        false,
+			collectGPUFlag:     true,
+			wantCollectGPUCall: true,
+			wantSingleExecCall: false,
+		},
+		{
+			name:               "non_empty_p2p_overrides_calls_probe",
+			nonEmptyP2P:        true,
+			collectGPUFlag:     false,
+			wantCollectGPUCall: true,
+			wantSingleExecCall: false,
+		},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfgDir, alphaSHA := writePR3TestConfigs(t)
+			if tc.nonEmptyP2P {
+				engPath := filepath.Join(cfgDir, "engines", "eng-test.json")
+				raw, err := os.ReadFile(engPath)
+				if err != nil {
+					t.Fatalf("read eng-test.json: %v", err)
+				}
+				updated := strings.Replace(
+					string(raw),
+					`"p2p_overrides": {"true": {}, "false": {}}`,
+					`"p2p_overrides": {"true": {"extra_args": ["--p2p-on"]}, "false": {}}`,
+					1,
+				)
+				if updated == string(raw) {
+					t.Fatalf("failed to patch p2p_overrides in %s", engPath)
+				}
+				if err := os.WriteFile(engPath, []byte(updated), 0o644); err != nil {
+					t.Fatalf("write eng-test.json: %v", err)
+				}
+			}
+
+			rtDir := t.TempDir()
+			stateHome := t.TempDir()
+			runsDir := filepath.Join(t.TempDir(), "runs")
+			urlFile := filepath.Join(rtDir, "kgrun.url")
+			pidFile := filepath.Join(rtDir, "kgrun.pid")
+			logFile := filepath.Join(rtDir, "kgrun.log")
+			listen := freeLoopbackAddr(t)
+
+			var mu sync.Mutex
+			execShellCalls := 0
+			gpuCalls := 0
+			stderrCalls := 0
+			readyBootJSON := `{"state":"READY","plan_sha256":"` + alphaSHA + `","hardware_id":"hw-test","engine_id":"eng-test","engine_version":"v1","model_id":"model-alpha","engine_source":"kaggle_input","model_source":"kaggle_input","verify_mode":"fast_size_magic","stderr_sink":"file","pid":1234,"pgid":1234,"pid_starttime":"42"}`
+
+			srv := newFakeJWSServer(t, func(code string) (string, string, time.Duration) {
+				script, marker := decodeExecShellScript(code)
+				mu.Lock()
+				if marker != "" {
+					execShellCalls++
+				}
+				if strings.Contains(script, "nvidia-smi") || strings.Contains(code, "cudaDeviceCanAccessPeer") {
+					gpuCalls++
+				}
+				if strings.Contains(script, "engine.stderr.log") {
+					stderrCalls++
+				}
+				mu.Unlock()
+
+				switch {
+				case strings.Contains(script, "__KGRUN_REUSED__"):
+					return readyBootJSON + "\n" + marker + "0\n", "", 0
+				case strings.Contains(script, "nvidia-smi"):
+					return "0, Tesla T4, 580.178.04, 0000:00:04.0, 3, 16, Disabled, 70.00, 1590, 5001, 1590, 5001, 45, 0x0, Not Active, Not Active\n" + marker + "0\n", "", 0
+				case strings.Contains(code, "cudaDeviceCanAccessPeer"):
+					return `{"p2p_matrix":[[true,true],[true,true]],"rlimit_memlock_bytes":67108864,"cuda_pinned_max_mib":128}` + "\n", "", 0
+				default:
+					return marker + "0\n", "", 0
+				}
+			})
+			srv.mu.Lock()
+			srv.modelsBody = `{"data":[{"id":"model-alpha"}]}`
+			srv.mu.Unlock()
+
+			if _, _, ec := runKgrunCmdWithState(bin, urlFile, stateHome, runsDir, srv.secretURL+"\n", "save-url"); ec != 0 {
+				t.Fatalf("save-url failed")
+			}
+			t.Cleanup(func() {
+				srv.mu.Lock()
+				srv.healthCode = http.StatusServiceUnavailable
+				srv.mu.Unlock()
+				_, _, _ = runKgrunCmdWithState(bin, urlFile, stateHome, runsDir, "", "stop", "--pidfile", pidFile, "--vram-timeout", "300ms", "--allow-empty-vram")
+			})
+
+			args := []string{"up", "--configs-dir", cfgDir, "--model", "model-alpha", "--listen", listen, "--pidfile", pidFile, "--log", logFile}
+			if tc.collectGPUFlag {
+				args = append(args, "--collect-gpu")
+			}
+			out, errOut, ec := runKgrunCmdWithState(bin, urlFile, stateHome, runsDir, "", args...)
+			if ec != 0 {
+				t.Fatalf("up failed ec=%d out=%q err=%q", ec, out, errOut)
+			}
+
+			mu.Lock()
+			gotExec, gotGPU, gotStderr := execShellCalls, gpuCalls, stderrCalls
+			mu.Unlock()
+
+			if tc.wantCollectGPUCall && gotGPU < 1 {
+				t.Fatalf("expected CollectGPU to be called (>=1), got %d (execShell=%d)", gotGPU, gotExec)
+			}
+			if !tc.wantCollectGPUCall && gotGPU != 0 {
+				t.Fatalf("expected 0 CollectGPU calls, got %d", gotGPU)
+			}
+			if tc.wantSingleExecCall && gotExec != 1 {
+				t.Fatalf("expected 1 total JWS ExecShell call (StageAndStart single-shot), got %d", gotExec)
+			}
+			if gotStderr != 0 {
+				t.Fatalf("expected 0 engine.stderr.log calls without --save-stderr, got %d", gotStderr)
+			}
+		})
 	}
 }

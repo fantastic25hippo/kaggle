@@ -236,7 +236,7 @@ func TestKgrunPR4VerifyFakeE2E(t *testing.T) {
 			return dmonRaw + "\n" + marker + "0\n", "", 0
 		case strings.Contains(script, "nvidia-smi"):
 			return "0, Tesla T4, 580.178.04, 0000:00:04.0, 3, 16, Disabled, 70.00, 1590, 5001, 1590, 5001, 45, 0x0, Not Active, Not Active\n" + marker + "0\n", "", 0
-		case strings.Contains(code, "can_device_access_peer"):
+		case strings.Contains(code, "cudaDeviceCanAccessPeer"):
 			return `{"p2p_matrix":[[true,true],[true,true]],"rlimit_memlock_bytes":67108864,"cuda_pinned_max_mib":128}` + "\n", "", 0
 		case strings.Contains(code, "127.0.0.1:8080"):
 			return string(localBenchJSON) + "\n", "", 0
@@ -396,7 +396,7 @@ func TestKgrunPR4VerifyLiveZeroVRAMSamplesFailsAndStopsSampler(t *testing.T) {
 			return `{"state":"READY","engine_source":"kaggle_input","model_source":"kaggle_input","stderr_sink":"file"}` + "\n" + marker + "0\n", "", 0
 		case strings.Contains(script, "nvidia-smi"):
 			return "0, Tesla T4, 580.178.04, 0000:00:04.0, 3, 16, Disabled, 70.00, 1590, 5001, 1590, 5001, 45, 0x0, Not Active, Not Active\n" + marker + "0\n", "", 0
-		case strings.Contains(code, "can_device_access_peer"):
+		case strings.Contains(code, "cudaDeviceCanAccessPeer"):
 			return `{"p2p_matrix":[[true,true],[true,true]],"rlimit_memlock_bytes":67108864}` + "\n", "", 0
 		case strings.Contains(code, "127.0.0.1:8080"):
 			return localBenchJSON + "\n", "", 0
