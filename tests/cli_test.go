@@ -1136,7 +1136,7 @@ func TestCLIUpBootstrapFailureLoggedAndScrubbed(t *testing.T) {
 	addr := freeLoopbackAddr(t)
 	env := append(baseEnvWithoutURL(), "KGRUN_NO_SYSTEMD=1")
 	stdout, stderr, code := runKgrun(t, bin, env, rawURL+"\n",
-		"up", "--bootstrap-timeout", "2s", "--listen", addr, "--pidfile", pidfile, "--log", logfile)
+		"up", "--configs-dir", filepath.Join(repoRoot(t), "configs"), "--bootstrap-timeout", "2s", "--listen", addr, "--pidfile", pidfile, "--log", logfile)
 	if code != 1 {
 		t.Fatalf("expected exit 1 on bootstrap failure, got %d stdout=%q stderr=%q", code, stdout, stderr)
 	}
