@@ -215,12 +215,15 @@ func FetchEngineStderrSnippet(ctx context.Context, client *jws.Client, kernelID,
 	}
 	logPath := path.Join(remoteDir, "state", "engine.stderr.log")
 	script := fmt.Sprintf(
-		"f=%s; if [[ -f \"$f\" ]]; then sz=$(stat -c %%s \"$f\" 2>/dev/null || wc -c < \"$f\"); if (( sz <= %d )); then cat \"$f\"; else head -c %d \"$f\"; printf '\\n... [truncated] ...\\n'; tail -c %d \"$f\"; fi; fi",
+		"f=%s; if [[ -f \"$f\" && ! -L \"$f\" ]]; then sz=$(stat -c %%s \"$f\" 2>/dev/null || wc -c < \"$f\" 2>/dev/null || echo 0); sz=${sz//[[:space:]]/}; [[ \"$sz\" =~ ^[0-9]+$ ]] || sz=0; if (( sz <= %d )); then cat \"$f\"; else head -c %d \"$f\"; printf '\\n... [truncated] ...\\n'; tail -c %d \"$f\"; fi; fi",
 		shellQuote(logPath), maxBytes, half, half,
 	)
 	res, err := client.ExecShell(ctx, kernelID, script, 15*time.Second)
 	if err != nil {
 		return "", err
+	}
+	if res.ExitCode != 0 {
+		return "", fmt.Errorf("fetch engine stderr exited %d: %s", res.ExitCode, strings.TrimSpace(res.Stderr))
 	}
 	return BoundHeadTail(res.Stdout, maxBytes), nil
 }
