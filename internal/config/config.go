@@ -23,6 +23,7 @@ const (
 
 var (
 	sha256Re = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
+	parityRe = regexp.MustCompile(`^[0-9]+/[0-9]+$`)
 	tosBanRe = []*regexp.Regexp{
 		regexp.MustCompile(`(?i)\b` + "ng" + "rok" + `\b`),
 		regexp.MustCompile(`(?i)\b` + "cloud" + "flared" + `\b`),
@@ -348,6 +349,9 @@ func validateSuite(s Suite) error {
 	if s.ExperimentalVRAMBarMiB <= 0 || s.ToolCallMaxTokens <= 0 || s.MinSoakTurns <= 0 {
 		return fmt.Errorf("suite numeric gates must be positive")
 	}
+	if !parityRe.MatchString(s.MinToolParity) {
+		return fmt.Errorf("invalid suite min_tool_parity %q (expected N/M)", s.MinToolParity)
+	}
 	return nil
 }
 
@@ -374,7 +378,7 @@ func validateModel(m Model) error {
 		if !sha256Re.MatchString(af.SHA256) {
 			return fmt.Errorf("artifact file %q has invalid sha256", af.Path)
 		}
-		if af.SizeBytes <= 0 {
+		if af.SizeBytes < 0 || (af.SizeBytes == 0 && (m.Status != "archived" || m.Artifact.VerifyMode == "fast_size_magic")) {
 			return fmt.Errorf("artifact file %q size_bytes must be positive", af.Path)
 		}
 		if af.MagicHex != "" {

@@ -14,16 +14,16 @@
       {
         "path": "Mellum2.1-12B-A2.5B-Thinking-Q4_K_M.gguf",
         "sha256": "ecc4d5b8107fc219e23c494b2d107552137637b6c6002ee713e0ba8af7fa2755",
-        "size_bytes": 8071295264,
+        "size_bytes": 0,
         "magic_hex": "47475546"
       }
     ],
     "kaggle_dataset": "",
     "kaggle_input_path": "mellum2-1-12b-a2-5b-thinking-gguf/Mellum2.1-12B-A2.5B-Thinking-Q4_K_M.gguf",
-    "verify_mode": "fast_size_magic"
+    "verify_mode": "sha256"
   },
   "memory_budget": {
-    "weights_bytes": 8071295264,
+    "weights_bytes": 0,
     "max_n_ctx": 65536,
     "recommended_n_ctx": 65536,
     "default_max_tokens": 16384,
