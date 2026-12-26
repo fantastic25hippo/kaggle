@@ -253,7 +253,9 @@ func runKgrunCmd(bin, urlFile, stdin string, args ...string) (stdout, stderr str
 	cmd := exec.Command(bin, args...)
 	env := make([]string, 0, len(os.Environ())+1)
 	for _, kv := range os.Environ() {
-		if strings.HasPrefix(kv, "KAGGLE_JUPYTER_URL=") || strings.HasPrefix(kv, "KGRUN_URL_FILE=") {
+		if strings.HasPrefix(kv, "KAGGLE_JUPYTER_URL=") ||
+			strings.HasPrefix(kv, "KGRUN_URL_FILE=") ||
+			strings.HasPrefix(kv, "XDG_RUNTIME_DIR=") {
 			continue
 		}
 		env = append(env, kv)

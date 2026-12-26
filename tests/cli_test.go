@@ -40,11 +40,24 @@ func buildKgrun(t *testing.T) string {
 func baseEnvWithoutURL() []string {
 	var env []string
 	for _, kv := range os.Environ() {
-		if !strings.HasPrefix(kv, secreturl.EnvVar+"=") {
-			env = append(env, kv)
+		if strings.HasPrefix(kv, secreturl.EnvVar+"=") ||
+			strings.HasPrefix(kv, "KGRUN_URL_FILE=") ||
+			strings.HasPrefix(kv, "XDG_RUNTIME_DIR=") {
+			continue
 		}
+		env = append(env, kv)
 	}
 	return env
+}
+
+func TestBaseEnvWithoutURLIsolatesURLEnv(t *testing.T) {
+	for _, kv := range baseEnvWithoutURL() {
+		for _, prefix := range []string{secreturl.EnvVar + "=", "KGRUN_URL_FILE=", "XDG_RUNTIME_DIR="} {
+			if strings.HasPrefix(kv, prefix) {
+				t.Fatalf("baseEnvWithoutURL leaked %q", prefix)
+			}
+		}
+	}
 }
 
 func runKgrun(t *testing.T, bin string, env []string, stdin string, args ...string) (string, string, int) {
