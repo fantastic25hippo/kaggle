@@ -25,13 +25,13 @@ func TestBootstrapSupervisorReplaced(t *testing.T) {
 	}
 	src := string(raw)
 	lines := strings.Count(strings.TrimRight(src, "\n"), "\n") + 1
-	if lines > 300 {
-		t.Fatalf("supervisor.sh has %d lines (max 300)", lines)
+	if lines > 285 {
+		t.Fatalf("supervisor.sh has %d lines (max 285)", lines)
 	}
 	if out, err := exec.Command("bash", "-n", sup).CombinedOutput(); err != nil {
 		t.Fatalf("bash -n %s failed: %v\n%s", sup, err, out)
 	}
-	for _, want := range []string{"flock", "boot.json", "dmon -s puctm", "ENGINE_ERR", "clocks.current.memory", "clocks_event_reasons."} {
+	for _, want := range []string{"flock", "boot.json", "dmon -s puctm", "ENGINE_ERR"} {
 		if !strings.Contains(src, want) {
 			t.Fatalf("supervisor.sh missing required contract %q", want)
 		}

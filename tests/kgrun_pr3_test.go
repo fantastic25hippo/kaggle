@@ -19,6 +19,31 @@ import (
 	"github.com/fantastic25hippo/kaggle/internal/plan"
 )
 
+var fakeInlineStageRe = regexp.MustCompile(`printf '%s' '([^']*)' \| base64 -d > '([^']+)'`)
+
+func isSingleShotForce(script string) bool {
+	return !strings.Contains(script, "__KGRUN_REUSED__")
+}
+
+func parseInlineStageFiles(script string, files map[string][]byte, mu *sync.Mutex) int {
+	matches := fakeInlineStageRe.FindAllStringSubmatch(script, -1)
+	count := 0
+	for _, m := range matches {
+		if len(m) != 3 {
+			continue
+		}
+		dec, err := base64.StdEncoding.DecodeString(m[1])
+		if err != nil {
+			continue
+		}
+		mu.Lock()
+		files[m[2]] = dec
+		mu.Unlock()
+		count++
+	}
+	return count
+}
+
 func writePR3TestConfigs(t *testing.T) (string, string) {
 	t.Helper()
 	dir := t.TempDir()
@@ -166,6 +191,17 @@ func TestKgrunPR3UpIdempotentNoopAndHotSwap(t *testing.T) {
 	srv := newFakeJWSServer(t, func(code string) (string, string, time.Duration) {
 		script, marker := decodeExecShellScript(code)
 		switch {
+		case strings.Contains(script, "__KGRUN_REUSED__"):
+			mu.Lock()
+			b := activeBoot
+			mu.Unlock()
+			if !isSingleShotForce(script) && strings.Contains(b, `"state":"READY"`) && strings.Contains(script, alphaSHA) && strings.Contains(b, alphaSHA) {
+				return "__KGRUN_REUSED__\n" + b + "\n" + marker + "0\n", "", 0
+			}
+			mu.Lock()
+			stageCalls++
+			mu.Unlock()
+			return `{"state":"READY","plan_sha256":"staged-beta","hardware_id":"hw-test","engine_id":"eng-test","model_id":"model-beta","stderr_sink":"file","pid":2345,"pgid":2345}` + "\n" + marker + "0\n", "", 0
 		case strings.Contains(script, "cat /tmp/kgrun/state/boot.json"):
 			mu.Lock()
 			b := activeBoot
@@ -343,6 +379,24 @@ func handleFakeStageScript(script string, b64Buf map[string]string, files map[st
 		sum := sha256.Sum256(dec)
 		return hex.EncodeToString(sum[:]) + "\n", 0, false, true
 	}
+	if matches := fakeInlineStageRe.FindAllStringSubmatch(s, -1); len(matches) > 0 {
+		for _, m := range matches {
+			if len(m) != 3 {
+				continue
+			}
+			dec, err := base64.StdEncoding.DecodeString(m[1])
+			if err != nil {
+				return "bad base64\n", 1, false, true
+			}
+			mu.Lock()
+			files[m[2]] = dec
+			mu.Unlock()
+		}
+		if strings.Contains(script, "supervisor.sh") && strings.Contains(script, "start") {
+			return "", 0, true, false
+		}
+		return "", 0, true, true
+	}
 	return "", 0, false, false
 }
 
@@ -386,6 +440,26 @@ func TestKgrunPR3HotSwapAndChunkedStaging(t *testing.T) {
 			return out + marker + strconv.Itoa(ec) + "\n", "", 0
 		}
 		switch {
+		case strings.Contains(script, "__KGRUN_REUSED__"):
+			mu.Lock()
+			b := activeBoot
+			mu.Unlock()
+			if !isSingleShotForce(script) && strings.Contains(b, `"state":"READY"`) && strings.Contains(script, alphaSHA) && strings.Contains(b, alphaSHA) {
+				return "__KGRUN_REUSED__\n" + b + "\n" + marker + "0\n", "", 0
+			}
+			n := parseInlineStageFiles(script, stagedFiles, &mu)
+			mu.Lock()
+			stageChunks += n
+			if strings.Contains(script, "sha256sum") {
+				shaChecks += n
+			}
+			activeBoot = `{"state":"READY","plan_sha256":"` + betaPlan.PlanSHA256 + `","hardware_id":"hw-test","engine_id":"eng-test","model_id":"model-beta","stderr_sink":"file","pid":2345,"pgid":2345,"pid_starttime":"99"}`
+			b = activeBoot
+			mu.Unlock()
+			srv.mu.Lock()
+			srv.healthCode = http.StatusOK
+			srv.mu.Unlock()
+			return b + "\n" + marker + "0\n", "", 0
 		case strings.Contains(script, "cat /tmp/kgrun/state/boot.json"):
 			mu.Lock()
 			b := activeBoot
@@ -441,7 +515,7 @@ func TestKgrunPR3HotSwapAndChunkedStaging(t *testing.T) {
 		t.Fatalf("expected local proxy PID %d to stay alive across stop --keep-proxy", proxyPID)
 	}
 
-	// 3. Hot-swap to model-beta via chunked WS staging + sha256sum verification.
+	// 3. Hot-swap to model-beta via single-shot/chunked WS staging + sha256sum verification.
 	betaOut, betaErr, ec := runKgrunCmd(bin, urlFile, "", "up", "--configs-dir", cfgDir, "--model", "model-beta", "--listen", listen, "--pidfile", pidFile, "--log", logFile)
 	if ec != 0 {
 		t.Fatalf("hot-swap up beta failed ec=%d out=%q err=%q", ec, betaOut, betaErr)
