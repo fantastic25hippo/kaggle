@@ -320,8 +320,8 @@ func TestSessionExpiredBeforeAndAfterHeaders(t *testing.T) {
 	h, _ := proxy.New(proxy.Config{Secret: u, KeepAliveCommentInterval: 80 * time.Millisecond})
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/models", nil))
-	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "kaggle_session_expired") {
-		t.Fatalf("expected 503 kaggle_session_expired on disconnect, got %d: %s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "upstream_unavailable") {
+		t.Fatalf("expected 503 upstream_unavailable on disconnect, got %d: %s", rec.Code, rec.Body.String())
 	}
 	assertNoLeak(t, "disconnect", rec.Body.String())
 
@@ -365,13 +365,13 @@ func TestUpstreamErrorStructuredLoggingAndScrub(t *testing.T) {
 		}
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/models", nil))
-		if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "kaggle_session_expired") {
-			t.Fatalf("expected 503 session expired, got %d: %s", rec.Code, rec.Body.String())
+		if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "upstream_unavailable") {
+			t.Fatalf("expected 503 upstream_unavailable, got %d: %s", rec.Code, rec.Body.String())
 		}
 		assertNoLeak(t, "non-stream error response", rec.Body.String())
 		logText := logBuf.String()
 		assertLogFields(t, "non_stream_transport_error", logText,
-			"status=503", "code=kaggle_session_expired", "stream=false", "path=/v1/models",
+			"status=503", "code=upstream_unavailable", "stream=false", "path=/v1/models",
 			"upstream_status=0", "session_expired=false", "err=", "[REDACTED]")
 		if strings.Contains(logText, `err=""`) {
 			t.Fatalf("transport error must populate err: %q", logText)
@@ -448,7 +448,7 @@ func TestUpstreamErrorStructuredLoggingAndScrub(t *testing.T) {
 		assertNoLeak(t, "stream error response", rec.Body.String())
 		logText := logBuf.String()
 		assertLogFields(t, "stream_sse_transport_error", logText,
-			"status=503", "code=kaggle_session_expired", "stream=true", "path=/v1/chat/completions",
+			"status=503", "code=upstream_unavailable", "stream=true", "path=/v1/chat/completions",
 			"upstream_status=0", "session_expired=false", "headers_sent=false", "err=", "[REDACTED]")
 		if strings.Contains(logText, `err=""`) {
 			t.Fatalf("transport error must populate err: %q", logText)

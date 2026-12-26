@@ -5,10 +5,6 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
-	"github.com/fantastic25hippo/kaggle/internal/keepalive"
-	"github.com/fantastic25hippo/kaggle/internal/probe"
-	"github.com/fantastic25hippo/kaggle/internal/proxy"
-	"github.com/fantastic25hippo/kaggle/internal/secreturl"
 	"io"
 	"log/slog"
 	"net"
@@ -17,6 +13,10 @@ import (
 	"os/signal"
 	"syscall"
 	"time"
+
+	"github.com/fantastic25hippo/kaggle/internal/keepalive"
+	"github.com/fantastic25hippo/kaggle/internal/proxy"
+	"github.com/fantastic25hippo/kaggle/internal/secreturl"
 )
 
 var stderrLog = newLogger(os.Stderr)
@@ -35,18 +35,38 @@ func die(code int, v any) int {
 	return code
 }
 func run(args []string) int {
+	if len(args) >= 2 && args[1] == "exec" {
+		if err := secreturl.RejectExecArgs(args); err != nil {
+			return die(2, err)
+		}
+		return runExec(args, args[2:])
+	}
 	if err := secreturl.RejectArgs(args); err != nil {
 		return die(2, err)
 	}
-	if len(args) >= 2 && (args[1] == "up" || args[1] == "save-url") {
-		return map[string]func([]string) int{"up": runUp, "save-url": runSaveURL}[args[1]](args[2:])
+	if len(args) < 2 {
+		return die(2, "usage: kgrun <serve|probe|up|save-url|exec|stop|status|models> [flags]")
 	}
-	if len(args) < 2 || (args[1] != "serve" && args[1] != "probe") {
-		return die(2, "usage: kgrun <serve|probe|up|save-url> [flags]")
+	switch args[1] {
+	case "up":
+		return runUp(args[2:])
+	case "save-url":
+		return runSaveURL(args[2:])
+	case "probe":
+		return runProbe(args, args[2:])
+	case "stop":
+		return runStop(args, args[2:])
+	case "status":
+		return runStatus(args, args[2:])
+	case "models":
+		return runModels(args[2:])
+	case "serve":
+	default:
+		return die(2, "usage: kgrun <serve|probe|up|save-url|exec|stop|status|models> [flags]")
 	}
-	fs := flag.NewFlagSet(args[1], flag.ContinueOnError)
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	listen, kaInt, cInt := fs.String("listen", "127.0.0.1:18080", "loopback listen address"), fs.Duration("keepalive-interval", keepalive.DefaultInterval, "keep-alive interval"), fs.Duration("keepalive-comment-interval", proxy.DefaultKeepAliveCommentInterval, "SSE comment interval")
-	if args[1] == "probe" && len(args) != 2 || args[1] == "serve" && (fs.Parse(args[2:]) != nil || fs.NArg() > 0 || secreturl.ValidateLoopbackListen(*listen) != nil) {
+	if fs.Parse(args[2:]) != nil || fs.NArg() > 0 || secreturl.ValidateLoopbackListen(*listen) != nil {
 		return die(2, "invalid flags or arguments")
 	}
 	secret, err := secreturl.Load(args, os.Stdin)
@@ -55,10 +75,6 @@ func run(args []string) int {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	if args[1] == "probe" {
-		rep := probe.Run(ctx, secret, nil)
-		return map[bool]int{true: 0, false: 1}[json.NewEncoder(os.Stdout).Encode(rep) == nil && rep.OK]
-	}
 	ln, err := net.Listen("tcp", *listen)
 	if err != nil {
 		stderrLog.Error("bind failed", "event", "bind_failed", "listen", *listen, "err", secret.ScrubError(err))
@@ -86,4 +102,10 @@ func run(args []string) int {
 		return die(1, secret.ScrubError(err))
 	}
 	return 0
+}
+
+func writeJSON(v any) error {
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetEscapeHTML(false)
+	return enc.Encode(v)
 }
