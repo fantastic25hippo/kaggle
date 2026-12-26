@@ -2,7 +2,7 @@
   "schema_version": 2,
   "id": "interactive-coding",
   "fixture_id": "coding-agent-v1",
-  "fixture_sha256": null,
+  "fixture_sha256": "5f281524893fedbe8092d5f6a8563cf094a06801775aebb6b0b15cd47a21c4cc",
   "tool_call_max_tokens": 512,
   "min_tool_parity": "30/30",
   "min_soak_turns": 105,

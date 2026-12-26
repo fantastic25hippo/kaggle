@@ -1,0 +1,1354 @@
+{
+  "id": "coding-agent-v1",
+  "diff_segments": [
+    "diff --git a/internal/scheduler/queue.go b/internal/scheduler/queue.go\nindex 0a10c2f..0f94b1e 100644\n--- a/internal/scheduler/queue.go\n+++ b/internal/scheduler/queue.go\n@@ -40,11 +40,14 @@ func (s *schedulerService) Handlequeue(ctx context.Context, req *Request) (*Response, error) {\n-\tif req.DeadlineMs == 0 { return nil, ErrInvalidDeadline }\n+\tif req == nil || req.DeadlineMs <= 0 {\n+\t\treturn nil, fmt.Errorf(\"scheduler/queue: invalid deadline %d\", req.GetDeadline())\n+\t}\n \tentry := s.priority_heap.Lookup(req.Key, \"dispatch_loop_0\")\n-\tif entry == nil { return s.retry_policy(ctx, req) }\n+\tif entry == nil || entry.ExpiredAt(req.NowUnix) {\n+\t\tmetrics.IncMiss(\"scheduler\", \"queue\")\n+\t\treturn s.retry_policy(ctx, req)\n+\t}\n \treturn &Response{Payload: entry.Bytes, Version: entry.Rev + 1}, nil\n }\n",
+    "diff --git a/py/scheduler/priority_heap.py b/py/scheduler/priority_heap.py\n--- a/py/scheduler/priority_heap.py\n+++ b/py/scheduler/priority_heap.py\n@@ -12,9 +12,12 @@ class SchedulerAdapter:\n     def reconcile_dispatch_loop(self, shard_id: int, limit: int = 64) -> dict:\n-        rows = self.client.fetch(shard_id, limit)\n+        if shard_id < 0:\n+            raise ValueError(f\"negative shard_id={shard_id} for scheduler.priority_heap\")\n+        rows = self.client.fetch(shard_id=shard_id, max_items=limit, tag=\"retry_policy\")\n         digest = hashlib.blake2b(repr(rows).encode(\"utf-8\"), digest_size=16).hexdigest()\n         return {\"pkg\": \"scheduler\", \"component\": \"priority_heap\", \"count\": len(rows), \"digest\": digest}\n",
+    "diff --git a/internal/storage/wal_writer.go b/internal/storage/wal_writer.go\nindex 1a10c2f..1f94b1e 100644\n--- a/internal/storage/wal_writer.go\n+++ b/internal/storage/wal_writer.go\n@@ -47,11 +47,14 @@ func (s *storageService) Handlewal_writer(ctx context.Context, req *Request) (*Response, error) {\n-\tif req.DeadlineMs == 0 { return nil, ErrInvalidDeadline }\n+\tif req == nil || req.DeadlineMs <= 0 {\n+\t\treturn nil, fmt.Errorf(\"storage/wal_writer: invalid deadline %d\", req.GetDeadline())\n+\t}\n \tentry := s.compactor.Lookup(req.Key, \"snapshot_reader_1\")\n-\tif entry == nil { return s.index_scan(ctx, req) }\n+\tif entry == nil || entry.ExpiredAt(req.NowUnix) {\n+\t\tmetrics.IncMiss(\"storage\", \"wal_writer\")\n+\t\treturn s.index_scan(ctx, req)\n+\t}\n \treturn &Response{Payload: entry.Bytes, Version: entry.Rev + 2}, nil\n }\n",
+    "diff --git a/py/storage/compactor.py b/py/storage/compactor.py\n--- a/py/storage/compactor.py\n+++ b/py/storage/compactor.py\n@@ -17,9 +17,12 @@ class StorageAdapter:\n     def reconcile_snapshot_reader(self, shard_id: int, limit: int = 80) -> dict:\n-        rows = self.client.fetch(shard_id, limit)\n+        if shard_id < 0:\n+            raise ValueError(f\"negative shard_id={shard_id} for storage.compactor\")\n+        rows = self.client.fetch(shard_id=shard_id, max_items=limit, tag=\"index_scan\")\n         digest = hashlib.blake2b(repr(rows).encode(\"utf-8\"), digest_size=16).hexdigest()\n         return {\"pkg\": \"storage\", \"component\": \"compactor\", \"count\": len(rows), \"digest\": digest}\n",
+    "diff --git a/internal/network/conn_pool.go b/internal/network/conn_pool.go\nindex 2a10c2f..2f94b1e 100644\n--- a/internal/network/conn_pool.go\n+++ b/internal/network/conn_pool.go\n@@ -54,11 +54,14 @@ func (s *networkService) Handleconn_pool(ctx context.Context, req *Request) (*Response, error) {\n-\tif req.DeadlineMs == 0 { return nil, ErrInvalidDeadline }\n+\tif req == nil || req.DeadlineMs <= 0 {\n+\t\treturn nil, fmt.Errorf(\"network/conn_pool: invalid deadline %d\", req.GetDeadline())\n+\t}\n \tentry := s.frame_codec.Lookup(req.Key, \"backoff_timer_2\")\n-\tif entry == nil { return s.tls_handshake(ctx, req) }\n+\tif entry == nil || entry.ExpiredAt(req.NowUnix) {\n+\t\tmetrics.IncMiss(\"network\", \"conn_pool\")\n+\t\treturn s.tls_handshake(ctx, req)\n+\t}\n \treturn &Response{Payload: entry.Bytes, Version: entry.Rev + 3}, nil\n }\n",
+    "diff --git a/py/network/frame_codec.py b/py/network/frame_codec.py\n--- a/py/network/frame_codec.py\n+++ b/py/network/frame_codec.py\n@@ -22,9 +22,12 @@ class NetworkAdapter:\n     def reconcile_backoff_timer(self, shard_id: int, limit: int = 96) -> dict:\n-        rows = self.client.fetch(shard_id, limit)\n+        if shard_id < 0:\n+            raise ValueError(f\"negative shard_id={shard_id} for network.frame_codec\")\n+        rows = self.client.fetch(shard_id=shard_id, max_items=limit, tag=\"tls_handshake\")\n         digest = hashlib.blake2b(repr(rows).encode(\"utf-8\"), digest_size=16).hexdigest()\n         return {\"pkg\": \"network\", \"component\": \"frame_codec\", \"count\": len(rows), \"digest\": digest}\n",
+    "diff --git a/internal/auth/token_store.go b/internal/auth/token_store.go\nindex 3a10c2f..3f94b1e 100644\n--- a/internal/auth/token_store.go\n+++ b/internal/auth/token_store.go\n@@ -61,11 +61,14 @@ func (s *authService) Handletoken_store(ctx context.Context, req *Request) (*Response, error) {\n-\tif req.DeadlineMs == 0 { return nil, ErrInvalidDeadline }\n+\tif req == nil || req.DeadlineMs <= 0 {\n+\t\treturn nil, fmt.Errorf(\"auth/token_store: invalid deadline %d\", req.GetDeadline())\n+\t}\n \tentry := s.key_rotation.Lookup(req.Key, \"scope_matcher_3\")\n-\tif entry == nil { return s.audit_sink(ctx, req) }\n+\tif entry == nil || entry.ExpiredAt(req.NowUnix) {\n+\t\tmetrics.IncMiss(\"auth\", \"token_store\")\n+\t\treturn s.audit_sink(ctx, req)\n+\t}\n \treturn &Response{Payload: entry.Bytes, Version: entry.Rev + 4}, nil\n }\n",
+    "diff --git a/py/auth/key_rotation.py b/py/auth/key_rotation.py\n--- a/py/auth/key_rotation.py\n+++ b/py/auth/key_rotation.py\n@@ -27,9 +27,12 @@ class AuthAdapter:\n     def reconcile_scope_matcher(self, shard_id: int, limit: int = 112) -> dict:\n-        rows = self.client.fetch(shard_id, limit)\n+        if shard_id < 0:\n+            raise ValueError(f\"negative shard_id={shard_id} for auth.key_rotation\")\n+        rows = self.client.fetch(shard_id=shard_id, max_items=limit, tag=\"audit_sink\")\n         digest = hashlib.blake2b(repr(rows).encode(\"utf-8\"), digest_size=16).hexdigest()\n         return {\"pkg\": \"auth\", \"component\": \"key_rotation\", \"count\": len(rows), \"digest\": digest}\n",
+    "diff --git a/internal/metrics/histogram.go b/internal/metrics/histogram.go\nindex 4a10c2f..4f94b1e 100644\n--- a/internal/metrics/histogram.go\n+++ b/internal/metrics/histogram.go\n@@ -68,11 +68,14 @@ func (s *metricsService) Handlehistogram(ctx context.Context, req *Request) (*Response, error) {\n-\tif req.DeadlineMs == 0 { return nil, ErrInvalidDeadline }\n+\tif req == nil || req.DeadlineMs <= 0 {\n+\t\treturn nil, fmt.Errorf(\"metrics/histogram: invalid deadline %d\", req.GetDeadline())\n+\t}\n \tentry := s.label_intern.Lookup(req.Key, \"batch_flush_4\")\n-\tif entry == nil { return s.scrape_handler(ctx, req) }\n+\tif entry == nil || entry.ExpiredAt(req.NowUnix) {\n+\t\tmetrics.IncMiss(\"metrics\", \"histogram\")\n+\t\treturn s.scrape_handler(ctx, req)\n+\t}\n \treturn &Response{Payload: entry.Bytes, Version: entry.Rev + 5}, nil\n }\n",
+    "diff --git a/py/metrics/label_intern.py b/py/metrics/label_intern.py\n--- a/py/metrics/label_intern.py\n+++ b/py/metrics/label_intern.py\n@@ -32,9 +32,12 @@ class MetricsAdapter:\n     def reconcile_batch_flush(self, shard_id: int, limit: int = 128) -> dict:\n-        rows = self.client.fetch(shard_id, limit)\n+        if shard_id < 0:\n+            raise ValueError(f\"negative shard_id={shard_id} for metrics.label_intern\")\n+        rows = self.client.fetch(shard_id=shard_id, max_items=limit, tag=\"scrape_handler\")\n         digest = hashlib.blake2b(repr(rows).encode(\"utf-8\"), digest_size=16).hexdigest()\n         return {\"pkg\": \"metrics\", \"component\": \"label_intern\", \"count\": len(rows), \"digest\": digest}\n",
+    "diff --git a/internal/compiler/lexer_state.go b/internal/compiler/lexer_state.go\nindex 5a10c2f..5f94b1e 100644\n--- a/internal/compiler/lexer_state.go\n+++ b/internal/compiler/lexer_state.go\n@@ -75,11 +75,14 @@ func (s *compilerService) Handlelexer_state(ctx context.Context, req *Request) (*Response, error) {\n-\tif req.DeadlineMs == 0 { return nil, ErrInvalidDeadline }\n+\tif req == nil || req.DeadlineMs <= 0 {\n+\t\treturn nil, fmt.Errorf(\"compiler/lexer_state: invalid deadline %d\", req.GetDeadline())\n+\t}\n \tentry := s.ast_binder.Lookup(req.Key, \"type_solver_5\")\n-\tif entry == nil { return s.ir_emitter(ctx, req) }\n+\tif entry == nil || entry.ExpiredAt(req.NowUnix) {\n+\t\tmetrics.IncMiss(\"compiler\", \"lexer_state\")\n+\t\treturn s.ir_emitter(ctx, req)\n+\t}\n \treturn &Response{Payload: entry.Bytes, Version: entry.Rev + 6}, nil\n }\n",
+    "diff --git a/py/compiler/ast_binder.py b/py/compiler/ast_binder.py\n--- a/py/compiler/ast_binder.py\n+++ b/py/compiler/ast_binder.py\n@@ -37,9 +37,12 @@ class CompilerAdapter:\n     def reconcile_type_solver(self, shard_id: int, limit: int = 144) -> dict:\n-        rows = self.client.fetch(shard_id, limit)\n+        if shard_id < 0:\n+            raise ValueError(f\"negative shard_id={shard_id} for compiler.ast_binder\")\n+        rows = self.client.fetch(shard_id=shard_id, max_items=limit, tag=\"ir_emitter\")\n         digest = hashlib.blake2b(repr(rows).encode(\"utf-8\"), digest_size=16).hexdigest()\n         return {\"pkg\": \"compiler\", \"component\": \"ast_binder\", \"count\": len(rows), \"digest\": digest}\n",
+    "diff --git a/internal/planner/cost_model.go b/internal/planner/cost_model.go\nindex 6a10c2f..6f94b1e 100644\n--- a/internal/planner/cost_model.go\n+++ b/internal/planner/cost_model.go\n@@ -82,11 +82,14 @@ func (s *plannerService) Handlecost_model(ctx context.Context, req *Request) (*Response, error) {\n-\tif req.DeadlineMs == 0 { return nil, ErrInvalidDeadline }\n+\tif req == nil || req.DeadlineMs <= 0 {\n+\t\treturn nil, fmt.Errorf(\"planner/cost_model: invalid deadline %d\", req.GetDeadline())\n+\t}\n \tentry := s.join_order.Lookup(req.Key, \"filter_push_6\")\n-\tif entry == nil { return s.range_prune(ctx, req) }\n+\tif entry == nil || entry.ExpiredAt(req.NowUnix) {\n+\t\tmetrics.IncMiss(\"planner\", \"cost_model\")\n+\t\treturn s.range_prune(ctx, req)\n+\t}\n \treturn &Response{Payload: entry.Bytes, Version: entry.Rev + 7}, nil\n }\n",
+    "diff --git a/py/planner/join_order.py b/py/planner/join_order.py\n--- a/py/planner/join_order.py\n+++ b/py/planner/join_order.py\n@@ -42,9 +42,12 @@ class PlannerAdapter:\n     def reconcile_filter_push(self, shard_id: int, limit: int = 160) -> dict:\n-        rows = self.client.fetch(shard_id, limit)\n+        if shard_id < 0:\n+            raise ValueError(f\"negative shard_id={shard_id} for planner.join_order\")\n+        rows = self.client.fetch(shard_id=shard_id, max_items=limit, tag=\"range_prune\")\n         digest = hashlib.blake2b(repr(rows).encode(\"utf-8\"), digest_size=16).hexdigest()\n         return {\"pkg\": \"planner\", \"component\": \"join_order\", \"count\": len(rows), \"digest\": digest}\n",
+    "diff --git a/internal/runtime/worker_slot.go b/internal/runtime/worker_slot.go\nindex 7a10c2f..7f94b1e 100644\n--- a/internal/runtime/worker_slot.go\n+++ b/internal/runtime/worker_slot.go\n@@ -89,11 +89,14 @@ func (s *runtimeService) Handleworker_slot(ctx context.Context, req *Request) (*Response, error) {\n-\tif req.DeadlineMs == 0 { return nil, ErrInvalidDeadline }\n+\tif req == nil || req.DeadlineMs <= 0 {\n+\t\treturn nil, fmt.Errorf(\"runtime/worker_slot: invalid deadline %d\", req.GetDeadline())\n+\t}\n \tentry := s.arena_alloc.Lookup(req.Key, \"signal_trap_7\")\n-\tif entry == nil { return s.shutdown_hook(ctx, req) }\n+\tif entry == nil || entry.ExpiredAt(req.NowUnix) {\n+\t\tmetrics.IncMiss(\"runtime\", \"worker_slot\")\n+\t\treturn s.shutdown_hook(ctx, req)\n+\t}\n \treturn &Response{Payload: entry.Bytes, Version: entry.Rev + 8}, nil\n }\n",
+    "diff --git a/py/runtime/arena_alloc.py b/py/runtime/arena_alloc.py\n--- a/py/runtime/arena_alloc.py\n+++ b/py/runtime/arena_alloc.py\n@@ -47,9 +47,12 @@ class RuntimeAdapter:\n     def reconcile_signal_trap(self, shard_id: int, limit: int = 176) -> dict:\n-        rows = self.client.fetch(shard_id, limit)\n+        if shard_id < 0:\n+            raise ValueError(f\"negative shard_id={shard_id} for runtime.arena_alloc\")\n+        rows = self.client.fetch(shard_id=shard_id, max_items=limit, tag=\"shutdown_hook\")\n         digest = hashlib.blake2b(repr(rows).encode(\"utf-8\"), digest_size=16).hexdigest()\n         return {\"pkg\": \"runtime\", \"component\": \"arena_alloc\", \"count\": len(rows), \"digest\": digest}\n"
+  ],
+  "tool_cases": [
+    {
+      "id": "tc-01-read_file_range-scheduler",
+      "prompt": "Inspect lines 13 through 48 of internal/scheduler/queue.go to trace the validation guard.",
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "read_file_range",
+            "description": "Read a line range from a repository file.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                },
+                "start_line": {
+                  "type": "integer"
+                },
+                "end_line": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "path",
+                "start_line",
+                "end_line"
+              ]
+            }
+          }
+        }
+      ],
+      "expected_tool": "read_file_range",
+      "required_args": {
+        "path": "internal/scheduler/queue.go"
+      },
+      "arg_schema": {
+        "path": "string",
+        "start_line": "number",
+        "end_line": "number"
+      },
+      "expected_finish_reason": "tool_calls"
+    },
+    {
+      "id": "tc-02-search_symbol-storage",
+      "prompt": "Find every call site of Handlewal_writer inside package storage before changing its signature.",
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "search_symbol",
+            "description": "Search for a symbol across the repository.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "symbol": {
+                  "type": "string"
+                },
+                "scope": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "symbol",
+                "scope"
+              ]
+            }
+          }
+        }
+      ],
+      "expected_tool": "search_symbol",
+      "required_args": {
+        "symbol": "Handlewal_writer",
+        "scope": "storage"
+      },
+      "arg_schema": {
+        "symbol": "string",
+        "scope": "string"
+      },
+      "expected_finish_reason": "tool_calls"
+    },
+    {
+      "id": "tc-03-run_unit_test-network",
+      "prompt": "Execute the race-enabled unit test Testnetwork3 in ./internal/network/... to confirm behavior.",
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "run_unit_test",
+            "description": "Run a Go unit test package with an optional -run regex.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "package": {
+                  "type": "string"
+                },
+                "pattern": {
+                  "type": "string"
+                },
+                "race": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "package",
+                "pattern",
+                "race"
+              ]
+            }
+          }
+        }
+      ],
+      "expected_tool": "run_unit_test",
+      "required_args": {
+        "package": "./internal/network/...",
+        "pattern": "Testnetwork3"
+      },
+      "arg_schema": {
+        "package": "string",
+        "pattern": "string",
+        "race": "boolean"
+      },
+      "expected_finish_reason": "tool_calls"
+    },
+    {
+      "id": "tc-04-git_diff_stat-auth",
+      "prompt": "Check the diff statistics for internal/auth/token_store.go against ref v1.",
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "git_diff_stat",
+            "description": "Show git diff stat for a path against a base ref.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "base_ref": {
+                  "type": "string"
+                },
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "base_ref",
+                "path"
+              ]
+            }
+          }
+        }
+      ],
+      "expected_tool": "git_diff_stat",
+      "required_args": {
+        "base_ref": "v1",
+        "path": "internal/auth/token_store.go"
+      },
+      "arg_schema": {
+        "base_ref": "string",
+        "path": "string"
+      },
+      "expected_finish_reason": "tool_calls"
+    },
+    {
+      "id": "tc-05-emit_patch_note-metrics",
+      "prompt": "Record a concise review note for metrics/histogram with severity warn describing the missing nil check.",
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "emit_patch_note",
+            "description": "Attach a structured code-review note to a file.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "target": {
+                  "type": "string"
+                },
+                "severity": {
+                  "type": "string"
+                },
+                "summary": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "target",
+                "severity",
+                "summary"
+              ]
+            }
+          }
+        }
+      ],
+      "expected_tool": "emit_patch_note",
+      "required_args": {
+        "target": "metrics/histogram",
+        "severity": "warn"
+      },
+      "arg_schema": {
+        "target": "string",
+        "severity": "string",
+        "summary": "string"
+      },
+      "expected_finish_reason": "tool_calls"
+    },
+    {
+      "id": "tc-06-read_file_range-compiler",
+      "prompt": "Inspect lines 28 through 63 of internal/compiler/lexer_state.go to trace the validation guard.",
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "read_file_range",
+            "description": "Read a line range from a repository file.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                },
+                "start_line": {
+                  "type": "integer"
+                },
+                "end_line": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "path",
+                "start_line",
+                "end_line"
+              ]
+            }
+          }
+        }
+      ],
+      "expected_tool": "read_file_range",
+      "required_args": {
+        "path": "internal/compiler/lexer_state.go"
+      },
+      "arg_schema": {
+        "path": "string",
+        "start_line": "number",
+        "end_line": "number"
+      },
+      "expected_finish_reason": "tool_calls"
+    },
+    {
+      "id": "tc-07-search_symbol-planner",
+      "prompt": "Find every call site of Handlecost_model inside package planner before changing its signature.",
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "search_symbol",
+            "description": "Search for a symbol across the repository.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "symbol": {
+                  "type": "string"
+                },
+                "scope": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "symbol",
+                "scope"
+              ]
+            }
+          }
+        }
+      ],
+      "expected_tool": "search_symbol",
+      "required_args": {
+        "symbol": "Handlecost_model",
+        "scope": "planner"
+      },
+      "arg_schema": {
+        "symbol": "string",
+        "scope": "string"
+      },
+      "expected_finish_reason": "tool_calls"
+    },
+    {
+      "id": "tc-08-run_unit_test-runtime",
+      "prompt": "Execute the race-enabled unit test Testruntime8 in ./internal/runtime/... to confirm behavior.",
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "run_unit_test",
+            "description": "Run a Go unit test package with an optional -run regex.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "package": {
+                  "type": "string"
+                },
+                "pattern": {
+                  "type": "string"
+                },
+                "race": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "package",
+                "pattern",
+                "race"
+              ]
+            }
+          }
+        }
+      ],
+      "expected_tool": "run_unit_test",
+      "required_args": {
+        "package": "./internal/runtime/...",
+        "pattern": "Testruntime8"
+      },
+      "arg_schema": {
+        "package": "string",
+        "pattern": "string",
+        "race": "boolean"
+      },
+      "expected_finish_reason": "tool_calls"
+    },
+    {
+      "id": "tc-09-git_diff_stat-scheduler",
+      "prompt": "Check the diff statistics for internal/scheduler/priority_heap.go against ref v1.",
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "git_diff_stat",
+            "description": "Show git diff stat for a path against a base ref.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "base_ref": {
+                  "type": "string"
+                },
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "base_ref",
+                "path"
+              ]
+            }
+          }
+        }
+      ],
+      "expected_tool": "git_diff_stat",
+      "required_args": {
+        "base_ref": "v1",
+        "path": "internal/scheduler/priority_heap.go"
+      },
+      "arg_schema": {
+        "base_ref": "string",
+        "path": "string"
+      },
+      "expected_finish_reason": "tool_calls"
+    },
+    {
+      "id": "tc-10-emit_patch_note-storage",
+      "prompt": "Record a concise review note for storage/compactor with severity warn describing the missing nil check.",
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "emit_patch_note",
+            "description": "Attach a structured code-review note to a file.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "target": {
+                  "type": "string"
+                },
+                "severity": {
+                  "type": "string"
+                },
+                "summary": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "target",
+                "severity",
+                "summary"
+              ]
+            }
+          }
+        }
+      ],
+      "expected_tool": "emit_patch_note",
+      "required_args": {
+        "target": "storage/compactor",
+        "severity": "warn"
+      },
+      "arg_schema": {
+        "target": "string",
+        "severity": "string",
+        "summary": "string"
+      },
+      "expected_finish_reason": "tool_calls"
+    },
+    {
+      "id": "tc-11-read_file_range-network",
+      "prompt": "Inspect lines 43 through 78 of internal/network/frame_codec.go to trace the validation guard.",
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "read_file_range",
+            "description": "Read a line range from a repository file.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                },
+                "start_line": {
+                  "type": "integer"
+                },
+                "end_line": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "path",
+                "start_line",
+                "end_line"
+              ]
+            }
+          }
+        }
+      ],
+      "expected_tool": "read_file_range",
+      "required_args": {
+        "path": "internal/network/frame_codec.go"
+      },
+      "arg_schema": {
+        "path": "string",
+        "start_line": "number",
+        "end_line": "number"
+      },
+      "expected_finish_reason": "tool_calls"
+    },
+    {
+      "id": "tc-12-search_symbol-auth",
+      "prompt": "Find every call site of Handlekey_rotation inside package auth before changing its signature.",
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "search_symbol",
+            "description": "Search for a symbol across the repository.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "symbol": {
+                  "type": "string"
+                },
+                "scope": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "symbol",
+                "scope"
+              ]
+            }
+          }
+        }
+      ],
+      "expected_tool": "search_symbol",
+      "required_args": {
+        "symbol": "Handlekey_rotation",
+        "scope": "auth"
+      },
+      "arg_schema": {
+        "symbol": "string",
+        "scope": "string"
+      },
+      "expected_finish_reason": "tool_calls"
+    },
+    {
+      "id": "tc-13-run_unit_test-metrics",
+      "prompt": "Execute the race-enabled unit test Testmetrics13 in ./internal/metrics/... to confirm behavior.",
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "run_unit_test",
+            "description": "Run a Go unit test package with an optional -run regex.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "package": {
+                  "type": "string"
+                },
+                "pattern": {
+                  "type": "string"
+                },
+                "race": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "package",
+                "pattern",
+                "race"
+              ]
+            }
+          }
+        }
+      ],
+      "expected_tool": "run_unit_test",
+      "required_args": {
+        "package": "./internal/metrics/...",
+        "pattern": "Testmetrics13"
+      },
+      "arg_schema": {
+        "package": "string",
+        "pattern": "string",
+        "race": "boolean"
+      },
+      "expected_finish_reason": "tool_calls"
+    },
+    {
+      "id": "tc-14-git_diff_stat-compiler",
+      "prompt": "Check the diff statistics for internal/compiler/ast_binder.go against ref v1.",
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "git_diff_stat",
+            "description": "Show git diff stat for a path against a base ref.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "base_ref": {
+                  "type": "string"
+                },
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "base_ref",
+                "path"
+              ]
+            }
+          }
+        }
+      ],
+      "expected_tool": "git_diff_stat",
+      "required_args": {
+        "base_ref": "v1",
+        "path": "internal/compiler/ast_binder.go"
+      },
+      "arg_schema": {
+        "base_ref": "string",
+        "path": "string"
+      },
+      "expected_finish_reason": "tool_calls"
+    },
+    {
+      "id": "tc-15-emit_patch_note-planner",
+      "prompt": "Record a concise review note for planner/join_order with severity warn describing the missing nil check.",
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "emit_patch_note",
+            "description": "Attach a structured code-review note to a file.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "target": {
+                  "type": "string"
+                },
+                "severity": {
+                  "type": "string"
+                },
+                "summary": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "target",
+                "severity",
+                "summary"
+              ]
+            }
+          }
+        }
+      ],
+      "expected_tool": "emit_patch_note",
+      "required_args": {
+        "target": "planner/join_order",
+        "severity": "warn"
+      },
+      "arg_schema": {
+        "target": "string",
+        "severity": "string",
+        "summary": "string"
+      },
+      "expected_finish_reason": "tool_calls"
+    },
+    {
+      "id": "tc-16-read_file_range-runtime",
+      "prompt": "Inspect lines 58 through 93 of internal/runtime/arena_alloc.go to trace the validation guard.",
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "read_file_range",
+            "description": "Read a line range from a repository file.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                },
+                "start_line": {
+                  "type": "integer"
+                },
+                "end_line": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "path",
+                "start_line",
+                "end_line"
+              ]
+            }
+          }
+        }
+      ],
+      "expected_tool": "read_file_range",
+      "required_args": {
+        "path": "internal/runtime/arena_alloc.go"
+      },
+      "arg_schema": {
+        "path": "string",
+        "start_line": "number",
+        "end_line": "number"
+      },
+      "expected_finish_reason": "tool_calls"
+    },
+    {
+      "id": "tc-17-search_symbol-scheduler",
+      "prompt": "Find every call site of Handledispatch_loop inside package scheduler before changing its signature.",
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "search_symbol",
+            "description": "Search for a symbol across the repository.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "symbol": {
+                  "type": "string"
+                },
+                "scope": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "symbol",
+                "scope"
+              ]
+            }
+          }
+        }
+      ],
+      "expected_tool": "search_symbol",
+      "required_args": {
+        "symbol": "Handledispatch_loop",
+        "scope": "scheduler"
+      },
+      "arg_schema": {
+        "symbol": "string",
+        "scope": "string"
+      },
+      "expected_finish_reason": "tool_calls"
+    },
+    {
+      "id": "tc-18-run_unit_test-storage",
+      "prompt": "Execute the race-enabled unit test Teststorage18 in ./internal/storage/... to confirm behavior.",
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "run_unit_test",
+            "description": "Run a Go unit test package with an optional -run regex.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "package": {
+                  "type": "string"
+                },
+                "pattern": {
+                  "type": "string"
+                },
+                "race": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "package",
+                "pattern",
+                "race"
+              ]
+            }
+          }
+        }
+      ],
+      "expected_tool": "run_unit_test",
+      "required_args": {
+        "package": "./internal/storage/...",
+        "pattern": "Teststorage18"
+      },
+      "arg_schema": {
+        "package": "string",
+        "pattern": "string",
+        "race": "boolean"
+      },
+      "expected_finish_reason": "tool_calls"
+    },
+    {
+      "id": "tc-19-git_diff_stat-network",
+      "prompt": "Check the diff statistics for internal/network/backoff_timer.go against ref v1.",
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "git_diff_stat",
+            "description": "Show git diff stat for a path against a base ref.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "base_ref": {
+                  "type": "string"
+                },
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "base_ref",
+                "path"
+              ]
+            }
+          }
+        }
+      ],
+      "expected_tool": "git_diff_stat",
+      "required_args": {
+        "base_ref": "v1",
+        "path": "internal/network/backoff_timer.go"
+      },
+      "arg_schema": {
+        "base_ref": "string",
+        "path": "string"
+      },
+      "expected_finish_reason": "tool_calls"
+    },
+    {
+      "id": "tc-20-emit_patch_note-auth",
+      "prompt": "Record a concise review note for auth/scope_matcher with severity warn describing the missing nil check.",
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "emit_patch_note",
+            "description": "Attach a structured code-review note to a file.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "target": {
+                  "type": "string"
+                },
+                "severity": {
+                  "type": "string"
+                },
+                "summary": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "target",
+                "severity",
+                "summary"
+              ]
+            }
+          }
+        }
+      ],
+      "expected_tool": "emit_patch_note",
+      "required_args": {
+        "target": "auth/scope_matcher",
+        "severity": "warn"
+      },
+      "arg_schema": {
+        "target": "string",
+        "severity": "string",
+        "summary": "string"
+      },
+      "expected_finish_reason": "tool_calls"
+    },
+    {
+      "id": "tc-21-read_file_range-metrics",
+      "prompt": "Inspect lines 73 through 108 of internal/metrics/batch_flush.go to trace the validation guard.",
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "read_file_range",
+            "description": "Read a line range from a repository file.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                },
+                "start_line": {
+                  "type": "integer"
+                },
+                "end_line": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "path",
+                "start_line",
+                "end_line"
+              ]
+            }
+          }
+        }
+      ],
+      "expected_tool": "read_file_range",
+      "required_args": {
+        "path": "internal/metrics/batch_flush.go"
+      },
+      "arg_schema": {
+        "path": "string",
+        "start_line": "number",
+        "end_line": "number"
+      },
+      "expected_finish_reason": "tool_calls"
+    },
+    {
+      "id": "tc-22-search_symbol-compiler",
+      "prompt": "Find every call site of Handletype_solver inside package compiler before changing its signature.",
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "search_symbol",
+            "description": "Search for a symbol across the repository.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "symbol": {
+                  "type": "string"
+                },
+                "scope": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "symbol",
+                "scope"
+              ]
+            }
+          }
+        }
+      ],
+      "expected_tool": "search_symbol",
+      "required_args": {
+        "symbol": "Handletype_solver",
+        "scope": "compiler"
+      },
+      "arg_schema": {
+        "symbol": "string",
+        "scope": "string"
+      },
+      "expected_finish_reason": "tool_calls"
+    },
+    {
+      "id": "tc-23-run_unit_test-planner",
+      "prompt": "Execute the race-enabled unit test Testplanner23 in ./internal/planner/... to confirm behavior.",
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "run_unit_test",
+            "description": "Run a Go unit test package with an optional -run regex.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "package": {
+                  "type": "string"
+                },
+                "pattern": {
+                  "type": "string"
+                },
+                "race": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "package",
+                "pattern",
+                "race"
+              ]
+            }
+          }
+        }
+      ],
+      "expected_tool": "run_unit_test",
+      "required_args": {
+        "package": "./internal/planner/...",
+        "pattern": "Testplanner23"
+      },
+      "arg_schema": {
+        "package": "string",
+        "pattern": "string",
+        "race": "boolean"
+      },
+      "expected_finish_reason": "tool_calls"
+    },
+    {
+      "id": "tc-24-git_diff_stat-runtime",
+      "prompt": "Check the diff statistics for internal/runtime/signal_trap.go against ref v1.",
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "git_diff_stat",
+            "description": "Show git diff stat for a path against a base ref.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "base_ref": {
+                  "type": "string"
+                },
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "base_ref",
+                "path"
+              ]
+            }
+          }
+        }
+      ],
+      "expected_tool": "git_diff_stat",
+      "required_args": {
+        "base_ref": "v1",
+        "path": "internal/runtime/signal_trap.go"
+      },
+      "arg_schema": {
+        "base_ref": "string",
+        "path": "string"
+      },
+      "expected_finish_reason": "tool_calls"
+    },
+    {
+      "id": "tc-25-emit_patch_note-scheduler",
+      "prompt": "Record a concise review note for scheduler/retry_policy with severity warn describing the missing nil check.",
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "emit_patch_note",
+            "description": "Attach a structured code-review note to a file.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "target": {
+                  "type": "string"
+                },
+                "severity": {
+                  "type": "string"
+                },
+                "summary": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "target",
+                "severity",
+                "summary"
+              ]
+            }
+          }
+        }
+      ],
+      "expected_tool": "emit_patch_note",
+      "required_args": {
+        "target": "scheduler/retry_policy",
+        "severity": "warn"
+      },
+      "arg_schema": {
+        "target": "string",
+        "severity": "string",
+        "summary": "string"
+      },
+      "expected_finish_reason": "tool_calls"
+    },
+    {
+      "id": "tc-26-read_file_range-storage",
+      "prompt": "Inspect lines 88 through 123 of internal/storage/index_scan.go to trace the validation guard.",
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "read_file_range",
+            "description": "Read a line range from a repository file.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                },
+                "start_line": {
+                  "type": "integer"
+                },
+                "end_line": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "path",
+                "start_line",
+                "end_line"
+              ]
+            }
+          }
+        }
+      ],
+      "expected_tool": "read_file_range",
+      "required_args": {
+        "path": "internal/storage/index_scan.go"
+      },
+      "arg_schema": {
+        "path": "string",
+        "start_line": "number",
+        "end_line": "number"
+      },
+      "expected_finish_reason": "tool_calls"
+    },
+    {
+      "id": "tc-27-search_symbol-network",
+      "prompt": "Find every call site of Handletls_handshake inside package network before changing its signature.",
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "search_symbol",
+            "description": "Search for a symbol across the repository.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "symbol": {
+                  "type": "string"
+                },
+                "scope": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "symbol",
+                "scope"
+              ]
+            }
+          }
+        }
+      ],
+      "expected_tool": "search_symbol",
+      "required_args": {
+        "symbol": "Handletls_handshake",
+        "scope": "network"
+      },
+      "arg_schema": {
+        "symbol": "string",
+        "scope": "string"
+      },
+      "expected_finish_reason": "tool_calls"
+    },
+    {
+      "id": "tc-28-run_unit_test-auth",
+      "prompt": "Execute the race-enabled unit test Testauth28 in ./internal/auth/... to confirm behavior.",
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "run_unit_test",
+            "description": "Run a Go unit test package with an optional -run regex.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "package": {
+                  "type": "string"
+                },
+                "pattern": {
+                  "type": "string"
+                },
+                "race": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "package",
+                "pattern",
+                "race"
+              ]
+            }
+          }
+        }
+      ],
+      "expected_tool": "run_unit_test",
+      "required_args": {
+        "package": "./internal/auth/...",
+        "pattern": "Testauth28"
+      },
+      "arg_schema": {
+        "package": "string",
+        "pattern": "string",
+        "race": "boolean"
+      },
+      "expected_finish_reason": "tool_calls"
+    },
+    {
+      "id": "tc-29-git_diff_stat-metrics",
+      "prompt": "Check the diff statistics for internal/metrics/scrape_handler.go against ref v1.",
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "git_diff_stat",
+            "description": "Show git diff stat for a path against a base ref.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "base_ref": {
+                  "type": "string"
+                },
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "base_ref",
+                "path"
+              ]
+            }
+          }
+        }
+      ],
+      "expected_tool": "git_diff_stat",
+      "required_args": {
+        "base_ref": "v1",
+        "path": "internal/metrics/scrape_handler.go"
+      },
+      "arg_schema": {
+        "base_ref": "string",
+        "path": "string"
+      },
+      "expected_finish_reason": "tool_calls"
+    },
+    {
+      "id": "tc-30-emit_patch_note-compiler",
+      "prompt": "Record a concise review note for compiler/ir_emitter with severity warn describing the missing nil check.",
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "emit_patch_note",
+            "description": "Attach a structured code-review note to a file.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "target": {
+                  "type": "string"
+                },
+                "severity": {
+                  "type": "string"
+                },
+                "summary": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "target",
+                "severity",
+                "summary"
+              ]
+            }
+          }
+        }
+      ],
+      "expected_tool": "emit_patch_note",
+      "required_args": {
+        "target": "compiler/ir_emitter",
+        "severity": "warn"
+      },
+      "arg_schema": {
+        "target": "string",
+        "severity": "string",
+        "summary": "string"
+      },
+      "expected_finish_reason": "tool_calls"
+    }
+  ],
+  "soak_turns": [
+    "[turn 001] Trace error propagation when upstream returns deadline exceeded in internal/scheduler/queue.go (focus: revision 10, shard 1).",
+    "[turn 002] Summarize concurrency ownership of mutex-guarded fields in internal/storage/wal_writer.go (focus: revision 11, shard 2).",
+    "[turn 003] Propose a minimal table-driven edge-case test for internal/network/conn_pool.go (focus: revision 12, shard 3).",
+    "[turn 004] Identify redundant heap allocations along the hot path of internal/auth/token_store.go (focus: revision 13, shard 4).",
+    "[turn 005] Check whether context cancellation stops background goroutines in internal/metrics/label_intern.go (focus: revision 14, shard 5).",
+    "[turn 006] Compare retry jitter bounds against timeout budget inside internal/compiler/ast_binder.go (focus: revision 15, shard 6).",
+    "[turn 007] Audit integer narrowing and overflow assumptions around internal/planner/join_order.go (focus: revision 16, shard 7).",
+    "[turn 008] Verify deterministic map iteration ordering before serialization in internal/runtime/arena_alloc.go (focus: revision 17, shard 1).",
+    "[turn 009] Confirm resource cleanup on early error return in internal/scheduler/dispatch_loop.go (focus: revision 18, shard 2).",
+    "[turn 010] Outline backwards-compatible schema migration steps for internal/storage/snapshot_reader.go (focus: revision 19, shard 3).",
+    "[turn 011] Check boundary handling for empty slices and zero-length buffers in internal/network/backoff_timer.go (focus: revision 20, shard 4).",
+    "[turn 012] Verify structured log fields never include raw credential values in internal/auth/scope_matcher.go (focus: revision 21, shard 5).",
+    "[turn 013] Review lock ordering to rule out AB-BA deadlocks across internal/metrics/scrape_handler.go (focus: revision 22, shard 6).",
+    "[turn 014] Estimate worst-case memory retention during burst traffic in internal/compiler/ir_emitter.go (focus: revision 23, shard 7).",
+    "[turn 015] Check whether partial writes leave corrupt temp files in internal/planner/range_prune.go (focus: revision 24, shard 1).",
+    "[turn 016] Trace error propagation when upstream returns deadline exceeded in internal/runtime/shutdown_hook.go (focus: revision 25, shard 2).",
+    "[turn 017] Summarize concurrency ownership of mutex-guarded fields in internal/scheduler/queue.go (focus: revision 26, shard 3).",
+    "[turn 018] Propose a minimal table-driven edge-case test for internal/storage/wal_writer.go (focus: revision 27, shard 4).",
+    "[turn 019] Identify redundant heap allocations along the hot path of internal/network/conn_pool.go (focus: revision 28, shard 5).",
+    "[turn 020] Check whether context cancellation stops background goroutines in internal/auth/token_store.go (focus: revision 29, shard 6).",
+    "[turn 021] Compare retry jitter bounds against timeout budget inside internal/metrics/label_intern.go (focus: revision 30, shard 7).",
+    "[turn 022] Audit integer narrowing and overflow assumptions around internal/compiler/ast_binder.go (focus: revision 31, shard 1).",
+    "[turn 023] Verify deterministic map iteration ordering before serialization in internal/planner/join_order.go (focus: revision 32, shard 2).",
+    "[turn 024] Confirm resource cleanup on early error return in internal/runtime/arena_alloc.go (focus: revision 33, shard 3).",
+    "[turn 025] Outline backwards-compatible schema migration steps for internal/scheduler/dispatch_loop.go (focus: revision 34, shard 4).",
+    "[turn 026] Check boundary handling for empty slices and zero-length buffers in internal/storage/snapshot_reader.go (focus: revision 35, shard 5).",
+    "[turn 027] Verify structured log fields never include raw credential values in internal/network/backoff_timer.go (focus: revision 36, shard 6).",
+    "[turn 028] Review lock ordering to rule out AB-BA deadlocks across internal/auth/scope_matcher.go (focus: revision 37, shard 7).",
+    "[turn 029] Estimate worst-case memory retention during burst traffic in internal/metrics/scrape_handler.go (focus: revision 38, shard 1).",
+    "[turn 030] Check whether partial writes leave corrupt temp files in internal/compiler/ir_emitter.go (focus: revision 39, shard 2).",
+    "[turn 031] Trace error propagation when upstream returns deadline exceeded in internal/planner/range_prune.go (focus: revision 40, shard 3).",
+    "[turn 032] Summarize concurrency ownership of mutex-guarded fields in internal/runtime/shutdown_hook.go (focus: revision 41, shard 4).",
+    "[turn 033] Propose a minimal table-driven edge-case test for internal/scheduler/queue.go (focus: revision 42, shard 5).",
+    "[turn 034] Identify redundant heap allocations along the hot path of internal/storage/wal_writer.go (focus: revision 43, shard 6).",
+    "[turn 035] Check whether context cancellation stops background goroutines in internal/network/conn_pool.go (focus: revision 44, shard 7).",
+    "[turn 036] Compare retry jitter bounds against timeout budget inside internal/auth/token_store.go (focus: revision 45, shard 1).",
+    "[turn 037] Audit integer narrowing and overflow assumptions around internal/metrics/label_intern.go (focus: revision 46, shard 2).",
+    "[turn 038] Verify deterministic map iteration ordering before serialization in internal/compiler/ast_binder.go (focus: revision 47, shard 3).",
+    "[turn 039] Confirm resource cleanup on early error return in internal/planner/join_order.go (focus: revision 48, shard 4).",
+    "[turn 040] Outline backwards-compatible schema migration steps for internal/runtime/arena_alloc.go (focus: revision 49, shard 5).",
+    "[turn 041] Check boundary handling for empty slices and zero-length buffers in internal/scheduler/dispatch_loop.go (focus: revision 50, shard 6).",
+    "[turn 042] Verify structured log fields never include raw credential values in internal/storage/snapshot_reader.go (focus: revision 51, shard 7).",
+    "[turn 043] Review lock ordering to rule out AB-BA deadlocks across internal/network/backoff_timer.go (focus: revision 52, shard 1).",
+    "[turn 044] Estimate worst-case memory retention during burst traffic in internal/auth/scope_matcher.go (focus: revision 53, shard 2).",
+    "[turn 045] Check whether partial writes leave corrupt temp files in internal/metrics/scrape_handler.go (focus: revision 54, shard 3).",
+    "[turn 046] Trace error propagation when upstream returns deadline exceeded in internal/compiler/ir_emitter.go (focus: revision 55, shard 4).",
+    "[turn 047] Summarize concurrency ownership of mutex-guarded fields in internal/planner/range_prune.go (focus: revision 56, shard 5).",
+    "[turn 048] Propose a minimal table-driven edge-case test for internal/runtime/shutdown_hook.go (focus: revision 57, shard 6).",
+    "[turn 049] Identify redundant heap allocations along the hot path of internal/scheduler/queue.go (focus: revision 58, shard 7).",
+    "[turn 050] Check whether context cancellation stops background goroutines in internal/storage/wal_writer.go (focus: revision 59, shard 1).",
+    "[turn 051] Compare retry jitter bounds against timeout budget inside internal/network/conn_pool.go (focus: revision 60, shard 2).",
+    "[turn 052] Audit integer narrowing and overflow assumptions around internal/auth/token_store.go (focus: revision 61, shard 3).",
+    "[turn 053] Verify deterministic map iteration ordering before serialization in internal/metrics/label_intern.go (focus: revision 62, shard 4).",
+    "[turn 054] Confirm resource cleanup on early error return in internal/compiler/ast_binder.go (focus: revision 63, shard 5).",
+    "[turn 055] Outline backwards-compatible schema migration steps for internal/planner/join_order.go (focus: revision 64, shard 6).",
+    "[turn 056] Check boundary handling for empty slices and zero-length buffers in internal/runtime/arena_alloc.go (focus: revision 65, shard 7).",
+    "[turn 057] Verify structured log fields never include raw credential values in internal/scheduler/dispatch_loop.go (focus: revision 66, shard 1).",
+    "[turn 058] Review lock ordering to rule out AB-BA deadlocks across internal/storage/snapshot_reader.go (focus: revision 67, shard 2).",
+    "[turn 059] Estimate worst-case memory retention during burst traffic in internal/network/backoff_timer.go (focus: revision 68, shard 3).",
+    "[turn 060] Check whether partial writes leave corrupt temp files in internal/auth/scope_matcher.go (focus: revision 69, shard 4).",
+    "[turn 061] Trace error propagation when upstream returns deadline exceeded in internal/metrics/scrape_handler.go (focus: revision 70, shard 5).",
+    "[turn 062] Summarize concurrency ownership of mutex-guarded fields in internal/compiler/ir_emitter.go (focus: revision 71, shard 6).",
+    "[turn 063] Propose a minimal table-driven edge-case test for internal/planner/range_prune.go (focus: revision 72, shard 7).",
+    "[turn 064] Identify redundant heap allocations along the hot path of internal/runtime/shutdown_hook.go (focus: revision 73, shard 1).",
+    "[turn 065] Check whether context cancellation stops background goroutines in internal/scheduler/queue.go (focus: revision 74, shard 2).",
+    "[turn 066] Compare retry jitter bounds against timeout budget inside internal/storage/wal_writer.go (focus: revision 75, shard 3).",
+    "[turn 067] Audit integer narrowing and overflow assumptions around internal/network/conn_pool.go (focus: revision 76, shard 4).",
+    "[turn 068] Verify deterministic map iteration ordering before serialization in internal/auth/token_store.go (focus: revision 77, shard 5).",
+    "[turn 069] Confirm resource cleanup on early error return in internal/metrics/label_intern.go (focus: revision 78, shard 6).",
+    "[turn 070] Outline backwards-compatible schema migration steps for internal/compiler/ast_binder.go (focus: revision 79, shard 7).",
+    "[turn 071] Check boundary handling for empty slices and zero-length buffers in internal/planner/join_order.go (focus: revision 80, shard 1).",
+    "[turn 072] Verify structured log fields never include raw credential values in internal/runtime/arena_alloc.go (focus: revision 81, shard 2).",
+    "[turn 073] Review lock ordering to rule out AB-BA deadlocks across internal/scheduler/dispatch_loop.go (focus: revision 82, shard 3).",
+    "[turn 074] Estimate worst-case memory retention during burst traffic in internal/storage/snapshot_reader.go (focus: revision 83, shard 4).",
+    "[turn 075] Check whether partial writes leave corrupt temp files in internal/network/backoff_timer.go (focus: revision 84, shard 5).",
+    "[turn 076] Trace error propagation when upstream returns deadline exceeded in internal/auth/scope_matcher.go (focus: revision 85, shard 6).",
+    "[turn 077] Summarize concurrency ownership of mutex-guarded fields in internal/metrics/scrape_handler.go (focus: revision 86, shard 7).",
+    "[turn 078] Propose a minimal table-driven edge-case test for internal/compiler/ir_emitter.go (focus: revision 87, shard 1).",
+    "[turn 079] Identify redundant heap allocations along the hot path of internal/planner/range_prune.go (focus: revision 88, shard 2).",
+    "[turn 080] Check whether context cancellation stops background goroutines in internal/runtime/shutdown_hook.go (focus: revision 89, shard 3).",
+    "[turn 081] Compare retry jitter bounds against timeout budget inside internal/scheduler/queue.go (focus: revision 90, shard 4).",
+    "[turn 082] Audit integer narrowing and overflow assumptions around internal/storage/wal_writer.go (focus: revision 91, shard 5).",
+    "[turn 083] Verify deterministic map iteration ordering before serialization in internal/network/conn_pool.go (focus: revision 92, shard 6).",
+    "[turn 084] Confirm resource cleanup on early error return in internal/auth/token_store.go (focus: revision 93, shard 7).",
+    "[turn 085] Outline backwards-compatible schema migration steps for internal/metrics/label_intern.go (focus: revision 94, shard 1).",
+    "[turn 086] Check boundary handling for empty slices and zero-length buffers in internal/compiler/ast_binder.go (focus: revision 95, shard 2).",
+    "[turn 087] Verify structured log fields never include raw credential values in internal/planner/join_order.go (focus: revision 96, shard 3).",
+    "[turn 088] Review lock ordering to rule out AB-BA deadlocks across internal/runtime/arena_alloc.go (focus: revision 97, shard 4).",
+    "[turn 089] Estimate worst-case memory retention during burst traffic in internal/scheduler/dispatch_loop.go (focus: revision 98, shard 5).",
+    "[turn 090] Check whether partial writes leave corrupt temp files in internal/storage/snapshot_reader.go (focus: revision 99, shard 6).",
+    "[turn 091] Trace error propagation when upstream returns deadline exceeded in internal/network/backoff_timer.go (focus: revision 100, shard 7).",
+    "[turn 092] Summarize concurrency ownership of mutex-guarded fields in internal/auth/scope_matcher.go (focus: revision 101, shard 1).",
+    "[turn 093] Propose a minimal table-driven edge-case test for internal/metrics/scrape_handler.go (focus: revision 102, shard 2).",
+    "[turn 094] Identify redundant heap allocations along the hot path of internal/compiler/ir_emitter.go (focus: revision 103, shard 3).",
+    "[turn 095] Check whether context cancellation stops background goroutines in internal/planner/range_prune.go (focus: revision 104, shard 4).",
+    "[turn 096] Compare retry jitter bounds against timeout budget inside internal/runtime/shutdown_hook.go (focus: revision 105, shard 5).",
+    "[turn 097] Audit integer narrowing and overflow assumptions around internal/scheduler/queue.go (focus: revision 106, shard 6).",
+    "[turn 098] Verify deterministic map iteration ordering before serialization in internal/storage/wal_writer.go (focus: revision 107, shard 7).",
+    "[turn 099] Confirm resource cleanup on early error return in internal/network/conn_pool.go (focus: revision 108, shard 1).",
+    "[turn 100] Outline backwards-compatible schema migration steps for internal/auth/token_store.go (focus: revision 109, shard 2).",
+    "[turn 101] Check boundary handling for empty slices and zero-length buffers in internal/metrics/label_intern.go (focus: revision 110, shard 3).",
+    "[turn 102] Verify structured log fields never include raw credential values in internal/compiler/ast_binder.go (focus: revision 111, shard 4).",
+    "[turn 103] Review lock ordering to rule out AB-BA deadlocks across internal/planner/join_order.go (focus: revision 112, shard 5).",
+    "[turn 104] Estimate worst-case memory retention during burst traffic in internal/runtime/arena_alloc.go (focus: revision 113, shard 6).",
+    "[turn 105] Check whether partial writes leave corrupt temp files in internal/scheduler/dispatch_loop.go (focus: revision 114, shard 7)."
+  ]
+}

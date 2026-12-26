@@ -216,6 +216,20 @@ func TestCollectGPUAndLiveP2P(t *testing.T) {
 	}
 }
 
+func TestParseProbeOutputPinnedAndSeqRead(t *testing.T) {
+	raw := "noise line\n" + `{"p2p_matrix":[[true,false],[false,true]],"rlimit_memlock_bytes":2147483648,"cuda_pinned_max_mib":2048,"input_seq_read_mib_s":172.45,"input_rand_4k_mib_s":31.2,"input_rand_256k_mib_s":148.9}` + "\n"
+	out, err := collect.ParseProbeOutput(raw)
+	if err != nil {
+		t.Fatalf("ParseProbeOutput: %v", err)
+	}
+	if out.CUDAPinnedMaxMiB != 2048 || out.InputSeqReadMiBS != 172.45 || out.InputRand4KMiBS != 31.2 || out.InputRand256KMiBS != 148.9 {
+		t.Fatalf("unexpected probe output: %+v", out)
+	}
+	if out.RLimitMemlockBytes != 2147483648 {
+		t.Fatalf("unexpected rlimit_memlock_bytes: %d", out.RLimitMemlockBytes)
+	}
+}
+
 func readClientFrame(br *bufio.Reader) ([]byte, error) {
 	var h [14]byte
 	if _, err := io.ReadFull(br, h[:2]); err != nil {
