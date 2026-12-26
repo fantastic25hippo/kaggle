@@ -43,7 +43,7 @@ type VerifyResult struct {
 }
 
 // localBenchPython is strictly <= 40 lines for TestRepoHygiene.
-const localBenchPython = `import json, sys, time, urllib.request
+const localBenchPython = `import json, sys, time, urllib.request, urllib.error
 base = "http://127.0.0.1:8080"
 def post(path, body):
     req = urllib.request.Request(base + path, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
@@ -63,13 +63,22 @@ for tc in payload.get("tool_cases", []):
     msg = ch.get("message") or {}
     tcs = [{"name": t["function"]["name"], "arguments": t["function"]["arguments"]} for t in (msg.get("tool_calls") or []) if "function" in t]
     out["tools"].append({"finish_reason": ch.get("finish_reason", ""), "tool_calls": tcs})
+hist = []
 for turn in payload.get("soak_turns", []):
+    hist.append({"role": "user", "content": turn})
     try:
-        post("/v1/chat/completions", {"messages": [{"role": "user", "content": turn}], "max_tokens": 64, "temperature": 0})
+        d, _ = post("/v1/chat/completions", {"messages": hist, "max_tokens": 64, "temperature": 0})
+        reply = (d.get("choices") or [{}])[0].get("message", {}).get("content", "")
+        hist.append({"role": "assistant", "content": reply})
         out["soak_ok"] += 1
-    except TimeoutError:
-        out["soak_timeout"] += 1
+    except (TimeoutError, urllib.error.URLError) as e:
+        hist.pop()
+        if isinstance(e, TimeoutError) or isinstance(getattr(e, "reason", None), TimeoutError):
+            out["soak_timeout"] += 1
+        else:
+            out["soak_http_err"] += 1
     except Exception:
+        hist.pop()
         out["soak_http_err"] += 1
 print(json.dumps(out))`
 
