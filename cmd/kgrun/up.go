@@ -266,6 +266,9 @@ func runUp(args []string) int {
 			}
 		}
 		if be != nil {
+			if engineLog != "" {
+				flog.Error("engine_stderr_tail", "event", "engine_stderr_tail", "stderr_tail", engineLog)
+			}
 			return fail("up_bootstrap_failed", "", sec.ScrubError(be).Error(), be)
 		}
 		resp.UpTimingsMS.StageFilesMS, resp.UpTimingsMS.SupervisorStartMS = bs.StageFilesMS, bs.SupervisorStartMS
@@ -346,7 +349,10 @@ func runUp(args []string) int {
 				flog.Warn("runlog_save_failed", "event", "runlog_save_failed", "err", sec.ScrubError(serr))
 			}
 			_ = writeJSON(resp)
-			return map[bool]int{true: 0, false: 1}[resp.Ready]
+			if !resp.Ready {
+				return 1
+			}
+			return 0
 		}
 		_ = cmd.Process.Kill()
 		if !sd {

@@ -302,13 +302,13 @@ func TestCollectGPUUsesCtypesCUDARTProbe(t *testing.T) {
 	if strings.Contains(seenProbe, "import torch") {
 		t.Fatalf("inline probe must not import torch: %s", seenProbe)
 	}
-	for _, want := range []string{`ctypes.CDLL("libcudart.so")`, "cudaGetDeviceCount", "cudaDeviceCanAccessPeer", "cudaHostAlloc"} {
+	for _, want := range []string{`find_library("cudart")`, "libcudart.so.12", "cudaGetDeviceCount", "cudaDeviceCanAccessPeer", "cudaHostAlloc"} {
 		if !strings.Contains(seenProbe, want) {
 			t.Fatalf("inline probe missing %q: %s", want, seenProbe)
 		}
 	}
-	if strings.Count(seenProbe, `ctypes.CDLL("libcudart.so")`) != 1 {
-		t.Fatalf("expected single libcudart.so handle in probe: %s", seenProbe)
+	if strings.Count(seenProbe, "ctypes.CDLL(") != 1 {
+		t.Fatalf("expected single ctypes.CDLL( handle in probe: %s", seenProbe)
 	}
 	if !art.LiveP2P() || art.Host.CUDAPinnedMaxMiB != 512 {
 		t.Fatalf("unexpected GPUArtifact: liveP2P=%v pinned=%d", art.LiveP2P(), art.Host.CUDAPinnedMaxMiB)
