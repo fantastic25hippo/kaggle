@@ -4,11 +4,11 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
-	"github.com/fantastic25hippo/kaggle/internal/remoteboot"
-	"github.com/fantastic25hippo/kaggle/internal/secreturl"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -18,7 +18,52 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/fantastic25hippo/kaggle/internal/collect"
+	"github.com/fantastic25hippo/kaggle/internal/config"
+	"github.com/fantastic25hippo/kaggle/internal/jws"
+	"github.com/fantastic25hippo/kaggle/internal/plan"
+	"github.com/fantastic25hippo/kaggle/internal/supervisor"
+	"github.com/fantastic25hippo/kaggle/internal/secreturl"
 )
+
+func defaultRuntimeFile(name, fallback string) string {
+	if dir := os.Getenv("XDG_RUNTIME_DIR"); dir != "" {
+		return filepath.Join(dir, name)
+	}
+	return fallback
+}
+
+// openNoFollow creates/opens a regular file without following symlinks (O_NOFOLLOW).
+func openNoFollow(path string, flags int, perm os.FileMode) (*os.File, error) {
+	if fi, err := os.Lstat(path); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("refusing symlink: %s", path)
+		}
+		if !fi.Mode().IsRegular() {
+			return nil, fmt.Errorf("not a regular file: %s", path)
+		}
+	} else if !os.IsNotExist(err) {
+		return nil, err
+	}
+	f, err := os.OpenFile(path, flags|syscall.O_NOFOLLOW, perm)
+	if err != nil {
+		return nil, err
+	}
+	return f, nil
+}
+
+func writeFileNoFollow(path string, data []byte, perm os.FileMode) error {
+	f, err := openNoFollow(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if _, err := f.Write(data); err != nil {
+		return err
+	}
+	return f.Chmod(perm)
+}
 
 func clipIO(clearTool string) (string, string, bool, error) {
 	if clearTool != "" {
@@ -35,6 +80,7 @@ func clipIO(clearTool string) (string, string, bool, error) {
 	}
 	return "", "", false, nil
 }
+
 func resolveSecret(fromClip, saveMode bool) (*secreturl.SecretURL, error) {
 	urlPath, tool, sec, err := secreturl.RuntimeURLPath(), "", (*secreturl.SecretURL)(nil), error(nil)
 	if saveMode && urlPath == "" {
@@ -70,6 +116,7 @@ func resolveSecret(fromClip, saveMode bool) (*secreturl.SecretURL, error) {
 	}
 	return sec, nil
 }
+
 func runSaveURL(args []string) int {
 	if len(args) != 0 {
 		return die(2, "usage: kgrun save-url")
@@ -80,12 +127,42 @@ func runSaveURL(args []string) int {
 	fmt.Println(`{"saved":true}`)
 	return 0
 }
+
+type upResponse struct {
+	Ready         bool                  `json:"ready"`
+	Listen        string                `json:"listen"`
+	Bootstrapped  bool                  `json:"bootstrapped"`
+	Noop          bool                  `json:"noop,omitempty"`
+	PlanSHA256    string                `json:"plan_sha256,omitempty"`
+	HardwareID    string                `json:"hardware_id,omitempty"`
+	EngineID      string                `json:"engine_id,omitempty"`
+	ModelID       string                `json:"model_id,omitempty"`
+	LiveP2P       bool                  `json:"live_p2p,omitempty"`
+	LocalBound    bool                  `json:"local_bound"`
+	UpstreamReady bool                  `json:"upstream_ready"`
+	Boot          *collect.BootArtifact `json:"boot,omitempty"`
+	GPU           *collect.GPUArtifact  `json:"gpu,omitempty"`
+}
+
 func runUp(args []string) int {
 	fs := flag.NewFlagSet("up", flag.ContinueOnError)
-	listen, logPath, pidPath := fs.String("listen", "127.0.0.1:18080", ""), fs.String("log", "/tmp/kgrun.log", ""), fs.String("pidfile", "/tmp/kgrun.pid", "")
-	fromClip, skipBoot, bootTO := fs.Bool("from-clipboard", false, ""), fs.Bool("skip-bootstrap", false, ""), fs.Duration("bootstrap-timeout", remoteboot.DefaultBootstrapTimeout, "")
-	model, kvType, ctxSize, reconf := fs.String("model", "", ""), fs.String("kv-type", "", ""), fs.Int("ctx", 0, ""), fs.Bool("reconfigure", false, "")
-	if fs.Parse(args) != nil || fs.NArg() > 0 || secreturl.ValidateLoopbackListen(*listen) != nil || !validUp(*model, *ctxSize, *kvType, *skipBoot, *reconf) {
+	listen := fs.String("listen", "127.0.0.1:18080", "loopback listen address")
+	logPath := fs.String("log", defaultRuntimeFile("kgrun.log", "/tmp/kgrun.log"), "local proxy log path")
+	pidPath := fs.String("pidfile", defaultRuntimeFile("kgrun.pid", "/tmp/kgrun.pid"), "local proxy pidfile path")
+	fromClip := fs.Bool("from-clipboard", false, "read Kaggle URL from clipboard")
+	skipBoot := fs.Bool("skip-bootstrap", false, "skip remote probe/bootstrap")
+	bootTO := fs.Duration("bootstrap-timeout", 3*time.Minute, "remote bootstrap timeout")
+	model := fs.String("model", "", "model cartridge id")
+	engine := fs.String("engine", "", "engine config id")
+	hardware := fs.String("hardware", "", "hardware config id")
+	suite := fs.String("suite", "", "suite config id")
+	configsDir := fs.String("configs-dir", "configs", "path to configs directory")
+	kvType := fs.String("kv-type", "", "KV cache dtype override")
+	ctxSize := fs.Int("ctx", 0, "context size override")
+	force := fs.Bool("force", false, "force restart even if plan_sha256 matches")
+	reconf := fs.Bool("reconfigure", false, "legacy alias for --force")
+	_ = fs.Bool("json", true, "output JSON")
+	if fs.Parse(args) != nil || fs.NArg() > 0 || secreturl.ValidateLoopbackListen(*listen) != nil || !validUp(*model, *ctxSize, *kvType, *skipBoot, *reconf || *force) {
 		return die(2, "invalid flags or arguments")
 	}
 	sec, err := resolveSecret(*fromClip, false)
@@ -93,43 +170,145 @@ func runUp(args []string) int {
 		return die(1, err)
 	}
 	started := time.Now()
-	lf, e2 := os.OpenFile(*logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
-	exe, e1 := os.Executable()
-	if e2 != nil || e1 != nil {
-		return die(1, "cannot open log or executable")
+	if err := os.MkdirAll(filepath.Dir(*logPath), 0o700); err != nil {
+		return die(1, "cannot create log dir")
+	}
+	if err := os.MkdirAll(filepath.Dir(*pidPath), 0o700); err != nil {
+		return die(1, "cannot create pidfile dir")
+	}
+	lf, e2 := openNoFollow(*logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if e2 != nil {
+		return die(1, fmt.Sprintf("cannot open log file: %v", e2))
 	}
 	defer lf.Close()
-	flog, modelVal, kvVal, bootstrapped := newLogger(lf), cmp.Or(*model, "default"), cmp.Or(*kvType, "default"), false
+	// Verify pidfile path is not a symlink before launching or locking.
+	if fi, err := os.Lstat(*pidPath); err == nil && (fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular()) {
+		return die(1, fmt.Sprintf("refusing non-regular or symlink pidfile: %s", *pidPath))
+	}
+	exe, e1 := os.Executable()
+	if e1 != nil {
+		return die(1, "cannot locate executable")
+	}
+	flog := newLogger(lf)
+	modelVal := cmp.Or(*model, "default")
 	fail := func(ev, launcher, msg string, e error) int {
 		flog.Error(ev, "event", ev, "listen", *listen, "model", modelVal, "launcher", launcher, "duration_ms", time.Since(started).Milliseconds(), "err", sec.ScrubError(e))
 		return die(1, msg)
 	}
-	flog.Info("up_start", "event", "up_start", "listen", *listen, "model", modelVal, "ctx", *ctxSize, "kv_type", kvVal, "reconfigure", *reconf || *model != "" || *ctxSize > 0 || *kvType != "", "skip_bootstrap", *skipBoot)
+
+	kvVal := cmp.Or(*kvType, "f16")
+	resp := upResponse{Listen: *listen}
+	flog.Info("up_start", "event", "up_start", "listen", *listen, "model", modelVal, "ctx", *ctxSize, "kv_type", kvVal, "reconfigure", *force || *reconf, "force", *force || *reconf, "skip_bootstrap", *skipBoot)
+
 	if !*skipBoot {
-		res, be := remoteboot.EnsureHealthy(context.Background(), sec, remoteboot.Options{Timeout: *bootTO, Model: *model, Ctx: *ctxSize, KVType: *kvType, Reconfigure: *reconf})
-		bootstrapped = res.Bootstrapped
-		if be != nil {
-			return fail("up_bootstrap_failed", "", sec.ScrubError(be).Error(), be)
+		ctx, cancel := context.WithTimeout(context.Background(), *bootTO)
+		defer cancel()
+		hc := sec.HTTPClient(nil, 30*time.Second)
+		jc := jws.New(sec, hc)
+		kid, err := jc.EnsureKernel(ctx)
+		if err != nil {
+			return fail("up_bootstrap_failed", "", sec.ScrubError(err).Error(), err)
 		}
-	}
-	isKg := func(pid int) bool {
-		cl, _ := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
-		cm, _ := os.ReadFile(fmt.Sprintf("/proc/%d/comm", pid))
-		return (len(cl) > 0 && filepath.Base(string(bytes.SplitN(cl, []byte{0}, 2)[0])) == "kgrun") || strings.TrimSpace(string(cm)) == "kgrun"
-	}
-	b, _ := os.ReadFile(*pidPath)
-	if pid, pe := strconv.Atoi(strings.TrimSpace(string(b))); pe == nil && pid > 0 && pid != os.Getpid() && isKg(pid) {
-		p, _ := os.FindProcess(pid)
-		_ = p.Signal(syscall.SIGTERM)
-		for dl := time.Now().Add(2 * time.Second); time.Now().Before(dl) && p.Signal(syscall.Signal(0)) == nil; time.Sleep(50 * time.Millisecond) {
+		bundle, err := config.Load(*configsDir, config.LoadOptions{})
+		if err != nil {
+			return fail("up_config_failed", "", sec.ScrubError(err).Error(), err)
 		}
-		if p.Signal(syscall.Signal(0)) == nil && isKg(pid) {
-			_ = p.Signal(syscall.SIGKILL)
+		runID := time.Now().UTC().Format("20060102T150405Z")
+		gpuArt, gpuErr := collect.CollectGPU(ctx, jc, kid, collect.GPUCollectOptions{
+			RunID:   runID,
+			Timeout: 30 * time.Second,
+		})
+		if gpuErr == nil {
+			resp.GPU = gpuArt
+			resp.LiveP2P = gpuArt.LiveP2P()
 		}
+		req := plan.Request{
+			HardwareID:  *hardware,
+			EngineID:    *engine,
+			ModelID:     *model,
+			SuiteID:     *suite,
+			LiveP2P:     resp.LiveP2P,
+			CtxOverride: *ctxSize,
+		}
+		if *kvType != "" {
+			req.ParamOverrides = map[string]any{"kv_type": *kvType}
+		}
+		rp, err := plan.Compile(bundle, req)
+		if err != nil {
+			return fail("up_plan_failed", "", sec.ScrubError(err).Error(), err)
+		}
+		resp.PlanSHA256 = rp.PlanSHA256
+		resp.HardwareID = rp.HardwareID
+		resp.EngineID = rp.EngineID
+		resp.ModelID = rp.ModelID
+		if resp.GPU != nil {
+			resp.GPU.PlanSHA256 = rp.PlanSHA256
+		}
+
+		checkUpstreamHealth := func() bool {
+			hreq, he := sec.NewRequest(ctx, http.MethodGet, "/proxy/8080/health", "", nil)
+			if he != nil {
+				return false
+			}
+			hresp, he := hc.Do(hreq)
+			if he != nil {
+				return false
+			}
+			_ = hresp.Body.Close()
+			return hresp.StatusCode == http.StatusOK
+		}
+
+		var curBoot remoteBootFile
+		var curRaw string
+		if bRes, be := jc.ExecShell(ctx, kid, "cat /tmp/kgrun/state/boot.json 2>/dev/null || true", 15*time.Second); be == nil {
+			curRaw = strings.TrimSpace(bRes.Stdout)
+			if curRaw != "" {
+				_ = json.Unmarshal([]byte(curRaw), &curBoot)
+			}
+		}
+		if !*force && !*reconf && curBoot.State == "READY" && curBoot.PlanSHA256 == rp.PlanSHA256 && checkUpstreamHealth() {
+			resp.Noop = true
+			resp.Bootstrapped = false
+			resp.UpstreamReady = true
+			if ba, be := collect.AssembleBoot(rp, []byte(curRaw), "", runID); be == nil {
+				resp.Boot = ba
+			}
+		} else {
+			if curBoot.PID > 0 || curBoot.DmonPID > 0 {
+				_, _ = jc.ExecShell(ctx, kid, stopRemoteScript(curBoot), 15*time.Second)
+			}
+			bs, be := supervisor.StageAndStart(ctx, jc, kid, rp, bundle, supervisor.StageConfig{})
+			if be != nil {
+				return fail("up_bootstrap_failed", "", sec.ScrubError(be).Error(), be)
+			}
+			bsBytes, _ := json.Marshal(bs)
+			if ba, ae := collect.AssembleBoot(rp, bsBytes, "", runID); ae == nil {
+				resp.Boot = ba
+			}
+			resp.Bootstrapped = true
+			resp.UpstreamReady = checkUpstreamHealth() || (bs != nil && bs.State == "READY")
+		}
+	} else {
+		resp.UpstreamReady = true
 	}
+
+	// Acquire exclusive flock while replacing the local proxy pidfile.
+	lockPath := *pidPath + ".lock"
+	lockFile, le := openNoFollow(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if le != nil {
+		return fail("up_lock_failed", "", fmt.Sprintf("cannot open lockfile: %v", le), le)
+	}
+	defer lockFile.Close()
+	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		return fail("up_lock_busy", "", "another kgrun up holds the lock", err)
+	}
+	defer func() { _ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN) }()
+
+	// If existing local proxy is already alive and bound, reuse it when possible, otherwise restart.
+	_, _ = stopLocalProxy(*pidPath)
+
 	env := slices.DeleteFunc(os.Environ(), func(kv string) bool { return strings.HasPrefix(kv, secreturl.EnvVar+"=") })
 	useSD := os.Getenv("KGRUN_NO_SYSTEMD") != "1" && func() bool { _, e := exec.LookPath("systemd-run"); return e == nil }() && (os.Getenv("DBUS_SESSION_BUS_ADDRESS") != "" || (os.Getenv("XDG_RUNTIME_DIR") != "" && func() bool { _, e := os.Stat(filepath.Join(os.Getenv("XDG_RUNTIME_DIR"), "bus")); return e == nil }()))
-	cli := &http.Client{Timeout: time.Second}
 	for _, sd := range map[bool][]bool{true: {true, false}, false: {false}}[useSD] {
 		launcher := map[bool]string{true: "systemd", false: "setsid"}[sd]
 		cmd := map[bool]*exec.Cmd{true: exec.Command("systemd-run", "--user", "--scope", "--unit=kgrun-serve-"+strconv.Itoa(os.Getpid()), "--collect", "--", exe, "serve", "--listen", *listen), false: exec.Command(exe, "serve", "--listen", *listen)}[sd]
@@ -151,7 +330,7 @@ func runUp(args []string) int {
 		_ = pw.Close()
 		exited := make(chan error, 1)
 		go func() { exited <- cmd.Wait() }()
-		ready, early := false, false
+		localBound, early := false, false
 		for dl := time.Now().Add(10 * time.Second); time.Now().Before(dl); time.Sleep(50 * time.Millisecond) {
 			select {
 			case e = <-exited:
@@ -161,25 +340,36 @@ func runUp(args []string) int {
 			if early {
 				break
 			}
-			if r, he := cli.Get("http://" + *listen + "/health"); he == nil && r.Body.Close() == nil && r.StatusCode == 200 {
-				ready = true
+			// Local proxy bind readiness check (distinct from upstream /proxy/8080/health).
+			if conn, de := net.DialTimeout("tcp", *listen, 200*time.Millisecond); de == nil {
+				_ = conn.Close()
+				localBound = true
 				break
 			}
 		}
-		if ready {
-			_ = os.WriteFile(*pidPath, []byte(strconv.Itoa(cmd.Process.Pid)+"\n"), 0600)
-			flog.Info("up_ready", "event", "up_ready", "listen", *listen, "model", modelVal, "ctx", *ctxSize, "kv_type", kvVal, "bootstrapped", bootstrapped, "launcher", launcher, "duration_ms", time.Since(started).Milliseconds())
-			fmt.Printf("{\"ready\":true,\"listen\":%q,\"bootstrapped\":%t}\n", *listen, bootstrapped)
+		if localBound {
+			if err := writeFileNoFollow(*pidPath, []byte(strconv.Itoa(cmd.Process.Pid)+"\n"), 0o600); err != nil {
+				_ = cmd.Process.Kill()
+				return fail("up_pidfile_failed", launcher, fmt.Sprintf("cannot write pidfile: %v", err), err)
+			}
+			resp.LocalBound = true
+			resp.Ready = resp.LocalBound && resp.UpstreamReady
+			flog.Info("up_ready", "event", "up_ready", "listen", *listen, "model", cmp.Or(resp.ModelID, modelVal), "ctx", *ctxSize, "kv_type", kvVal, "plan_sha256", resp.PlanSHA256, "bootstrapped", resp.Bootstrapped, "noop", resp.Noop, "launcher", launcher, "duration_ms", time.Since(started).Milliseconds())
+			_ = writeJSON(resp)
+			if !resp.Ready {
+				return 1
+			}
 			return 0
 		}
 		_ = cmd.Process.Kill()
 		if !sd {
-			fe := map[bool]error{true: fmt.Errorf("kgrun serve exited early: %v", e), false: fmt.Errorf("timed out waiting for local health")}[early]
+			fe := map[bool]error{true: fmt.Errorf("kgrun serve exited early: %v", e), false: fmt.Errorf("timed out waiting for local bind")}[early]
 			return fail("up_failed", launcher, sec.ScrubError(fe).Error(), fe)
 		}
 	}
 	return die(1, "failed to start kgrun serve")
 }
+
 func validUp(model string, ctxSize int, kvType string, skipBoot, reconf bool) bool {
 	return (model == "" || strings.IndexFunc(model, func(r rune) bool {
 		return !strings.ContainsRune("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-", r)

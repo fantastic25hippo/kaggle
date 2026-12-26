@@ -569,14 +569,14 @@ func TestRepoHygiene(t *testing.T) {
 	if err != nil {
 		t.Fatalf("walk hygiene: %v", err)
 	}
-	// v1 budget: raised 2800 -> 3200 (anti-golfing) for idiomatic PR 2 jws/proxy/probe/config/plan/kgrun CLI.
-	maxGoLOC := 3200
+	// v1 budget: raised 3200 -> 4500 (anti-golfing) for idiomatic PR 3 supervisor/collect/kgrun up.
+	maxGoLOC := 4500
 	if totalLOC > maxGoLOC {
 		t.Fatalf("non-test Go LOC %d exceeds budget %d", totalLOC, maxGoLOC)
 	}
 
-	// Ratcheted kaggle/*.sh LOC cap (PR 3/PR 4 ratchet down to <= 300).
-	maxKaggleShLOC := 2900
+	// Ratcheted kaggle/*.sh LOC cap (bootstrap.sh deleted in PR 3; PR 4 deletes profile.sh -> <= 300).
+	maxKaggleShLOC := 1700
 	shFiles, _ := filepath.Glob(filepath.Join(root, "kaggle", "*.sh"))
 	totalShLOC := 0
 	for _, p := range shFiles {
@@ -588,6 +588,49 @@ func TestRepoHygiene(t *testing.T) {
 	}
 	if totalShLOC > maxKaggleShLOC {
 		t.Fatalf("kaggle/*.sh LOC %d exceeds ratcheted budget %d", totalShLOC, maxKaggleShLOC)
+	}
+
+	// Embedded supervisor script invariants: <= 300 lines, zero awk JSON parsers, file-backed stderr.
+	supPath := filepath.Join(root, "internal", "supervisor", "supervisor.sh")
+	supData, err := os.ReadFile(supPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", supPath, err)
+	}
+	supSrc := string(supData)
+	supLines := strings.Count(strings.TrimRight(supSrc, "\n"), "\n") + 1
+	if supLines > 300 {
+		t.Fatalf("internal/supervisor/supervisor.sh has %d lines (max 300)", supLines)
+	}
+	if regexp.MustCompile(`(?m)\bawk\b.*json|json.*\bawk\b`).MatchString(supSrc) {
+		t.Fatalf("internal/supervisor/supervisor.sh must not parse JSON with awk")
+	}
+	if !strings.Contains(supSrc, `2>>"$ENGINE_ERR"`) && !strings.Contains(supSrc, `2>"$ENGINE_ERR"`) {
+		t.Fatalf("internal/supervisor/supervisor.sh must redirect engine stderr to a file")
+	}
+
+	// Driver 580.178.04 negative assertion: forbid deprecated nvidia-smi fields in non-test supervisor/collect files.
+	deprecatedSMI := []*regexp.Regexp{
+		regexp.MustCompile(`clocks\.current\.mem\b`),
+		regexp.MustCompile(`clocks\.max\.mem\b`),
+		regexp.MustCompile(`clocks_throttle_reasons\.`),
+	}
+	for _, sub := range []string{"supervisor", "collect"} {
+		subDir := filepath.Join(root, "internal", sub)
+		_ = filepath.WalkDir(subDir, func(path string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() || strings.HasSuffix(path, "_test.go") {
+				return nil
+			}
+			data, rerr := os.ReadFile(path)
+			if rerr != nil {
+				return rerr
+			}
+			for _, re := range deprecatedSMI {
+				if loc := re.Find(data); loc != nil {
+					t.Errorf("deprecated nvidia-smi field %q in %s", string(loc), path)
+				}
+			}
+			return nil
+		})
 	}
 
 	// Inline Python probe literal cap: <= 40 lines per Python probe string literal in non-test *.go.

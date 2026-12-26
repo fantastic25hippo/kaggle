@@ -13,7 +13,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -555,51 +557,25 @@ func TestCLIServeSingleLineOpenPipe(t *testing.T) {
 
 func TestCLIUpStdinSkipAndFullBootstrap(t *testing.T) {
 	bin := buildKgrun(t)
-	var healthHits int
-	srv, rawURL := newMockCLIServer(t, func(w http.ResponseWriter, r *http.Request) {
+	cfgDir, _ := writePR3TestConfigs(t)
+	b64Buf := map[string]string{}
+	stagedFiles := map[string][]byte{}
+	var smu sync.Mutex
+	srv := newFakeJWSServer(t, func(code string) (string, string, time.Duration) {
+		script, marker := decodeExecShellScript(code)
+		if out, ec, _, handled := handleFakeStageScript(script, b64Buf, stagedFiles, &smu); handled {
+			return out + marker + strconv.Itoa(ec) + "\n", "", 0
+		}
 		switch {
-		case strings.HasSuffix(r.URL.Path, "/proxy/8080/health"):
-			healthHits++
-			w.Header().Set("Content-Type", "application/json")
-			if healthHits == 1 {
-				w.WriteHeader(http.StatusBadGateway)
-				return
-			}
-			_, _ = w.Write([]byte(`{"status":"ok"}`))
-		case strings.HasSuffix(r.URL.Path, "/api/kernels"):
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`[{"id":"k-up-1"}]`))
-		case strings.Contains(r.URL.Path, "/api/kernels/k-up-1/channels"):
-			conn, rw := hijackUpgrade(t, w, r)
-			if conn == nil {
-				return
-			}
-			defer conn.Close()
-			_, reqPayload, err := srvReadMaskedFrame(rw.Reader)
-			if err != nil {
-				return
-			}
-			var msg struct {
-				Header struct {
-					MsgID string `json:"msg_id"`
-				} `json:"header"`
-			}
-			_ = json.Unmarshal(reqPayload, &msg)
-			reply, _ := json.Marshal(map[string]any{
-				"header":        map[string]any{"msg_id": "ru1", "msg_type": "execute_reply"},
-				"parent_header": map[string]any{"msg_id": msg.Header.MsgID},
-				"content":       map[string]any{"status": "ok"},
-			})
-			_ = srvWriteFrame(rw.Writer, true, 0x1, reply)
-			_ = rw.Flush()
-		case strings.HasSuffix(r.URL.Path, "/proxy/8080/v1/chat/completions"):
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"id":"ok","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"hi"}}]}`))
+		case strings.Contains(script, "cat /tmp/kgrun/state/boot.json"):
+			return marker + "1\n", "", 0
+		case strings.Contains(script, "supervisor.sh") && strings.Contains(script, "start"):
+			return `{"state":"READY","plan_sha256":"staged-alpha","hardware_id":"hw-test","engine_id":"eng-test","model_id":"model-alpha","stderr_sink":"file","pid":1234,"pgid":1234}` + "\n" + marker + "0\n", "", 0
 		default:
-			http.NotFound(w, r)
+			return marker + "0\n", "", 0
 		}
 	})
-	_ = srv
+	rawURL := srv.secretURL
 
 	tmp := t.TempDir()
 	pidfile := filepath.Join(tmp, "kgrun.pid")
@@ -607,9 +583,9 @@ func TestCLIUpStdinSkipAndFullBootstrap(t *testing.T) {
 	addr := freeLoopbackAddr(t)
 	killPidfileOnCleanup(t, pidfile)
 
-	// 1) Full bootstrap via stdin pipe
+	// 1) Full bootstrap via stdin pipe using v1 RunPlan + embedded supervisor
 	stdout, stderr, code := runKgrun(t, bin, baseEnvWithoutURL(), rawURL+"\n",
-		"up", "--listen", addr, "--pidfile", pidfile, "--log", logfile, "--bootstrap-timeout", "10s")
+		"up", "--configs-dir", cfgDir, "--model", "model-alpha", "--listen", addr, "--pidfile", pidfile, "--log", logfile, "--bootstrap-timeout", "15s")
 	if code != 0 {
 		t.Fatalf("kgrun up failed exit=%d stdout=%q stderr=%q", code, stdout, stderr)
 	}
@@ -663,50 +639,25 @@ func TestCLIUpStdinSkipAndFullBootstrap(t *testing.T) {
 
 func TestCLIUpReconfigureModelAndCtx(t *testing.T) {
 	bin := buildKgrun(t)
-	cmdCh := make(chan string, 1)
-	srv, rawURL := newMockCLIServer(t, func(w http.ResponseWriter, r *http.Request) {
+	cfgDir, _ := writePR3TestConfigs(t)
+	b64Buf := map[string]string{}
+	stagedFiles := map[string][]byte{}
+	var smu sync.Mutex
+	srv := newFakeJWSServer(t, func(code string) (string, string, time.Duration) {
+		script, marker := decodeExecShellScript(code)
+		if out, ec, _, handled := handleFakeStageScript(script, b64Buf, stagedFiles, &smu); handled {
+			return out + marker + strconv.Itoa(ec) + "\n", "", 0
+		}
 		switch {
-		case strings.HasSuffix(r.URL.Path, "/proxy/8080/health"):
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`{"status":"ok"}`))
-		case strings.HasSuffix(r.URL.Path, "/api/kernels"):
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`[{"id":"k-up-rec"}]`))
-		case strings.Contains(r.URL.Path, "/api/kernels/k-up-rec/channels"):
-			conn, rw := hijackUpgrade(t, w, r)
-			if conn == nil {
-				return
-			}
-			defer conn.Close()
-			_, reqPayload, err := srvReadMaskedFrame(rw.Reader)
-			if err != nil {
-				return
-			}
-			var msg struct {
-				Header struct {
-					MsgID string `json:"msg_id"`
-				} `json:"header"`
-				Content struct {
-					Code string `json:"code"`
-				} `json:"content"`
-			}
-			if err := json.Unmarshal(reqPayload, &msg); err != nil {
-				return
-			}
-			cmdCh <- msg.Content.Code
-			reply, _ := json.Marshal(map[string]any{
-				"header":        map[string]any{"msg_id": "ru-rec", "msg_type": "execute_reply"},
-				"parent_header": map[string]any{"msg_id": msg.Header.MsgID},
-				"content":       map[string]any{"status": "ok"},
-			})
-			_ = srvWriteFrame(rw.Writer, true, 0x1, reply)
-			_ = rw.Flush()
+		case strings.Contains(script, "cat /tmp/kgrun/state/boot.json"):
+			return marker + "1\n", "", 0
+		case strings.Contains(script, "supervisor.sh") && strings.Contains(script, "start"):
+			return `{"state":"READY","plan_sha256":"staged-rec","hardware_id":"hw-test","engine_id":"eng-test","model_id":"model-alpha","stderr_sink":"file","pid":2222,"pgid":2222}` + "\n" + marker + "0\n", "", 0
 		default:
-			http.NotFound(w, r)
+			return marker + "0\n", "", 0
 		}
 	})
-	_ = srv
+	rawURL := srv.secretURL
 
 	tmp := t.TempDir()
 	pidfile := filepath.Join(tmp, "kgrun.pid")
@@ -715,8 +666,8 @@ func TestCLIUpReconfigureModelAndCtx(t *testing.T) {
 	killPidfileOnCleanup(t, pidfile)
 
 	stdout, stderr, code := runKgrun(t, bin, baseEnvWithoutURL(), rawURL+"\n",
-		"up", "--model", "mellum", "--ctx", "65536", "--kv-type", "f16",
-		"--listen", addr, "--pidfile", pidfile, "--log", logfile, "--bootstrap-timeout", "10s")
+		"up", "--configs-dir", cfgDir, "--model", "model-alpha", "--ctx", "65536", "--kv-type", "f16",
+		"--listen", addr, "--pidfile", pidfile, "--log", logfile, "--bootstrap-timeout", "15s")
 	if code != 0 {
 		t.Fatalf("kgrun up --model/--ctx/--kv-type failed exit=%d stdout=%q stderr=%q", code, stdout, stderr)
 	}
@@ -724,24 +675,22 @@ func TestCLIUpReconfigureModelAndCtx(t *testing.T) {
 		Ready        bool   `json:"ready"`
 		Listen       string `json:"listen"`
 		Bootstrapped bool   `json:"bootstrapped"`
+		PlanSHA256   string `json:"plan_sha256"`
 	}
 	if err := json.Unmarshal([]byte(strings.TrimSpace(stdout)), &out); err != nil {
 		t.Fatalf("invalid JSON %q: %v", stdout, err)
 	}
-	if !out.Ready || out.Listen != addr || !out.Bootstrapped {
+	if !out.Ready || out.Listen != addr || !out.Bootstrapped || out.PlanSHA256 == "" {
 		t.Fatalf("unexpected up JSON: %+v", out)
 	}
-	wantCmd := "!curl -fsSL https://raw.githubusercontent.com/fantastic25hippo/kaggle/main/kaggle/bootstrap.sh | env KGRUN_MODEL=mellum KGRUN_CTX=65536 KGRUN_KV_TYPE=f16 bash"
-	select {
-	case got := <-cmdCh:
-		if got != wantCmd {
-			t.Fatalf("bootstrap cmd = %q, want %q", got, wantCmd)
-		}
-		if strings.Contains(got, testJWE) || strings.Contains(got, rawURL) {
-			t.Fatalf("secret leaked into bootstrap cmd: %q", got)
-		}
-	case <-time.After(time.Second):
-		t.Fatalf("expected remote WS bootstrap with forwarded env")
+	smu.Lock()
+	planJSON := string(stagedFiles["/tmp/kgrun/plan.json"])
+	smu.Unlock()
+	if !strings.Contains(planJSON, `"65536"`) && !strings.Contains(planJSON, `65536`) {
+		t.Fatalf("expected ctx 65536 in staged plan.json, got %q", planJSON)
+	}
+	if strings.Contains(planJSON, testJWE) || strings.Contains(planJSON, rawURL) {
+		t.Fatalf("secret leaked into staged plan.json")
 	}
 	assertNoSecretLeak(t, rawURL, stdout, stderr)
 	assertNoFileLeak(t, rawURL, pidfile, logfile)
