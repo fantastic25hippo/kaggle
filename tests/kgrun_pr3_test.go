@@ -22,7 +22,7 @@ import (
 var fakeInlineStageRe = regexp.MustCompile(`printf '%s' '([^']*)' \| base64 -d > '([^']+)'`)
 
 func isSingleShotForce(script string) bool {
-	return strings.Contains(script, "FORCE='1'") || strings.Contains(script, "FORCE=1")
+	return !strings.Contains(script, "__KGRUN_REUSED__")
 }
 
 func parseInlineStageFiles(script string, files map[string][]byte, mu *sync.Mutex) int {
