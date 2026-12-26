@@ -1,0 +1,420 @@
+package plan_test
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/fantastic25hippo/kaggle/internal/config"
+	"github.com/fantastic25hippo/kaggle/internal/plan"
+)
+
+const (
+	shaA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	shaB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	shaC = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+	shaE = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+)
+
+func writeJSON(t *testing.T, path string, v any) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		t.Fatalf("mkdir %s: %v", path, err)
+	}
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal %s: %v", path, err)
+	}
+	if err := os.WriteFile(path, b, 0644); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+}
+
+func makeBundleDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	writeJSON(t, filepath.Join(dir, "defaults.json"), map[string]any{
+		"schema_version":   2,
+		"default_hardware": "t4x2",
+		"default_engine":   "eng-gguf",
+		"default_model":    nil,
+		"default_suite":    "coding",
+		"proxy_listen":     "127.0.0.1:18080",
+		"provider_id":      "kaggle",
+	})
+	writeJSON(t, filepath.Join(dir, "hardware", "t4x2.json"), map[string]any{
+		"schema_version":           2,
+		"id":                       "t4x2",
+		"arch":                     "sm_75",
+		"gpu_count":                2,
+		"vram_per_gpu_mib":         15360,
+		"vram_safety_headroom_mib": 1024,
+		"tdp_w":                    70,
+		"idle_vram_tolerance_mib":  256,
+		"host_ram_ceiling_mib":     nil,
+		"host_ram_headroom_mib":    5120,
+		"defaults":                 map[string]string{"cuda_visible_devices": "0,1"},
+	})
+	writeJSON(t, filepath.Join(dir, "engines", "eng-gguf.json"), map[string]any{
+		"schema_version":            2,
+		"id":                        "eng-gguf",
+		"kind":                      "llamacpp",
+		"version":                   "b1",
+		"commit":                    "1111111",
+		"artifact_formats":          []string{"gguf"},
+		"allowed_kv_types_by_arch":  map[string][]string{"sm_75": {"f16"}},
+		"disallowed_dtypes_by_arch": map[string][]string{"sm_75": {"bf16"}},
+		"artifacts": map[string]any{
+			"kaggle_dataset":     "owner/eng",
+			"kaggle_input_path":  "/kaggle/input/eng/eng.tar.gz",
+			"kaggle_binary_path": "bin/server",
+			"hf_url":             "https://example.invalid/eng.tar.gz",
+			"archive_sha256":     shaE,
+			"binary_sha256":      "",
+		},
+		"runtime": map[string]any{
+			"health_path":  "/health",
+			"metrics_path": "/metrics",
+			"openai_base":  "/v1",
+			"stderr_sink":  "file",
+			"defaults":     map[string]any{"flash_attn": "on", "kv_type": "f16", "parallel_slots": 1},
+			"default_args": []string{"--host", "127.0.0.1", "--port", "8080", "--metrics"},
+			"default_env":  map[string]string{"ENGINE_BASE": "1"},
+			"flag_map": map[string][]string{
+				"model_path":     {"-m"},
+				"ctx_size":       {"-c"},
+				"kv_type":        {"-ctk", "-ctv"},
+				"split_mode":     {"--split-mode"},
+				"tensor_split":   {"-ts"},
+				"ubatch":         {"-ub"},
+				"flash_attn":     {"--flash-attn"},
+				"parallel_slots": {"-np"},
+				"spec_type":      {"--spec-type"},
+				"alias":          {"--alias"},
+				"compute_dtype":  {"--dtype"},
+			},
+		},
+		"p2p_overrides": map[string]any{
+			"true":  map[string]any{"params": map[string]any{"split_mode": "tensor", "tensor_split": "1,1"}},
+			"false": map[string]any{"params": map[string]any{"split_mode": "layer"}},
+		},
+		"metric_map":   map[string]string{},
+		"capabilities": map[string]bool{"tensor_split": true, "spec_decode": true, "parallel_slots": true},
+	})
+	writeJSON(t, filepath.Join(dir, "engines", "eng-safe.json"), map[string]any{
+		"schema_version":            2,
+		"id":                        "eng-safe",
+		"kind":                      "synthetic-sharded",
+		"version":                   "0.1",
+		"commit":                    "2222222",
+		"artifact_formats":          []string{"safetensors_dir"},
+		"allowed_kv_types_by_arch":  map[string][]string{"sm_75": {"f16"}},
+		"disallowed_dtypes_by_arch": map[string][]string{"sm_75": {"bf16"}},
+		"artifacts": map[string]any{
+			"kaggle_dataset":     "",
+			"kaggle_input_path":  "",
+			"kaggle_binary_path": "bin/serve",
+			"hf_url":             "",
+			"archive_sha256":     "",
+			"binary_sha256":      "",
+		},
+		"runtime": map[string]any{
+			"health_path":  "/health",
+			"metrics_path": "/metrics",
+			"openai_base":  "/v1",
+			"stderr_sink":  "file",
+			"defaults":     map[string]any{"kv_type": "f16", "parallel_slots": 1},
+			"default_args": []string{"--serve"},
+			"default_env":  map[string]string{},
+			"flag_map": map[string][]string{
+				"model_path":     {"--model-dir"},
+				"ctx_size":       {"--max-ctx"},
+				"kv_type":        {"--kv-dtype"},
+				"parallel_slots": {"--slots"},
+				"compute_dtype":  {"--dtype"},
+			},
+		},
+		"p2p_overrides": map[string]any{"true": map[string]any{}, "false": map[string]any{}},
+		"metric_map":    map[string]string{},
+		"capabilities":  map[string]bool{"tensor_split": true, "spec_decode": false, "parallel_slots": false},
+	})
+	writeJSON(t, filepath.Join(dir, "suites", "coding.json"), map[string]any{
+		"schema_version":            2,
+		"id":                        "coding",
+		"fixture_id":                "coding-v1",
+		"fixture_sha256":            nil,
+		"tool_call_max_tokens":      512,
+		"min_tool_parity":           "30/30",
+		"min_soak_turns":            105,
+		"experimental_vram_bar_mib": 14000,
+	})
+	writeJSON(t, filepath.Join(dir, "models", "m1.json"), map[string]any{
+		"schema_version":     2,
+		"id":                 "m1",
+		"display_name":       "M1",
+		"served_model_id":    "m1",
+		"status":             "experimental",
+		"compatible_engines": []string{"eng-gguf"},
+		"artifact": map[string]any{
+			"format":            "gguf",
+			"url":               "https://example.invalid/m1.gguf",
+			"files":             []map[string]any{{"path": "m1.gguf", "sha256": shaA, "size_bytes": 1000, "magic_hex": "47475546"}},
+			"kaggle_dataset":    "",
+			"kaggle_input_path": "/kaggle/input/m1/m1.gguf",
+			"verify_mode":       "fast_size_magic",
+		},
+		"memory_budget": map[string]any{
+			"weights_bytes":        1000,
+			"max_n_ctx":            65536,
+			"recommended_n_ctx":    16384,
+			"default_max_tokens":   4096,
+			"max_vram_per_gpu_mib": 13500,
+		},
+		"capabilities": map[string]any{"reasoning": true, "tool_calling": true, "input": []string{"text"}},
+		"engine_overrides": map[string]any{
+			"llamacpp": map[string]any{
+				"params":     map[string]any{"ubatch": 512, "spec_type": "ngram-mod"},
+				"extra_args": []string{"--jinja", "--metrics"}, // --metrics duplicates engine default_args
+				"env":        map[string]string{"KIND_VAR": "1"},
+			},
+			"eng-gguf": map[string]any{
+				"params": map[string]any{"ubatch": 1024},
+				"env":    map[string]string{"ID_VAR": "2"},
+			},
+		},
+	})
+	// Synthetic 2nd GGUF model (zero code edits)
+	writeJSON(t, filepath.Join(dir, "models", "m2.json"), map[string]any{
+		"schema_version":     2,
+		"id":                 "m2",
+		"display_name":       "M2",
+		"served_model_id":    "m2",
+		"status":             "experimental",
+		"compatible_engines": []string{"eng-gguf"},
+		"artifact": map[string]any{
+			"format":            "gguf",
+			"url":               "https://example.invalid/m2.gguf",
+			"files":             []map[string]any{{"path": "m2.gguf", "sha256": shaB, "size_bytes": 2000, "magic_hex": "47475546"}},
+			"kaggle_dataset":    "",
+			"kaggle_input_path": "",
+			"verify_mode":       "fast_size_magic",
+		},
+		"memory_budget": map[string]any{
+			"weights_bytes":        2000,
+			"max_n_ctx":            32768,
+			"recommended_n_ctx":    8192,
+			"default_max_tokens":   2048,
+			"max_vram_per_gpu_mib": 12000,
+		},
+		"capabilities":     map[string]any{"reasoning": false, "tool_calling": true, "input": []string{"text"}},
+		"engine_overrides": map[string]any{},
+	})
+	// Synthetic multi-shard safetensors_dir model for 2nd engine
+	writeJSON(t, filepath.Join(dir, "models", "m-safe.json"), map[string]any{
+		"schema_version":     2,
+		"id":                 "m-safe",
+		"display_name":       "M-Safe",
+		"served_model_id":    "m-safe",
+		"status":             "experimental",
+		"compatible_engines": []string{"eng-safe"},
+		"artifact": map[string]any{
+			"format": "safetensors_dir",
+			"url":    "https://example.invalid/m-safe/",
+			"files": []map[string]any{
+				{"path": "shard-2.safetensors", "sha256": shaC, "size_bytes": 300},
+				{"path": "shard-1.safetensors", "sha256": shaB, "size_bytes": 300},
+			},
+			"kaggle_dataset":    "",
+			"kaggle_input_path": "/kaggle/input/m-safe",
+			"verify_mode":       "sha256",
+		},
+		"memory_budget": map[string]any{
+			"weights_bytes":        600,
+			"max_n_ctx":            32768,
+			"recommended_n_ctx":    16384,
+			"default_max_tokens":   1024,
+			"max_vram_per_gpu_mib": 13000,
+		},
+		"capabilities":     map[string]any{"reasoning": false, "tool_calling": true, "input": []string{"text"}},
+		"engine_overrides": map[string]any{},
+	})
+	return dir
+}
+
+func TestCompilePrecedenceDedupAndSHASensitivity(t *testing.T) {
+	dir := makeBundleDir(t)
+	b, err := config.Load(dir, config.LoadOptions{})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	pTrue, err := plan.Compile(b, plan.Request{ModelID: "m1", LiveP2P: true})
+	if err != nil {
+		t.Fatalf("Compile p2p=true: %v", err)
+	}
+	if pTrue.Params["ubatch"] != 1024 {
+		t.Fatalf("expected engine.id override ubatch=1024, got %#v", pTrue.Params["ubatch"])
+	}
+	if pTrue.Params["split_mode"] != "tensor" {
+		t.Fatalf("expected p2p=true split_mode=tensor, got %#v", pTrue.Params["split_mode"])
+	}
+	if countArg(pTrue.Argv, "--metrics") != 1 {
+		t.Fatalf("expected --metrics deduped to 1 occurrence, argv=%v", pTrue.Argv)
+	}
+	if !slices.Contains(pTrue.Argv, "-ctk") || !slices.Contains(pTrue.Argv, "-ctv") {
+		t.Fatalf("expected multi-flag kv_type mapping, argv=%v", pTrue.Argv)
+	}
+	if pTrue.Env["CUDA_VISIBLE_DEVICES"] != "0,1" || pTrue.Env["ENGINE_BASE"] != "1" || pTrue.Env["KIND_VAR"] != "1" || pTrue.Env["ID_VAR"] != "2" {
+		t.Fatalf("unexpected merged env: %v", pTrue.Env)
+	}
+
+	// Deterministic repeated compilation
+	pTrue2, err := plan.Compile(b, plan.Request{ModelID: "m1", LiveP2P: true})
+	if err != nil || pTrue2.PlanSHA256 != pTrue.PlanSHA256 {
+		t.Fatalf("expected deterministic plan_sha256: %s vs %s (err=%v)", pTrue.PlanSHA256, pTrue2.PlanSHA256, err)
+	}
+
+	// Sensitive to live_p2p
+	pFalse, err := plan.Compile(b, plan.Request{ModelID: "m1", LiveP2P: false})
+	if err != nil || pFalse.PlanSHA256 == pTrue.PlanSHA256 {
+		t.Fatalf("expected plan_sha256 to change on live_p2p toggle")
+	}
+
+	// Sensitive to -ub override
+	pUB, err := plan.Compile(b, plan.Request{ModelID: "m1", LiveP2P: true, ParamOverrides: map[string]any{"ubatch": 512}})
+	if err != nil || pUB.PlanSHA256 == pTrue.PlanSHA256 {
+		t.Fatalf("expected plan_sha256 to change on ubatch override")
+	}
+
+	// Sensitive to extra_args
+	pExtra, err := plan.Compile(b, plan.Request{ModelID: "m1", LiveP2P: true, ExtraArgs: []string{"--no-mmap"}})
+	if err != nil || pExtra.PlanSHA256 == pTrue.PlanSHA256 {
+		t.Fatalf("expected plan_sha256 to change on extra_args")
+	}
+
+	// Sensitive to artifact SHA
+	m := b.Models["m1"]
+	m.Artifact.Files[0].SHA256 = shaC
+	b.Models["m1"] = m
+	pSHA, err := plan.Compile(b, plan.Request{ModelID: "m1", LiveP2P: true})
+	if err != nil || pSHA.PlanSHA256 == pTrue.PlanSHA256 {
+		t.Fatalf("expected plan_sha256 to change on artifact SHA change")
+	}
+}
+
+func TestCompileZeroCodeEditSecondModelAndSecondEngine(t *testing.T) {
+	dir := makeBundleDir(t)
+	b, err := config.Load(dir, config.LoadOptions{})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	pM2, err := plan.Compile(b, plan.Request{ModelID: "m2"})
+	if err != nil {
+		t.Fatalf("Compile m2: %v", err)
+	}
+	if pM2.ModelID != "m2" || pM2.EngineID != "eng-gguf" {
+		t.Fatalf("unexpected m2 plan ids: %s / %s", pM2.ModelID, pM2.EngineID)
+	}
+
+	pSafe, err := plan.Compile(b, plan.Request{EngineID: "eng-safe", ModelID: "m-safe"})
+	if err != nil {
+		t.Fatalf("Compile eng-safe/m-safe: %v", err)
+	}
+	if pSafe.EngineKind != "synthetic-sharded" || len(pSafe.ArtifactSHAs) != 2 {
+		t.Fatalf("expected 2nd engine multi-shard plan, kind=%s shas=%v", pSafe.EngineKind, pSafe.ArtifactSHAs)
+	}
+	if !slices.Contains(pSafe.Argv, "--model-dir") {
+		t.Fatalf("expected --model-dir flag in argv=%v", pSafe.Argv)
+	}
+	// Parallel slots > 1 rejected when engine lacks capability
+	if _, err := plan.Compile(b, plan.Request{EngineID: "eng-safe", ModelID: "m-safe", ParallelSlotsOverride: 2}); err == nil {
+		t.Fatalf("expected parallel_slots=2 rejected on eng-safe")
+	}
+}
+
+func TestCompileValidationErrors(t *testing.T) {
+	dir := makeBundleDir(t)
+	b, err := config.Load(dir, config.LoadOptions{})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	cases := []struct {
+		name string
+		req  plan.Request
+		sub  string
+	}{
+		{"ctx too small", plan.Request{ModelID: "m1", CtxOverride: 256}, "ctx"},
+		{"ctx too large", plan.Request{ModelID: "m1", CtxOverride: 999999}, "ctx"},
+		{"bf16 kv on sm_75", plan.Request{ModelID: "m1", ParamOverrides: map[string]any{"kv_type": "bf16"}}, "kv_type"},
+		{"bf16 dtype on sm_75", plan.Request{ModelID: "m1", ParamOverrides: map[string]any{"compute_dtype": "bf16"}}, "bf16"},
+		{"tos arg", plan.Request{ModelID: "m1", ExtraArgs: []string{"cloudflared"}}, "ToS"},
+		{"incompatible engine", plan.Request{EngineID: "eng-safe", ModelID: "m1"}, "compatible"},
+		{"missing model", plan.Request{}, "model"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := plan.Compile(b, tc.req)
+			if err == nil || !strings.Contains(strings.ToLower(err.Error()), strings.ToLower(tc.sub)) {
+				t.Fatalf("expected error containing %q, got: %v", tc.sub, err)
+			}
+		})
+	}
+}
+
+func TestRepoConfigsIntegration(t *testing.T) {
+	configsDir := filepath.Join("..", "..", "configs")
+	bundle, err := config.Load(configsDir, config.LoadOptions{IncludeArchived: false})
+	if err != nil {
+		t.Fatalf("Load(%q, IncludeArchived=false): %v", configsDir, err)
+	}
+	if bundle.Defaults.DefaultModel != nil {
+		t.Fatalf("expected default_model to be null prior to live promotion, got %q", *bundle.Defaults.DefaultModel)
+	}
+	if len(bundle.Models) == 0 {
+		t.Fatalf("expected at least one non-archived model in %s", configsDir)
+	}
+	for id, m := range bundle.Models {
+		if m.Status == "archived" {
+			t.Fatalf("archived model %q should be excluded by default", id)
+		}
+		pFalse, err := plan.Compile(bundle, plan.Request{ModelID: id, LiveP2P: false})
+		if err != nil {
+			t.Fatalf("Compile(%q, LiveP2P=false): %v", id, err)
+		}
+		pTrue, err := plan.Compile(bundle, plan.Request{ModelID: id, LiveP2P: true})
+		if err != nil {
+			t.Fatalf("Compile(%q, LiveP2P=true): %v", id, err)
+		}
+		if pFalse.PlanSHA256 == "" || pTrue.PlanSHA256 == "" || pFalse.PlanSHA256 == pTrue.PlanSHA256 {
+			t.Fatalf("expected distinct non-empty plan_sha256 for live_p2p toggle: false=%q true=%q", pFalse.PlanSHA256, pTrue.PlanSHA256)
+		}
+		if len(pFalse.Argv) == 0 || pFalse.StderrSink != "file" {
+			t.Fatalf("unexpected compiled plan for %q: argv=%v stderr_sink=%q", id, pFalse.Argv, pFalse.StderrSink)
+		}
+		if pFalse.VRAMSafetyCeilingMiB != 14336 || pFalse.ExperimentalVRAMBarMiB != 14000 {
+			t.Fatalf("unexpected VRAM limits for %q: safety=%d exp=%d", id, pFalse.VRAMSafetyCeilingMiB, pFalse.ExperimentalVRAMBarMiB)
+		}
+	}
+
+	withArchived, err := config.Load(configsDir, config.LoadOptions{IncludeArchived: true})
+	if err != nil {
+		t.Fatalf("Load(%q, IncludeArchived=true): %v", configsDir, err)
+	}
+	if len(withArchived.Models) <= len(bundle.Models) {
+		t.Fatalf("expected IncludeArchived=true to load archived models (%d <= %d)", len(withArchived.Models), len(bundle.Models))
+	}
+}
+
+func countArg(argv []string, target string) int {
+	n := 0
+	for _, a := range argv {
+		if a == target {
+			n++
+		}
+	}
+	return n
+}

@@ -1,0 +1,15 @@
+{
+  "schema_version": 2,
+  "id": "t4x2",
+  "arch": "sm_75",
+  "gpu_count": 2,
+  "vram_per_gpu_mib": 15360,
+  "vram_safety_headroom_mib": 1024,
+  "tdp_w": 70,
+  "idle_vram_tolerance_mib": 256,
+  "host_ram_ceiling_mib": null,
+  "host_ram_headroom_mib": 5120,
+  "defaults": {
+    "cuda_visible_devices": "0,1"
+  }
+}

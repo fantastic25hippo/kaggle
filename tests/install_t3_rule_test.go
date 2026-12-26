@@ -44,6 +44,11 @@ func TestInstallT3RuleStatic(t *testing.T) {
 	if strings.Contains(strings.ToLower(content), "python") {
 		t.Fatalf("script must not contain any python reference")
 	}
+	for _, banned := range []string{"mellum", "qwen3.6", "qwen", "--split-mode layer"} {
+		if strings.Contains(strings.ToLower(content), banned) {
+			t.Fatalf("script must be model-agnostic and not contain %q", banned)
+		}
+	}
 	if strings.Contains(content, "settings.json") {
 		t.Fatalf("script must never touch or reference settings.json")
 	}
@@ -94,7 +99,7 @@ func TestInstallT3RuleExplicitCwdAndReadOnlyOptMem(t *testing.T) {
 			"Working directory (cwd):",
 			"verify `pwd` / `cd <TARGET_DIR>`",
 			`isolation: "shared"`,
-			`cd "$TARGET_DIR" && OPTMEM_RO=1 OPTMEM_SUBAGENT=1 pi --provider kaggle --model <id> --thinking off --no-session`,
+			`cd "$TARGET_DIR" && OPTMEM_RO=1 OPTMEM_SUBAGENT=1 pi --provider kaggle --model <model-id> --thinking off --no-session`,
 		} {
 			if !strings.Contains(text, want) {
 				t.Fatalf("rendered rule missing explicit cwd contract %q:\n%s", want, text)
@@ -220,36 +225,28 @@ func TestInstallT3RuleFreshAndIdempotent(t *testing.T) {
 			"kgrun save-url",
 			"$XDG_RUNTIME_DIR/kgrun.url",
 			"KGRUN_URL_FILE",
-			"kaggle/mellum",
-			"kaggle/qwen3.6-35b-a3b",
-			"qwen3.6-35b-a3b",
-			"128K",
-			"131072",
-			"T4 x2",
-			"--split-mode layer",
-			"cuda_visible_devices",
-			`"0,1"`,
-			"kgrun up --from-clipboard --model qwen3.6-35b-a3b",
-			"./scripts/install-pi-provider.sh --model qwen3.6-35b-a3b --ctx 131072",
+			"kaggle/<model-id>",
+			"configs/defaults.json",
+			"configs/models/*.json",
+			"configs/hardware/*.json",
+			"configs/engines/*.json",
+			"kgrun up --from-clipboard --model <model-id>",
+			"./scripts/install-pi-provider.sh --model <model-id> --ctx <n_ctx>",
 			`orchestrator_capabilities({ refresh: true })`,
 			"delegate_task",
 			`providerInstanceId: "pi"`,
-			`model: "kaggle/mellum"`,
-			`model: "kaggle/<id>"`,
+			`model: "kaggle/<model-id>"`,
 			`thinking: "off"`,
 			"t3_thread_send",
-			"pi --provider kaggle --model mellum --no-session",
-			"pi --provider kaggle --model <id> --no-session",
+			"pi --provider kaggle --model <model-id> --no-session",
 			"Outside T3 Code",
 			"127.0.0.1:18080",
-			"64K",
-			"65536",
 			"f16",
+			"bf16",
 			"q8_0",
-			"kaggle/models.json",
 			"install-pi-provider.sh",
-			"--model <id> --ctx <n_ctx>",
-			"kgrun up --from-clipboard --model <id> --ctx <n_ctx>",
+			"--model <model-id> --ctx <n_ctx>",
+			"kgrun up --from-clipboard --model <model-id> --ctx <n_ctx>",
 			"503",
 			// Explicit cwd contract
 			"`cwd`",
@@ -281,6 +278,12 @@ func TestInstallT3RuleFreshAndIdempotent(t *testing.T) {
 		} {
 			if !strings.Contains(text, want) {
 				t.Fatalf("created AGENTS.md missing %q:\n%s", want, text)
+			}
+		}
+
+		for _, banned := range []string{"mellum", "qwen3.6", "qwen", "--split-mode layer"} {
+			if strings.Contains(strings.ToLower(text), banned) {
+				t.Fatalf("created AGENTS.md must be model-agnostic and not contain %q:\n%s", banned, text)
 			}
 		}
 
@@ -402,9 +405,15 @@ func TestInstallT3RuleFreshAndIdempotent(t *testing.T) {
 		if strings.Contains(text, "OLD STALE RULE CONTENT") {
 			t.Fatalf("stale block content was not replaced:\n%s", text)
 		}
-		if !strings.Contains(text, "kgrun up --from-clipboard") || !strings.Contains(text, "kgrun save-url") || !strings.Contains(text, "$XDG_RUNTIME_DIR/kgrun.url") || !strings.Contains(text, "delegate_task") || !strings.Contains(text, "t3_thread_send") || !strings.Contains(text, "kaggle/models.json") || !strings.Contains(text, "install-pi-provider.sh") {
+		if !strings.Contains(text, "kgrun up --from-clipboard") || !strings.Contains(text, "kgrun save-url") || !strings.Contains(text, "$XDG_RUNTIME_DIR/kgrun.url") || !strings.Contains(text, "delegate_task") || !strings.Contains(text, "t3_thread_send") || !strings.Contains(text, "configs/models/*.json") || !strings.Contains(text, "install-pi-provider.sh") {
 			t.Fatalf("updated block missing canonical content:\n%s", text)
 		}
+		for _, banned := range []string{"mellum", "qwen3.6", "qwen", "--split-mode layer"} {
+			if strings.Contains(strings.ToLower(text), banned) {
+				t.Fatalf("created AGENTS.md must be model-agnostic and not contain %q:\n%s", banned, text)
+			}
+		}
+
 		if strings.Count(text, t3RuleStartMarker) != 1 || strings.Count(text, t3RuleEndMarker) != 1 {
 			t.Fatalf("expected exactly 1 sentinel pair after update:\n%s", text)
 		}
