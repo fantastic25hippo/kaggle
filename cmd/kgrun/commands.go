@@ -178,6 +178,10 @@ type stopResult struct {
 	Error           string `json:"error,omitempty"`
 }
 
+func posixSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
 func stopRemoteScript(b remoteBootFile) string {
 	var sb strings.Builder
 	sb.WriteString("check_and_kill() {\n")
@@ -198,8 +202,8 @@ func stopRemoteScript(b remoteBootFile) string {
 	sb.WriteString("    kill -0 \"$pid\" 2>/dev/null && kill -KILL \"$pid\" 2>/dev/null || true\n")
 	sb.WriteString("  fi\n")
 	sb.WriteString("  return 0\n}\n")
-	fmt.Fprintf(&sb, "check_and_kill %d %d %q %q 1; ec_e=$?\n", b.PID, b.PGID, b.PIDStartTime, b.CmdlineMatch)
-	fmt.Fprintf(&sb, "check_and_kill %d 0 %q '' 0; ec_d=$?\n", b.DmonPID, b.DmonStart)
+	fmt.Fprintf(&sb, "check_and_kill %d %d %s %s 1; ec_e=$?\n", b.PID, b.PGID, posixSingleQuote(b.PIDStartTime), posixSingleQuote(b.CmdlineMatch))
+	fmt.Fprintf(&sb, "check_and_kill %d 0 %s '' 0; ec_d=$?\n", b.DmonPID, posixSingleQuote(b.DmonStart))
 	sb.WriteString("printf 'STOP_EC:%d:%d\\n' \"$ec_e\" \"$ec_d\"\n")
 	return sb.String()
 }
@@ -223,10 +227,11 @@ func runStop(fullArgs, args []string) int {
 	keepProxy := fs.Bool("keep-proxy", false, "keep local proxy running")
 	vramTO := fs.Duration("vram-timeout", 15*time.Second, "timeout waiting for VRAM baseline")
 	baseline := fs.Int("vram-baseline-mib", 256, "per-GPU VRAM baseline MiB")
-	pidPath := fs.String("pidfile", "/tmp/kgrun.pid", "local proxy pidfile")
+	pidPath := fs.String("pidfile", defaultRuntimeFile("kgrun.pid", "/tmp/kgrun.pid"), "local proxy pidfile")
+	allowEmptyVRAM := fs.Bool("allow-empty-vram", false, "allow empty nvidia-smi output (CPU/mock runs)")
 	_ = fs.Bool("json", true, "output JSON")
 	if err := fs.Parse(args); err != nil || fs.NArg() > 0 || *vramTO <= 0 || *baseline < 0 {
-		return die(2, "usage: kgrun stop [--keep-proxy] [--vram-timeout 15s] [--vram-baseline-mib 256] [--json]")
+		return die(2, "usage: kgrun stop [--keep-proxy] [--vram-timeout 15s] [--vram-baseline-mib 256] [--allow-empty-vram] [--json]")
 	}
 	secret, err := loadSecretFallback(fullArgs, true)
 	if err != nil {
@@ -310,7 +315,7 @@ func runStop(fullArgs, args []string) int {
 					break
 				}
 			}
-			vramOK = allLow || len(out.VRAMUsedMiB) == 0
+			vramOK = allLow || (*allowEmptyVRAM && len(out.VRAMUsedMiB) == 0)
 		}
 		out.HealthDown = checkHealthDown()
 		if vramOK && out.HealthDown {
