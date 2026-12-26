@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/fantastic25hippo/kaggle/internal/collect"
+	"github.com/fantastic25hippo/kaggle/internal/config"
 	"github.com/fantastic25hippo/kaggle/internal/secreturl"
 	"github.com/fantastic25hippo/kaggle/internal/supervisor"
 )
@@ -43,6 +45,31 @@ func TestUpTimingsMSAllFieldsPresent(t *testing.T) {
 		if _, ok := m[k]; !ok {
 			t.Fatalf("missing timing key %q in %s", k, string(raw))
 		}
+	}
+}
+
+func TestPopulateModelLoadStats(t *testing.T) {
+	ba := &collect.BootArtifact{
+		TimingsMS: map[string]int{"launch_to_ready": 10000},
+	}
+	bundle := &config.Bundle{
+		Models: map[string]config.Model{
+			"demo-model": {
+				Artifact: config.ModelArtifact{
+					Files: []config.ArtifactFile{
+						{SizeBytes: 1 << 30},
+						{SizeBytes: 1 << 30},
+					},
+				},
+			},
+		},
+	}
+	populateModelLoadStats(ba, bundle, "demo-model")
+	if ba.ModelSizeBytes != 2<<30 {
+		t.Fatalf("ModelSizeBytes = %d, want %d", ba.ModelSizeBytes, 2<<30)
+	}
+	if ba.EffectiveLoadGiBS <= 0 {
+		t.Fatalf("EffectiveLoadGiBS = %f, want > 0", ba.EffectiveLoadGiBS)
 	}
 }
 
@@ -142,6 +169,38 @@ func TestSaveRunArtifactsSecurityRedactionCapAndPrune(t *testing.T) {
 		if name == "engine_startup.log" && len(data) > supervisor.MaxEngineStderrBytes {
 			t.Fatalf("engine_startup.log size %d exceeds %d", len(data), supervisor.MaxEngineStderrBytes)
 		}
+	}
+
+	// Refuse runID == ".".
+	if _, err := saveRunArtifacts(runsDir, ".", sec, resp, "ok"); err == nil {
+		t.Fatalf("expected runID '.' to be refused")
+	}
+
+	// Refuse symlinked parent directory.
+	linkParent := filepath.Join(base, "symlink-parent")
+	if err := os.Symlink(runsDir, linkParent); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := saveRunArtifacts(filepath.Join(linkParent, "runs"), "20261226T000002.000000Z", sec, resp, "ok"); err == nil {
+		t.Fatalf("expected symlinked parent directory to be refused")
+	}
+
+	// Verify sec == nil fallback scrubbing and cap under redaction expansion.
+	expandToken := "/k" + "/a/b "
+	expandLog := "/k/123/" + "secret_jwe" + "/proxy " + strings.Repeat(expandToken, (supervisor.MaxEngineStderrBytes/len(expandToken))+100)
+	nilDir, err := saveRunArtifacts(runsDir, "20261226T000002.500000Z", nil, resp, expandLog)
+	if err != nil {
+		t.Fatalf("saveRunArtifacts(sec=nil) failed: %v", err)
+	}
+	nilLogBytes, err := os.ReadFile(filepath.Join(nilDir, "engine_startup.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(nilLogBytes), "secret_jwe") {
+		t.Fatalf("engine_startup.log leaked secret when sec == nil")
+	}
+	if len(nilLogBytes) > supervisor.MaxEngineStderrBytes {
+		t.Fatalf("engine_startup.log size %d exceeds %d after redaction expansion", len(nilLogBytes), supervisor.MaxEngineStderrBytes)
 	}
 
 	// Refuse symlink runsDir.

@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/fantastic25hippo/kaggle/internal/secreturl"
@@ -92,31 +93,42 @@ func resolveRunsDir() (string, error) {
 }
 
 func ensureRealDir0700(path string) error {
-	if fi, err := os.Lstat(path); err == nil {
-		if fi.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("refusing symlink directory: %s", path)
-		}
-		if !fi.IsDir() {
-			return fmt.Errorf("not a directory: %s", path)
-		}
-	} else if !os.IsNotExist(err) {
-		return err
-	} else if err := os.MkdirAll(path, 0o700); err != nil {
-		return err
+	clean := filepath.Clean(path)
+	if clean == "" || clean == "." {
+		return fmt.Errorf("invalid directory path: %q", path)
 	}
-	fi, err := os.Lstat(path)
+	cur := ""
+	if filepath.IsAbs(clean) {
+		cur = string(filepath.Separator)
+	}
+	for _, part := range strings.Split(strings.TrimPrefix(clean, string(filepath.Separator)), string(filepath.Separator)) {
+		if part == "" || part == "." {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		if fi, err := os.Lstat(cur); err == nil {
+			if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+				return fmt.Errorf("refusing symlink or non-directory: %s", cur)
+			}
+		} else if os.IsNotExist(err) {
+			if err := os.Mkdir(cur, 0o700); err != nil {
+				return err
+			}
+		} else {
+			return err
+		}
+	}
+	f, err := os.OpenFile(clean, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		return err
 	}
-	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
-		return fmt.Errorf("refusing non-directory or symlink: %s", path)
-	}
-	return os.Chmod(path, 0o700)
+	defer f.Close()
+	return f.Chmod(0o700)
 }
 
 func saveRunArtifacts(runsDir, runID string, sec *secreturl.SecretURL, resp upResponse, engineLog string) (string, error) {
-	if runsDir == "" || runID == "" {
-		return "", fmt.Errorf("runsDir and runID are required")
+	if runsDir == "" || runID == "" || runID == "." {
+		return "", fmt.Errorf("runsDir and valid runID are required")
 	}
 	if strings.Contains(runID, "/") || strings.Contains(runID, `\`) || strings.Contains(runID, "..") {
 		return "", fmt.Errorf("invalid runID: %q", runID)
@@ -144,8 +156,7 @@ func saveRunArtifacts(runsDir, runID string, sec *secreturl.SecretURL, resp upRe
 		return "", err
 	}
 
-	boundedLog := supervisor.BoundHeadTail(engineLog, supervisor.MaxEngineStderrBytes)
-	scrubbedLog := scrub(boundedLog)
+	scrubbedLog := supervisor.BoundHeadTail(scrub(engineLog), supervisor.MaxEngineStderrBytes)
 	if err := writeFileNoFollow(filepath.Join(runDir, "engine_startup.log"), []byte(scrubbedLog), 0o600); err != nil {
 		return "", err
 	}
