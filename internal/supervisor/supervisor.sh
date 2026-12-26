@@ -34,9 +34,7 @@ MODEL_VERIFY_MODE="${MODEL_VERIFY_MODE:-sha256}"
 MODEL_SIZE_BYTES="${MODEL_SIZE_BYTES:-0}"
 BOOT_ID="$(date -u +%Y%m%dT%H%M%SZ)-$$"
 START_MS="$(date +%s%3N)"
-T_PROBE_MS=0
-T_STAGE_MS=0
-T_START_MS=0
+T_PROBE_MS=0; T_STAGE_MS=0; T_PREWARM_MS=0; T_START_MS=0
 ENGINE_SOURCE="unknown"
 MODEL_SOURCE="unknown"
 VRAM_PRE="[]"
@@ -79,7 +77,7 @@ write_boot_json() {
     flock -x 9
     local tmp
     tmp="$(mktemp "${STATE_DIR}/.boot.json.XXXXXX")"
-    printf '{"state":"%s","plan_sha256":"%s","hardware_id":"%s","engine_id":"%s","engine_version":"%s","model_id":"%s","engine_source":"%s","model_source":"%s","verify_mode":"%s","model_size_bytes":%d,"stderr_sink":"file","boot_id":"%s","pid":%d,"pgid":%d,"pid_starttime":"%s","dmon_pid":%d,"dmon_starttime":"%s","vram_pre_mib":%s,"vram_post_mib":%s,"timings_ms":{"probe":%d,"stage":%d,"launch_to_ready":%d,"total":%d},"error":"%s","stderr_tail":"%s"}\n' \
+    printf '{"state":"%s","plan_sha256":"%s","hardware_id":"%s","engine_id":"%s","engine_version":"%s","model_id":"%s","engine_source":"%s","model_source":"%s","verify_mode":"%s","model_size_bytes":%d,"stderr_sink":"file","boot_id":"%s","pid":%d,"pgid":%d,"pid_starttime":"%s","dmon_pid":%d,"dmon_starttime":"%s","vram_pre_mib":%s,"vram_post_mib":%s,"timings_ms":{"probe":%d,"stage":%d,"prewarm":%d,"launch_to_ready":%d,"total":%d},"error":"%s","stderr_tail":"%s"}\n' \
       "$(json_esc "$state")" \
       "$(json_esc "${PLAN_SHA256:-}")" \
       "$(json_esc "${HARDWARE_ID:-}")" \
@@ -96,7 +94,7 @@ write_boot_json() {
       "$DMON_PID" \
       "$(json_esc "$DMON_STARTTIME")" \
       "$VRAM_PRE" "$VRAM_POST" \
-      "$T_PROBE_MS" "$T_STAGE_MS" "$T_START_MS" "$total_ms" \
+      "$T_PROBE_MS" "$T_STAGE_MS" "$T_PREWARM_MS" "$T_START_MS" "$total_ms" \
       "$(json_esc "$LAST_ERR")" \
       "$(json_esc "$err_tail")" > "$tmp"
     chmod 0600 "$tmp"
@@ -227,6 +225,9 @@ resolve_engine
 resolve_model
 if [[ ( -z "${MODEL_SIZE_BYTES:-}" || "$MODEL_SIZE_BYTES" == "0" ) && -f "${MODEL_PATH:-}" ]]; then MODEL_SIZE_BYTES="$(stat -c %s "$MODEL_PATH" 2>/dev/null || echo 0)"; fi
 T_STAGE_MS=$(( $(now_ms) - t0 ))
+if [[ "$MODEL_SOURCE" == "kaggle_input" && -f "${BASE_DIR}/prewarm.py" ]] && command -v python3 >/dev/null 2>&1; then
+  tp0="$(now_ms)"; python3 "${BASE_DIR}/prewarm.py" "$MODEL_PATH" >/dev/null 2>&1 || true; T_PREWARM_MS=$(( $(now_ms) - tp0 ))
+fi
 t0="$(now_ms)"
 mapfile -t RAW_ARGV < "$ARGV_FILE"
 ENGINE_ARGV=()
