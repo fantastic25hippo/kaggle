@@ -150,9 +150,17 @@ func populateModelLoadStats(ba *collect.BootArtifact, bundle *config.Bundle, mod
 	if ba == nil || ba.ModelSizeBytes != 0 || bundle == nil {
 		return
 	}
-	if m, ok := bundle.Models[modelID]; ok && len(m.Artifact.Files) > 0 && m.Artifact.Files[0].SizeBytes > 0 {
-		ba.ModelSizeBytes = m.Artifact.Files[0].SizeBytes
-		ba.EffectiveLoadGiBS = collect.ComputeEffectiveLoadGiBS(ba.ModelSizeBytes, int64(ba.TimingsMS["launch_to_ready_ms"]))
+	m, ok := bundle.Models[modelID]
+	if !ok {
+		return
+	}
+	var total int64
+	for _, f := range m.Artifact.Files {
+		total += f.SizeBytes
+	}
+	if total > 0 {
+		ba.ModelSizeBytes = total
+		ba.EffectiveLoadGiBS = collect.ComputeEffectiveLoadGiBS(ba.ModelSizeBytes, int64(ba.TimingsMS["launch_to_ready"]))
 	}
 }
 
@@ -299,6 +307,8 @@ func runUp(args []string) int {
 			resp.UpstreamReady = true
 			if rawLog, le := supervisor.FetchEngineStderrSnippet(ctx, jc, kid, supervisor.DefaultRemoteDir, supervisor.MaxEngineStderrBytes); le == nil {
 				engineLog = sec.Scrub(rawLog)
+			} else {
+				flog.Warn("engine_stderr_fetch_failed", "event", "engine_stderr_fetch_failed", "err", sec.ScrubError(le))
 			}
 			if ba, be := collect.AssembleBoot(rp, []byte(curRaw), engineLog, runID); be == nil {
 				populateModelLoadStats(ba, bundle, rp.ModelID)
@@ -318,6 +328,8 @@ func runUp(args []string) int {
 			resp.UpTimingsMS.SupervisorStartMS = bs.SupervisorStartMS
 			if rawLog, le := supervisor.FetchEngineStderrSnippet(ctx, jc, kid, supervisor.DefaultRemoteDir, supervisor.MaxEngineStderrBytes); le == nil {
 				engineLog = sec.Scrub(rawLog)
+			} else {
+				flog.Warn("engine_stderr_fetch_failed", "event", "engine_stderr_fetch_failed", "err", sec.ScrubError(le))
 			}
 			bsBytes, _ := json.Marshal(bs)
 			if ba, ae := collect.AssembleBoot(rp, bsBytes, engineLog, runID); ae == nil {
