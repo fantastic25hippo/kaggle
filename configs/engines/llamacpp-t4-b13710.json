@@ -1,0 +1,96 @@
+{
+  "schema_version": 2,
+  "id": "llamacpp-t4-b13710",
+  "kind": "llamacpp",
+  "version": "b13710",
+  "commit": "5090ef2",
+  "artifact_formats": [
+    "gguf"
+  ],
+  "allowed_kv_types_by_arch": {
+    "sm_75": [
+      "f16"
+    ]
+  },
+  "disallowed_dtypes_by_arch": {
+    "sm_75": [
+      "bf16"
+    ]
+  },
+  "artifacts": {
+    "kaggle_dataset": "zainzulu/kgrun-engine-t4",
+    "kaggle_input_path": "datasets/zainzulu/kgrun-engine-t4/llama-server-t4-sm_75-cu130-5090ef2.tar.gz",
+    "kaggle_binary_path": "datasets/zainzulu/kgrun-engine-t4/llama-server",
+    "hf_url": "https://huggingface.co/avgrocketman/colab-compile-cache/resolve/cf10fabb5c4f0b6b4fafe3ff6257c810902efa83/cpp/llamacpp/5090ef2/t4-sm_75-cu130/llama-server-t4-sm_75-cu130-5090ef2.tar.gz",
+    "archive_sha256": "d2e6b5a1e331d0db81199222dbd9a8ed2ad6d7817e2dbdffbe24aa8dfffc19f3",
+    "binary_sha256": "7712c567c230d2f9f0caf95860c8bd8c087df28367b96ead6c55f13181223e2f"
+  },
+  "runtime": {
+    "health_path": "/health",
+    "metrics_path": "/metrics",
+    "openai_base": "/v1",
+    "stderr_sink": "file",
+    "defaults": {
+      "flash_attn": "on",
+      "kv_type": "f16",
+      "parallel_slots": 1
+    },
+    "default_args": [
+      "--host",
+      "127.0.0.1",
+      "--port",
+      "8080",
+      "--metrics"
+    ],
+    "default_env": {},
+    "flag_map": {
+      "model_path": [
+        "-m"
+      ],
+      "ctx_size": [
+        "-c"
+      ],
+      "kv_type": [
+        "-ctk",
+        "-ctv"
+      ],
+      "split_mode": [
+        "--split-mode"
+      ],
+      "tensor_split": [
+        "-ts"
+      ],
+      "ubatch": [
+        "-ub"
+      ],
+      "flash_attn": [
+        "--flash-attn"
+      ],
+      "parallel_slots": [
+        "-np"
+      ],
+      "spec_type": [
+        "--spec-type"
+      ],
+      "alias": [
+        "--alias"
+      ],
+      "compute_dtype": [
+        "--dtype"
+      ]
+    }
+  },
+  "p2p_overrides": {
+    "true": {},
+    "false": {}
+  },
+  "metric_map": {
+    "spec_draft_tokens": "llamacpp:spec_decode_num_draft_tokens_total",
+    "spec_accepted_tokens": "llamacpp:spec_decode_num_accepted_tokens_total"
+  },
+  "capabilities": {
+    "tensor_split": true,
+    "spec_decode": true,
+    "parallel_slots": true
+  }
+}

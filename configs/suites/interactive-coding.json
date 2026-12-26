@@ -1,0 +1,10 @@
+{
+  "schema_version": 2,
+  "id": "interactive-coding",
+  "fixture_id": "coding-agent-v1",
+  "fixture_sha256": null,
+  "tool_call_max_tokens": 512,
+  "min_tool_parity": "30/30",
+  "min_soak_turns": 105,
+  "experimental_vram_bar_mib": 14000
+}

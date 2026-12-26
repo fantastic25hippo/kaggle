@@ -1,0 +1,9 @@
+{
+  "schema_version": 2,
+  "default_hardware": "t4x2",
+  "default_engine": "llamacpp-t4-b13710",
+  "default_model": null,
+  "default_suite": "interactive-coding",
+  "proxy_listen": "127.0.0.1:18080",
+  "provider_id": "kaggle"
+}
