@@ -25,8 +25,9 @@ const (
 )
 
 var (
-	jwePathRe = regexp.MustCompile(`/k/[^/\s"'?#]+/[^/\s"'?#]+`)
-	badArgRe  = regexp.MustCompile(`://|/k/|/proxy|kaggle\.net|kaggle\.com|` + EnvVar + `|(?:^|[^a-zA-Z0-9])--?url|--jupyter-url|--token|-token`)
+	jwePathRe    = regexp.MustCompile(`/k/[^/\s"'?#]+/[^/\s"'?#]+`)
+	badArgRe     = regexp.MustCompile(`://|/k/|/proxy|kaggle\.net|kaggle\.com|` + EnvVar + `|(?:^|[^a-zA-Z0-9])--?url|--jupyter-url|--token|-token`)
+	badExecArgRe = regexp.MustCompile(`/k/|/proxy|kaggle\.net|kaggle\.com|` + EnvVar + `|(?:^|[^a-zA-Z0-9])--?url|--jupyter-url|--token|-token`)
 )
 
 type SecretURL struct{ base, jwe, path string }
@@ -64,6 +65,49 @@ func RejectArgs(args []string) error {
 		}
 	}
 	return nil
+}
+
+// RejectExecArgs validates arguments for `kgrun exec`, allowing loopback/localhost
+// URLs after `--` while still rejecting Kaggle/JWE/token/session URLs and
+// non-loopback URLs or URLs containing userinfo.
+func RejectExecArgs(args []string) error {
+	afterDashDash := false
+	for _, a := range args[min(1, len(args)):] {
+		if !afterDashDash && a == "--" {
+			afterDashDash = true
+			continue
+		}
+		if strings.Count(a, ".") == 4 && len(a) >= 20 {
+			return errors.New("forbidden arg")
+		}
+		if !afterDashDash {
+			if badArgRe.MatchString(a) {
+				return errors.New("forbidden arg")
+			}
+			continue
+		}
+		if badExecArgRe.MatchString(a) {
+			return errors.New("forbidden arg")
+		}
+		if strings.Contains(a, "://") {
+			if !isLoopbackURLArg(a) {
+				return errors.New("forbidden arg")
+			}
+		}
+	}
+	return nil
+}
+
+func isLoopbackURLArg(s string) bool {
+	u, err := url.Parse(strings.TrimSpace(s))
+	if err != nil || u.Host == "" || u.User != nil {
+		return false
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return false
+	}
+	h := u.Hostname()
+	return h == "127.0.0.1" || h == "::1" || h == "localhost"
 }
 func Load(args []string, stdin io.Reader) (*SecretURL, error) {
 	if err := RejectArgs(args); err != nil {
@@ -124,7 +168,16 @@ func ValidateLoopbackListen(addr string) error {
 	return nil
 }
 func IsSessionExpired(r *http.Response) bool {
-	return r == nil || r.StatusCode == 404 || (r.StatusCode >= 300 && r.StatusCode < 400) || strings.Contains(strings.ToLower(r.Header.Get("Content-Type")), "text/html")
+	if r == nil {
+		return true
+	}
+	if r.StatusCode == http.StatusUnauthorized ||
+		r.StatusCode == http.StatusForbidden ||
+		r.StatusCode == http.StatusNotFound ||
+		(r.StatusCode >= 300 && r.StatusCode < 400) {
+		return true
+	}
+	return strings.Contains(strings.ToLower(r.Header.Get("Content-Type")), "text/html")
 }
 func (u *SecretURL) WriteLine(w io.Writer) error {
 	_, err := io.WriteString(w, u.base+"\n")

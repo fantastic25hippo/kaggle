@@ -13,23 +13,23 @@ import (
 	"testing"
 )
 
-const expectedKaggleProviderJSON = `{"baseUrl":"http://127.0.0.1:18080/v1","apiKey":"kgrun-local","api":"openai-completions","authHeader":false,"models":[{"id":"mellum","name":"Mellum2.1-12B-A2.5B-Thinking","reasoning":true,"input":["text"],"contextWindow":65536,"maxTokens":16384,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0}}]}`
+const expectedKaggleProviderJSON = `{"baseUrl":"http://127.0.0.1:18080/v1","apiKey":"kgrun-local","api":"openai-completions","authHeader":false,"models":[{"id":"model-a","name":"Synthetic Model A","reasoning":true,"input":["text"],"contextWindow":65536,"maxTokens":16384,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0}}]}`
 
 const canonicalManifestJSON = `{
   "schema_version": 1,
-  "default_model": "mellum",
+  "default_model": "model-a",
   "engine": {
-    "url": "https://huggingface.co/avgrocketman/colab-compile-cache/resolve/165e20b760de22163de47254fe7f63515e57f23e/cpp/llamacpp/7de1119f/t4-sm_75-cu130/llama-server-t4-sm_75-cu130-7de1119f.tar.gz",
+    "url": "https://huggingface.co/example/engine-cache/resolve/0000000000000000000000000000000000000000/engine.tar.gz",
     "sha256": "83d7c9d3e5573cdd4f9f95fb008a881c49b95aa0fa4741fc21f40d68a8850867",
-    "kaggle_input_path": "kgrun-engine-t4/llama-server-t4-sm_75-cu130-7de1119f.tar.gz"
+    "kaggle_input_path": "example-engine/engine.tar.gz"
   },
   "models": [
     {
-      "id": "mellum",
-      "name": "Mellum2.1-12B-A2.5B-Thinking",
-      "gguf_url": "https://huggingface.co/avgrocketman/Mellum2.1-12B-A2.5B-Thinking-GGUF/resolve/c5575f4ff6969b858a1c1c80b78a32c987aa99d9/Mellum2.1-12B-A2.5B-Thinking-Q4_K_M.gguf",
+      "id": "model-a",
+      "name": "Synthetic Model A",
+      "gguf_url": "https://huggingface.co/example/model-a/resolve/0000000000000000000000000000000000000000/model-a.gguf",
       "gguf_sha256": "ecc4d5b8107fc219e23c494b2d107552137637b6c6002ee713e0ba8af7fa2755",
-      "kaggle_input_path": "mellum2-1-12b-a2-5b-thinking-gguf/Mellum2.1-12B-A2.5B-Thinking-Q4_K_M.gguf",
+      "kaggle_input_path": "example-model-a/model-a.gguf",
       "cuda_visible_devices": "0",
       "split_mode": "none",
       "n_ctx": 65536,
@@ -261,8 +261,8 @@ func TestInstallPiProviderFreshAndIdempotent(t *testing.T) {
 				t.Fatalf("pi --agent-dir %s --list-models kaggle failed: %v\n%s", agentDir, piErr, string(piOut))
 			}
 			text := string(piOut)
-			if !strings.Contains(text, "kaggle") || !strings.Contains(text, "mellum") {
-				t.Fatalf("pi --list-models kaggle output missing kaggle/mellum:\n%s", text)
+			if !strings.Contains(text, "kaggle") || !strings.Contains(text, "model-a") {
+				t.Fatalf("pi --list-models kaggle output missing kaggle/model-a:\n%s", text)
 			}
 		}
 	})
@@ -639,7 +639,7 @@ func TestInstallPiProviderMultiModelAndOverrides(t *testing.T) {
 	baseEnv := installEnvWithout("PI_MODELS_FILE", "PI_CODING_AGENT_DIR", "T3_SETTINGS_FILE", "KGRUN_MANIFEST_FILE", "HOME")
 	baseEnv = append(baseEnv, "HOME="+homeDir, "T3_SETTINGS_FILE="+t3Settings)
 
-	mellumDefault := expectedModel("mellum", "Mellum2.1-12B-A2.5B-Thinking", true, []any{"text"}, 65536, 16384)
+	modelADefault := expectedModel("model-a", "Synthetic Model A", true, []any{"text"}, 65536, 16384)
 	secondDefault := expectedModel("second-model", "Second Model Q4_K_M", false, []any{"text"}, 32768, 8192)
 
 	// Step 1: multi-model manifest registers both models in order in BOTH files.
@@ -650,7 +650,7 @@ func TestInstallPiProviderMultiModelAndOverrides(t *testing.T) {
 	step1Bytes := map[string][]byte{}
 	for label, file := range map[string]string{"primary": primaryFile, "t3-profile": profileModels} {
 		got, _ := readKaggleProvider(t, file)
-		want := buildExpectedProvider(t, mellumDefault, secondDefault)
+		want := buildExpectedProvider(t, modelADefault, secondDefault)
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("%s providers.kaggle mismatch after multi-model install:\ngot:  %#v\nwant: %#v", label, got, want)
 		}
@@ -665,16 +665,16 @@ func TestInstallPiProviderMultiModelAndOverrides(t *testing.T) {
 		step1Bytes[label] = b
 	}
 
-	// Step 2: --model mellum --ctx 131072 updates only mellum across both files with backups.
-	out2, err := runInstallScriptArgsEnv(t, script, []string{"--manifest", manifest, "--model", "mellum", "--ctx", "131072"}, baseEnv)
+	// Step 2: --model model-a --ctx 131072 updates only model-a across both files with backups.
+	out2, err := runInstallScriptArgsEnv(t, script, []string{"--manifest", manifest, "--model", "model-a", "--ctx", "131072"}, baseEnv)
 	if err != nil {
 		t.Fatalf("ctx override failed: %v\n%s", err, out2)
 	}
-	mellum128k := expectedModel("mellum", "Mellum2.1-12B-A2.5B-Thinking", true, []any{"text"}, 131072, 16384)
+	modelA128k := expectedModel("model-a", "Synthetic Model A", true, []any{"text"}, 131072, 16384)
 	backupRe := regexp.MustCompile(`\.bak\.\d{8}T\d{6}Z$`)
 	for label, file := range map[string]string{"primary": primaryFile, "t3-profile": profileModels} {
 		got, _ := readKaggleProvider(t, file)
-		want := buildExpectedProvider(t, mellum128k, secondDefault)
+		want := buildExpectedProvider(t, modelA128k, secondDefault)
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("%s providers.kaggle mismatch after --model/--ctx:\ngot:  %#v\nwant: %#v", label, got, want)
 		}
@@ -702,10 +702,10 @@ func TestInstallPiProviderMultiModelAndOverrides(t *testing.T) {
 	if err != nil {
 		t.Fatalf("default model ctx clamp failed: %v\n%s", err, out3)
 	}
-	mellumClamped := expectedModel("mellum", "Mellum2.1-12B-A2.5B-Thinking", true, []any{"text"}, 8192, 8192)
+	modelAClamped := expectedModel("model-a", "Synthetic Model A", true, []any{"text"}, 8192, 8192)
 	for label, file := range map[string]string{"primary": primaryFile, "t3-profile": profileModels} {
 		got, _ := readKaggleProvider(t, file)
-		want := buildExpectedProvider(t, mellumClamped, secondDefault)
+		want := buildExpectedProvider(t, modelAClamped, secondDefault)
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("%s providers.kaggle mismatch after default --ctx clamp:\ngot:  %#v\nwant: %#v", label, got, want)
 		}
@@ -720,7 +720,7 @@ func TestInstallPiProviderMultiModelAndOverrides(t *testing.T) {
 	for label, file := range map[string]string{"primary": primaryFile, "t3-profile": profileModels} {
 		got, _ := readKaggleProvider(t, file)
 		// Overrides only apply to the targeted model; other models follow the manifest defaults.
-		want := buildExpectedProvider(t, mellumDefault, secondExplicit)
+		want := buildExpectedProvider(t, modelADefault, secondExplicit)
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("%s providers.kaggle mismatch after explicit max-tokens:\ngot:  %#v\nwant: %#v", label, got, want)
 		}
@@ -825,11 +825,11 @@ func TestInstallPiProviderRejectsInvalidFlagsAndManifest(t *testing.T) {
 			},
 			{
 				name:     "missing_models_array",
-				manifest: `{"schema_version":1,"default_model":"mellum"}`,
+				manifest: `{"schema_version":1,"default_model":"model-a"}`,
 			},
 			{
 				name:     "empty_models_array",
-				manifest: `{"schema_version":1,"default_model":"mellum","models":[]}`,
+				manifest: `{"schema_version":1,"default_model":"model-a","models":[]}`,
 			},
 			{
 				name: "model_kv_type_q8_0",
@@ -985,47 +985,46 @@ func TestInstallPiProviderRejectsInvalidFlagsAndManifest(t *testing.T) {
 	})
 }
 
-func TestInstallPiProviderDefaultRepoManifest(t *testing.T) {
+func TestInstallPiProviderConfigsExportPi(t *testing.T) {
 	script := installScriptPath(t)
-	repoManifest := filepath.Join(repoRoot(t), "kaggle", "models.json")
-	if _, err := os.Stat(repoManifest); err != nil {
-		t.Fatalf("missing kaggle/models.json: %v", err)
-	}
-
 	tmp := t.TempDir()
 	homeDir := filepath.Join(tmp, "home")
-	modelsFile := filepath.Join(tmp, "models.json")
+	configsDir := filepath.Join(tmp, "configs")
+	if err := os.MkdirAll(configsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(configsDir, "defaults.json"), []byte(`{"schema_version":2}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
 
+	fakeBin := filepath.Join(tmp, "fake-kgrun")
+	fakeScript := "#!/usr/bin/env bash\n" +
+		"if [[ \"$1\" == \"models\" && \"$2\" == \"export-pi\" ]]; then\n" +
+		"  printf '%s\\n' '" + expectedKaggleProviderJSON + "'\n" +
+		"  exit 0\n" +
+		"fi\n" +
+		"exit 2\n"
+	if err := os.WriteFile(fakeBin, []byte(fakeScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	modelsFile := filepath.Join(tmp, "models.json")
 	env := installEnvWithout("PI_MODELS_FILE", "PI_CODING_AGENT_DIR", "KGRUN_MANIFEST_FILE", "T3_SETTINGS_FILE", "HOME")
-	env = append(env, "HOME="+homeDir)
+	env = append(env, "HOME="+homeDir, "KGRUN_BIN="+fakeBin, "KGRUN_CONFIGS_DIR="+configsDir)
+
 	out, err := runInstallScriptArgsEnv(t, script, []string{"--models-file", modelsFile}, env)
 	if err != nil {
-		t.Fatalf("default repo manifest install failed: %v\n%s", err, out)
+		t.Fatalf("configs export-pi install failed: %v\n%s", err, out)
 	}
-
 	provider, doc := readKaggleProvider(t, modelsFile)
-	mellum := expectedModel("mellum", "Mellum2.1-12B-A2.5B-Thinking", true, []any{"text"}, 65536, 16384)
-	qwen := expectedModel("qwen3.6-35b-a3b", "Qwen3.6-35B-A3B-UD-Q4_K_M", true, []any{"text"}, 131072, 16384)
-	wantProvider := buildExpectedProvider(t, mellum, qwen)
-	if !reflect.DeepEqual(provider, wantProvider) {
-		t.Fatalf("default repo manifest providers.kaggle mismatch:\ngot:  %#v\nwant: %#v", provider, wantProvider)
+	want := buildExpectedProvider(t, expectedModel("model-a", "Synthetic Model A", true, []any{"text"}, 65536, 16384))
+	if !reflect.DeepEqual(provider, want) {
+		t.Fatalf("export-pi providers.kaggle mismatch:\ngot:  %#v\nwant: %#v", provider, want)
 	}
 	if _, hasDefaultModel := doc["defaultModel"]; hasDefaultModel {
-		t.Fatalf("default repo manifest install must not add Pi defaultModel: %#v", doc)
+		t.Fatalf("install must not add Pi defaultModel: %#v", doc)
 	}
 	if _, hasDefaultProvider := doc["defaultProvider"]; hasDefaultProvider {
-		t.Fatalf("default repo manifest install must not add Pi defaultProvider: %#v", doc)
-	}
-
-	manifestRaw, err := os.ReadFile(repoManifest)
-	if err != nil {
-		t.Fatalf("read repo manifest: %v", err)
-	}
-	var manifestDoc map[string]any
-	if err := json.Unmarshal(manifestRaw, &manifestDoc); err != nil {
-		t.Fatalf("parse repo manifest: %v", err)
-	}
-	if manifestDoc["default_model"] != "mellum" {
-		t.Fatalf("repo manifest default_model = %#v, want mellum", manifestDoc["default_model"])
+		t.Fatalf("install must not add Pi defaultProvider: %#v", doc)
 	}
 }

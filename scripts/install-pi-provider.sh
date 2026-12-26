@@ -3,6 +3,12 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MANIFEST_FILE="${KGRUN_MANIFEST_FILE:-$REPO_ROOT/kaggle/models.json}"
+MANIFEST_EXPLICIT=0
+if [[ -n "${KGRUN_MANIFEST_FILE:-}" ]]; then
+  MANIFEST_EXPLICIT=1
+fi
+CONFIGS_DIR="${KGRUN_CONFIGS_DIR:-$REPO_ROOT/configs}"
+KGRUN_BIN="${KGRUN_BIN:-kgrun}"
 
 EXPLICIT=0
 MODELS_FILE=""
@@ -42,12 +48,30 @@ while [[ $# -gt 0 ]]; do
         exit 1
       fi
       MANIFEST_FILE="$2"
+      MANIFEST_EXPLICIT=1
       shift 2
       ;;
     --manifest=*)
       MANIFEST_FILE="${1#--manifest=}"
       if [[ -z "$MANIFEST_FILE" ]]; then
         echo "install-pi-provider: --manifest requires a path" >&2
+        exit 1
+      fi
+      MANIFEST_EXPLICIT=1
+      shift
+      ;;
+    --configs-dir)
+      if [[ $# -lt 2 || -z "$2" ]]; then
+        echo "install-pi-provider: --configs-dir requires a path" >&2
+        exit 1
+      fi
+      CONFIGS_DIR="$2"
+      shift 2
+      ;;
+    --configs-dir=*)
+      CONFIGS_DIR="${1#--configs-dir=}"
+      if [[ -z "$CONFIGS_DIR" ]]; then
+        echo "install-pi-provider: --configs-dir requires a path" >&2
         exit 1
       fi
       shift
@@ -174,6 +198,44 @@ trap cleanup EXIT
 
 PROVIDER_TMP="$(mktemp "${TMPDIR:-/tmp}/kgrun-provider.XXXXXX")"
 
+if [[ "$MANIFEST_EXPLICIT" -eq 0 && -f "$CONFIGS_DIR/defaults.json" ]]; then
+  if ! command -v "$KGRUN_BIN" >/dev/null 2>&1; then
+    echo "install-pi-provider: required binary '$KGRUN_BIN' not found (set KGRUN_BIN or pass --manifest)" >&2
+    exit 1
+  fi
+  "$KGRUN_BIN" models export-pi --configs-dir "$CONFIGS_DIR" > "$PROVIDER_TMP"
+  if [[ -n "$MODEL_ID" || -n "$CTX_OVERRIDE" || -n "$MAX_TOKENS_OVERRIDE" ]]; then
+    node - "$PROVIDER_TMP" "$MODEL_ID" "$CTX_OVERRIDE" "$MAX_TOKENS_OVERRIDE" <<'EOF'
+const fs = require('node:fs');
+const providerPath = process.argv[2];
+const modelArg = process.argv[3];
+const ctxArg = process.argv[4];
+const maxArg = process.argv[5];
+const fail = (msg) => { console.error('install-pi-provider: ' + msg); process.exit(2); };
+const provider = JSON.parse(fs.readFileSync(providerPath, 'utf8'));
+if (!Array.isArray(provider.models) || provider.models.length === 0) {
+  fail('exported provider has no models');
+}
+const targetId = modelArg !== '' ? modelArg : provider.models[0].id;
+const model = provider.models.find((m) => m.id === targetId);
+if (!model) fail(`unknown model id: ${targetId}`);
+if (ctxArg !== '') {
+  const ctx = Number(ctxArg);
+  if (!Number.isInteger(ctx) || ctx < 512) fail(`--ctx must be an integer >= 512 (got: ${ctxArg})`);
+  model.contextWindow = ctx;
+  if (maxArg === '') model.maxTokens = Math.min(model.maxTokens, ctx);
+}
+if (maxArg !== '') {
+  const mx = Number(maxArg);
+  if (!Number.isInteger(mx) || mx < 1 || mx > model.contextWindow) {
+    fail(`--max-tokens (${maxArg}) must be an integer between 1 and ${model.contextWindow}`);
+  }
+  model.maxTokens = mx;
+}
+fs.writeFileSync(providerPath, JSON.stringify(provider), 'utf8');
+EOF
+  fi
+else
 node - "$MANIFEST_FILE" "$MODEL_ID" "$CTX_OVERRIDE" "$MAX_TOKENS_OVERRIDE" "$PROVIDER_TMP" <<'EOF'
 const fs = require('node:fs');
 
@@ -350,6 +412,7 @@ const target = {
 
 fs.writeFileSync(outPath, JSON.stringify(target), 'utf8');
 EOF
+fi
 
 TARGETS=()
 if [[ "$EXPLICIT" -eq 1 ]]; then
