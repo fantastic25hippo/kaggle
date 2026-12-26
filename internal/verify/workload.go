@@ -1,0 +1,81 @@
+package verify
+
+type WorkloadMetrics struct {
+	ShortRawTGTokS     float64  `json:"short_raw_tg_tok_s"`
+	Cold16KPPTokS      float64  `json:"cold_16k_pp_tok_s"`
+	Cold16KTTFTMS      float64  `json:"cold_16k_ttft_ms"`
+	Warm16KPPTokS      float64  `json:"warm_16k_pp_tok_s"`
+	Warm16KTTFTMS      float64  `json:"warm_16k_ttft_ms"`
+	Warm16KTGTokS      float64  `json:"warm_16k_tg_tok_s"`
+	KVReuseFKeep       *float64 `json:"kv_reuse_f_keep"`
+	Turn10WallS        float64  `json:"turn_10_wall_s"`
+	Turn10AvgTGTokS    float64  `json:"turn_10_avg_tg_tok_s"`
+	SpecDraftTokens    *int64   `json:"spec_draft_tokens"`
+	SpecAcceptedTokens *int64   `json:"spec_accepted_tokens"`
+	SpecAcceptRate     *float64 `json:"spec_accept_rate"`
+	NP2AggTGTokS       *float64 `json:"np2_agg_tg_tok_s"`
+	PeakVRAMPerGPUMiB  []int    `json:"peak_vram_per_gpu_mib"`
+	PeakHostRSSMiB     int      `json:"peak_host_rss_mib"`
+}
+
+type ToolCallParityGate struct {
+	Passed               int  `json:"passed"`
+	Total                int  `json:"total"`
+	MaxTokens            int  `json:"max_tokens"`
+	Temp                 int  `json:"temp"`
+	SchemaFailures       int  `json:"schema_failures"`
+	ArgFailures          int  `json:"arg_failures"`
+	FinishReasonFailures int  `json:"finish_reason_failures"`
+	Pass                 bool `json:"pass"`
+}
+
+type MultiTurnSoakGate struct {
+	Passed              int    `json:"passed"`
+	Target              int    `json:"target"`
+	StderrSink          string `json:"stderr_sink"`
+	OOMCount            int    `json:"oom_count"`
+	HangCount           int    `json:"hang_count"`
+	HTTPErrors          int    `json:"http_errors"`
+	TimeoutCount        int    `json:"timeout_count"`
+	PostSoakVRAMDeltaMB int    `json:"post_soak_vram_delta_mib"`
+	Pass                bool   `json:"pass"`
+}
+
+type PiE2EGate struct {
+	OK                bool    `json:"ok"`
+	ColdMS            float64 `json:"cold_ms"`
+	WarmMS            float64 `json:"warm_ms"`
+	ProxyTTFTDeltaMS  float64 `json:"proxy_ttft_delta_ms"`
+	MaxInterTokenGapMS float64 `json:"max_inter_token_gap_ms"`
+	ToolCallsOK       bool    `json:"tool_calls_ok"`
+}
+
+type VRAMHeadroomGate struct {
+	PeakMiB            int  `json:"peak_mib"`
+	SafetyCeilingMiB   int  `json:"safety_ceiling_mib"`
+	ExperimentalBarMiB int  `json:"experimental_bar_mib"`
+	SafetyOK           bool `json:"safety_ok"`
+	ExperimentalOK     bool `json:"experimental_ok"`
+}
+
+type WorkloadGates struct {
+	ToolCallParity ToolCallParityGate `json:"tool_call_parity"`
+	MultiTurnSoak  MultiTurnSoakGate  `json:"multiturn_soak"`
+	PiE2E          PiE2EGate          `json:"pi_e2e"`
+	VRAMHeadroom   VRAMHeadroomGate   `json:"vram_headroom"`
+	OverallPass    bool               `json:"overall_pass"`
+}
+
+type WorkloadArtifact struct {
+	SchemaVersion int             `json:"schema_version"`
+	RunID         string          `json:"run_id"`
+	TSUTC         string          `json:"ts_utc"`
+	PlanSHA256    string          `json:"plan_sha256"`
+	SuiteID       string          `json:"suite_id"`
+	FixtureID     string          `json:"fixture_id"`
+	FixtureSHA256 string          `json:"fixture_sha256"`
+	DryRun        bool            `json:"dry_run"`
+	Metrics       WorkloadMetrics `json:"metrics"`
+	Gates         WorkloadGates   `json:"gates"`
+	Nsys          *NsysSummary    `json:"nsys,omitempty"`
+}
