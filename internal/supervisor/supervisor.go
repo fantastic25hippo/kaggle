@@ -150,6 +150,9 @@ func StageAndStart(ctx context.Context, client *jws.Client, kernelID string, p *
 	if err != nil {
 		return nil, fmt.Errorf("mkdir remote dir: %w", err)
 	}
+	if preRes.ExitCode != 0 {
+		return nil, fmt.Errorf("mkdir remote dir exited %d: %s", preRes.ExitCode, strings.TrimSpace(preRes.Stderr))
+	}
 	if strings.HasPrefix(strings.TrimSpace(preRes.Stdout), reusedMarker) {
 		return parseBootResponse(preRes, time.Since(tStage).Milliseconds(), 0)
 	}

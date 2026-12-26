@@ -1147,4 +1147,31 @@ func TestStageAndStartSingleShotAndFallback(t *testing.T) {
 			t.Fatalf("unexpected BootState in fallback: %+v", bs)
 		}
 	})
+
+	t.Run("force_stops_previous_engine", func(t *testing.T) {
+		env := newLocalSupervisorEnv(t)
+		engineBody := []byte("#!/usr/bin/env bash\ntrap 'exit 0' TERM INT\nwhile true; do sleep 0.1; done\n")
+		stageLocalInputs(t, env, 0o666, engineBody, "")
+		out1, err := runLocalSupervisor(t, env)
+		if err != nil {
+			t.Fatalf("first supervisor start failed: %v\n%s", err, out1)
+		}
+		bs1 := readLocalBootState(t, env.remoteDir)
+		t.Cleanup(func() { killBootProcesses(bs1) })
+		if !testPidRunning(bs1.PID) {
+			t.Fatalf("first engine pid %d not running", bs1.PID)
+		}
+		out2, err := runLocalSupervisor(t, env)
+		if err != nil {
+			t.Fatalf("second supervisor start failed: %v\n%s", err, out2)
+		}
+		bs2 := readLocalBootState(t, env.remoteDir)
+		t.Cleanup(func() { killBootProcesses(bs2) })
+		if bs2.State != "READY" || bs2.PID <= 0 {
+			t.Fatalf("unexpected second boot state: %+v", bs2)
+		}
+		if testPidRunning(bs1.PID) {
+			t.Fatalf("previous engine pid %d still running after re-boot", bs1.PID)
+		}
+	})
 }

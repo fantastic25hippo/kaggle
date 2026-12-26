@@ -210,6 +210,13 @@ resolve_model() {
   fi
   fail_boot "no model artifact source available"
 }
+if [[ -f "$BOOT_JSON" ]]; then
+  old_pid="$(sed -n 's/.*"pid":\([0-9]*\).*/\1/p' "$BOOT_JSON" | head -n1)"; old_pgid="$(sed -n 's/.*"pgid":\([0-9]*\).*/\1/p' "$BOOT_JSON" | head -n1)"; old_st="$(sed -n 's/.*"pid_starttime":"\([^"]*\)".*/\1/p' "$BOOT_JSON" | head -n1)"
+  if [[ "$old_pid" =~ ^[0-9]+$ && "$old_pid" -gt 1 && -n "$old_st" && "$(read_pid_starttime "$old_pid")" == "$old_st" ]]; then
+    [[ "$old_pgid" =~ ^[0-9]+$ && "$old_pgid" -gt 1 ]] || old_pgid="$old_pid"; kill -TERM "-$old_pgid" 2>/dev/null || true
+    for _ in 1 2 3 4 5; do kill -0 "$old_pid" 2>/dev/null || break; sleep 0.1; done; kill -0 "$old_pid" 2>/dev/null && kill -KILL "-$old_pgid" 2>/dev/null || true
+  fi
+fi
 write_boot_json "PROBING"
 t0="$(now_ms)"
 VRAM_PRE="$(query_vram_json)"
