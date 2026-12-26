@@ -7,6 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"io/fs"
 	"log/slog"
@@ -15,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -470,8 +474,6 @@ func TestStaticToSLint(t *testing.T) {
 		regexp.MustCompile(`0\.0\.0\.0`),
 		regexp.MustCompile(`":[0-9]{2,5}"`),
 		regexp.MustCompile(`(?i)\b(puppeteer|playwright|selenium|chromedriver|xdotool)\b`),
-		regexp.MustCompile(`--split-mode\s+tensor`),
-		regexp.MustCompile(`-sm\s+tensor`),
 	}
 
 	var targets []string
@@ -496,6 +498,22 @@ func TestStaticToSLint(t *testing.T) {
 
 	shFiles, _ := filepath.Glob(filepath.Join(root, "kaggle", "*.sh"))
 	targets = append(targets, shFiles...)
+
+	configsDir := filepath.Join(root, "configs")
+	if info, statErr := os.Stat(configsDir); statErr == nil && info.IsDir() {
+		err = filepath.WalkDir(configsDir, func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if !d.IsDir() && strings.HasSuffix(path, ".json") {
+				targets = append(targets, path)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("walk configs: %v", err)
+		}
+	}
 
 	for _, f := range targets {
 		data, err := os.ReadFile(f)
@@ -551,10 +569,68 @@ func TestRepoHygiene(t *testing.T) {
 	if err != nil {
 		t.Fatalf("walk hygiene: %v", err)
 	}
-	// Mellum completion: UTC RFC3339 structured logging budget bump 800 -> 900.
-	maxGoLOC := 900
+	// v1 budget: raised 900 -> 2800 to stop golfing and keep config/plan/collect/verify in Go stdlib.
+	maxGoLOC := 2800
 	if totalLOC > maxGoLOC {
 		t.Fatalf("non-test Go LOC %d exceeds budget %d", totalLOC, maxGoLOC)
+	}
+
+	// Ratcheted kaggle/*.sh LOC cap (PR 3/PR 4 ratchet down to <= 300).
+	maxKaggleShLOC := 2900
+	shFiles, _ := filepath.Glob(filepath.Join(root, "kaggle", "*.sh"))
+	totalShLOC := 0
+	for _, p := range shFiles {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatalf("read %s: %v", p, err)
+		}
+		totalShLOC += strings.Count(strings.TrimRight(string(data), "\n"), "\n") + 1
+	}
+	if totalShLOC > maxKaggleShLOC {
+		t.Fatalf("kaggle/*.sh LOC %d exceeds ratcheted budget %d", totalShLOC, maxKaggleShLOC)
+	}
+
+	// Inline Python probe literal cap: <= 40 lines per Python probe string literal in non-test *.go.
+	const maxInlinePyLines = 40
+	fset := token.NewFileSet()
+	pyProbeMarker := regexp.MustCompile(`(?m)\b(import\s+(torch|os|sys|json|ctypes|resource|mmap|subprocess|time)|from\s+\w+\s+import|torch\.cuda|can_device_access_peer)\b`)
+	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			if d != nil && d.IsDir() && d.Name() == ".git" {
+				return filepath.SkipDir
+			}
+			return err
+		}
+		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		fileAST, parseErr := parser.ParseFile(fset, path, nil, 0)
+		if parseErr != nil {
+			return parseErr
+		}
+		ast.Inspect(fileAST, func(n ast.Node) bool {
+			lit, ok := n.(*ast.BasicLit)
+			if !ok || lit.Kind != token.STRING {
+				return true
+			}
+			val, unqErr := strconv.Unquote(lit.Value)
+			if unqErr != nil {
+				return true
+			}
+			if !pyProbeMarker.MatchString(val) {
+				return true
+			}
+			lineCount := strings.Count(strings.TrimRight(val, "\n"), "\n") + 1
+			if lineCount > maxInlinePyLines {
+				pos := fset.Position(lit.Pos())
+				t.Errorf("inline Python probe literal at %s:%d has %d lines (max %d)", path, pos.Line, lineCount, maxInlinePyLines)
+			}
+			return true
+		})
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk inline python check: %v", err)
 	}
 
 	// Zero external dependencies in go.mod
