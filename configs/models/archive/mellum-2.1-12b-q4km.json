@@ -1,0 +1,52 @@
+{
+  "schema_version": 2,
+  "id": "mellum-2.1-12b-q4km",
+  "display_name": "Mellum2.1-12B-A2.5B-Thinking",
+  "served_model_id": "mellum-2.1-12b-q4km",
+  "status": "archived",
+  "compatible_engines": [
+    "llamacpp-t4-b13710"
+  ],
+  "artifact": {
+    "format": "gguf",
+    "url": "https://huggingface.co/avgrocketman/Mellum2.1-12B-A2.5B-Thinking-GGUF/resolve/c5575f4ff6969b858a1c1c80b78a32c987aa99d9/Mellum2.1-12B-A2.5B-Thinking-Q4_K_M.gguf",
+    "files": [
+      {
+        "path": "Mellum2.1-12B-A2.5B-Thinking-Q4_K_M.gguf",
+        "sha256": "ecc4d5b8107fc219e23c494b2d107552137637b6c6002ee713e0ba8af7fa2755",
+        "size_bytes": 8071295264,
+        "magic_hex": "47475546"
+      }
+    ],
+    "kaggle_dataset": "",
+    "kaggle_input_path": "mellum2-1-12b-a2-5b-thinking-gguf/Mellum2.1-12B-A2.5B-Thinking-Q4_K_M.gguf",
+    "verify_mode": "fast_size_magic"
+  },
+  "memory_budget": {
+    "weights_bytes": 8071295264,
+    "max_n_ctx": 65536,
+    "recommended_n_ctx": 65536,
+    "default_max_tokens": 16384,
+    "max_vram_per_gpu_mib": 14000
+  },
+  "capabilities": {
+    "reasoning": true,
+    "tool_calling": true,
+    "input": [
+      "text"
+    ]
+  },
+  "engine_overrides": {
+    "llamacpp": {
+      "params": {
+        "split_mode": "none",
+        "kv_type": "f16",
+        "parallel_slots": 1
+      },
+      "extra_args": [
+        "--jinja"
+      ],
+      "env": {}
+    }
+  }
+}
