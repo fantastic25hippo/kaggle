@@ -1,22 +1,70 @@
 package verify
 
+import (
+	"cmp"
+	"strings"
+
+	"github.com/fantastic25hippo/kaggle/internal/config"
+)
+
 type WorkloadMetrics struct {
-	ShortRawTGTokS     float64  `json:"short_raw_tg_tok_s"`
-	Cold16KPPTokS      float64  `json:"cold_16k_pp_tok_s"`
-	Cold16KTTFTMS      float64  `json:"cold_16k_ttft_ms"`
-	Cold16KTGTokS      float64  `json:"cold_16k_tg_tok_s"`
-	Warm16KPPTokS      float64  `json:"warm_16k_pp_tok_s"`
-	Warm16KTTFTMS      float64  `json:"warm_16k_ttft_ms"`
-	Warm16KTGTokS      float64  `json:"warm_16k_tg_tok_s"`
-	KVReuseFKeep       *float64 `json:"kv_reuse_f_keep"`
-	Turn10WallS        float64  `json:"turn_10_wall_s"`
-	Turn10AvgTGTokS    float64  `json:"turn_10_avg_tg_tok_s"`
-	SpecDraftTokens    *int64   `json:"spec_draft_tokens"`
-	SpecAcceptedTokens *int64   `json:"spec_accepted_tokens"`
-	SpecAcceptRate     *float64 `json:"spec_accept_rate"`
-	NP2AggTGTokS       *float64 `json:"np2_agg_tg_tok_s"`
-	PeakVRAMPerGPUMiB  []int    `json:"peak_vram_per_gpu_mib"`
-	PeakHostRSSMiB     int      `json:"peak_host_rss_mib"`
+	ShortRawTGTokS          float64  `json:"short_raw_tg_tok_s"`
+	Cold16KPPTokS           float64  `json:"cold_16k_pp_tok_s"`
+	Cold16KTTFTMS           float64  `json:"cold_16k_ttft_ms"`
+	Cold16KTGTokS           float64  `json:"cold_16k_tg_tok_s"`
+	Warm16KPPTokS           float64  `json:"warm_16k_pp_tok_s"`
+	Warm16KTTFTMS           float64  `json:"warm_16k_ttft_ms"`
+	Warm16KTGTokS           float64  `json:"warm_16k_tg_tok_s"`
+	KVReuseFKeep            *float64 `json:"kv_reuse_f_keep"`
+	Turn10WallS             float64  `json:"turn_10_wall_s"`
+	Turn10AvgTGTokS         float64  `json:"turn_10_avg_tg_tok_s"`
+	SpecDraftTokens         *int64   `json:"spec_draft_tokens"`
+	SpecAcceptedTokens      *int64   `json:"spec_accepted_tokens"`
+	SpecAcceptRate          *float64 `json:"spec_accept_rate"`
+	NP2AggTGTokS            *float64 `json:"np2_agg_tg_tok_s"`
+	DecodeStageActiveMBUPct *float64 `json:"decode_stage_active_mbu_pct,omitempty"`
+	DecodeDualMBUPct        *float64 `json:"decode_dual_mbu_pct,omitempty"`
+	PrefillMFUC16FPct       *float64 `json:"prefill_mfu_c16f_pct,omitempty"`
+	PrefillMFUC32FPct       *float64 `json:"prefill_mfu_c32f_pct,omitempty"`
+	PeakVRAMPerGPUMiB       []int    `json:"peak_vram_per_gpu_mib"`
+	PeakHostRSSMiB          int      `json:"peak_host_rss_mib"`
+}
+
+// ComputeRooflineUtilization populates decode MBU% and prefill MFU% when model geometry and hardware roofs are present.
+func ComputeRooflineUtilization(m *WorkloadMetrics, hw config.Hardware, model config.Model, splitMode string, parallelSlots int) {
+	if m == nil {
+		return
+	}
+	if model.ActiveBytesPerTok != nil && *model.ActiveBytesPerTok > 0 {
+		if decodeTokS := cmp.Or(m.ShortRawTGTokS, m.Warm16KTGTokS, m.Cold16KTGTokS); decodeTokS > 0 {
+			bwGBS := decodeTokS * (float64(*model.ActiveBytesPerTok) / 1e9)
+			stageRoof := hw.PureReadBWGBSPerGPU
+			if hw.GPUCount <= 1 || !strings.EqualFold(splitMode, "layer") || parallelSlots > 1 {
+				stageRoof = hw.PureReadBWGBSDual
+			}
+			if stageRoof > 0 {
+				v := round2(bwGBS / stageRoof * 100)
+				m.DecodeStageActiveMBUPct = &v
+			}
+			if hw.PureReadBWGBSDual > 0 {
+				v := round2(bwGBS / hw.PureReadBWGBSDual * 100)
+				m.DecodeDualMBUPct = &v
+			}
+		}
+	}
+	if model.ActiveGFLOPsPerTok != nil && *model.ActiveGFLOPsPerTok > 0 {
+		if prefillTokS := cmp.Or(m.Cold16KPPTokS, m.Warm16KPPTokS); prefillTokS > 0 {
+			tflops := prefillTokS * (*model.ActiveGFLOPsPerTok) / 1000.0
+			if hw.FP16C16FTFLOPSDual > 0 {
+				v := round2(tflops / hw.FP16C16FTFLOPSDual * 100)
+				m.PrefillMFUC16FPct = &v
+			}
+			if hw.FP16C32FTFLOPSDual > 0 {
+				v := round2(tflops / hw.FP16C32FTFLOPSDual * 100)
+				m.PrefillMFUC32FPct = &v
+			}
+		}
+	}
 }
 
 type ToolCallFailure struct {

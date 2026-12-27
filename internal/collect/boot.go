@@ -1,9 +1,11 @@
 package collect
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"math"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -11,6 +13,8 @@ import (
 	"github.com/fantastic25hippo/kaggle/internal/config"
 	"github.com/fantastic25hippo/kaggle/internal/plan"
 )
+
+var jwePathRe = regexp.MustCompile(`/k/[^/\s"'?#]+/[^/\s"'?#]+`)
 
 type BootArtifact struct {
 	SchemaVersion     int            `json:"schema_version"`
@@ -30,6 +34,7 @@ type BootArtifact struct {
 	ResolvedArgv      []string       `json:"resolved_argv"`
 	ResolvedEnvKeys   []string       `json:"resolved_env_keys"`
 	StderrSink        string         `json:"stderr_sink"`
+	StderrTail        string         `json:"stderr_tail,omitempty"`
 	TimingsMS         map[string]int `json:"timings_ms"`
 	VRAMPreMiB        []int          `json:"vram_pre_mib"`
 	VRAMPostMiB       []int          `json:"vram_post_mib"`
@@ -49,6 +54,7 @@ type remoteBootPayload struct {
 	VerifyMode       string         `json:"verify_mode"`
 	ModelSizeBytes   int64          `json:"model_size_bytes"`
 	StderrSink       string         `json:"stderr_sink"`
+	StderrTail       string         `json:"stderr_tail"`
 	TimingsMS        map[string]int `json:"timings_ms"`
 	VRAMPreMiB       []int          `json:"vram_pre_mib"`
 	VRAMPostMiB      []int          `json:"vram_post_mib"`
@@ -80,63 +86,33 @@ func AssembleBoot(p *plan.RunPlan, remoteBootJSON []byte, engineLog, runID strin
 		envKeys = append(envKeys, k)
 	}
 	sort.Strings(envKeys)
-
-	stderrSink := rb.StderrSink
-	if stderrSink == "" {
-		stderrSink = p.StderrSink
-	}
-	if stderrSink == "" {
-		stderrSink = config.StderrFile
-	}
-	state := rb.State
-	if state == "" {
-		state = "UNKNOWN"
-	}
 	timings := rb.TimingsMS
 	if timings == nil {
 		timings = map[string]int{}
 	}
-	hints := extractLogHints(engineLog, p.Params)
-
+	stderrTail := jwePathRe.ReplaceAllString(rb.StderrTail, "[REDACTED]")
 	return &BootArtifact{
-		SchemaVersion:     config.SchemaVersion,
-		RunID:             runID,
-		TSUTC:             time.Now().UTC().Format(time.RFC3339),
-		PlanSHA256:        p.PlanSHA256,
-		State:             state,
-		HardwareID:        firstNonEmpty(rb.HardwareID, p.HardwareID),
-		EngineID:          firstNonEmpty(rb.EngineID, p.EngineID),
-		EngineVersion:     firstNonEmpty(rb.EngineVersion, p.EngineVersion),
-		ModelID:           firstNonEmpty(rb.ModelID, p.ModelID),
-		EngineSource:      rb.EngineSource,
-		ModelSource:       rb.ModelSource,
-		VerifyMode:        rb.VerifyMode,
-		ModelSizeBytes:    rb.ModelSizeBytes,
-		EffectiveLoadGiBS: ComputeEffectiveLoadGiBS(rb.ModelSizeBytes, int64(timings["launch_to_ready"])),
-		ResolvedArgv:      append([]string(nil), p.Argv...),
-		ResolvedEnvKeys:   envKeys,
-		StderrSink:        stderrSink,
-		TimingsMS:         timings,
-		VRAMPreMiB:        rb.VRAMPreMiB,
-		VRAMPostMiB:       rb.VRAMPostMiB,
-		StopVRAMAfterMiB:  rb.StopVRAMAfterMiB,
-		LogHints:          hints,
+		SchemaVersion: config.SchemaVersion, RunID: runID, TSUTC: time.Now().UTC().Format(time.RFC3339),
+		PlanSHA256: p.PlanSHA256, State: cmp.Or(rb.State, "UNKNOWN"),
+		HardwareID: cmp.Or(rb.HardwareID, p.HardwareID), EngineID: cmp.Or(rb.EngineID, p.EngineID),
+		EngineVersion: cmp.Or(rb.EngineVersion, p.EngineVersion), ModelID: cmp.Or(rb.ModelID, p.ModelID),
+		EngineSource: rb.EngineSource, ModelSource: rb.ModelSource, VerifyMode: rb.VerifyMode,
+		ModelSizeBytes: rb.ModelSizeBytes, EffectiveLoadGiBS: ComputeEffectiveLoadGiBS(rb.ModelSizeBytes, int64(timings["launch_to_ready"])),
+		ResolvedArgv: append([]string(nil), p.Argv...), ResolvedEnvKeys: envKeys,
+		StderrSink: cmp.Or(rb.StderrSink, p.StderrSink, config.StderrFile), StderrTail: stderrTail,
+		TimingsMS: timings, VRAMPreMiB: rb.VRAMPreMiB, VRAMPostMiB: rb.VRAMPostMiB, StopVRAMAfterMiB: rb.StopVRAMAfterMiB,
+		LogHints: extractLogHints(engineLog+"\n"+stderrTail, p.Params),
 	}, nil
 }
 
 func extractLogHints(logText string, params map[string]any) map[string]any {
 	hints := map[string]any{}
-	if v, ok := params["split_mode"]; ok {
-		hints["split_mode"] = v
+	for _, k := range []string{"split_mode", "kv_type", "flash_attn"} {
+		if v, ok := params[k]; ok {
+			hints[k] = v
+		}
 	}
-	if v, ok := params["kv_type"]; ok {
-		hints["kv_type"] = v
-	}
-	if v, ok := params["flash_attn"]; ok {
-		hints["flash_attn"] = v
-	}
-	low := strings.ToLower(logText)
-	if low != "" {
+	if low := strings.ToLower(logText); low != "" {
 		hints["flash_attn"] = strings.Contains(low, "flash_attn") || strings.Contains(low, "flash attention") || hints["flash_attn"] == "on"
 		hints["cuda_graphs"] = strings.Contains(low, "cuda graph") || strings.Contains(low, "graph_reserve") || strings.Contains(low, "cudagraph")
 		if strings.Contains(low, "split_mode = tensor") || strings.Contains(low, "split-mode tensor") {
@@ -149,13 +125,4 @@ func extractLogHints(logText string, params map[string]any) map[string]any {
 		}
 	}
 	return hints
-}
-
-func firstNonEmpty(vals ...string) string {
-	for _, v := range vals {
-		if v != "" {
-			return v
-		}
-	}
-	return ""
 }

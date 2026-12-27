@@ -790,7 +790,7 @@ func TestRunLiveRefreshesDmonAfterBench(t *testing.T) {
 		case strings.Contains(code, "can_device_access_peer"):
 			return `{"p2p_matrix":[[true,true],[true,true]],"rlimit_memlock_bytes":67108864}` + "\n", "", 0
 		case strings.Contains(code, "127.0.0.1:8080"):
-			return `{"cold":{"ms":1,"timings":{}},"warm":{"ms":1,"timings":{}},"tools":[],"soak_ok":0,"soak_http_err":0,"soak_timeout":0}` + "\n", "", 0
+			return `{"cold":{"ms":1,"timings":{"prompt_per_second":1656.8,"predicted_per_second":65.69}},"warm":{"ms":1,"timings":{"predicted_per_second":65.69}},"prefill_smi":"1020, 5000, 69.5, Active\n990, 5000, 70.5, Not Active","decode_smi":"1450, 5000, 52.0, Not Active","tools":[],"soak_ok":0,"soak_http_err":0,"soak_timeout":0}` + "\n", "", 0
 		default:
 			return marker + "0\n", "", 0
 		}
@@ -811,6 +811,15 @@ func TestRunLiveRefreshesDmonAfterBench(t *testing.T) {
 	if res.GPU.DmonActive.Samples != 2 || res.GPU.DmonActive.SM.Peak != 90 ||
 		res.GPU.DmonOverall.Samples != 4 || res.GPU.DmonOverall.ActiveDutyPct != 50 {
 		t.Fatalf("expected post-bench dmon refresh: active=%+v overall=%+v", res.GPU.DmonActive, res.GPU.DmonOverall)
+	}
+	if !reflect.DeepEqual(res.GPU.StartTempC, []int{45}) {
+		t.Fatalf("unexpected start_temp_c: %v", res.GPU.StartTempC)
+	}
+	if res.GPU.PrefillSMI == nil || res.GPU.PrefillSMI.Samples != 2 || res.GPU.PrefillSMI.SWPowerCapPct != 50 {
+		t.Fatalf("unexpected prefill_smi: %+v", res.GPU.PrefillSMI)
+	}
+	if res.GPU.DecodeSMI == nil || res.GPU.DecodeSMI.Samples != 1 || res.GPU.DecodeSMI.SMClockAvgMHz != 1450 {
+		t.Fatalf("unexpected decode_smi: %+v", res.GPU.DecodeSMI)
 	}
 	mu.Lock()
 	reads := dmonReads
