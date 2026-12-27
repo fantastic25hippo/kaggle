@@ -49,7 +49,7 @@ collect_stderr_tail() {
   tail_txt="$(tail -c 3000 "$ENGINE_ERR" 2>/dev/null || true)"
   out="$tail_txt"
   [[ -n "$diag" && "$tail_txt" != *"$diag"* ]] && out="${diag}"$'\n...\n'"${tail_txt}"
-  printf '%s' "$out" | sed -E 's#/k/[0-9A-Za-z_-]+/[^/[:space:]"'\'']+#/k/[REDACTED]/[REDACTED]#g; s/(ghp_|github_pat_)[A-Za-z0-9_]+/[REDACTED]/g' | head -c 4096
+  printf '%s' "$out" | sed -E 's#/k/[0-9A-Za-z_-]+/[^/[:space:]"'\'']+#/k/[REDACTED]/[REDACTED]#g; s/(ghp_|github_pat_)[A-Za-z0-9_]+/[REDACTED]/g' | head -c 4096 || true
 }
 query_vram_json() {
   command -v nvidia-smi >/dev/null 2>&1 || { printf '[]'; return 0; }
