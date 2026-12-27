@@ -15,34 +15,35 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/fantastic25hippo/kaggle/internal/secreturl"
 )
 
 func dialWSConn(ctx context.Context, scheme, host, reqURI, wsKey string) (net.Conn, error) {
 	hn, _, err := net.SplitHostPort(host)
-	tlsOn := scheme == "https" || scheme == "wss"
-	addr := host
+	tlsOn, addr := scheme == "https" || scheme == "wss", host
 	if err != nil {
-		hn = host
-		port := "80"
+		hn, addr = host, net.JoinHostPort(host, "80")
 		if tlsOn {
-			port = "443"
+			addr = net.JoinHostPort(host, "443")
 		}
-		addr = net.JoinHostPort(host, port)
 	}
 	var conn net.Conn
 	if tlsOn {
-		d := &tls.Dialer{Config: &tls.Config{ServerName: hn}}
-		conn, err = d.DialContext(ctx, "tcp", addr)
+		conn, err = (&tls.Dialer{Config: &tls.Config{ServerName: hn}}).DialContext(ctx, "tcp", addr)
 	} else {
 		conn, err = (&net.Dialer{}).DialContext(ctx, "tcp", addr)
 	}
 	if err != nil {
 		return nil, err
 	}
+	stopClose := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stopClose()
 	if dl, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(dl)
+	} else {
+		_ = conn.SetDeadline(time.Now().Add(defaultAPITimeout))
 	}
 	_, err = fmt.Fprintf(
 		conn,
@@ -53,8 +54,7 @@ func dialWSConn(ctx context.Context, scheme, host, reqURI, wsKey string) (net.Co
 		_ = conn.Close()
 		return nil, err
 	}
-	br := bufio.NewReader(conn)
-	resp, rerr := http.ReadResponse(br, &http.Request{Method: http.MethodGet})
+	resp, rerr := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodGet})
 	if rerr != nil || resp == nil {
 		_ = conn.Close()
 		return nil, cmp.Or(rerr, errors.New("websocket upgrade failed"))
@@ -105,10 +105,7 @@ func readFrame(br *bufio.Reader) (op byte, fin bool, data []byte, err error) {
 	if _, err = io.ReadFull(br, h[:2]); err != nil {
 		return 0, false, nil, err
 	}
-	fin = h[0]&0x80 != 0
-	op = h[0] & 0x0f
-	masked := h[1]&0x80 != 0
-	ln := uint64(h[1] & 0x7f)
+	fin, op, masked, ln := h[0]&0x80 != 0, h[0]&0x0f, h[1]&0x80 != 0, uint64(h[1]&0x7f)
 	switch ln {
 	case 126:
 		if _, err = io.ReadFull(br, h[2:4]); err != nil {

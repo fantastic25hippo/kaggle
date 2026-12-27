@@ -19,17 +19,18 @@ import (
 	"github.com/fantastic25hippo/kaggle/internal/verify"
 )
 
-const stopVRAMPollInterval = 50 * time.Millisecond
+const (
+	stopVRAMPollInterval   = 50 * time.Millisecond
+	stopHardTimeoutCap     = 30 * time.Second
+	stopHealthProbeTimeout = 3 * time.Second
+)
 
 func sleepForPoll(deadline time.Time, interval time.Duration) bool {
 	remaining := time.Until(deadline)
 	if remaining <= 0 {
 		return false
 	}
-	if remaining < interval {
-		interval = remaining
-	}
-	time.Sleep(interval)
+	time.Sleep(min(remaining, interval))
 	return true
 }
 
@@ -57,120 +58,124 @@ type stopResult struct {
 	Error           string `json:"error,omitempty"`
 }
 
+type stopOptions struct {
+	keepProxy, allowEmptyVRAM bool
+	timeout, vramTimeout      time.Duration
+	baselineMiB               int
+	pidPath                   string
+}
+
 func posixSingleQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 func stopRemoteScript(b remoteBootFile) string {
-	var sb strings.Builder
-	sb.WriteString("check_and_kill() {\n")
-	sb.WriteString("  pid=\"$1\"; pgid=\"$2\"; want_st=\"$3\"; want_cmd=\"$4\"; is_grp=\"$5\"\n")
-	sb.WriteString("  [ -n \"$pid\" ] && [ \"$pid\" -gt 0 ] 2>/dev/null || return 2\n")
-	sb.WriteString("  [ -r \"/proc/$pid/stat\" ] || return 2\n")
-	sb.WriteString("  cur_st=$(sed 's/.*) //' \"/proc/$pid/stat\" 2>/dev/null | awk '{print $20}')\n")
-	sb.WriteString("  cur_cmd=$(tr '\\0' ' ' < \"/proc/$pid/cmdline\" 2>/dev/null || true)\n")
-	sb.WriteString("  if [ -n \"$want_st\" ] && [ \"$cur_st\" != \"$want_st\" ]; then return 3; fi\n")
-	sb.WriteString("  if [ -n \"$want_cmd\" ] && ! printf '%s' \"$cur_cmd\" | grep -qF \"$want_cmd\"; then return 3; fi\n")
-	sb.WriteString("  if [ \"$is_grp\" = \"1\" ] && [ -n \"$pgid\" ] && [ \"$pgid\" -gt 0 ] 2>/dev/null; then\n")
-	sb.WriteString("    kill -TERM -\"$pgid\" 2>/dev/null || kill -TERM \"$pid\" 2>/dev/null || true\n")
-	sb.WriteString("    sleep 1\n")
-	sb.WriteString("    kill -0 \"$pid\" 2>/dev/null && (kill -KILL -\"$pgid\" 2>/dev/null || kill -KILL \"$pid\" 2>/dev/null || true)\n")
-	sb.WriteString("  else\n")
-	sb.WriteString("    kill -TERM \"$pid\" 2>/dev/null || true\n")
-	sb.WriteString("    sleep 1\n")
-	sb.WriteString("    kill -0 \"$pid\" 2>/dev/null && kill -KILL \"$pid\" 2>/dev/null || true\n")
-	sb.WriteString("  fi\n")
-	sb.WriteString("  return 0\n}\n")
-	fmt.Fprintf(&sb, "check_and_kill %d %d %s %s 1; ec_e=$?\n", b.PID, b.PGID, posixSingleQuote(b.PIDStartTime), posixSingleQuote(b.CmdlineMatch))
-	fmt.Fprintf(&sb, "check_and_kill %d 0 %s '' 0; ec_d=$?\n", b.DmonPID, posixSingleQuote(b.DmonStart))
-	sb.WriteString("rm -f /tmp/kgrun/state/dmon.pid 2>/dev/null || true\n")
-	sb.WriteString("printf 'STOP_EC:%d:%d\\n' \"$ec_e\" \"$ec_d\"\n")
-	return sb.String()
+	return fmt.Sprintf(`check_and_kill() {
+  pid="$1"; pgid="$2"; want_st="$3"; want_cmd="$4"; is_grp="$5"
+  [ -n "$pid" ] && [ "$pid" -gt 0 ] 2>/dev/null || return 2
+  [ -r "/proc/$pid/stat" ] || return 2
+  cur_st=$(sed 's/.*) //' "/proc/$pid/stat" 2>/dev/null | awk '{print $20}')
+  cur_cmd=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)
+  if [ -n "$want_st" ] && [ "$cur_st" != "$want_st" ]; then return 3; fi
+  if [ -n "$want_cmd" ] && ! printf '%%s' "$cur_cmd" | grep -qF "$want_cmd"; then return 3; fi
+  if [ "$is_grp" = "1" ] && [ -n "$pgid" ] && [ "$pgid" -gt 0 ] 2>/dev/null; then
+    kill -TERM -"$pgid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+    sleep 1
+    kill -0 "$pid" 2>/dev/null && (kill -KILL -"$pgid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true)
+  else
+    kill -TERM "$pid" 2>/dev/null || true
+    sleep 1
+    kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null || true
+  fi
+  return 0
+}
+check_and_kill %d %d %s %s 1; ec_e=$?
+check_and_kill %d 0 %s '' 0; ec_d=$?
+rm -f /tmp/kgrun/state/dmon.pid 2>/dev/null || true
+printf 'STOP_EC:%%d:%%d\n' "$ec_e" "$ec_d"
+`, b.PID, b.PGID, posixSingleQuote(b.PIDStartTime), posixSingleQuote(b.CmdlineMatch), b.DmonPID, posixSingleQuote(b.DmonStart))
 }
 
 func parseVRAMLines(out string) []int {
 	var vals []int
 	for _, line := range strings.Split(out, "\n") {
-		s := strings.TrimSpace(line)
-		if s == "" {
-			continue
-		}
-		if v, err := strconv.Atoi(s); err == nil {
+		if v, err := strconv.Atoi(strings.TrimSpace(line)); err == nil {
 			vals = append(vals, v)
 		}
 	}
 	return vals
 }
 
-func runStop(fullArgs, args []string) int {
-	fs := flag.NewFlagSet("stop", flag.ContinueOnError)
-	keepProxy := fs.Bool("keep-proxy", false, "keep local proxy running")
-	vramTO := fs.Duration("vram-timeout", 15*time.Second, "timeout waiting for VRAM baseline")
-	baseline := fs.Int("vram-baseline-mib", 256, "per-GPU VRAM baseline MiB")
-	pidPath := fs.String("pidfile", defaultRuntimeFile("kgrun.pid", "/tmp/kgrun.pid"), "local proxy pidfile")
-	allowEmptyVRAM := fs.Bool("allow-empty-vram", false, "allow empty nvidia-smi output (CPU/mock runs)")
-	_ = fs.Bool("json", true, "output JSON")
-	if err := fs.Parse(args); err != nil || fs.NArg() > 0 || *vramTO <= 0 || *baseline < 0 {
-		return die(2, "usage: kgrun stop [--keep-proxy] [--vram-timeout 15s] [--vram-baseline-mib 256] [--allow-empty-vram] [--json]")
+func executeStop(parent context.Context, secret *secreturl.SecretURL, opts stopOptions) stopResult {
+	if opts.timeout <= 0 || opts.timeout > stopHardTimeoutCap {
+		opts.timeout = stopHardTimeoutCap
 	}
-	secret, err := loadSecretFallback(fullArgs, true)
-	if err != nil {
-		return die(1, err)
+	if opts.vramTimeout <= 0 {
+		opts.vramTimeout = opts.timeout
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-	hc := secret.HTTPClient(nil, *vramTO+5*time.Second)
+	opts.vramTimeout = min(opts.vramTimeout, opts.timeout)
+	ctx, cancel := context.WithTimeout(parent, opts.timeout)
+	defer cancel()
+	hc := secret.HTTPClient(nil, opts.timeout)
 	jc := jws.New(secret, hc)
-	out := stopResult{KeptProxy: *keepProxy}
-
+	out := stopResult{KeptProxy: opts.keepProxy}
+	stopProxy := func() {
+		if !opts.keepProxy {
+			out.StoppedProxy, _ = stopLocalProxy(opts.pidPath)
+		}
+	}
+	fail := func(err error) stopResult {
+		out.Error = secret.ScrubError(err).Error()
+		stopProxy()
+		return out
+	}
+	remTO := func(capD time.Duration) time.Duration {
+		if dl, ok := ctx.Deadline(); ok {
+			return max(min(time.Until(dl), capD), time.Millisecond)
+		}
+		return capD
+	}
 	kid, err := jc.EnsureKernel(ctx)
 	if err != nil {
-		out.Error = secret.ScrubError(err).Error()
-		_ = writeJSON(out)
-		return 1
+		return fail(err)
 	}
-
-	bootRes, err := jc.ExecShell(ctx, kid, "cat /tmp/kgrun/state/boot.json 2>/dev/null || true", 15*time.Second)
+	bootRes, err := jc.ExecShell(ctx, kid, "cat /tmp/kgrun/state/boot.json 2>/dev/null || true", remTO(15*time.Second))
 	if err != nil {
-		out.Error = secret.ScrubError(err).Error()
-		_ = writeJSON(out)
-		return 1
+		return fail(err)
 	}
 	var boot remoteBootFile
 	if raw := strings.TrimSpace(bootRes.Stdout); raw != "" {
 		_ = json.Unmarshal([]byte(raw), &boot)
 	}
-
-	if boot.PID > 0 || boot.DmonPID > 0 {
-		kRes, kErr := jc.ExecShell(ctx, kid, stopRemoteScript(boot), 15*time.Second)
+	pidAbsent := boot.PID <= 0 && boot.DmonPID <= 0
+	if !pidAbsent {
+		kRes, kErr := jc.ExecShell(ctx, kid, stopRemoteScript(boot), remTO(15*time.Second))
 		if kErr != nil {
-			out.Error = secret.ScrubError(kErr).Error()
-			_ = writeJSON(out)
-			return 1
+			return fail(kErr)
 		}
 		for _, line := range strings.Split(kRes.Stdout, "\n") {
-			if strings.HasPrefix(line, "STOP_EC:") {
-				parts := strings.Split(strings.TrimPrefix(strings.TrimSpace(line), "STOP_EC:"), ":")
-				if len(parts) == 2 {
-					switch parts[0] {
-					case "0":
-						out.KilledEngine = true
-					case "3":
-						out.RefusedMismatch = true
-					}
-					switch parts[1] {
-					case "0":
-						out.KilledDmon = true
-					case "3":
-						out.RefusedMismatch = true
-					}
+			if parts := strings.Split(strings.TrimPrefix(strings.TrimSpace(line), "STOP_EC:"), ":"); strings.HasPrefix(line, "STOP_EC:") && len(parts) == 2 {
+				out.KilledEngine = out.KilledEngine || parts[0] == "0"
+				out.KilledDmon = out.KilledDmon || parts[1] == "0"
+				out.RefusedMismatch = out.RefusedMismatch || parts[0] == "3" || parts[1] == "3"
+				if parts[0] == "2" && parts[1] == "2" {
+					pidAbsent = true
 				}
 			}
 		}
 	}
-
 	checkHealthDown := func() bool {
-		req, re := secret.NewRequest(ctx, http.MethodGet, "/proxy/8080/health", "", nil)
+		hTO := stopHealthProbeTimeout
+		if dl, ok := ctx.Deadline(); ok {
+			if rem := time.Until(dl); rem <= 0 {
+				return true
+			} else {
+				hTO = min(hTO, rem)
+			}
+		}
+		hCtx, hCancel := context.WithTimeout(ctx, hTO)
+		defer hCancel()
+		req, re := secret.NewRequest(hCtx, http.MethodGet, "/proxy/8080/health", "", nil)
 		if re != nil {
 			return true
 		}
@@ -181,36 +186,42 @@ func runStop(fullArgs, args []string) int {
 		_ = resp.Body.Close()
 		return resp.StatusCode != http.StatusOK
 	}
-
-	dl := time.Now().Add(*vramTO)
-	vramOK := false
-	for {
-		vRes, vErr := jc.ExecShell(ctx, kid, "nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null || true", 10*time.Second)
-		if vErr == nil {
-			out.VRAMUsedMiB = parseVRAMLines(vRes.Stdout)
-			allLow := len(out.VRAMUsedMiB) > 0
-			for _, m := range out.VRAMUsedMiB {
-				if m > *baseline {
-					allLow = false
-					break
-				}
+	checkVRAM := func(capD time.Duration) bool {
+		if ctx.Err() != nil {
+			return false
+		}
+		vRes, vErr := jc.ExecShell(ctx, kid, "nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null || true", remTO(capD))
+		if vErr != nil {
+			return false
+		}
+		out.VRAMUsedMiB = parseVRAMLines(vRes.Stdout)
+		allLow := len(out.VRAMUsedMiB) > 0
+		for _, m := range out.VRAMUsedMiB {
+			if m > opts.baselineMiB {
+				allLow = false
+				break
 			}
-			vramOK = allLow || (*allowEmptyVRAM && len(out.VRAMUsedMiB) == 0)
 		}
+		return allLow || (opts.allowEmptyVRAM && len(out.VRAMUsedMiB) == 0)
+	}
+	vramOK := false
+	if pidAbsent {
+		vramOK = checkVRAM(5 * time.Second)
 		out.HealthDown = checkHealthDown()
-		if vramOK && out.HealthDown {
-			break
+	} else {
+		dl := time.Now().Add(opts.vramTimeout)
+		if cdl, ok := ctx.Deadline(); ok && cdl.Before(dl) {
+			dl = cdl
 		}
-		if !sleepForPoll(dl, stopVRAMPollInterval) {
-			break
+		for {
+			vramOK = checkVRAM(10 * time.Second)
+			out.HealthDown = checkHealthDown()
+			if (vramOK && out.HealthDown) || ctx.Err() != nil || !sleepForPoll(dl, stopVRAMPollInterval) {
+				break
+			}
 		}
 	}
-
-	if !*keepProxy {
-		stopped, _ := stopLocalProxy(*pidPath)
-		out.StoppedProxy = stopped
-	}
-
+	stopProxy()
 	out.Stopped = vramOK && out.HealthDown && !out.RefusedMismatch
 	if !out.Stopped && out.Error == "" {
 		if out.RefusedMismatch {
@@ -219,6 +230,33 @@ func runStop(fullArgs, args []string) int {
 			out.Error = "timed out waiting for VRAM baseline or health down"
 		}
 	}
+	return out
+}
+
+func runStop(fullArgs, args []string) int {
+	fs := flag.NewFlagSet("stop", flag.ContinueOnError)
+	keepProxy := fs.Bool("keep-proxy", false, "keep local proxy running")
+	timeout := fs.Duration("timeout", stopHardTimeoutCap, "overall stop timeout (capped at 30s)")
+	vramTO := fs.Duration("vram-timeout", 15*time.Second, "timeout waiting for VRAM baseline")
+	baseline := fs.Int("vram-baseline-mib", 256, "per-GPU VRAM baseline MiB")
+	pidPath := fs.String("pidfile", defaultRuntimeFile("kgrun.pid", "/tmp/kgrun.pid"), "local proxy pidfile")
+	allowEmptyVRAM := fs.Bool("allow-empty-vram", false, "allow empty nvidia-smi output (CPU/mock runs)")
+	_ = fs.Bool("json", true, "output JSON")
+	if err := fs.Parse(args); err != nil || fs.NArg() > 0 || *timeout <= 0 || *vramTO <= 0 || *baseline < 0 {
+		return die(2, "usage: kgrun stop [--keep-proxy] [--timeout 30s] [--vram-timeout 15s] [--vram-baseline-mib 256] [--allow-empty-vram] [--json]")
+	}
+	*timeout = min(*timeout, stopHardTimeoutCap)
+	*vramTO = min(*vramTO, *timeout)
+	secret, err := loadSecretFallback(fullArgs, true)
+	if err != nil {
+		return die(1, err)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	out := executeStop(ctx, secret, stopOptions{
+		keepProxy: *keepProxy, allowEmptyVRAM: *allowEmptyVRAM,
+		timeout: *timeout, vramTimeout: *vramTO, baselineMiB: *baseline, pidPath: *pidPath,
+	})
 	if err := writeJSON(out); err != nil || !out.Stopped {
 		return 1
 	}
@@ -248,9 +286,7 @@ func runStatus(fullArgs, args []string) int {
 	if err := fs.Parse(args); err != nil || fs.NArg() > 0 || *timeout <= 0 {
 		return die(2, "usage: kgrun status [--pidfile path] [--listen addr] [--timeout 15s] [--json]")
 	}
-	rep := statusReport{
-		LocalProxy: localProxyStatus{PIDFile: *pidPath, Listen: *listen},
-	}
+	rep := statusReport{LocalProxy: localProxyStatus{PIDFile: *pidPath, Listen: *listen}}
 	if b, err := os.ReadFile(*pidPath); err == nil {
 		if pid, pe := strconv.Atoi(strings.TrimSpace(string(b))); pe == nil && isKgrunPID(pid) {
 			rep.LocalProxy.PID = pid
@@ -356,15 +392,8 @@ func runVerify(fullArgs, args []string) int {
 		return die(2, "invalid --nsys mode (expected auto|on|off)")
 	}
 	opts := verify.RunOptions{
-		SuiteID:      *suiteID,
-		HardwareID:   *hwID,
-		EngineID:     *engineID,
-		ModelID:      *modelID,
-		ConfigsDir:   *configsDir,
-		NsysMode:     *nsysMode,
-		OutDir:       *outDir,
-		ProxyBaseURL: *proxyURL,
-		DryRun:       *dryRun,
+		SuiteID: *suiteID, HardwareID: *hwID, EngineID: *engineID, ModelID: *modelID,
+		ConfigsDir: *configsDir, NsysMode: *nsysMode, OutDir: *outDir, ProxyBaseURL: *proxyURL, DryRun: *dryRun,
 	}
 	if *dryRun {
 		res, err := verify.Run(context.Background(), verify.RunDeps{}, opts)
@@ -388,11 +417,7 @@ func runVerify(fullArgs, args []string) int {
 	if err != nil {
 		return die(1, secret.ScrubError(err))
 	}
-	res, err := verify.Run(ctx, verify.RunDeps{
-		JWS:        jc,
-		KernelID:   kid,
-		HTTPClient: &http.Client{Timeout: 2 * time.Minute},
-	}, opts)
+	res, err := verify.Run(ctx, verify.RunDeps{JWS: jc, KernelID: kid, HTTPClient: &http.Client{Timeout: 2 * time.Minute}}, opts)
 	if err != nil {
 		return die(1, secret.ScrubError(err))
 	}
