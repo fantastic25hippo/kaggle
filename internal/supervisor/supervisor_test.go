@@ -1403,15 +1403,18 @@ func TestSupervisorReadyStderrTailAndScrub(t *testing.T) {
 	synthGH := "ghp_" + "AbCdEf1234567890"
 	synthPAT := "github_pat_" + "1234567890abcdef"
 	filler := strings.Repeat("INFO slot idle filler line for bounding check\n", 140)
+	diagPad := strings.Repeat("llama_model_load: layer split padding diagnostic line for cap\n", 20)
+	tokExpand := strings.Repeat("ghp_"+"a ", 25)
 	engineBody := []byte("#!/usr/bin/env bash\n" +
 		"cat >&2 <<'EOF'\n" +
 		"main: n_threads = 4 / 4\n" +
 		"FlashAttention quant fallback warning: q8_0 unsupported on sm_75\n" +
 		"llama_model_load: layer split across 2 GPUs\n" +
 		"CUDA graph reused = 1\n" +
+		diagPad +
 		filler +
 		"debug url /k/98765432/" + synthJWE + "/proxy\n" +
-		"debug tok1 " + synthGH + " tok2 " + synthPAT + "\n" +
+		"debug tok1 " + synthGH + " tok2 " + synthPAT + " " + tokExpand + "\n" +
 		"EOF\n" +
 		"trap 'exit 0' TERM INT\n" +
 		"while true; do sleep 0.1; done\n")
