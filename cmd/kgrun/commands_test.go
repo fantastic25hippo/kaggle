@@ -166,12 +166,13 @@ func TestCmdKgrunFileLineBudget(t *testing.T) {
 }
 
 type mockStopCfg struct {
-	bootJSON    string
-	stopEC      string
-	vramOut     string
-	healthCode  int
-	healthDelay time.Duration
-	stallWS     bool
+	bootJSON       string
+	stopEC         string
+	vramOut        string
+	healthCode     int
+	healthDelay    time.Duration
+	stallWS        bool
+	stallInterrupt bool
 }
 
 func mockStopServer(t *testing.T, cfg mockStopCfg) (*secreturl.SecretURL, string, string, *atomic.Int32, *atomic.Int32, *atomic.Int32) {
@@ -180,7 +181,6 @@ func mockStopServer(t *testing.T, cfg mockStopCfg) (*secreturl.SecretURL, string
 	secPath := "/k/99999999/" + jwe + "/proxy"
 	var killCalls, vramCalls, healthCalls atomic.Int32
 	release := make(chan struct{})
-	t.Cleanup(func() { close(release) })
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -188,6 +188,10 @@ func mockStopServer(t *testing.T, cfg mockStopCfg) (*secreturl.SecretURL, string
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`[{"id":"kid-s"}]`))
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/interrupt"):
+			if cfg.stallInterrupt {
+				<-release
+				return
+			}
 			w.WriteHeader(http.StatusNoContent)
 		case r.URL.Path == secPath+"/proxy/8080/health":
 			healthCalls.Add(1)
@@ -260,7 +264,9 @@ func mockStopServer(t *testing.T, cfg mockStopCfg) (*secreturl.SecretURL, string
 			w.WriteHeader(http.StatusNotFound)
 		}
 	}))
+	// Register srv.Close before close(release) so LIFO cleanup unblocks stalled handlers first.
 	t.Cleanup(srv.Close)
+	t.Cleanup(func() { close(release) })
 	sec, err := secreturl.Parse(srv.URL + secPath)
 	if err != nil {
 		t.Fatal(err)
@@ -376,6 +382,23 @@ func TestExecuteStopStalledHealthAndStalledJWS(t *testing.T) {
 		})
 		if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
 			t.Fatalf("stalled JWS exceeded hard timeout: %v", elapsed)
+		}
+		if res.Stopped || res.Error == "" {
+			t.Fatalf("expected Stopped=false with error, got %+v", res)
+		}
+		if strings.Contains(res.Error, jwe) || strings.Contains(res.Error, secPath) {
+			t.Fatalf("secret leaked: %q", res.Error)
+		}
+	})
+	t.Run("stalled_jws_and_interrupt", func(t *testing.T) {
+		sec, jwe, secPath, _, _, _ := mockStopServer(t, mockStopCfg{stallWS: true, stallInterrupt: true})
+		start := time.Now()
+		res := executeStop(context.Background(), sec, stopOptions{
+			timeout: 250 * time.Millisecond, vramTimeout: 250 * time.Millisecond,
+			baselineMiB: 256, pidPath: filepath.Join(t.TempDir(), "kgrun.pid"),
+		})
+		if elapsed := time.Since(start); elapsed > 600*time.Millisecond {
+			t.Fatalf("stalled JWS + /interrupt exceeded hard timeout cap: %v", elapsed)
 		}
 		if res.Stopped || res.Error == "" {
 			t.Fatalf("expected Stopped=false with error, got %+v", res)

@@ -159,6 +159,7 @@ func (c *Client) ExecPython(ctx context.Context, kernelID, code string, timeout 
 	if err := ctx.Err(); err != nil {
 		return nil, c.Base.ScrubError(err)
 	}
+	callerCtx := ctx
 	if timeout <= 0 {
 		if _, ok := ctx.Deadline(); !ok {
 			timeout = defaultAPITimeout
@@ -267,9 +268,15 @@ func (c *Client) ExecPython(ctx context.Context, kernelID, code string, timeout 
 		if res.ExitCode == 0 {
 			res.ExitCode = -1
 		}
-		intCtx, intCancel := context.WithTimeout(context.WithoutCancel(ctx), interruptGrace)
-		defer intCancel()
-		_ = c.InterruptKernel(intCtx, kernelID)
+		intTO := interruptGrace
+		if dl, ok := callerCtx.Deadline(); ok {
+			intTO = min(intTO, time.Until(dl))
+		}
+		if intTO > 0 {
+			intCtx, intCancel := context.WithTimeout(context.WithoutCancel(ctx), intTO)
+			defer intCancel()
+			_ = c.InterruptKernel(intCtx, kernelID)
+		}
 		return res, c.Base.ScrubError(cmp.Or(err, ctx.Err()))
 	}
 	if err != nil {
