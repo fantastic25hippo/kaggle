@@ -137,8 +137,8 @@ func TestComputeRooflineUtilization(t *testing.T) {
 		GPUCount:            2,
 		PureReadBWGBSPerGPU: 277.4,
 		PureReadBWGBSDual:   554.93,
-		FP16C16FTFLOPSDual:  78.05,
-		FP16C32FTFLOPSDual:  65.4,
+		FP16C16FTFLOPSDual:  78.07,
+		FP16C32FTFLOPSDual:  65.39,
 	}
 	model := config.Model{
 		ActiveBytesPerTok:  &activeBytes,
@@ -155,17 +155,37 @@ func TestComputeRooflineUtilization(t *testing.T) {
 		t.Fatalf("unexpected Qwen3.6 calibration metrics: %+v", m1)
 	}
 
-	// Dual-active under -np 2 and -sm row.
-	for _, tc := range []struct {
-		split string
-		slots int
-	}{{"layer", 2}, {"row", 1}} {
-		m2 := verify.WorkloadMetrics{ShortRawTGTokS: 65.69}
-		verify.ComputeRooflineUtilization(&m2, hw, model, tc.split, tc.slots)
-		if m2.DecodeStageActiveMBUPct == nil || *m2.DecodeStageActiveMBUPct != 31.09 ||
-			m2.DecodeDualMBUPct == nil || *m2.DecodeDualMBUPct != 31.09 {
-			t.Fatalf("split=%s slots=%d: expected dual roof 31.09%%, got %+v", tc.split, tc.slots, m2)
-		}
+	// Dual-active per stream under -sm row.
+	mRow := verify.WorkloadMetrics{ShortRawTGTokS: 65.69}
+	verify.ComputeRooflineUtilization(&mRow, hw, model, "row", 1)
+	if mRow.DecodeStageActiveMBUPct == nil || *mRow.DecodeStageActiveMBUPct != 31.09 ||
+		mRow.DecodeDualMBUPct == nil || *mRow.DecodeDualMBUPct != 31.09 {
+		t.Fatalf("row split: expected dual roof 31.09%%, got %+v", mRow)
+	}
+
+	// -sm layer -np 2 with single-stream tok/s only still uses single-GPU stage roof.
+	mLayerNP2Single := verify.WorkloadMetrics{ShortRawTGTokS: 65.69}
+	verify.ComputeRooflineUtilization(&mLayerNP2Single, hw, model, "layer", 2)
+	if mLayerNP2Single.DecodeStageActiveMBUPct == nil || *mLayerNP2Single.DecodeStageActiveMBUPct != 62.19 ||
+		mLayerNP2Single.DecodeDualMBUPct == nil || *mLayerNP2Single.DecodeDualMBUPct != 31.09 {
+		t.Fatalf("layer np2 single-stream: expected stage 62.19%% / dual 31.09%%, got %+v", mLayerNP2Single)
+	}
+
+	// -sm layer -np 2 with aggregate NP2AggTGTokS uses dual roof for both metrics.
+	np2Agg := 131.38
+	mLayerNP2Agg := verify.WorkloadMetrics{ShortRawTGTokS: 65.69, NP2AggTGTokS: &np2Agg}
+	verify.ComputeRooflineUtilization(&mLayerNP2Agg, hw, model, "layer", 2)
+	if mLayerNP2Agg.DecodeStageActiveMBUPct == nil || *mLayerNP2Agg.DecodeStageActiveMBUPct != 62.18 ||
+		mLayerNP2Agg.DecodeDualMBUPct == nil || *mLayerNP2Agg.DecodeDualMBUPct != 62.18 {
+		t.Fatalf("layer np2 agg: expected dual 62.18%%, got %+v", mLayerNP2Agg)
+	}
+
+	// Single-GPU config with only PureReadBWGBSPerGPU populated.
+	singleHW := config.Hardware{GPUCount: 1, PureReadBWGBSPerGPU: 277.4}
+	mSingle := verify.WorkloadMetrics{ShortRawTGTokS: 65.69}
+	verify.ComputeRooflineUtilization(&mSingle, singleHW, model, "none", 1)
+	if mSingle.DecodeStageActiveMBUPct == nil || *mSingle.DecodeStageActiveMBUPct != 62.19 || mSingle.DecodeDualMBUPct != nil {
+		t.Fatalf("single-GPU: expected stage 62.19%% / dual nil, got %+v", mSingle)
 	}
 
 	// Omitted/nil model geometry leaves MBU/MFU nil.

@@ -55,12 +55,12 @@ def stop_smi(p):
         except Exception: return ""
 def post(path, body, sample=False):
     p = None
-    if sample:
-        try: p = subprocess.Popen(smi, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        except Exception: pass
-    req = urllib.request.Request(base + path, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
-    t0 = time.monotonic()
     try:
+        if sample:
+            try: p = subprocess.Popen(smi, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            except Exception: p = None
+        req = urllib.request.Request(base + path, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+        t0 = time.monotonic()
         with urllib.request.urlopen(req, timeout=120) as r: return json.loads(r.read().decode()), (time.monotonic() - t0) * 1000.0, stop_smi(p)
     except Exception:
         stop_smi(p); raise
