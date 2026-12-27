@@ -33,6 +33,10 @@ type Hardware struct {
 	IdleVRAMToleranceMiB  int               `json:"idle_vram_tolerance_mib"`
 	HostRAMCeilingMiB     *int              `json:"host_ram_ceiling_mib"`
 	HostRAMHeadroomMiB    int               `json:"host_ram_headroom_mib"`
+	PureReadBWGBSPerGPU   float64           `json:"pure_read_bw_gb_s_per_gpu,omitempty"`
+	PureReadBWGBSDual     float64           `json:"pure_read_bw_gb_s_dual,omitempty"`
+	FP16C16FTFLOPSDual    float64           `json:"fp16_c16f_tflops_dual,omitempty"`
+	FP16C32FTFLOPSDual    float64           `json:"fp16_c32f_tflops_dual,omitempty"`
 	Defaults              map[string]string `json:"defaults"`
 }
 
@@ -130,16 +134,18 @@ type ModelCapabilities struct {
 }
 
 type Model struct {
-	SchemaVersion     int                      `json:"schema_version"`
-	ID                string                   `json:"id"`
-	DisplayName       string                   `json:"display_name"`
-	ServedModelID     string                   `json:"served_model_id"`
-	Status            string                   `json:"status"`
-	CompatibleEngines []string                 `json:"compatible_engines"`
-	Artifact          ModelArtifact            `json:"artifact"`
-	MemoryBudget      MemoryBudget             `json:"memory_budget"`
-	Capabilities      ModelCapabilities        `json:"capabilities"`
-	EngineOverrides   map[string]OverrideBlock `json:"engine_overrides"`
+	SchemaVersion      int                      `json:"schema_version"`
+	ID                 string                   `json:"id"`
+	DisplayName        string                   `json:"display_name"`
+	ServedModelID      string                   `json:"served_model_id"`
+	Status             string                   `json:"status"`
+	CompatibleEngines  []string                 `json:"compatible_engines"`
+	ActiveBytesPerTok  *int64                   `json:"active_bytes_per_tok,omitempty"`
+	ActiveGFLOPsPerTok *float64                 `json:"active_gflops_per_tok,omitempty"`
+	Artifact           ModelArtifact            `json:"artifact"`
+	MemoryBudget       MemoryBudget             `json:"memory_budget"`
+	Capabilities       ModelCapabilities        `json:"capabilities"`
+	EngineOverrides    map[string]OverrideBlock `json:"engine_overrides"`
 }
 
 type LoadOptions struct {

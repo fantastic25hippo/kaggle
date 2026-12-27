@@ -9,6 +9,10 @@
   "idle_vram_tolerance_mib": 256,
   "host_ram_ceiling_mib": 30720,
   "host_ram_headroom_mib": 5120,
+  "pure_read_bw_gb_s_per_gpu": 277.4,
+  "pure_read_bw_gb_s_dual": 554.93,
+  "fp16_c16f_tflops_dual": 78.07,
+  "fp16_c32f_tflops_dual": 65.39,
   "defaults": {
     "cuda_visible_devices": "0,1"
   }

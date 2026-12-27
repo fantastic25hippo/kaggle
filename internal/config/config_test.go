@@ -102,13 +102,13 @@ func makeValidConfigsDir(t *testing.T) string {
 		"capabilities": map[string]bool{"tensor_split": true, "spec_decode": true, "parallel_slots": true},
 	})
 	writeJSON(t, filepath.Join(dir, "suites", "suite-a.json"), map[string]any{
-		"schema_version":           2,
-		"id":                       "suite-a",
-		"fixture_id":               "coding-v1",
-		"fixture_sha256":           nil,
-		"tool_call_max_tokens":     512,
-		"min_tool_parity":          "30/30",
-		"min_soak_turns":           105,
+		"schema_version":            2,
+		"id":                        "suite-a",
+		"fixture_id":                "coding-v1",
+		"fixture_sha256":            nil,
+		"tool_call_max_tokens":      512,
+		"min_tool_parity":           "30/30",
+		"min_soak_turns":            105,
 		"experimental_vram_bar_mib": 14000,
 	})
 	writeJSON(t, filepath.Join(dir, "models", "model-a.json"), map[string]any{
@@ -385,5 +385,76 @@ func TestLoadFormatPolymorphismAndArtifactValidation(t *testing.T) {
 	})
 	if _, err := config.Load(dir, config.LoadOptions{}); err == nil {
 		t.Fatalf("expected format incompatibility error")
+	}
+}
+
+func TestHardwareRooflinesAndModelActiveGeometry(t *testing.T) {
+	// Verify repo configs carry exact MEASURED values.
+	repoBundle, err := config.Load(filepath.Join("..", "..", "configs"), config.LoadOptions{IncludeArchived: true})
+	if err != nil {
+		t.Fatalf("Load repo configs: %v", err)
+	}
+	hw := repoBundle.Hardware["t4x2"]
+	if hw.PureReadBWGBSPerGPU != 277.4 || hw.PureReadBWGBSDual != 554.93 || hw.FP16C16FTFLOPSDual != 78.07 || hw.FP16C32FTFLOPSDual != 65.39 {
+		t.Fatalf("unexpected t4x2 rooflines: %+v", hw)
+	}
+	qwen := repoBundle.Models["qwen3.6-35b-a3b-ud-q4km"]
+	if qwen.ActiveBytesPerTok == nil || *qwen.ActiveBytesPerTok != 2626200000 {
+		t.Fatalf("unexpected active_bytes_per_tok: %v", qwen.ActiveBytesPerTok)
+	}
+	if qwen.ActiveGFLOPsPerTok == nil || *qwen.ActiveGFLOPsPerTok != 5.893 {
+		t.Fatalf("unexpected active_gflops_per_tok: %v", qwen.ActiveGFLOPsPerTok)
+	}
+
+	// Omitted rooflines and active geometry validate cleanly.
+	mutateHW := func(fn func(map[string]any)) error {
+		dir := makeValidConfigsDir(t)
+		p := filepath.Join(dir, "hardware", "hw-a.json")
+		raw, _ := os.ReadFile(p)
+		var m map[string]any
+		_ = json.Unmarshal(raw, &m)
+		fn(m)
+		writeJSON(t, p, m)
+		_, err := config.Load(dir, config.LoadOptions{})
+		return err
+	}
+	if err := mutateHW(func(m map[string]any) {}); err != nil {
+		t.Fatalf("omitted rooflines should pass: %v", err)
+	}
+	for _, field := range []string{"pure_read_bw_gb_s_per_gpu", "pure_read_bw_gb_s_dual", "fp16_c16f_tflops_dual", "fp16_c32f_tflops_dual"} {
+		if err := mutateHW(func(m map[string]any) { m[field] = -1.0 }); err == nil {
+			t.Fatalf("expected error for negative %s", field)
+		}
+	}
+	if err := mutateHW(func(m map[string]any) {
+		m["pure_read_bw_gb_s_per_gpu"] = 300.0
+		m["pure_read_bw_gb_s_dual"] = 200.0
+	}); err == nil {
+		t.Fatalf("expected error for dual < per-GPU bandwidth")
+	}
+
+	mutateModel := func(fn func(map[string]any)) error {
+		dir := makeValidConfigsDir(t)
+		p := filepath.Join(dir, "models", "model-a.json")
+		raw, _ := os.ReadFile(p)
+		var m map[string]any
+		_ = json.Unmarshal(raw, &m)
+		fn(m)
+		writeJSON(t, p, m)
+		_, err := config.Load(dir, config.LoadOptions{})
+		return err
+	}
+	if err := mutateModel(func(m map[string]any) {}); err != nil {
+		t.Fatalf("omitted active geometry should pass: %v", err)
+	}
+	for _, bad := range []any{0, -100} {
+		if err := mutateModel(func(m map[string]any) { m["active_bytes_per_tok"] = bad }); err == nil {
+			t.Fatalf("expected error for active_bytes_per_tok=%v", bad)
+		}
+	}
+	for _, bad := range []any{0.0, -1.5} {
+		if err := mutateModel(func(m map[string]any) { m["active_gflops_per_tok"] = bad }); err == nil {
+			t.Fatalf("expected error for active_gflops_per_tok=%v", bad)
+		}
 	}
 }
