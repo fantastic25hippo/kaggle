@@ -130,6 +130,53 @@ func TestEvaluateWorkloadGates(t *testing.T) {
 	}
 }
 
+func TestComputeRooflineUtilization(t *testing.T) {
+	activeBytes := int64(2_626_200_000)
+	activeGFLOPs := 5.893
+	hw := config.Hardware{
+		GPUCount:            2,
+		PureReadBWGBSPerGPU: 277.4,
+		PureReadBWGBSDual:   554.93,
+		FP16C16FTFLOPSDual:  78.05,
+		FP16C32FTFLOPSDual:  65.4,
+	}
+	model := config.Model{
+		ActiveBytesPerTok:  &activeBytes,
+		ActiveGFLOPsPerTok: &activeGFLOPs,
+	}
+
+	// Single-GPU stage-active under -sm layer -np 1.
+	m1 := verify.WorkloadMetrics{ShortRawTGTokS: 65.69, Cold16KPPTokS: 1656.8}
+	verify.ComputeRooflineUtilization(&m1, hw, model, "layer", 1)
+	if m1.DecodeStageActiveMBUPct == nil || *m1.DecodeStageActiveMBUPct != 62.19 ||
+		m1.DecodeDualMBUPct == nil || *m1.DecodeDualMBUPct != 31.09 ||
+		m1.PrefillMFUC16FPct == nil || *m1.PrefillMFUC16FPct != 12.51 ||
+		m1.PrefillMFUC32FPct == nil || *m1.PrefillMFUC32FPct != 14.93 {
+		t.Fatalf("unexpected Qwen3.6 calibration metrics: %+v", m1)
+	}
+
+	// Dual-active under -np 2 and -sm row.
+	for _, tc := range []struct {
+		split string
+		slots int
+	}{{"layer", 2}, {"row", 1}} {
+		m2 := verify.WorkloadMetrics{ShortRawTGTokS: 65.69}
+		verify.ComputeRooflineUtilization(&m2, hw, model, tc.split, tc.slots)
+		if m2.DecodeStageActiveMBUPct == nil || *m2.DecodeStageActiveMBUPct != 31.09 ||
+			m2.DecodeDualMBUPct == nil || *m2.DecodeDualMBUPct != 31.09 {
+			t.Fatalf("split=%s slots=%d: expected dual roof 31.09%%, got %+v", tc.split, tc.slots, m2)
+		}
+	}
+
+	// Omitted/nil model geometry leaves MBU/MFU nil.
+	mNil := verify.WorkloadMetrics{ShortRawTGTokS: 65.69, Cold16KPPTokS: 1656.8}
+	verify.ComputeRooflineUtilization(&mNil, hw, config.Model{}, "layer", 1)
+	if mNil.DecodeStageActiveMBUPct != nil || mNil.DecodeDualMBUPct != nil ||
+		mNil.PrefillMFUC16FPct != nil || mNil.PrefillMFUC32FPct != nil {
+		t.Fatalf("expected nil MBU/MFU when model geometry omitted, got %+v", mNil)
+	}
+}
+
 func TestSearchSymbolScopeSchemaDocumented(t *testing.T) {
 	fx, _, err := verify.LoadFixture()
 	if err != nil {

@@ -14,7 +14,18 @@ import (
 
 // NvidiaSMIQueryFields uses driver 580.178.04+ field names strictly:
 // `clocks.current.memory`, `clocks_event_reasons.*`, and `ecc.mode.current`.
-const NvidiaSMIQueryFields = "index,name,driver_version,pci.bus_id,pcie.link.gen.current,pcie.link.width.current,ecc.mode.current,power.limit,clocks.max.sm,clocks.max.memory,clocks.current.sm,clocks.current.memory,temperature.gpu,clocks_event_reasons.active,clocks_event_reasons.sw_power_cap,clocks_event_reasons.hw_thermal_slowdown"
+const (
+	NvidiaSMIQueryFields  = "index,name,driver_version,pci.bus_id,pcie.link.gen.current,pcie.link.width.current,ecc.mode.current,power.limit,clocks.max.sm,clocks.max.memory,clocks.current.sm,clocks.current.memory,temperature.gpu,clocks_event_reasons.active,clocks_event_reasons.sw_power_cap,clocks_event_reasons.hw_thermal_slowdown"
+	NvidiaSMIWindowFields = "clocks.current.sm,clocks.current.memory,power.draw,clocks_event_reasons.sw_power_cap"
+)
+
+type SMIWindowSummary struct {
+	Samples        int     `json:"samples"`
+	SMClockAvgMHz  float64 `json:"sm_clock_avg_mhz"`
+	MemClockAvgMHz float64 `json:"mem_clock_avg_mhz"`
+	PowerAvgW      float64 `json:"power_avg_w"`
+	SWPowerCapPct  float64 `json:"sw_power_cap_pct"`
+}
 
 type CgroupMemStat struct {
 	File  int64 `json:"file"`
@@ -78,15 +89,18 @@ type GPUInfo struct {
 }
 
 type GPUArtifact struct {
-	SchemaVersion int          `json:"schema_version"`
-	RunID         string       `json:"run_id"`
-	TSUTC         string       `json:"ts_utc"`
-	PlanSHA256    string       `json:"plan_sha256"`
-	Host          HostInfo     `json:"host"`
-	Topology      TopologyInfo `json:"topology"`
-	GPUs          []GPUInfo    `json:"gpus"`
-	DmonActive    DmonSummary  `json:"dmon_active"`
-	DmonOverall   DmonSummary  `json:"dmon_overall"`
+	SchemaVersion int               `json:"schema_version"`
+	RunID         string            `json:"run_id"`
+	TSUTC         string            `json:"ts_utc"`
+	PlanSHA256    string            `json:"plan_sha256"`
+	Host          HostInfo          `json:"host"`
+	Topology      TopologyInfo      `json:"topology"`
+	GPUs          []GPUInfo         `json:"gpus"`
+	StartTempC    []int             `json:"start_temp_c,omitempty"`
+	PrefillSMI    *SMIWindowSummary `json:"prefill_smi,omitempty"`
+	DecodeSMI     *SMIWindowSummary `json:"decode_smi,omitempty"`
+	DmonActive    DmonSummary       `json:"dmon_active"`
+	DmonOverall   DmonSummary       `json:"dmon_overall"`
 }
 
 type GPUCollectOptions struct {
@@ -114,8 +128,7 @@ func (g *GPUArtifact) LiveP2P() bool {
 
 // ParseNvidiaSMIQuery parses CSV output produced with NvidiaSMIQueryFields.
 func ParseNvidiaSMIQuery(raw string) ([]GPUInfo, error) {
-	r := csv.NewReader(strings.NewReader(strings.TrimSpace(raw)))
-	rows, err := r.ReadAll()
+	rows, err := csv.NewReader(strings.NewReader(strings.TrimSpace(raw))).ReadAll()
 	if err != nil {
 		return nil, fmt.Errorf("parse nvidia-smi CSV: %w", err)
 	}
@@ -125,38 +138,50 @@ func ParseNvidiaSMIQuery(raw string) ([]GPUInfo, error) {
 			continue
 		}
 		get := func(i int) string { return strings.TrimSpace(row[i]) }
-		idx, _ := strconv.Atoi(get(0))
-		gen, _ := strconv.Atoi(get(4))
-		width, _ := strconv.Atoi(get(5))
+		atoi := func(i int) int { v, _ := strconv.Atoi(get(i)); return v }
 		pwr, _ := strconv.ParseFloat(get(7), 64)
-		maxSM, _ := strconv.Atoi(get(8))
-		maxMem, _ := strconv.Atoi(get(9))
-		curSM, _ := strconv.Atoi(get(10))
-		curMem, _ := strconv.Atoi(get(11))
-		temp, _ := strconv.Atoi(get(12))
 		gpus = append(gpus, GPUInfo{
-			Index:               idx,
-			Name:                get(1),
-			Driver:              get(2),
-			PCIBusID:            get(3),
-			PCIeGen:             gen,
-			PCIeWidth:           width,
-			ECCModeCurrent:      get(6),
-			PowerLimitW:         pwr,
-			ClocksMaxSMMHz:      maxSM,
-			ClocksMaxMemMHz:     maxMem,
-			ClocksCurrentSMMHz:  curSM,
-			ClocksCurrentMemMHz: curMem,
-			TempC:               temp,
-			ThrottleReasons:     get(13),
-			ThrottleSWPowerCap:  get(14),
-			ThrottleHWThermal:   get(15),
+			Index: atoi(0), Name: get(1), Driver: get(2), PCIBusID: get(3),
+			PCIeGen: atoi(4), PCIeWidth: atoi(5), ECCModeCurrent: get(6), PowerLimitW: pwr,
+			ClocksMaxSMMHz: atoi(8), ClocksMaxMemMHz: atoi(9), ClocksCurrentSMMHz: atoi(10),
+			ClocksCurrentMemMHz: atoi(11), TempC: atoi(12), ThrottleReasons: get(13),
+			ThrottleSWPowerCap: get(14), ThrottleHWThermal: get(15),
 		})
 	}
 	if len(gpus) == 0 {
 		return nil, fmt.Errorf("no GPU rows in nvidia-smi output")
 	}
 	return gpus, nil
+}
+
+// ParseSMIWindow parses CSV rows from NvidiaSMIWindowFields into window averages and sw_power_cap%.
+func ParseSMIWindow(raw string) *SMIWindowSummary {
+	var smSum, memSum, pwrSum float64
+	var n, capN int
+	for _, line := range strings.Split(raw, "\n") {
+		cols := strings.Split(strings.TrimSpace(line), ",")
+		if len(cols) < 4 {
+			continue
+		}
+		sm, e1 := strconv.ParseFloat(strings.TrimSpace(cols[0]), 64)
+		mem, e2 := strconv.ParseFloat(strings.TrimSpace(cols[1]), 64)
+		pwr, e3 := strconv.ParseFloat(strings.TrimSpace(cols[2]), 64)
+		if e1 != nil || e2 != nil || e3 != nil {
+			continue
+		}
+		smSum += sm
+		memSum += mem
+		pwrSum += pwr
+		n++
+		if strings.EqualFold(strings.TrimSpace(cols[3]), "active") {
+			capN++
+		}
+	}
+	if n == 0 {
+		return nil
+	}
+	nf := float64(n)
+	return &SMIWindowSummary{Samples: n, SMClockAvgMHz: round2(smSum / nf), MemClockAvgMHz: round2(memSum / nf), PowerAvgW: round2(pwrSum / nf), SWPowerCapPct: round2(100 * float64(capN) / nf)}
 }
 
 // CollectGPU gathers host, cgroup, topology, live P2P, nvidia-smi, and optional dmon telemetry via JWS.
@@ -169,23 +194,19 @@ func CollectGPU(ctx context.Context, client *jws.Client, kernelID string, opts G
 		timeout = 30 * time.Second
 	}
 	art := &GPUArtifact{
-		SchemaVersion: config.SchemaVersion,
-		RunID:         opts.RunID,
-		TSUTC:         time.Now().UTC().Format(time.RFC3339),
-		PlanSHA256:    opts.PlanSHA256,
-		Host: HostInfo{
-			CgroupMemoryStat:   &CgroupMemStat{},
-			CgroupMemoryEvents: map[string]int64{},
-		},
+		SchemaVersion: config.SchemaVersion, RunID: opts.RunID, TSUTC: time.Now().UTC().Format(time.RFC3339), PlanSHA256: opts.PlanSHA256,
+		Host: HostInfo{CgroupMemoryStat: &CgroupMemStat{}, CgroupMemoryEvents: map[string]int64{}},
 	}
-
 	smiCmd := "nvidia-smi --query-gpu=" + NvidiaSMIQueryFields + " --format=csv,noheader,nounits"
 	if res, err := client.ExecShell(ctx, kernelID, smiCmd, timeout); err == nil && res != nil && strings.TrimSpace(res.Stdout) != "" {
 		if gpus, perr := ParseNvidiaSMIQuery(res.Stdout); perr == nil {
 			art.GPUs = gpus
+			art.StartTempC = make([]int, len(gpus))
+			for i, g := range gpus {
+				art.StartTempC[i] = g.TempC
+			}
 		}
 	}
-
 	hostScript := `set +e
 echo "[cpu_cores]"; nproc
 echo "[cpu_model]"; grep -m1 "model name" /proc/cpuinfo | cut -d: -f2-
@@ -204,17 +225,14 @@ done`
 	if res, err := client.ExecShell(ctx, kernelID, hostScript, timeout); err == nil && res != nil {
 		ParseCgroupMemory(res.Stdout, &art.Host)
 	}
-
 	if res, err := client.ExecShell(ctx, kernelID, "nvidia-smi topo -m 2>/dev/null || true", timeout); err == nil && res != nil {
 		art.Topology.TopoMatrix = strings.TrimSpace(res.Stdout)
 		art.Topology.TopoLinks = parseTopoLinks(art.Topology.TopoMatrix)
 	}
-
 	if res, err := client.ExecPython(ctx, kernelID, inlineProbePython, timeout); err == nil && res != nil {
 		if po, perr := ParseProbeOutput(res.Stdout); perr == nil && po != nil {
 			art.Topology.P2PMatrix = po.P2PMatrix
-			art.Host.RLimitMemlockBytes = po.RLimitMemlockBytes
-			art.Host.CUDAPinnedMaxMiB = po.CUDAPinnedMaxMiB
+			art.Host.RLimitMemlockBytes, art.Host.CUDAPinnedMaxMiB = po.RLimitMemlockBytes, po.CUDAPinnedMaxMiB
 			if po.InputSeqReadMiBS > 0 {
 				art.Host.InputSeqReadMiBS = po.InputSeqReadMiBS
 			}
@@ -226,16 +244,13 @@ done`
 			}
 		}
 	}
-
 	if opts.DmonLogPath != "" {
 		cmd := fmt.Sprintf("cat '%s' 2>/dev/null || true", strings.ReplaceAll(opts.DmonLogPath, "'", "'\\''"))
 		if res, err := client.ExecShell(ctx, kernelID, cmd, timeout); err == nil && res != nil && strings.TrimSpace(res.Stdout) != "" {
 			if act, ov, perr := ParseDmon(res.Stdout, opts.ActiveSMThreshold); perr == nil {
-				art.DmonActive = act
-				art.DmonOverall = ov
+				art.DmonActive, art.DmonOverall = act, ov
 			}
 		}
 	}
-
 	return art, nil
 }

@@ -2,6 +2,7 @@ package verify
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -43,52 +44,49 @@ type VerifyResult struct {
 }
 
 // localBenchPython is strictly <= 40 lines for TestRepoHygiene.
-const localBenchPython = `import json, sys, time, urllib.request, urllib.error
+const localBenchPython = `import json, subprocess, sys, time, urllib.request, urllib.error
 base = "http://127.0.0.1:8080"
-def post(path, body):
+smi = ["nvidia-smi", "--query-gpu=clocks.current.sm,clocks.current.memory,power.draw,clocks_event_reasons.sw_power_cap", "--format=csv,noheader,nounits", "-lms", "250"]
+def stop_smi(p):
+    if not p: return ""
+    try: p.terminate(); return p.communicate(timeout=2)[0].decode(errors="replace")
+    except Exception:
+        try: p.kill(); return p.communicate(timeout=1)[0].decode(errors="replace")
+        except Exception: return ""
+def post(path, body, sample=False):
+    p = None
+    if sample:
+        try: p = subprocess.Popen(smi, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        except Exception: pass
     req = urllib.request.Request(base + path, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
     t0 = time.monotonic()
-    with urllib.request.urlopen(req, timeout=120) as r:
-        data = json.loads(r.read().decode())
-    return data, (time.monotonic() - t0) * 1000.0
+    try:
+        with urllib.request.urlopen(req, timeout=120) as r: return json.loads(r.read().decode()), (time.monotonic() - t0) * 1000.0, stop_smi(p)
+    except Exception:
+        stop_smi(p); raise
 payload = json.loads(sys.stdin.read())
-out = {"cold": {}, "warm": {}, "tools": [], "soak_ok": 0, "soak_http_err": 0, "soak_timeout": 0}
-d, ms = post("/v1/chat/completions", {"messages": [{"role": "user", "content": payload["cold_prompt"]}], "max_tokens": 32, "temperature": 0, "cache_prompt": False})
+out = {"cold": {}, "warm": {}, "prefill_smi": "", "decode_smi": "", "tools": [], "soak_ok": 0, "soak_http_err": 0, "soak_timeout": 0}
+d, ms, out["prefill_smi"] = post("/v1/chat/completions", {"messages": [{"role": "user", "content": payload["cold_prompt"]}], "max_tokens": 32, "temperature": 0, "cache_prompt": False}, True)
 out["cold"] = {"ms": ms, "timings": d.get("timings", {})}
-d, ms = post("/v1/chat/completions", {"messages": [{"role": "user", "content": payload["cold_prompt"]}], "max_tokens": 32, "temperature": 0, "cache_prompt": True})
+d, ms, out["decode_smi"] = post("/v1/chat/completions", {"messages": [{"role": "user", "content": payload["cold_prompt"]}], "max_tokens": 32, "temperature": 0, "cache_prompt": True}, True)
 out["warm"] = {"ms": ms, "timings": d.get("timings", {})}
 for tc in payload.get("tool_cases", []):
-    d, _ = post("/v1/chat/completions", {"messages": [{"role": "user", "content": tc["prompt"]}], "tools": tc["tools"], "max_tokens": 512, "temperature": 0})
-    ch = (d.get("choices") or [{}])[0]
-    msg = ch.get("message") or {}
-    tcs = [{"name": t["function"]["name"], "arguments": t["function"]["arguments"]} for t in (msg.get("tool_calls") or []) if "function" in t]
-    out["tools"].append({"finish_reason": ch.get("finish_reason", ""), "tool_calls": tcs})
+    d, _, _ = post("/v1/chat/completions", {"messages": [{"role": "user", "content": tc["prompt"]}], "tools": tc["tools"], "max_tokens": 512, "temperature": 0})
+    ch = (d.get("choices") or [{}])[0]; msg = ch.get("message") or {}
+    out["tools"].append({"finish_reason": ch.get("finish_reason", ""), "tool_calls": [{"name": t["function"]["name"], "arguments": t["function"]["arguments"]} for t in (msg.get("tool_calls") or []) if "function" in t]})
 hist = []
 for turn in payload.get("soak_turns", []):
     hist.append({"role": "user", "content": turn})
     try:
-        d, _ = post("/v1/chat/completions", {"messages": hist, "max_tokens": 64, "temperature": 0})
-        reply = (d.get("choices") or [{}])[0].get("message", {}).get("content", "")
-        hist.append({"role": "assistant", "content": reply})
-        out["soak_ok"] += 1
-    except (TimeoutError, urllib.error.URLError) as e:
-        hist.pop()
-        if isinstance(e, TimeoutError) or isinstance(getattr(e, "reason", None), TimeoutError):
-            out["soak_timeout"] += 1
-        else:
-            out["soak_http_err"] += 1
-    except Exception:
-        hist.pop()
-        out["soak_http_err"] += 1
+        d, _, _ = post("/v1/chat/completions", {"messages": hist, "max_tokens": 64, "temperature": 0})
+        hist.append({"role": "assistant", "content": (d.get("choices") or [{}])[0].get("message", {}).get("content", "")}); out["soak_ok"] += 1
+    except (TimeoutError, urllib.error.URLError) as e: hist.pop(); out["soak_timeout" if isinstance(e, TimeoutError) or isinstance(getattr(e, "reason", None), TimeoutError) else "soak_http_err"] += 1
+    except Exception: hist.pop(); out["soak_http_err"] += 1
 print(json.dumps(out))`
 
 // Run executes the verification suite in dry-run (0 GPU/network spend) or live mode.
 func Run(ctx context.Context, deps RunDeps, opts RunOptions) (*VerifyResult, error) {
-	configsDir := opts.ConfigsDir
-	if configsDir == "" {
-		configsDir = "configs"
-	}
-	bundle, err := config.Load(configsDir, config.LoadOptions{})
+	bundle, err := config.Load(cmp.Or(opts.ConfigsDir, "configs"), config.LoadOptions{})
 	if err != nil {
 		return nil, err
 	}
@@ -96,10 +94,7 @@ func Run(ctx context.Context, deps RunDeps, opts RunOptions) (*VerifyResult, err
 	if err != nil {
 		return nil, err
 	}
-	suiteID := opts.SuiteID
-	if suiteID == "" {
-		suiteID = bundle.Defaults.DefaultSuite
-	}
+	suiteID := cmp.Or(opts.SuiteID, bundle.Defaults.DefaultSuite)
 	suite, ok := bundle.Suites[suiteID]
 	if !ok {
 		return nil, fmt.Errorf("unknown suite %q", suiteID)
@@ -107,90 +102,47 @@ func Run(ctx context.Context, deps RunDeps, opts RunOptions) (*VerifyResult, err
 	if suite.FixtureSHA256 != nil && *suite.FixtureSHA256 != "" && *suite.FixtureSHA256 != fxSHA {
 		return nil, fmt.Errorf("fixture_sha256 mismatch: suite=%s embedded=%s", *suite.FixtureSHA256, fxSHA)
 	}
-	hwID := opts.HardwareID
-	if hwID == "" {
-		hwID = bundle.Defaults.DefaultHardware
-	}
+	hwID := cmp.Or(opts.HardwareID, bundle.Defaults.DefaultHardware)
 	hw, ok := bundle.Hardware[hwID]
 	if !ok {
 		return nil, fmt.Errorf("unknown hardware %q", hwID)
 	}
-	engID := opts.EngineID
-	if engID == "" {
-		engID = bundle.Defaults.DefaultEngine
-	}
+	engID := cmp.Or(opts.EngineID, bundle.Defaults.DefaultEngine)
 	runID := fmt.Sprintf("verify-%d", time.Now().UTC().Unix())
 	ts := time.Now().UTC().Format(time.RFC3339)
 
 	var planSHA string
 	if opts.ModelID != "" || (bundle.Defaults.DefaultModel != nil && *bundle.Defaults.DefaultModel != "") {
-		rp, perr := plan.Compile(bundle, plan.Request{
-			HardwareID: hwID,
-			EngineID:   engID,
-			ModelID:    opts.ModelID,
-			SuiteID:    suiteID,
-		})
+		rp, perr := plan.Compile(bundle, plan.Request{HardwareID: hwID, EngineID: engID, ModelID: opts.ModelID, SuiteID: suiteID})
 		if perr != nil {
 			return nil, perr
 		}
 		planSHA = rp.PlanSHA256
 	}
-
-	bootState := "DRY_RUN"
-	if !opts.DryRun {
-		bootState = "UNKNOWN"
+	bootState := "UNKNOWN"
+	if opts.DryRun {
+		bootState = "DRY_RUN"
 	}
 	res := &VerifyResult{
 		Boot: &collect.BootArtifact{
-			SchemaVersion: config.SchemaVersion,
-			RunID:         runID,
-			TSUTC:         ts,
-			PlanSHA256:    planSHA,
-			State:         bootState,
-			HardwareID:    hwID,
-			EngineID:      engID,
-			ModelID:       opts.ModelID,
-			StderrSink:    config.StderrFile,
-			TimingsMS:     map[string]int{},
-			LogHints:      map[string]any{},
+			SchemaVersion: config.SchemaVersion, RunID: runID, TSUTC: ts, PlanSHA256: planSHA, State: bootState,
+			HardwareID: hwID, EngineID: engID, ModelID: opts.ModelID, StderrSink: config.StderrFile,
+			TimingsMS: map[string]int{}, LogHints: map[string]any{},
 		},
 		GPU: &collect.GPUArtifact{
-			SchemaVersion: config.SchemaVersion,
-			RunID:         runID,
-			TSUTC:         ts,
-			PlanSHA256:    planSHA,
-			Host: collect.HostInfo{
-				CgroupMemoryStat:   &collect.CgroupMemStat{},
-				CgroupMemoryEvents: map[string]int64{},
-			},
+			SchemaVersion: config.SchemaVersion, RunID: runID, TSUTC: ts, PlanSHA256: planSHA,
+			Host: collect.HostInfo{CgroupMemoryStat: &collect.CgroupMemStat{}, CgroupMemoryEvents: map[string]int64{}},
 		},
 		Workload: &WorkloadArtifact{
-			SchemaVersion: config.SchemaVersion,
-			RunID:         runID,
-			TSUTC:         ts,
-			PlanSHA256:    planSHA,
-			SuiteID:       suiteID,
-			FixtureID:     fx.ID,
-			FixtureSHA256: fxSHA,
-			DryRun:        opts.DryRun,
+			SchemaVersion: config.SchemaVersion, RunID: runID, TSUTC: ts, PlanSHA256: planSHA,
+			SuiteID: suiteID, FixtureID: fx.ID, FixtureSHA256: fxSHA, DryRun: opts.DryRun,
 			Gates: WorkloadGates{
-				ToolCallParity: ToolCallParityGate{
-					Total:     len(fx.ToolCases),
-					MaxTokens: suite.ToolCallMaxTokens,
-					Temp:      0,
-				},
-				MultiTurnSoak: MultiTurnSoakGate{
-					Target:     suite.MinSoakTurns,
-					StderrSink: config.StderrFile,
-				},
-				VRAMHeadroom: VRAMHeadroomGate{
-					SafetyCeilingMiB:   hw.SafetyCeilingMiB(),
-					ExperimentalBarMiB: suite.ExperimentalVRAMBarMiB,
-				},
+				ToolCallParity: ToolCallParityGate{Total: len(fx.ToolCases), MaxTokens: suite.ToolCallMaxTokens, Temp: 0},
+				MultiTurnSoak:  MultiTurnSoakGate{Target: suite.MinSoakTurns, StderrSink: config.StderrFile},
+				VRAMHeadroom:   VRAMHeadroomGate{SafetyCeilingMiB: hw.SafetyCeilingMiB(), ExperimentalBarMiB: suite.ExperimentalVRAMBarMiB},
 			},
 		},
 	}
-
 	if opts.DryRun {
 		if opts.OutDir != "" {
 			if err := writeArtifacts(opts.OutDir, res); err != nil {
@@ -199,7 +151,6 @@ func Run(ctx context.Context, deps RunDeps, opts RunOptions) (*VerifyResult, err
 		}
 		return res, nil
 	}
-
 	if deps.JWS == nil || deps.KernelID == "" {
 		return nil, fmt.Errorf("live verify requires jws client and kernel id")
 	}
@@ -207,12 +158,9 @@ func Run(ctx context.Context, deps RunDeps, opts RunOptions) (*VerifyResult, err
 	// 1. Collect GPU/host telemetry via JWS.
 	var gpuArt *collect.GPUArtifact
 	if art, gerr := collect.CollectGPU(ctx, deps.JWS, deps.KernelID, collect.GPUCollectOptions{
-		RunID:       runID,
-		PlanSHA256:  planSHA,
-		DmonLogPath: "/tmp/kgrun/state/dmon.log",
+		RunID: runID, PlanSHA256: planSHA, DmonLogPath: "/tmp/kgrun/state/dmon.log",
 	}); gerr == nil && art != nil {
-		gpuArt = art
-		res.GPU = art
+		gpuArt, res.GPU = art, art
 	}
 
 	// 1b. Assemble live boot artifact from remote state when a model plan is effective.
@@ -220,22 +168,17 @@ func Run(ctx context.Context, deps RunDeps, opts RunOptions) (*VerifyResult, err
 	if effectiveModelID == "" && bundle.Defaults.DefaultModel != nil {
 		effectiveModelID = *bundle.Defaults.DefaultModel
 	}
+	var splitMode string
+	var parallelSlots int
 	if effectiveModelID != "" {
-		rp, perr := plan.Compile(bundle, plan.Request{
-			HardwareID: hwID,
-			EngineID:   engID,
-			ModelID:    effectiveModelID,
-			SuiteID:    suiteID,
-			LiveP2P:    gpuArt.LiveP2P(),
-		})
+		rp, perr := plan.Compile(bundle, plan.Request{HardwareID: hwID, EngineID: engID, ModelID: effectiveModelID, SuiteID: suiteID, LiveP2P: gpuArt.LiveP2P()})
 		if perr != nil {
 			return nil, perr
 		}
+		splitMode, _ = rp.Params["split_mode"].(string)
+		parallelSlots, _ = config.AsInt(rp.Params["parallel_slots"])
 		planSHA = rp.PlanSHA256
-		res.Boot.PlanSHA256 = planSHA
-		res.GPU.PlanSHA256 = planSHA
-		res.Workload.PlanSHA256 = planSHA
-
+		res.Boot.PlanSHA256, res.GPU.PlanSHA256, res.Workload.PlanSHA256 = planSHA, planSHA, planSHA
 		bootRaw, berr := fetchRemoteBootJSON(ctx, deps.JWS, deps.KernelID)
 		if berr != nil {
 			return nil, fmt.Errorf("fetch live boot.json: %w", berr)
@@ -252,15 +195,10 @@ func Run(ctx context.Context, deps RunDeps, opts RunOptions) (*VerifyResult, err
 	}
 
 	// 2. Run direct localhost (127.0.0.1:8080) coding fixture over JWS.
-	coldPrompt := strings.Join(fx.DiffSegments, "\n\n")
 	payload, _ := json.Marshal(map[string]any{
-		"cold_prompt": coldPrompt,
-		"tool_cases":  fx.ToolCases,
-		"soak_turns":  fx.SoakTurns,
+		"cold_prompt": strings.Join(fx.DiffSegments, "\n\n"), "tool_cases": fx.ToolCases, "soak_turns": fx.SoakTurns,
 	})
 	pyCmd := "import io, sys\nsys.stdin = io.StringIO(" + quotePythonString(string(payload)) + ")\n" + localBenchPython
-
-	// Start per-GPU peak VRAM sampler; stop it on every exit path to avoid orphans.
 	_, _ = deps.JWS.ExecShell(ctx, deps.KernelID, vramSamplerStartScript, 15*time.Second)
 	samplerStopped := false
 	stopSampler := func() {
@@ -287,6 +225,8 @@ func Run(ctx context.Context, deps RunDeps, opts RunOptions) (*VerifyResult, err
 			MS      float64            `json:"ms"`
 			Timings map[string]float64 `json:"timings"`
 		} `json:"warm"`
+		PrefillSMI  string         `json:"prefill_smi"`
+		DecodeSMI   string         `json:"decode_smi"`
 		Tools       []ToolResponse `json:"tools"`
 		SoakOK      int            `json:"soak_ok"`
 		SoakHTTPErr int            `json:"soak_http_err"`
@@ -296,7 +236,6 @@ func Run(ctx context.Context, deps RunDeps, opts RunOptions) (*VerifyResult, err
 		return nil, fmt.Errorf("parse localhost bench JSON: %w", jerr)
 	}
 
-	// Stop sampler and parse per-GPU peak VRAM from samples collected during bench.
 	stopSampler()
 	vramRaw := ""
 	if vres, verr := deps.JWS.ExecShell(ctx, deps.KernelID, vramSamplerReadScript, 15*time.Second); verr == nil && vres != nil {
@@ -307,61 +246,47 @@ func Run(ctx context.Context, deps RunDeps, opts RunOptions) (*VerifyResult, err
 		return nil, fmt.Errorf("live bench VRAM sampler: %w", verr)
 	}
 	res.Workload.Metrics.PeakVRAMPerGPUMiB = peakVRAM
-
-	// Refresh GPU dmon telemetry after the live bench so gpu.json reflects active inference.
+	res.GPU.PrefillSMI = collect.ParseSMIWindow(bench.PrefillSMI)
+	res.GPU.DecodeSMI = collect.ParseSMIWindow(bench.DecodeSMI)
 	refreshDmonAfterBench(ctx, deps.JWS, deps.KernelID, res.GPU, "/tmp/kgrun/state/dmon.log")
 
-	res.Workload.Metrics.Cold16KTTFTMS = bench.Cold.MS
-	res.Workload.Metrics.Warm16KTTFTMS = bench.Warm.MS
+	m := &res.Workload.Metrics
+	m.Cold16KTTFTMS, m.Warm16KTTFTMS = bench.Cold.MS, bench.Warm.MS
 	if v, ok := bench.Cold.Timings["prompt_per_second"]; ok {
-		res.Workload.Metrics.Cold16KPPTokS = v
+		m.Cold16KPPTokS = v
 	}
 	if v, ok := bench.Cold.Timings["predicted_per_second"]; ok {
-		res.Workload.Metrics.Cold16KTGTokS = v
+		m.Cold16KTGTokS = v
 	}
 	if v, ok := bench.Warm.Timings["prompt_per_second"]; ok {
-		res.Workload.Metrics.Warm16KPPTokS = v
+		m.Warm16KPPTokS = v
 	}
 	if v, ok := bench.Warm.Timings["predicted_per_second"]; ok {
-		res.Workload.Metrics.Warm16KTGTokS = v
+		m.Warm16KTGTokS = v
 	}
 	if cacheN, ok1 := bench.Warm.Timings["cache_n"]; ok1 {
-		promptN := bench.Warm.Timings["prompt_n"]
-		if cacheN+promptN > 0 {
-			f := round2(cacheN / (cacheN + promptN))
-			res.Workload.Metrics.KVReuseFKeep = &f
+		if denom := cacheN + bench.Warm.Timings["prompt_n"]; denom > 0 {
+			f := round2(cacheN / denom)
+			m.KVReuseFKeep = &f
 		}
 	}
+	if effectiveModelID != "" {
+		ComputeRooflineUtilization(m, hw, bundle.Models[effectiveModelID], splitMode, parallelSlots)
+	}
 
-	// Evaluate tool-call parity with per-case failure diagnostics.
-	parity := &res.Workload.Gates.ToolCallParity
-	evaluated := evaluateToolCallParity(fx.ToolCases, bench.Tools)
-	parity.Passed = evaluated.Passed
-	parity.Total = evaluated.Total
-	parity.SchemaFailures = evaluated.SchemaFailures
-	parity.ArgFailures = evaluated.ArgFailures
-	parity.FinishReasonFailures = evaluated.FinishReasonFailures
-	parity.Failures = evaluated.Failures
-
-	// Record soak gate.
+	// Evaluate tool-call parity and soak gate.
+	ev := evaluateToolCallParity(fx.ToolCases, bench.Tools)
+	p := &res.Workload.Gates.ToolCallParity
+	p.Passed, p.Total, p.SchemaFailures, p.ArgFailures, p.FinishReasonFailures, p.Failures = ev.Passed, ev.Total, ev.SchemaFailures, ev.ArgFailures, ev.FinishReasonFailures, ev.Failures
 	soak := &res.Workload.Gates.MultiTurnSoak
-	soak.Passed = bench.SoakOK
-	soak.Target = len(fx.SoakTurns)
-	soak.StderrSink = config.StderrFile
-	soak.HTTPErrors = bench.SoakHTTPErr
-	soak.TimeoutCount = bench.SoakTimeout
+	soak.Passed, soak.Target, soak.StderrSink, soak.HTTPErrors, soak.TimeoutCount = bench.SoakOK, len(fx.SoakTurns), config.StderrFile, bench.SoakHTTPErr, bench.SoakTimeout
 
-	// 3. Optional windowed nsys CSV extraction via chunked gzip+base64 transfer.
-	nsysMode := strings.ToLower(strings.TrimSpace(opts.NsysMode))
-	if nsysMode == "on" || nsysMode == "auto" {
+	if nsysMode := strings.ToLower(strings.TrimSpace(opts.NsysMode)); nsysMode == "on" || nsysMode == "auto" {
 		collectRemoteNsys(ctx, deps.JWS, deps.KernelID, res.Workload, 32)
 	}
-
-	// 4. Laptop-side Pi E2E via loopback proxy.
 	if opts.ProxyBaseURL != "" {
-		res.Workload.Gates.PiE2E = runProxyE2E(ctx, deps.HTTPClient, opts.ProxyBaseURL, res.Workload.Metrics.Warm16KTTFTMS)
+		res.Workload.Gates.PiE2E = runProxyE2E(ctx, deps.HTTPClient, opts.ProxyBaseURL, m.Warm16KTTFTMS)
 	}
-
 	EvaluateWorkloadGates(res.Workload, &suite, &hw)
 	if opts.OutDir != "" {
 		if err := writeArtifacts(opts.OutDir, res); err != nil {
@@ -375,8 +300,7 @@ func runProxyE2E(ctx context.Context, hc *http.Client, baseURL string, localhost
 	if hc == nil {
 		hc = &http.Client{Timeout: 60 * time.Second}
 	}
-	base := strings.TrimRight(baseURL, "/")
-	body := []byte(`{"messages":[{"role":"user","content":"ping"}],"max_tokens":8,"temperature":0,"stream":false}`)
+	base, body := strings.TrimRight(baseURL, "/"), []byte(`{"messages":[{"role":"user","content":"ping"}],"max_tokens":8,"temperature":0,"stream":false}`)
 	call := func() (float64, bool) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/v1/chat/completions", bytes.NewReader(body))
 		if err != nil {
@@ -394,26 +318,14 @@ func runProxyE2E(ctx context.Context, hc *http.Client, baseURL string, localhost
 	}
 	coldMS, ok1 := call()
 	warmMS, ok2 := call()
-	return PiE2EGate{
-		OK:                 ok1 && ok2,
-		ColdMS:             coldMS,
-		WarmMS:             warmMS,
-		ProxyTTFTDeltaMS:   round2(warmMS - localhostTTFTMS),
-		MaxInterTokenGapMS: 0,
-		ToolCallsOK:        ok1 && ok2,
-	}
+	return PiE2EGate{OK: ok1 && ok2, ColdMS: coldMS, WarmMS: warmMS, ProxyTTFTDeltaMS: round2(warmMS - localhostTTFTMS), ToolCallsOK: ok1 && ok2}
 }
 
 func writeArtifacts(outDir string, res *VerifyResult) error {
 	if err := os.MkdirAll(outDir, 0755); err != nil {
 		return err
 	}
-	files := map[string]any{
-		"boot.json":     res.Boot,
-		"gpu.json":      res.GPU,
-		"workload.json": res.Workload,
-	}
-	for name, v := range files {
+	for name, v := range map[string]any{"boot.json": res.Boot, "gpu.json": res.GPU, "workload.json": res.Workload} {
 		b, err := json.MarshalIndent(v, "", "  ")
 		if err != nil {
 			return err
@@ -429,29 +341,23 @@ func refreshDmonAfterBench(ctx context.Context, client *jws.Client, kernelID str
 	if client == nil || gpu == nil || logPath == "" {
 		return
 	}
-	cmd := fmt.Sprintf("cat '%s' 2>/dev/null || true", strings.ReplaceAll(logPath, "'", "'\\''"))
-	res, err := client.ExecShell(ctx, kernelID, cmd, 15*time.Second)
+	res, err := client.ExecShell(ctx, kernelID, fmt.Sprintf("cat '%s' 2>/dev/null || true", strings.ReplaceAll(logPath, "'", "'\\''")), 15*time.Second)
 	if err != nil || res == nil || strings.TrimSpace(res.Stdout) == "" {
 		return
 	}
 	if act, ov, perr := collect.ParseDmon(res.Stdout, 0); perr == nil {
-		gpu.DmonActive = act
-		gpu.DmonOverall = ov
+		gpu.DmonActive, gpu.DmonOverall = act, ov
 	}
 }
 
 func lastJSONLine(s string) string {
 	lines := strings.Split(strings.TrimSpace(s), "\n")
 	for i := len(lines) - 1; i >= 0; i-- {
-		t := strings.TrimSpace(lines[i])
-		if strings.HasPrefix(t, "{") && strings.HasSuffix(t, "}") {
+		if t := strings.TrimSpace(lines[i]); strings.HasPrefix(t, "{") && strings.HasSuffix(t, "}") {
 			return t
 		}
 	}
 	return ""
 }
 
-func quotePythonString(s string) string {
-	b, _ := json.Marshal(s)
-	return string(b)
-}
+func quotePythonString(s string) string { b, _ := json.Marshal(s); return string(b) }

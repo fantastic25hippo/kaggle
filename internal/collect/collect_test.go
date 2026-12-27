@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -24,7 +25,7 @@ const testPath = "/k/12345678/eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2R0NNIn0..IV01.CT02
 
 func TestNvidiaSMIQueryFieldsAndParse(t *testing.T) {
 	// Reject deprecated driver 580.178.04 field names.
-	for _, banned := range []string{"clocks.current.mem,", "clocks_throttle_reasons."} {
+	for _, banned := range []string{"clocks.current.mem,", "clocks.max.mem,", "clocks_throttle_reasons."} {
 		if strings.Contains(collect.NvidiaSMIQueryFields, banned) {
 			t.Fatalf("NvidiaSMIQueryFields contains deprecated field %q", banned)
 		}
@@ -43,6 +44,31 @@ func TestNvidiaSMIQueryFieldsAndParse(t *testing.T) {
 	}
 	if len(gpus) != 2 || gpus[0].ClocksCurrentMemMHz != 5000 || gpus[0].ECCModeCurrent != "Disabled" || gpus[0].ThrottleSWPowerCap != "Active" {
 		t.Fatalf("unexpected parsed GPUs: %+v", gpus)
+	}
+}
+
+func TestNvidiaSMIWindowFieldsAndParse(t *testing.T) {
+	for _, banned := range []string{"clocks.current.mem,", "clocks.max.mem", "clocks_throttle_reasons."} {
+		if strings.Contains(collect.NvidiaSMIWindowFields, banned) {
+			t.Fatalf("NvidiaSMIWindowFields contains deprecated field %q", banned)
+		}
+	}
+	for _, want := range []string{"clocks.current.sm", "clocks.current.memory", "power.draw", "clocks_event_reasons.sw_power_cap"} {
+		if !strings.Contains(collect.NvidiaSMIWindowFields, want) {
+			t.Fatalf("NvidiaSMIWindowFields missing %q: %s", want, collect.NvidiaSMIWindowFields)
+		}
+	}
+
+	if got := collect.ParseSMIWindow(" \n\nbad,row\nnotnum,5000,60,Active\n"); got != nil {
+		t.Fatalf("expected nil for empty/malformed SMI window, got %+v", got)
+	}
+	prefill := collect.ParseSMIWindow("1020, 5000, 69.5, Active\n\n990, 5000, 70.5, active\nmalformed\n1050, 5000, 68.0, Not Active\n")
+	if prefill == nil || prefill.Samples != 3 || prefill.SMClockAvgMHz != 1020 || prefill.MemClockAvgMHz != 5000 || prefill.PowerAvgW != 69.33 || prefill.SWPowerCapPct != 66.67 {
+		t.Fatalf("unexpected prefill SMI summary: %+v", prefill)
+	}
+	decode := collect.ParseSMIWindow("1450, 5000, 52.0, Not Active\n1470, 5000, 54.0, Not Active\n")
+	if decode == nil || decode.Samples != 2 || decode.SMClockAvgMHz != 1460 || decode.PowerAvgW != 53 || decode.SWPowerCapPct != 0 {
+		t.Fatalf("unexpected decode SMI summary: %+v", decode)
 	}
 }
 
@@ -157,14 +183,18 @@ func TestAssembleBoot(t *testing.T) {
 		Params:        map[string]any{"split_mode": "layer", "kv_type": "f16", "flash_attn": "on"},
 	}
 	const twentyGiB = int64(20) * 1024 * 1024 * 1024
-	remote := []byte(`{"state":"READY","engine_source":"kaggle_input","model_source":"kaggle_input","verify_mode":"fast_size_magic","model_size_bytes":21474836480,"vram_pre_mib":[0,0],"vram_post_mib":[12000,12000],"timings_ms":{"launch_to_ready":10000,"total":14200}}`)
-	art, err := collect.AssembleBoot(p, remote, "cuda graph enabled", "run-1")
+	leakedPath := "/k/" + "99887766/" + "eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2R0NNIn0..IV01.CT02.TAG03"
+	remote := []byte(`{"state":"READY","engine_source":"kaggle_input","model_source":"kaggle_input","verify_mode":"fast_size_magic","model_size_bytes":21474836480,"stderr_tail":"cuda graph enabled\nurl=` + leakedPath + `/proxy","vram_pre_mib":[0,0],"vram_post_mib":[12000,12000],"timings_ms":{"launch_to_ready":10000,"total":14200}}`)
+	art, err := collect.AssembleBoot(p, remote, "", "run-1")
 	if err != nil {
 		t.Fatalf("AssembleBoot: %v", err)
 	}
 	b, _ := json.Marshal(art)
 	if strings.Contains(string(b), "hidden") {
 		t.Fatalf("env value leaked into boot.json: %s", b)
+	}
+	if strings.Contains(art.StderrTail, "TAG03") || !strings.Contains(art.StderrTail, "[REDACTED]") {
+		t.Fatalf("expected scrubbed stderr_tail, got %q", art.StderrTail)
 	}
 	if art.SchemaVersion != 2 || art.State != "READY" || art.StderrSink != "file" || art.LogHints["cuda_graphs"] != true {
 		t.Fatalf("unexpected boot artifact: %+v", art)
@@ -234,8 +264,8 @@ func TestCollectGPUAndLiveP2P(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CollectGPU: %v", err)
 	}
-	if art.SchemaVersion != 2 || len(art.GPUs) != 1 || !art.LiveP2P() {
-		t.Fatalf("unexpected GPUArtifact: gpus=%d liveP2P=%v", len(art.GPUs), art.LiveP2P())
+	if art.SchemaVersion != 2 || len(art.GPUs) != 1 || !art.LiveP2P() || !reflect.DeepEqual(art.StartTempC, []int{62}) {
+		t.Fatalf("unexpected GPUArtifact: gpus=%d liveP2P=%v startTempC=%v", len(art.GPUs), art.LiveP2P(), art.StartTempC)
 	}
 }
 
