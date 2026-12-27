@@ -7,6 +7,8 @@
   "compatible_engines": [
     "llamacpp-t4-b13710"
   ],
+  "active_bytes_per_tok": 2626200000,
+  "active_gflops_per_tok": 5.893,
   "artifact": {
     "format": "gguf",
     "url": "https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF/resolve/4a3a39659678d382ccdb388bced90e5a711cd5ea/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",

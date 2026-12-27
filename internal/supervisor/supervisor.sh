@@ -35,25 +35,21 @@ MODEL_SIZE_BYTES="${MODEL_SIZE_BYTES:-0}"
 BOOT_ID="$(date -u +%Y%m%dT%H%M%SZ)-$$"
 START_MS="$(date +%s%3N)"
 T_PROBE_MS=0; T_STAGE_MS=0; T_PREWARM_MS=0; T_START_MS=0
-ENGINE_SOURCE="unknown"
-MODEL_SOURCE="unknown"
-VRAM_PRE="[]"
-VRAM_POST="[]"
-PID=0
-PGID=0
-PID_STARTTIME=""
-DMON_PID=0
-DMON_STARTTIME=""
-LAST_ERR=""
+ENGINE_SOURCE="unknown"; MODEL_SOURCE="unknown"; VRAM_PRE="[]"; VRAM_POST="[]"
+PID=0; PGID=0; PID_STARTTIME=""; DMON_PID=0; DMON_STARTTIME=""; LAST_ERR=""
 now_ms() { date +%s%3N; }
 json_esc() {
-  local s="${1-}"
-  s="${s//\\/\\\\}"
-  s="${s//\"/\\\"}"
-  s="${s//$'\n'/\\n}"
-  s="${s//$'\r'/\\r}"
-  s="${s//$'\t'/\\t}"
+  local s="${1-}"; s="${s//\\/\\\\}"; s="${s//\"/\\\"}"; s="${s//$'\n'/\\n}"; s="${s//$'\r'/\\r}"; s="${s//$'\t'/\\t}"
   printf '%s' "$s"
+}
+collect_stderr_tail() {
+  [[ -f "$ENGINE_ERR" ]] || return 0
+  local diag tail_txt out
+  diag="$(grep -iE 'n_threads|flash.?attn|fa.?quant|fallback|layer.?split|split_mode|cuda.?graph|reused|offload|tensor_split' "$ENGINE_ERR" 2>/dev/null | head -n 40 | head -c 1024 || true)"
+  tail_txt="$(tail -c 3000 "$ENGINE_ERR" 2>/dev/null || true)"
+  out="$tail_txt"
+  [[ -n "$diag" && "$tail_txt" != *"$diag"* ]] && out="${diag}"$'\n...\n'"${tail_txt}"
+  printf '%s' "$out" | sed -E 's#/k/[0-9A-Za-z_-]+/[^/[:space:]"'\'']+#/k/[REDACTED]/[REDACTED]#g; s/(ghp_|github_pat_)[A-Za-z0-9_]+/[REDACTED]/g' | head -c 4096
 }
 query_vram_json() {
   command -v nvidia-smi >/dev/null 2>&1 || { printf '[]'; return 0; }
@@ -71,7 +67,7 @@ write_boot_json() {
   local state="$1"
   local total_ms=$(( $(now_ms) - START_MS ))
   local err_tail=""
-  [[ "$state" == "FAILED" && -f "$ENGINE_ERR" ]] && err_tail="$(tail -c 4096 "$ENGINE_ERR" 2>/dev/null || true)"
+  [[ ( "$state" == "READY" || "$state" == "FAILED" ) && -f "$ENGINE_ERR" ]] && err_tail="$(collect_stderr_tail)"
   (
     exec 9>"$LOCK_FILE"
     flock -x 9

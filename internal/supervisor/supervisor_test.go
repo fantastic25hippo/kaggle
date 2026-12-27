@@ -1396,3 +1396,52 @@ print(json.dumps(st))
 		}
 	})
 }
+
+func TestSupervisorReadyStderrTailAndScrub(t *testing.T) {
+	env := newLocalSupervisorEnv(t)
+	synthJWE := "eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2R0NNIn0.." + "IV_READY_1." + "CT_READY_2." + "TAG_READY_3"
+	synthGH := "ghp_" + "AbCdEf1234567890"
+	synthPAT := "github_pat_" + "1234567890abcdef"
+	filler := strings.Repeat("INFO slot idle filler line for bounding check\n", 140)
+	engineBody := []byte("#!/usr/bin/env bash\n" +
+		"cat >&2 <<'EOF'\n" +
+		"main: n_threads = 4 / 4\n" +
+		"FlashAttention quant fallback warning: q8_0 unsupported on sm_75\n" +
+		"llama_model_load: layer split across 2 GPUs\n" +
+		"CUDA graph reused = 1\n" +
+		filler +
+		"debug url /k/98765432/" + synthJWE + "/proxy\n" +
+		"debug tok1 " + synthGH + " tok2 " + synthPAT + "\n" +
+		"EOF\n" +
+		"trap 'exit 0' TERM INT\n" +
+		"while true; do sleep 0.1; done\n")
+	stageLocalInputs(t, env, 0o666, engineBody, "")
+	errFile := filepath.Join(env.remoteDir, "state", "engine.stderr.log")
+	waitCurl := "#!/usr/bin/env bash\nfor a in \"$@\"; do\n  case \"$a\" in\n    *\"/health\"*)\n      for _ in $(seq 1 20); do [[ -s '" + errFile + "' ]] && exit 0; sleep 0.05; done\n      exit 0 ;;\n  esac\ndone\nexit 22\n"
+	if err := os.WriteFile(filepath.Join(env.binDir, "curl"), []byte(waitCurl), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := runLocalSupervisor(t, env)
+	if err != nil {
+		t.Fatalf("supervisor start failed: %v\n%s", err, out)
+	}
+	bs := readLocalBootState(t, env.remoteDir)
+	t.Cleanup(func() { killBootProcesses(bs) })
+	if bs.State != "READY" || bs.StderrSink != "file" {
+		t.Fatalf("unexpected boot state: %+v\n%s", bs, out)
+	}
+	if len(bs.StderrTail) == 0 || len(bs.StderrTail) > 4096 {
+		t.Fatalf("stderr_tail len=%d (want 1..4096)", len(bs.StderrTail))
+	}
+	for _, want := range []string{"n_threads", "FlashAttention quant fallback warning", "layer split", "CUDA graph reused", "[REDACTED]"} {
+		if !strings.Contains(bs.StderrTail, want) {
+			t.Fatalf("stderr_tail missing %q:\n%s", want, bs.StderrTail)
+		}
+	}
+	for _, secret := range []string{synthJWE, synthGH, synthPAT} {
+		if strings.Contains(bs.StderrTail, secret) {
+			t.Fatalf("stderr_tail leaked secret %q", secret)
+		}
+	}
+}
