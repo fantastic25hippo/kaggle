@@ -36,11 +36,17 @@ func ComputeRooflineUtilization(m *WorkloadMetrics, hw config.Hardware, model co
 		return
 	}
 	if model.ActiveBytesPerTok != nil && *model.ActiveBytesPerTok > 0 {
-		if decodeTokS := cmp.Or(m.ShortRawTGTokS, m.Warm16KTGTokS, m.Cold16KTGTokS); decodeTokS > 0 {
-			bwGBS := decodeTokS * (float64(*model.ActiveBytesPerTok) / 1e9)
-			stageRoof := hw.PureReadBWGBSPerGPU
-			if hw.GPUCount <= 1 || !strings.EqualFold(splitMode, "layer") || parallelSlots > 1 {
-				stageRoof = hw.PureReadBWGBSDual
+		bytesGB := float64(*model.ActiveBytesPerTok) / 1e9
+		decodeTokS := cmp.Or(m.ShortRawTGTokS, m.Warm16KTGTokS, m.Cold16KTGTokS)
+		layerSplit := hw.GPUCount > 1 && strings.EqualFold(splitMode, "layer")
+		if layerSplit && parallelSlots > 1 && m.NP2AggTGTokS != nil && *m.NP2AggTGTokS > 0 && hw.PureReadBWGBSDual > 0 {
+			v := round2((*m.NP2AggTGTokS * bytesGB) / hw.PureReadBWGBSDual * 100)
+			m.DecodeStageActiveMBUPct, m.DecodeDualMBUPct = &v, &v
+		} else if decodeTokS > 0 {
+			bwGBS := decodeTokS * bytesGB
+			stageRoof := hw.PureReadBWGBSDual
+			if hw.GPUCount <= 1 || layerSplit {
+				stageRoof = cmp.Or(hw.PureReadBWGBSPerGPU, hw.PureReadBWGBSDual)
 			}
 			if stageRoof > 0 {
 				v := round2(bwGBS / stageRoof * 100)
