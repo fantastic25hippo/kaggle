@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"log/slog"
 	"net/http"
@@ -75,12 +76,23 @@ func (h *Handler) rewriteModel(path string, body []byte) []byte {
 	if path != "/v1/chat/completions" && path != "/v1/completions" {
 		return body
 	}
-	if h.servedModelID == "" && len(h.aliasMap) == 0 {
-		return body
-	}
 	var p map[string]any
 	if json.Unmarshal(body, &p) != nil {
 		return body
+	}
+	changed := false
+	if _, ok := p["cache_prompt"]; !ok {
+		p["cache_prompt"], changed = true, true
+	}
+	if _, ok := p["id_slot"]; !ok {
+		hint, _ := p["user"].(string)
+		if hint == "" && (p["messages"] != nil || p["prompt"] != nil) {
+			b, _ := json.Marshal([]any{p["messages"], p["prompt"]})
+			hint = string(b)
+		}
+		if hint != "" {
+			p["id_slot"], changed = int(crc32.ChecksumIEEE([]byte(hint))%4), true
+		}
 	}
 	rawModel, _ := p["model"].(string)
 	target := ""
@@ -90,10 +102,12 @@ func (h *Handler) rewriteModel(path string, body []byte) []byte {
 	if target == "" {
 		target = h.servedModelID
 	}
-	if target == "" || target == rawModel {
+	if target != "" && target != rawModel {
+		p["model"], changed = target, true
+	}
+	if !changed {
 		return body
 	}
-	p["model"] = target
 	out, err := json.Marshal(p)
 	if err != nil {
 		return body
