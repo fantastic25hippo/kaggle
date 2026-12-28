@@ -445,6 +445,52 @@ func TestRepoConfigsSplitModePerEngine(t *testing.T) {
 	}
 }
 
+func TestRepoConfigsP2PEnvScopedToQwen7635c1fd(t *testing.T) {
+	configsDir := filepath.Join("..", "..", "configs")
+	bundle, err := config.Load(configsDir, config.LoadOptions{})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	q, err := plan.Compile(bundle, plan.Request{EngineID: "llamacpp-t4-7635c1fd", ModelID: "qwen3.6-35b-a3b-ud-q4km"})
+	if err != nil {
+		t.Fatalf("Compile qwen+7635c1fd: %v", err)
+	}
+	if q.Env["NCCL_P2P_LEVEL"] != "SYS" || q.Env["NCCL_SHM_DISABLE"] != "1" {
+		t.Fatalf("expected qwen+7635c1fd P2P env, got %v", q.Env)
+	}
+	if _, ok := q.Env["NCCL_DEBUG"]; ok {
+		t.Fatalf("NCCL_DEBUG must stay unset, got %v", q.Env)
+	}
+	if _, ok := q.Env["GGML_CUDA_DISABLE_GRAPHS"]; ok {
+		t.Fatalf("GGML_CUDA_DISABLE_GRAPHS must stay unset, got %v", q.Env)
+	}
+	if q.Params["kv_type"] != "f16" || q.Params["spec_type"] != "ngram-mod" || q.Params["ctx_size"] != 32768 {
+		t.Fatalf("unexpected qwen params: %v", q.Params)
+	}
+	for _, tc := range []struct{ eng, model string }{
+		{"llamacpp-t4-b13710", "qwen3.6-35b-a3b-ud-q4km"},
+		{"llamacpp-t4-7635c1fd", "muse-glimmer-1.5-30b-ud-q4xl"},
+	} {
+		rp, err := plan.Compile(bundle, plan.Request{EngineID: tc.eng, ModelID: tc.model})
+		if err != nil {
+			t.Fatalf("Compile(%s,%s): %v", tc.eng, tc.model, err)
+		}
+		for _, k := range []string{"NCCL_P2P_LEVEL", "NCCL_SHM_DISABLE", "NCCL_DEBUG"} {
+			if _, ok := rp.Env[k]; ok {
+				t.Fatalf("%s+%s must not get %s, env=%v", tc.model, tc.eng, k, rp.Env)
+			}
+		}
+	}
+	if len(bundle.Engines["llamacpp-t4-7635c1fd"].Runtime.DefaultEnv) != 0 {
+		t.Fatalf("engine-wide default_env must stay empty, got %v", bundle.Engines["llamacpp-t4-7635c1fd"].Runtime.DefaultEnv)
+	}
+	for _, id := range []string{"qwen3.6-35b-a3b-ud-q4km", "muse-glimmer-1.5-30b-ud-q4xl"} {
+		if _, ok := bundle.Models[id].EngineOverrides["llamacpp"].Env["NCCL_P2P_LEVEL"]; ok {
+			t.Fatalf("%s kind override must not set P2P env", id)
+		}
+	}
+}
+
 func TestCompilePhase2ParamsAndAliases(t *testing.T) {
 	dir := makeBundleDir(t)
 	b, err := config.Load(dir, config.LoadOptions{})

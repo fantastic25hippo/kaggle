@@ -55,6 +55,12 @@
         "4"
       ],
       "env": {}
+    },
+    "llamacpp-t4-7635c1fd": {
+      "env": {
+        "NCCL_P2P_LEVEL": "SYS",
+        "NCCL_SHM_DISABLE": "1"
+      }
     }
   }
 }
