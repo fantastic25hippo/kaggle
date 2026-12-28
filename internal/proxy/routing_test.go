@@ -11,7 +11,7 @@ import (
 	"github.com/fantastic25hippo/kaggle/internal/secreturl"
 )
 
-func TestCachePromptAndStickySlotRouting(t *testing.T) {
+func TestCachePromptDefaultAndCallerIDSlotPreserved(t *testing.T) {
 	bodies := make(chan map[string]any, 16)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var p map[string]any
@@ -55,21 +55,24 @@ func TestCachePromptAndStickySlotRouting(t *testing.T) {
 		t.Fatalf("expected cache_prompt false preserved, got %#v", got["cache_prompt"])
 	}
 
-	// (c) repeated session and repeated prefix route to a stable id_slot.
-	session1 := send(`{"model":"m","user":"sess-1","messages":[{"role":"user","content":"hello"}]}`)
-	session2 := send(`{"model":"m","user":"sess-1","messages":[{"role":"user","content":"hello"}]}`)
-	if session1["id_slot"] == nil || session1["id_slot"] != session2["id_slot"] {
-		t.Fatalf("expected sticky session id_slot, got %#v then %#v", session1["id_slot"], session2["id_slot"])
+	// (c) no synthetic id_slot is injected; llama-server LCP scheduler routes natively.
+	got = send(`{"model":"m","user":"sess-1","messages":[{"role":"user","content":"same prefix"}]}`)
+	if _, ok := got["id_slot"]; ok {
+		t.Fatalf("expected no synthetic id_slot, got %#v", got["id_slot"])
 	}
-	prefix1 := send(`{"model":"m","messages":[{"role":"user","content":"same prefix"}]}`)
-	prefix2 := send(`{"model":"m","messages":[{"role":"user","content":"same prefix"}]}`)
-	if prefix1["id_slot"] == nil || prefix1["id_slot"] != prefix2["id_slot"] {
-		t.Fatalf("expected sticky prefix id_slot, got %#v then %#v", prefix1["id_slot"], prefix2["id_slot"])
+	got = send(`{"model":"m","messages":[{"role":"user","content":"same prefix"}]}`)
+	if _, ok := got["id_slot"]; ok {
+		t.Fatalf("expected no synthetic id_slot for prefix, got %#v", got["id_slot"])
 	}
 
-	// Explicit id_slot is preserved.
+	// explicit caller id_slot is preserved untouched.
 	got = send(`{"model":"m","user":"sess-1","id_slot":7,"messages":[]}`)
 	if got["id_slot"] != float64(7) {
 		t.Fatalf("expected explicit id_slot 7 preserved, got %#v", got["id_slot"])
+	}
+
+	// (d) null JSON body passes through without panic.
+	if got = send(`null`); got != nil {
+		t.Fatalf("expected null body passthrough, got %#v", got)
 	}
 }

@@ -28,7 +28,7 @@
   "memory_budget": {
     "weights_bytes": 22134528992,
     "max_n_ctx": 131072,
-    "recommended_n_ctx": 131072,
+    "recommended_n_ctx": 32768,
     "default_max_tokens": 16384,
     "max_vram_per_gpu_mib": 14000
   },
@@ -42,7 +42,6 @@
   "engine_overrides": {
     "llamacpp": {
       "params": {
-        "split_mode": "tensor",
         "threads": 4,
         "ubatch": 512,
         "flash_attn": "on",

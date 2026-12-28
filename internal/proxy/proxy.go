@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash/crc32"
 	"io"
 	"log/slog"
 	"net/http"
@@ -77,22 +76,12 @@ func (h *Handler) rewriteModel(path string, body []byte) []byte {
 		return body
 	}
 	var p map[string]any
-	if json.Unmarshal(body, &p) != nil {
+	if json.Unmarshal(body, &p) != nil || p == nil {
 		return body
 	}
 	changed := false
 	if _, ok := p["cache_prompt"]; !ok {
 		p["cache_prompt"], changed = true, true
-	}
-	if _, ok := p["id_slot"]; !ok {
-		hint, _ := p["user"].(string)
-		if hint == "" && (p["messages"] != nil || p["prompt"] != nil) {
-			b, _ := json.Marshal([]any{p["messages"], p["prompt"]})
-			hint = string(b)
-		}
-		if hint != "" {
-			p["id_slot"], changed = int(crc32.ChecksumIEEE([]byte(hint))%4), true
-		}
 	}
 	rawModel, _ := p["model"].(string)
 	target := ""

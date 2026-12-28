@@ -234,7 +234,7 @@ func ValidateArchParams(hw Hardware, eng Engine, params map[string]any, args []s
 		}
 	}
 	if v, ok := params["split_mode"]; ok && !slices.Contains([]string{"layer", "tensor", "none"}, fmt.Sprint(v)) {
-		return fmt.Errorf("split_mode must be layer or tensor, got %v", v)
+		return fmt.Errorf("split_mode must be layer, tensor, or none, got %v", v)
 	}
 	if v, ok := params["spec_type"]; ok && slices.Contains([]string{"ngram-simple", "ngram-map-k4v"}, fmt.Sprint(v)) {
 		return fmt.Errorf("spec_type %v is killed", v)

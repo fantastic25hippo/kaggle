@@ -417,6 +417,34 @@ func TestRepoConfigsIntegration(t *testing.T) {
 	}
 }
 
+func TestRepoConfigsSplitModePerEngine(t *testing.T) {
+	configsDir := filepath.Join("..", "..", "configs")
+	bundle, err := config.Load(configsDir, config.LoadOptions{})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	for _, tc := range []struct{ eng, want string }{
+		{"llamacpp-t4-7635c1fd", "tensor"},
+		{"llamacpp-t4-b13710", "layer"},
+	} {
+		rp, err := plan.Compile(bundle, plan.Request{EngineID: tc.eng, ModelID: "qwen3.6-35b-a3b-ud-q4km"})
+		if err != nil {
+			t.Fatalf("Compile(%s): %v", tc.eng, err)
+		}
+		if rp.Params["split_mode"] != tc.want {
+			t.Fatalf("%s split_mode=%v want %s", tc.eng, rp.Params["split_mode"], tc.want)
+		}
+		if countArg(rp.Argv, "--split-mode") != 1 {
+			t.Fatalf("%s expected single --split-mode in argv=%v", tc.eng, rp.Argv)
+		}
+		for i := 0; i+1 < len(rp.Argv); i++ {
+			if rp.Argv[i] == "--split-mode" && rp.Argv[i+1] != tc.want {
+				t.Fatalf("%s --split-mode=%s want %s", tc.eng, rp.Argv[i+1], tc.want)
+			}
+		}
+	}
+}
+
 func TestCompilePhase2ParamsAndAliases(t *testing.T) {
 	dir := makeBundleDir(t)
 	b, err := config.Load(dir, config.LoadOptions{})
