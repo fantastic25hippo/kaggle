@@ -82,7 +82,7 @@ func makeBundleDir(t *testing.T) string {
 			"stderr_sink":  "file",
 			"defaults":     map[string]any{"flash_attn": "on", "kv_type": "f16", "parallel_slots": 1},
 			"default_args": []string{"--host", "127.0.0.1", "--port", "8080", "--metrics"},
-			"default_env":  map[string]string{"ENGINE_BASE": "1"},
+			"default_env":  map[string]string{"GGML_CUDA_DISABLE_GRAPHS": "1"},
 			"flag_map": map[string][]string{
 				"model_path":     {"-m"},
 				"ctx_size":       {"-c"},
@@ -93,6 +93,8 @@ func makeBundleDir(t *testing.T) string {
 				"flash_attn":     {"--flash-attn"},
 				"parallel_slots": {"-np"},
 				"spec_type":      {"--spec-type"},
+				"threads":        {"-t"},
+				"fit":            {"-fit"},
 				"alias":          {"--alias"},
 				"compute_dtype":  {"--dtype"},
 			},
@@ -178,11 +180,11 @@ func makeBundleDir(t *testing.T) string {
 			"llamacpp": map[string]any{
 				"params":     map[string]any{"ubatch": 512, "spec_type": "ngram-mod"},
 				"extra_args": []string{"--jinja", "--metrics"}, // --metrics duplicates engine default_args
-				"env":        map[string]string{"KIND_VAR": "1"},
+				"env":        map[string]string{"NCCL_P2P_LEVEL": "1"},
 			},
 			"eng-gguf": map[string]any{
 				"params": map[string]any{"ubatch": 1024},
-				"env":    map[string]string{"ID_VAR": "2"},
+				"env":    map[string]string{"NCCL_SHM_DISABLE": "2"},
 			},
 		},
 	})
@@ -267,7 +269,7 @@ func TestCompilePrecedenceDedupAndSHASensitivity(t *testing.T) {
 	if !slices.Contains(pTrue.Argv, "-ctk") || !slices.Contains(pTrue.Argv, "-ctv") {
 		t.Fatalf("expected multi-flag kv_type mapping, argv=%v", pTrue.Argv)
 	}
-	if pTrue.Env["CUDA_VISIBLE_DEVICES"] != "0,1" || pTrue.Env["ENGINE_BASE"] != "1" || pTrue.Env["KIND_VAR"] != "1" || pTrue.Env["ID_VAR"] != "2" {
+	if pTrue.Env["CUDA_VISIBLE_DEVICES"] != "0,1" || pTrue.Env["GGML_CUDA_DISABLE_GRAPHS"] != "1" || pTrue.Env["NCCL_P2P_LEVEL"] != "1" || pTrue.Env["NCCL_SHM_DISABLE"] != "2" {
 		t.Fatalf("unexpected merged env: %v", pTrue.Env)
 	}
 
@@ -412,6 +414,29 @@ func TestRepoConfigsIntegration(t *testing.T) {
 	}
 	if len(withArchived.Models) <= len(bundle.Models) {
 		t.Fatalf("expected IncludeArchived=true to load archived models (%d <= %d)", len(withArchived.Models), len(bundle.Models))
+	}
+}
+
+func TestCompilePhase2ParamsAndAliases(t *testing.T) {
+	dir := makeBundleDir(t)
+	b, err := config.Load(dir, config.LoadOptions{})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	rp, err := plan.Compile(b, plan.Request{ModelID: "m1", ParamOverrides: map[string]any{
+		"threads": 4, "ubatch_size": 512, "flash_attn": "on", "spec_type": "ngram-mod",
+		"split_mode": "tensor", "tensor_split": "1,1", "fit": "on", "parallel": 8,
+	}})
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	for _, want := range []string{"-t", "-ub", "-fit", "-np", "--split-mode", "-ts"} {
+		if countArg(rp.Argv, want) != 1 {
+			t.Fatalf("expected %s once in argv=%v", want, rp.Argv)
+		}
+	}
+	if _, err := plan.Compile(b, plan.Request{ModelID: "m1", ParamOverrides: map[string]any{"split_mode": "row"}}); err == nil {
+		t.Fatalf("expected invalid split_mode rejected")
 	}
 }
 
