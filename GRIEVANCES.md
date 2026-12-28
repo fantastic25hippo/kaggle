@@ -9,3 +9,6 @@
 - 2026-12-27: `kgrun stop --json` hung for `9m50s` when remote `llama-server` was already stopped (`MEASURED`); root cause was unbounded context/health-probe wait and missing PID-absent fast-path; fixed with hard `<= 30s` stop timeout, `3s` health-probe timeout, WS upgrade cancellation, and PID-absent fast-path.
 - 2026-12-28: `isKgrunPID` only matched exact `kgrun` comm/cmdline, missing prefixed `kgrun-*` processes; fixed with `isKgrunName` prefix check in slice-a `9f623fb` (PR #25 follow-up).
 - 2026-12-28: READY failure diagnostics dropped engine stderr context and `/usr/local/nvidia/lib64` could be absent from `LD_LIBRARY_PATH`; fixed by broadening `collect_stderr_tail` grep and prepending `/usr/local/nvidia/lib64` in slice-a `9f623fb`.
+
+## Open
+- 2026-12-28: Muse-Glimmer `dflash` draft with `-sm tensor` aborts at startup (`exit -6`, `GGML_ASSERT(src_ss[0].axis != GGML_BACKEND_SPLIT_AXIS_0)` in `ggml-backend-meta.cpp:587`, `MEASURED`); workaround: keep `draft-dflash` OFF (`-sm layer` reaches `16.77 tok/s`, beating Rung 2 layer baseline `14.17` and tensor P2P run `12.70` but below `supp_muse_default` `19.24` and Phase 1 tensor `18.434`; split-mode/NCCL/startup confounds noted); upstream fix is `GAP`.
