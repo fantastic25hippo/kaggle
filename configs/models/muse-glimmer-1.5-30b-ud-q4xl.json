@@ -14,7 +14,7 @@
       {
         "path": "Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
         "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
-        "size_bytes": 15676630630,
+        "size_bytes": 15686273120,
         "magic_hex": "47475546"
       }
     ],
@@ -23,7 +23,7 @@
     "verify_mode": "fast_size_magic"
   },
   "memory_budget": {
-    "weights_bytes": 15676630630,
+    "weights_bytes": 15686273120,
     "max_n_ctx": 32768,
     "recommended_n_ctx": 32768,
     "default_max_tokens": 16384,

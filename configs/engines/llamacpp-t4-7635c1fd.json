@@ -77,6 +77,12 @@
       ],
       "compute_dtype": [
         "--dtype"
+      ],
+      "threads": [
+        "-t"
+      ],
+      "fit": [
+        "-fit"
       ]
     }
   },
