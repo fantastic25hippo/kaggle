@@ -1,0 +1,96 @@
+{
+  "schema_version": 2,
+  "id": "llamacpp-t4-7635c1fd",
+  "kind": "llamacpp",
+  "version": "b13743",
+  "commit": "7635c1fd4ea1183536bbefe7bf1f2d5aafafdad9",
+  "artifact_formats": [
+    "gguf"
+  ],
+  "allowed_kv_types_by_arch": {
+    "sm_75": [
+      "f16"
+    ]
+  },
+  "disallowed_dtypes_by_arch": {
+    "sm_75": [
+      "bf16"
+    ]
+  },
+  "artifacts": {
+    "kaggle_dataset": "zainzulu/kgrun-engine-t4",
+    "kaggle_input_path": "datasets/zainzulu/kgrun-engine-t4/llama-server-t4-sm_75-cu130-7635c1fd.tar.gz",
+    "kaggle_binary_path": "datasets/zainzulu/kgrun-engine-t4/llama-server",
+    "hf_url": "",
+    "archive_sha256": "f9496ae8a76b04bd7bf799e5073b266fafb7b6fafe4de6d41145920c7fea8acc",
+    "binary_sha256": "b4a8feae0d65c21517e0137d43bb39de79f5c22b18028ebe2245dc90acea88c9"
+  },
+  "runtime": {
+    "health_path": "/health",
+    "metrics_path": "/metrics",
+    "openai_base": "/v1",
+    "stderr_sink": "file",
+    "defaults": {
+      "flash_attn": "on",
+      "kv_type": "f16",
+      "parallel_slots": 1
+    },
+    "default_args": [
+      "--host",
+      "127.0.0.1",
+      "--port",
+      "8080",
+      "--metrics"
+    ],
+    "default_env": {},
+    "flag_map": {
+      "model_path": [
+        "-m"
+      ],
+      "ctx_size": [
+        "-c"
+      ],
+      "kv_type": [
+        "-ctk",
+        "-ctv"
+      ],
+      "split_mode": [
+        "--split-mode"
+      ],
+      "tensor_split": [
+        "-ts"
+      ],
+      "ubatch": [
+        "-ub"
+      ],
+      "flash_attn": [
+        "--flash-attn"
+      ],
+      "parallel_slots": [
+        "-np"
+      ],
+      "spec_type": [
+        "--spec-type"
+      ],
+      "alias": [
+        "--alias"
+      ],
+      "compute_dtype": [
+        "--dtype"
+      ]
+    }
+  },
+  "p2p_overrides": {
+    "true": {},
+    "false": {}
+  },
+  "metric_map": {
+    "spec_draft_tokens": "llamacpp:spec_decode_num_draft_tokens_total",
+    "spec_accepted_tokens": "llamacpp:spec_decode_num_accepted_tokens_total"
+  },
+  "capabilities": {
+    "tensor_split": true,
+    "spec_decode": true,
+    "parallel_slots": true
+  }
+}
