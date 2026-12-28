@@ -11,4 +11,4 @@
 - 2026-12-28: READY failure diagnostics dropped engine stderr context and `/usr/local/nvidia/lib64` could be absent from `LD_LIBRARY_PATH`; fixed by broadening `collect_stderr_tail` grep and prepending `/usr/local/nvidia/lib64` in slice-a `9f623fb`.
 
 ## Open
-- 2026-12-28: Muse-Glimmer `dflash` draft with `-sm tensor` aborts at startup (`exit -6`, `GGML_ASSERT(src_ss[0].axis != GGML_BACKEND_SPLIT_AXIS_0)` in `ggml-backend-meta.cpp:587`, `MEASURED`); workaround: keep `draft-dflash` OFF (`-sm layer` reaches `16.77 tok/s`, below tensor baseline); upstream fix is `GAP`.
+- 2026-12-28: Muse-Glimmer `dflash` draft with `-sm tensor` aborts at startup (`exit -6`, `GGML_ASSERT(src_ss[0].axis != GGML_BACKEND_SPLIT_AXIS_0)` in `ggml-backend-meta.cpp:587`, `MEASURED`); workaround: keep `draft-dflash` OFF (`-sm layer` reaches `16.77 tok/s`, beating Rung 2 layer baseline `14.17` and tensor P2P run `12.70` but below `supp_muse_default` `19.24` and Phase 1 tensor `18.434`; split-mode/NCCL/startup confounds noted); upstream fix is `GAP`.
