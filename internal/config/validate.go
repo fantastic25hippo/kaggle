@@ -21,7 +21,7 @@ var (
 	sha256Re           = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
 	parityRe           = regexp.MustCompile(`^[0-9]+/[0-9]+$`)
 	tosBanRe           = compileToSPatterns()
-	validModelStatuses = []string{"active", "experimental", "archived"}
+	validModelStatuses = []string{"active", "experimental", "candidate", "archived"}
 	validFormats       = []string{"gguf", "safetensors_dir"}
 )
 
@@ -34,6 +34,7 @@ func compileToSPatterns() []*regexp.Regexp {
 	for _, w := range words {
 		res = append(res, regexp.MustCompile(`(?i)\b`+w+`\b`))
 	}
+	res = append(res, regexp.MustCompile(`(?i)--kv-unified|--poll|ngram-simple|ngram-map-k4v`))
 	return append(res, regexp.MustCompile(j("ss", "h")+`\s+-R`), regexp.MustCompile(j("0\\.0", "\\.0\\.0")))
 }
 
@@ -232,6 +233,12 @@ func ValidateArchParams(hw Hardware, eng Engine, params map[string]any, args []s
 			return fmt.Errorf("compute_dtype %q is disallowed on %s", dt, hw.Arch)
 		}
 	}
+	if v, ok := params["split_mode"]; ok && !slices.Contains([]string{"layer", "tensor", "none"}, fmt.Sprint(v)) {
+		return fmt.Errorf("split_mode must be layer or tensor, got %v", v)
+	}
+	if v, ok := params["spec_type"]; ok && slices.Contains([]string{"ngram-simple", "ngram-map-k4v"}, fmt.Sprint(v)) {
+		return fmt.Errorf("spec_type %v is killed", v)
+	}
 	for _, a := range args {
 		low := strings.ToLower(a)
 		for _, d := range disallowed {
@@ -279,6 +286,9 @@ func ValidateToS(args []string, env map[string]string) error {
 		}
 	}
 	for k, v := range env {
+		if !slices.Contains([]string{"CUDA_VISIBLE_DEVICES", "GGML_CUDA_DISABLE_GRAPHS", "NCCL_P2P_LEVEL", "NCCL_SHM_DISABLE", "NCCL_PROTO"}, k) {
+			return fmt.Errorf("env key %q is not in engine passthrough allowlist", k)
+		}
 		if err := check("env", k+"="+v); err != nil {
 			return err
 		}
