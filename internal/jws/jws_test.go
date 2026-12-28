@@ -430,3 +430,48 @@ func TestEnsureKernelClassifies401AsExpired(t *testing.T) {
 		t.Fatalf("expected ErrSessionExpired, got %v", err)
 	}
 }
+
+func TestExecPythonCancelUnblocksStalledUpgradeHandshake(t *testing.T) {
+	release := make(chan struct{})
+	defer close(release)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/interrupt") {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if hj, ok := w.(http.Hijacker); ok {
+			if conn, _, err := hj.Hijack(); err == nil {
+				defer conn.Close()
+				<-release
+			}
+		}
+	}))
+	defer srv.Close()
+
+	sec, err := secreturl.Parse(srv.URL + testPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := jws.New(sec, sec.HTTPClient(nil, 2*time.Second))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(60*time.Millisecond, cancel)
+	start := time.Now()
+	res, err := client.ExecPython(ctx, "kid-1", "print(1)", 0)
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("ExecPython stalled on upgrade cancel: %v", elapsed)
+	}
+	if err == nil || res == nil || !res.TimedOut {
+		t.Fatalf("expected TimedOut error on canceled handshake, got res=%+v err=%v", res, err)
+	}
+	if strings.Contains(err.Error(), testJWE) || strings.Contains(err.Error(), testPath) {
+		t.Fatalf("secret leaked in error: %v", err)
+	}
+
+	// Pre-canceled context returns early without dialing.
+	preCtx, preCancel := context.WithCancel(context.Background())
+	preCancel()
+	if res, err := client.ExecPython(preCtx, "kid-1", "print(1)", 0); err == nil || res != nil {
+		t.Fatalf("expected early nil,err for canceled ctx, got res=%+v err=%v", res, err)
+	}
+}

@@ -33,7 +33,8 @@
     "defaults": {
       "flash_attn": "on",
       "kv_type": "f16",
-      "parallel_slots": 1
+      "parallel_slots": 1,
+      "split_mode": "layer"
     },
     "default_args": [
       "--host",

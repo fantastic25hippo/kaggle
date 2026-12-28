@@ -1,14 +1,26 @@
 package main
 
 import (
+	"bufio"
+	"context"
+	"crypto/sha1"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/fantastic25hippo/kaggle/internal/secreturl"
 )
 
 func testProcStarttime(t *testing.T, pid int) string {
@@ -117,6 +129,24 @@ func TestStopRemoteScriptKillsDmonAndReportsKilledDmon(t *testing.T) {
 	waitProcessGone(t, cmd, pid)
 }
 
+func TestIsKgrunNamePrefixCollisions(t *testing.T) {
+	cases := map[string]bool{
+		"kgrun":        true,
+		"kgrun-pr25":   true,
+		"kgrun-":       true,
+		"kgrunfoo":     false,
+		"kgrun_test":   false,
+		"mykgrun":      false,
+		"llama-server": false,
+		"":             false,
+	}
+	for name, want := range cases {
+		if got := isKgrunName(name); got != want {
+			t.Errorf("isKgrunName(%q) = %v, want %v", name, got, want)
+		}
+	}
+}
+
 func TestTightPollingIntervalsAndDeadlineClamp(t *testing.T) {
 	if tightPollInterval != 10*time.Millisecond {
 		t.Fatalf("tightPollInterval = %v, want 10ms", tightPollInterval)
@@ -150,5 +180,280 @@ func TestCmdKgrunFileLineBudget(t *testing.T) {
 		if lines > 500 {
 			t.Fatalf("%s has %d lines (max 500)", name, lines)
 		}
+	}
+}
+
+type mockStopCfg struct {
+	bootJSON       string
+	stopEC         string
+	vramOut        string
+	healthCode     int
+	healthDelay    time.Duration
+	stallWS        bool
+	stallInterrupt bool
+}
+
+func mockStopServer(t *testing.T, cfg mockStopCfg) (*secreturl.SecretURL, string, string, *atomic.Int32, *atomic.Int32, *atomic.Int32) {
+	t.Helper()
+	jwe := "eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2R0NNIn0.." + "MOCK_IV_1.MOCK_CT_2.MOCK_TAG_3"
+	secPath := "/k/99999999/" + jwe + "/proxy"
+	var killCalls, vramCalls, healthCalls atomic.Int32
+	release := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == secPath+"/api/kernels":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[{"id":"kid-s"}]`))
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/interrupt"):
+			if cfg.stallInterrupt {
+				<-release
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+		case r.URL.Path == secPath+"/proxy/8080/health":
+			healthCalls.Add(1)
+			if cfg.healthDelay > 0 {
+				select {
+				case <-time.After(cfg.healthDelay):
+				case <-r.Context().Done():
+					return
+				case <-release:
+					return
+				}
+			}
+			code := cfg.healthCode
+			if code == 0 {
+				code = http.StatusBadGateway
+			}
+			w.WriteHeader(code)
+		case strings.HasPrefix(r.URL.Path, secPath+"/api/kernels/kid-s/channels"):
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				return
+			}
+			conn, rw, err := hj.Hijack()
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			if cfg.stallWS {
+				<-release
+				return
+			}
+			sum := sha1.Sum([]byte(r.Header.Get("Sec-WebSocket-Key") + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+			_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + base64.StdEncoding.EncodeToString(sum[:]) + "\r\n\r\n")
+			_ = rw.Flush()
+			raw, err := readStopMockFrame(rw.Reader)
+			if err != nil {
+				return
+			}
+			var req struct {
+				Header struct {
+					MsgID string `json:"msg_id"`
+				} `json:"header"`
+				Content struct {
+					Code string `json:"code"`
+				} `json:"content"`
+			}
+			_ = json.Unmarshal(raw, &req)
+			mi := strings.Index(req.Content.Code, "__KGRUN_EXIT_")
+			marker := req.Content.Code[mi : mi+strings.Index(req.Content.Code[mi:], ":")+1]
+			bStart := strings.Index(req.Content.Code, "b64decode('") + len("b64decode('")
+			bEnd := strings.Index(req.Content.Code[bStart:], "'")
+			scriptBytes, _ := base64.StdEncoding.DecodeString(req.Content.Code[bStart : bStart+bEnd])
+			script := string(scriptBytes)
+
+			var out string
+			switch {
+			case strings.Contains(script, "cat /tmp/kgrun/state/boot.json"):
+				out = cfg.bootJSON
+			case strings.Contains(script, "check_and_kill"):
+				killCalls.Add(1)
+				out = cfg.stopEC
+			case strings.Contains(script, "nvidia-smi"):
+				vramCalls.Add(1)
+				out = cfg.vramOut
+			}
+			writeStopMockFrame(conn, map[string]any{"channel": "iopub", "header": map[string]any{"msg_type": "stream"}, "parent_header": map[string]any{"msg_id": req.Header.MsgID}, "content": map[string]any{"name": "stdout", "text": out + "\n" + marker + "0\n"}})
+			writeStopMockFrame(conn, map[string]any{"channel": "shell", "header": map[string]any{"msg_type": "execute_reply"}, "parent_header": map[string]any{"msg_id": req.Header.MsgID}, "content": map[string]any{"status": "ok"}})
+			writeStopMockFrame(conn, map[string]any{"channel": "iopub", "header": map[string]any{"msg_type": "status"}, "parent_header": map[string]any{"msg_id": req.Header.MsgID}, "content": map[string]any{"execution_state": "idle"}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	// Register srv.Close before close(release) so LIFO cleanup unblocks stalled handlers first.
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { close(release) })
+	sec, err := secreturl.Parse(srv.URL + secPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sec, jwe, secPath, &killCalls, &vramCalls, &healthCalls
+}
+
+func readStopMockFrame(br *bufio.Reader) ([]byte, error) {
+	var h [14]byte
+	if _, err := io.ReadFull(br, h[:2]); err != nil {
+		return nil, err
+	}
+	ln := uint64(h[1] & 0x7f)
+	if ln == 126 {
+		_, _ = io.ReadFull(br, h[2:4])
+		ln = uint64(binary.BigEndian.Uint16(h[2:4]))
+	} else if ln == 127 {
+		_, _ = io.ReadFull(br, h[2:10])
+		ln = binary.BigEndian.Uint64(h[2:10])
+	}
+	_, _ = io.ReadFull(br, h[10:14])
+	d := make([]byte, ln)
+	if _, err := io.ReadFull(br, d); err != nil {
+		return nil, err
+	}
+	for i := range d {
+		d[i] ^= h[10+i%4]
+	}
+	return d, nil
+}
+
+func writeStopMockFrame(w io.Writer, msg any) {
+	p, _ := json.Marshal(msg)
+	var h [10]byte
+	h[0] = 0x81
+	hl := 2
+	switch {
+	case len(p) < 126:
+		h[1] = byte(len(p))
+	case len(p) <= 0xffff:
+		h[1] = 126
+		binary.BigEndian.PutUint16(h[2:4], uint16(len(p)))
+		hl = 4
+	default:
+		h[1] = 127
+		binary.BigEndian.PutUint64(h[2:10], uint64(len(p)))
+		hl = 10
+	}
+	_, _ = w.Write(h[:hl])
+	_, _ = w.Write(p)
+}
+
+func TestExecuteStopPIDAbsentFastPath(t *testing.T) {
+	cases := []struct {
+		name      string
+		bootJSON  string
+		stopEC    string
+		wantKills int32
+		keepProxy bool
+	}{
+		{name: "zero_pid_boot", bootJSON: `{"pid":0,"dmon_pid":0}`, wantKills: 0},
+		{name: "stop_ec_2_2", bootJSON: `{"pid":123,"dmon_pid":456}`, stopEC: "STOP_EC:2:2\n", wantKills: 1, keepProxy: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sec, _, _, kills, vrams, healths := mockStopServer(t, mockStopCfg{
+				bootJSON: tc.bootJSON, stopEC: tc.stopEC, vramOut: "100\n105\n", healthCode: http.StatusBadGateway,
+			})
+			start := time.Now()
+			res := executeStop(context.Background(), sec, stopOptions{
+				keepProxy: tc.keepProxy, timeout: 10 * time.Second, vramTimeout: 10 * time.Second,
+				baselineMiB: 256, pidPath: filepath.Join(t.TempDir(), "kgrun.pid"),
+			})
+			if elapsed := time.Since(start); elapsed > 2*time.Second {
+				t.Fatalf("fast-path took %v (>2s)", elapsed)
+			}
+			if !res.Stopped || !res.HealthDown || res.KeptProxy != tc.keepProxy {
+				t.Fatalf("unexpected result: %+v", res)
+			}
+			if kills.Load() != tc.wantKills || vrams.Load() != 1 || healths.Load() != 1 {
+				t.Fatalf("counts kills=%d vrams=%d healths=%d, want %d/1/1", kills.Load(), vrams.Load(), healths.Load(), tc.wantKills)
+			}
+		})
+	}
+}
+
+func TestExecuteStopStalledHealthAndStalledJWS(t *testing.T) {
+	t.Run("stalled_health", func(t *testing.T) {
+		sec, jwe, secPath, _, _, _ := mockStopServer(t, mockStopCfg{
+			bootJSON: `{"pid":0,"dmon_pid":0}`, vramOut: "80\n", healthDelay: 10 * time.Second,
+		})
+		start := time.Now()
+		res := executeStop(context.Background(), sec, stopOptions{
+			timeout: 400 * time.Millisecond, vramTimeout: 400 * time.Millisecond,
+			baselineMiB: 256, pidPath: filepath.Join(t.TempDir(), "kgrun.pid"),
+		})
+		if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
+			t.Fatalf("stalled health exceeded timeout: %v", elapsed)
+		}
+		if !res.HealthDown || !res.Stopped {
+			t.Fatalf("expected HealthDown=true Stopped=true, got %+v", res)
+		}
+		if strings.Contains(res.Error, jwe) || strings.Contains(res.Error, secPath) {
+			t.Fatalf("secret leaked: %q", res.Error)
+		}
+	})
+	t.Run("stalled_jws_upgrade", func(t *testing.T) {
+		sec, jwe, secPath, _, _, _ := mockStopServer(t, mockStopCfg{stallWS: true})
+		start := time.Now()
+		res := executeStop(context.Background(), sec, stopOptions{
+			timeout: 250 * time.Millisecond, vramTimeout: 250 * time.Millisecond,
+			baselineMiB: 256, pidPath: filepath.Join(t.TempDir(), "kgrun.pid"),
+		})
+		if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
+			t.Fatalf("stalled JWS exceeded hard timeout: %v", elapsed)
+		}
+		if res.Stopped || res.Error == "" {
+			t.Fatalf("expected Stopped=false with error, got %+v", res)
+		}
+		if strings.Contains(res.Error, jwe) || strings.Contains(res.Error, secPath) {
+			t.Fatalf("secret leaked: %q", res.Error)
+		}
+	})
+	t.Run("stalled_jws_and_interrupt", func(t *testing.T) {
+		sec, jwe, secPath, _, _, _ := mockStopServer(t, mockStopCfg{stallWS: true, stallInterrupt: true})
+		start := time.Now()
+		res := executeStop(context.Background(), sec, stopOptions{
+			timeout: 250 * time.Millisecond, vramTimeout: 250 * time.Millisecond,
+			baselineMiB: 256, pidPath: filepath.Join(t.TempDir(), "kgrun.pid"),
+		})
+		if elapsed := time.Since(start); elapsed > 600*time.Millisecond {
+			t.Fatalf("stalled JWS + /interrupt exceeded hard timeout cap: %v", elapsed)
+		}
+		if res.Stopped || res.Error == "" {
+			t.Fatalf("expected Stopped=false with error, got %+v", res)
+		}
+		if strings.Contains(res.Error, jwe) || strings.Contains(res.Error, secPath) {
+			t.Fatalf("secret leaked: %q", res.Error)
+		}
+	})
+}
+
+func TestExecuteStopRefusedMismatch(t *testing.T) {
+	sec, _, _, _, _, _ := mockStopServer(t, mockStopCfg{
+		bootJSON: `{"pid":555,"dmon_pid":666}`, stopEC: "STOP_EC:3:2\n",
+		vramOut: "100\n", healthCode: http.StatusBadGateway,
+	})
+	res := executeStop(context.Background(), sec, stopOptions{
+		timeout: 5 * time.Second, vramTimeout: 5 * time.Second,
+		baselineMiB: 256, pidPath: filepath.Join(t.TempDir(), "kgrun.pid"),
+	})
+	if res.Stopped || !res.RefusedMismatch {
+		t.Fatalf("expected Stopped=false RefusedMismatch=true, got %+v", res)
+	}
+}
+
+func TestExecuteStopActiveEngineSuccess(t *testing.T) {
+	sec, _, _, kills, _, _ := mockStopServer(t, mockStopCfg{
+		bootJSON: `{"pid":777,"dmon_pid":888}`, stopEC: "STOP_EC:0:0\n",
+		vramOut: "120\n118\n", healthCode: http.StatusBadGateway,
+	})
+	res := executeStop(context.Background(), sec, stopOptions{
+		timeout: 5 * time.Second, vramTimeout: 5 * time.Second,
+		baselineMiB: 256, pidPath: filepath.Join(t.TempDir(), "kgrun.pid"),
+	})
+	if !res.Stopped || !res.KilledEngine || !res.KilledDmon || !res.HealthDown || res.RefusedMismatch {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+	if kills.Load() != 1 {
+		t.Fatalf("expected 1 kill script execution, got %d", kills.Load())
 	}
 }

@@ -43,10 +43,7 @@ type ExecResult struct {
 }
 
 func New(base *secreturl.SecretURL, hc *http.Client) *Client {
-	return &Client{
-		Base:       base,
-		HTTPClient: hc,
-	}
+	return &Client{Base: base, HTTPClient: hc}
 }
 
 func (c *Client) httpClient() *http.Client {
@@ -159,18 +156,25 @@ func (c *Client) ExecPython(ctx context.Context, kernelID, code string, timeout 
 	if strings.TrimSpace(kernelID) == "" {
 		return nil, errors.New("empty kernel id")
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, c.Base.ScrubError(err)
+	}
+	callerCtx := ctx
+	if timeout <= 0 {
+		if _, ok := ctx.Deadline(); !ok {
+			timeout = defaultAPITimeout
+		}
+	}
 	if timeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
 	}
 
-	sid := randHex(8)
-	mid := randHex(16)
+	sid, mid := randHex(8), randHex(16)
 	wsKey := base64.StdEncoding.EncodeToString(randBytes(16))
 	res := &ExecResult{KernelID: kernelID}
 	var st wsExecState
-
 	var stdoutBuf, stderrBuf strings.Builder
 	subPath := "/api/kernels/" + url.PathEscape(kernelID) + "/channels?session_id=" + sid
 
@@ -191,22 +195,12 @@ func (c *Client) ExecPython(ctx context.Context, kernelID, code string, timeout 
 		}
 
 		reqMsg := map[string]any{
-			"header": map[string]any{
-				"msg_id":   mid,
-				"username": "kgrun",
-				"session":  sid,
-				"msg_type": "execute_request",
-				"version":  "5.3",
-			},
+			"header":        map[string]any{"msg_id": mid, "username": "kgrun", "session": sid, "msg_type": "execute_request", "version": "5.3"},
 			"parent_header": map[string]any{},
 			"metadata":      map[string]any{},
 			"content": map[string]any{
-				"code":             code,
-				"silent":           false,
-				"store_history":    false,
-				"user_expressions": map[string]any{},
-				"allow_stdin":      false,
-				"stop_on_error":    true,
+				"code": code, "silent": false, "store_history": false,
+				"user_expressions": map[string]any{}, "allow_stdin": false, "stop_on_error": true,
 			},
 			"channel": "shell",
 		}
@@ -274,9 +268,15 @@ func (c *Client) ExecPython(ctx context.Context, kernelID, code string, timeout 
 		if res.ExitCode == 0 {
 			res.ExitCode = -1
 		}
-		intCtx, intCancel := context.WithTimeout(context.WithoutCancel(ctx), interruptGrace)
-		defer intCancel()
-		_ = c.InterruptKernel(intCtx, kernelID)
+		intTO := interruptGrace
+		if dl, ok := callerCtx.Deadline(); ok {
+			intTO = min(intTO, time.Until(dl))
+		}
+		if intTO > 0 {
+			intCtx, intCancel := context.WithTimeout(context.WithoutCancel(ctx), intTO)
+			defer intCancel()
+			_ = c.InterruptKernel(intCtx, kernelID)
+		}
 		return res, c.Base.ScrubError(cmp.Or(err, ctx.Err()))
 	}
 	if err != nil {
@@ -316,10 +316,7 @@ func handleWSMessage(raw []byte, reqMsgID string, stdoutBuf, stderrBuf *strings.
 			Traceback      []string `json:"traceback"`
 		} `json:"content"`
 	}
-	if err := json.Unmarshal(raw, &msg); err != nil {
-		return st.done()
-	}
-	if msg.ParentHeader.MsgID != reqMsgID {
+	if err := json.Unmarshal(raw, &msg); err != nil || msg.ParentHeader.MsgID != reqMsgID {
 		return st.done()
 	}
 	switch msg.Channel {
@@ -367,18 +364,15 @@ func extractExitMarker(stdout, marker string) (int, string, bool) {
 	}
 	rest := stdout[idx+len(marker):]
 	end := strings.IndexByte(rest, '\n')
-	codeStr := rest
-	tail := ""
+	codeStr, tail := rest, ""
 	if end >= 0 {
-		codeStr = rest[:end]
-		tail = rest[end+1:]
+		codeStr, tail = rest[:end], rest[end+1:]
 	}
 	code, err := strconv.Atoi(strings.TrimSpace(codeStr))
 	if err != nil {
 		return 0, stdout, false
 	}
-	prefix := stdout[:idx]
-	prefix = strings.TrimSuffix(prefix, "\n")
+	prefix := strings.TrimSuffix(stdout[:idx], "\n")
 	if tail != "" {
 		return code, prefix + tail, true
 	}

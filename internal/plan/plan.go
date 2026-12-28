@@ -127,6 +127,11 @@ func Compile(bundle *config.Bundle, req Request) (*RunPlan, error) {
 	}
 	extraArgs = append(extraArgs, req.ExtraArgs...)
 	maps.Copy(env, req.EnvOverrides)
+	for src, dst := range map[string]string{"ubatch_size": "ubatch", "parallel": "parallel_slots"} {
+		if v, ok := params[src]; ok && len(eng.Runtime.FlagMap[dst]) > 0 && len(eng.Runtime.FlagMap[src]) == 0 {
+			params[dst] = v
+		}
+	}
 
 	// Populate defaults derived from model budget if not explicitly set.
 	if _, ok := params["ctx_size"]; !ok {

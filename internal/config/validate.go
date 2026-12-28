@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -20,35 +21,21 @@ var (
 	sha256Re           = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
 	parityRe           = regexp.MustCompile(`^[0-9]+/[0-9]+$`)
 	tosBanRe           = compileToSPatterns()
-	validModelStatuses = []string{"active", "experimental", "archived"}
+	validModelStatuses = []string{"active", "experimental", "candidate", "archived"}
 	validFormats       = []string{"gguf", "safetensors_dir"}
 )
 
 // compileToSPatterns builds banned-tool regexes from fragments so static repo ToS
 // lints scanning non-test Go files do not flag this validator itself.
 func compileToSPatterns() []*regexp.Regexp {
-	join := func(parts ...string) string { return strings.Join(parts, "") }
-	words := []string{
-		join("ng", "rok"),
-		join("cloud", "flared"),
-		join("bo", "re"),
-		join("fr", "p"),
-		join("tma", "te"),
-		join("pup", "peteer"),
-		join("play", "wright"),
-		join("sele", "nium"),
-		join("chrome", "driver"),
-		join("xdo", "tool"),
-	}
+	j := func(p ...string) string { return strings.Join(p, "") }
+	words := []string{j("ng", "rok"), j("cloud", "flared"), j("bo", "re"), j("fr", "p"), j("tma", "te"), j("pup", "peteer"), j("play", "wright"), j("sele", "nium"), j("chrome", "driver"), j("xdo", "tool")}
 	res := make([]*regexp.Regexp, 0, len(words)+2)
 	for _, w := range words {
 		res = append(res, regexp.MustCompile(`(?i)\b`+w+`\b`))
 	}
-	res = append(res,
-		regexp.MustCompile(join("ss", "h")+`\s+-R`),
-		regexp.MustCompile(join("0\\.0", "\\.0\\.0")),
-	)
-	return res
+	res = append(res, regexp.MustCompile(`(?i)--kv-unified|--poll|ngram-simple|ngram-map-k4v`))
+	return append(res, regexp.MustCompile(j("ss", "h")+`\s+-R`), regexp.MustCompile(j("0\\.0", "\\.0\\.0")))
 }
 
 func validateHardware(h Hardware) error {
@@ -57,6 +44,14 @@ func validateHardware(h Hardware) error {
 	}
 	if h.GPUCount <= 0 || h.VRAMPerGPUMiB <= 0 || h.VRAMSafetyHeadroomMiB < 0 || h.SafetyCeilingMiB() <= 0 {
 		return fmt.Errorf("invalid hardware GPU/VRAM bounds")
+	}
+	for _, v := range []float64{h.PureReadBWGBSPerGPU, h.PureReadBWGBSDual, h.FP16C16FTFLOPSDual, h.FP16C32FTFLOPSDual} {
+		if v < 0 || math.IsNaN(v) || math.IsInf(v, 0) {
+			return fmt.Errorf("invalid hardware roofline value %v", v)
+		}
+	}
+	if h.PureReadBWGBSPerGPU > 0 && h.PureReadBWGBSDual > 0 && h.PureReadBWGBSDual < h.PureReadBWGBSPerGPU {
+		return fmt.Errorf("pure_read_bw_gb_s_dual (%v) < pure_read_bw_gb_s_per_gpu (%v)", h.PureReadBWGBSDual, h.PureReadBWGBSPerGPU)
 	}
 	return nil
 }
@@ -76,11 +71,8 @@ func validateEngine(e Engine) error {
 			return fmt.Errorf("unsupported artifact format %q", f)
 		}
 	}
-	if e.Artifacts.ArchiveSHA256 != "" && !sha256Re.MatchString(e.Artifacts.ArchiveSHA256) {
-		return fmt.Errorf("invalid archive_sha256")
-	}
-	if e.Artifacts.BinarySHA256 != "" && !sha256Re.MatchString(e.Artifacts.BinarySHA256) {
-		return fmt.Errorf("invalid binary_sha256")
+	if (e.Artifacts.ArchiveSHA256 != "" && !sha256Re.MatchString(e.Artifacts.ArchiveSHA256)) || (e.Artifacts.BinarySHA256 != "" && !sha256Re.MatchString(e.Artifacts.BinarySHA256)) {
+		return fmt.Errorf("invalid engine artifact sha256")
 	}
 	if err := ValidateToS(e.Runtime.DefaultArgs, e.Runtime.DefaultEnv); err != nil {
 		return err
@@ -129,26 +121,24 @@ func validateModel(m Model) error {
 		return fmt.Errorf("artifact.files must be non-empty")
 	}
 	for _, af := range m.Artifact.Files {
-		if af.Path == "" {
-			return fmt.Errorf("artifact file path must be non-empty")
-		}
-		if !sha256Re.MatchString(af.SHA256) {
-			return fmt.Errorf("artifact file %q has invalid sha256", af.Path)
+		if af.Path == "" || !sha256Re.MatchString(af.SHA256) {
+			return fmt.Errorf("artifact file %q has invalid path or sha256", af.Path)
 		}
 		if af.SizeBytes < 0 || (af.SizeBytes == 0 && (m.Status != "archived" || m.Artifact.VerifyMode == "fast_size_magic")) {
 			return fmt.Errorf("artifact file %q size_bytes must be positive", af.Path)
 		}
-		if af.MagicHex != "" {
-			if _, err := hex.DecodeString(af.MagicHex); err != nil {
-				return fmt.Errorf("artifact file %q has invalid magic_hex", af.Path)
-			}
+		if _, err := hex.DecodeString(af.MagicHex); af.MagicHex != "" && err != nil {
+			return fmt.Errorf("artifact file %q has invalid magic_hex", af.Path)
 		}
 	}
-	if m.MemoryBudget.MaxNCtx < 512 || m.MemoryBudget.RecommendedNCtx < 512 || m.MemoryBudget.RecommendedNCtx > m.MemoryBudget.MaxNCtx {
-		return fmt.Errorf("invalid memory_budget context bounds")
+	if m.MemoryBudget.MaxNCtx < 512 || m.MemoryBudget.RecommendedNCtx < 512 || m.MemoryBudget.RecommendedNCtx > m.MemoryBudget.MaxNCtx || m.MemoryBudget.MaxVRAMPerGPUMiB <= 0 {
+		return fmt.Errorf("invalid memory_budget bounds")
 	}
-	if m.MemoryBudget.MaxVRAMPerGPUMiB <= 0 {
-		return fmt.Errorf("memory_budget.max_vram_per_gpu_mib must be positive")
+	if m.ActiveBytesPerTok != nil && *m.ActiveBytesPerTok <= 0 {
+		return fmt.Errorf("active_bytes_per_tok must be positive")
+	}
+	if m.ActiveGFLOPsPerTok != nil && (*m.ActiveGFLOPsPerTok <= 0 || math.IsNaN(*m.ActiveGFLOPsPerTok) || math.IsInf(*m.ActiveGFLOPsPerTok, 0)) {
+		return fmt.Errorf("active_gflops_per_tok must be finite and positive")
 	}
 	for _, ov := range m.EngineOverrides {
 		if err := ValidateToS(ov.ExtraArgs, ov.Env); err != nil {
@@ -243,6 +233,12 @@ func ValidateArchParams(hw Hardware, eng Engine, params map[string]any, args []s
 			return fmt.Errorf("compute_dtype %q is disallowed on %s", dt, hw.Arch)
 		}
 	}
+	if v, ok := params["split_mode"]; ok && !slices.Contains([]string{"layer", "tensor", "none"}, fmt.Sprint(v)) {
+		return fmt.Errorf("split_mode must be layer, tensor, or none, got %v", v)
+	}
+	if v, ok := params["spec_type"]; ok && slices.Contains([]string{"ngram-simple", "ngram-map-k4v"}, fmt.Sprint(v)) {
+		return fmt.Errorf("spec_type %v is killed", v)
+	}
 	for _, a := range args {
 		low := strings.ToLower(a)
 		for _, d := range disallowed {
@@ -290,6 +286,9 @@ func ValidateToS(args []string, env map[string]string) error {
 		}
 	}
 	for k, v := range env {
+		if !slices.Contains([]string{"CUDA_VISIBLE_DEVICES", "GGML_CUDA_DISABLE_GRAPHS", "NCCL_P2P_LEVEL", "NCCL_SHM_DISABLE", "NCCL_PROTO"}, k) {
+			return fmt.Errorf("env key %q is not in engine passthrough allowlist", k)
+		}
 		if err := check("env", k+"="+v); err != nil {
 			return err
 		}

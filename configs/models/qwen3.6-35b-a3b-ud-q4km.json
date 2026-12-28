@@ -5,8 +5,11 @@
   "served_model_id": "qwen3.6-35b-a3b-ud-q4km",
   "status": "active",
   "compatible_engines": [
+    "llamacpp-t4-7635c1fd",
     "llamacpp-t4-b13710"
   ],
+  "active_bytes_per_tok": 2626200000,
+  "active_gflops_per_tok": 5.893,
   "artifact": {
     "format": "gguf",
     "url": "https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF/resolve/4a3a39659678d382ccdb388bced90e5a711cd5ea/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
@@ -25,7 +28,7 @@
   "memory_budget": {
     "weights_bytes": 22134528992,
     "max_n_ctx": 131072,
-    "recommended_n_ctx": 131072,
+    "recommended_n_ctx": 32768,
     "default_max_tokens": 16384,
     "max_vram_per_gpu_mib": 14000
   },
@@ -39,14 +42,17 @@
   "engine_overrides": {
     "llamacpp": {
       "params": {
-        "split_mode": "layer",
+        "threads": 4,
         "ubatch": 512,
+        "flash_attn": "on",
         "kv_type": "f16",
         "parallel_slots": 1,
         "spec_type": "ngram-mod"
       },
       "extra_args": [
-        "--jinja"
+        "--jinja",
+        "-t",
+        "4"
       ],
       "env": {}
     }
