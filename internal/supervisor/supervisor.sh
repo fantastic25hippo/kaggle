@@ -45,7 +45,7 @@ json_esc() {
 collect_stderr_tail() {
   [[ -f "$ENGINE_ERR" ]] || return 0
   local diag tail_txt out
-  diag="$(grep -iE 'n_threads|flash.?attn|fa.?quant|fallback|layer.?split|split_mode|cuda.?graph|reused|offload|tensor_split' "$ENGINE_ERR" 2>/dev/null | head -n 40 | head -c 1024 || true)"
+  diag="$(grep -iE 'n_threads|flash|\bfa\b|quant|fallback|error|warn|fail|split|tensor|layer|nccl|graph|reused|offload' "$ENGINE_ERR" 2>/dev/null | head -n 40 | head -c 1024 || true)"
   tail_txt="$(tail -c 3000 "$ENGINE_ERR" 2>/dev/null || true)"
   out="$tail_txt"
   [[ -n "$diag" && "$tail_txt" != *"$diag"* ]] && out="${diag}"$'\n...\n'"${tail_txt}"
@@ -247,6 +247,7 @@ if command -v nvidia-smi >/dev/null 2>&1; then
   DMON_PID=$!
   echo "$DMON_PID" > "$DMON_PID_FILE"
 fi
+case ":${LD_LIBRARY_PATH:-}:" in *:/usr/local/nvidia/lib64:*) ;; *) export LD_LIBRARY_PATH="/usr/local/nvidia/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ;; esac
 # File-backed stderr invariant: NEVER attach engine stderr to a PIPE.
 setsid "$ENGINE_BIN" "${ENGINE_ARGV[@]}" </dev/null >>"$ENGINE_OUT" 2>>"$ENGINE_ERR" &
 PID=$!

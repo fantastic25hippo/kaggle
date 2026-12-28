@@ -39,14 +39,16 @@ func loadSecretFallback(args []string, readStdin bool) (*secreturl.SecretURL, er
 	return nil, err
 }
 
+func isKgrunName(name string) bool { return name == "kgrun" || strings.HasPrefix(name, "kgrun-") }
+
 func isKgrunPID(pid int) bool {
 	if pid <= 0 {
 		return false
 	}
 	cl, _ := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
 	cm, _ := os.ReadFile(fmt.Sprintf("/proc/%d/comm", pid))
-	return (len(cl) > 0 && filepath.Base(string(bytes.SplitN(cl, []byte{0}, 2)[0])) == "kgrun") ||
-		strings.TrimSpace(string(cm)) == "kgrun"
+	return (len(cl) > 0 && isKgrunName(filepath.Base(string(bytes.SplitN(cl, []byte{0}, 2)[0])))) ||
+		isKgrunName(strings.TrimSpace(string(cm)))
 }
 
 func stopLocalProxy(pidPath string) (bool, error) {

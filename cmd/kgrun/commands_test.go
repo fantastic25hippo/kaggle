@@ -129,6 +129,24 @@ func TestStopRemoteScriptKillsDmonAndReportsKilledDmon(t *testing.T) {
 	waitProcessGone(t, cmd, pid)
 }
 
+func TestIsKgrunNamePrefixCollisions(t *testing.T) {
+	cases := map[string]bool{
+		"kgrun":        true,
+		"kgrun-pr25":   true,
+		"kgrun-":       true,
+		"kgrunfoo":     false,
+		"kgrun_test":   false,
+		"mykgrun":      false,
+		"llama-server": false,
+		"":             false,
+	}
+	for name, want := range cases {
+		if got := isKgrunName(name); got != want {
+			t.Errorf("isKgrunName(%q) = %v, want %v", name, got, want)
+		}
+	}
+}
+
 func TestTightPollingIntervalsAndDeadlineClamp(t *testing.T) {
 	if tightPollInterval != 10*time.Millisecond {
 		t.Fatalf("tightPollInterval = %v, want 10ms", tightPollInterval)
