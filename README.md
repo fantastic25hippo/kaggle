@@ -2,7 +2,7 @@
 
 Model-agnostic `T4 x2` inference control plane and measurements for Kaggle (companion to Colab).
 
-Docs: [KAGGLE_DISCOVERY_LOG.md](KAGGLE_DISCOVERY_LOG.md) · [AGENTS.md](AGENTS.md) · [2026-12-24-discovery.md](2026-12-24-discovery.md) · [kaggle_reliability.csv](kaggle_reliability.csv) · [docs/pi-t3-workflow.md](docs/pi-t3-workflow.md)
+Docs: [KAGGLE_DISCOVERY_LOG.md](KAGGLE_DISCOVERY_LOG.md) · [AGENTS.md](AGENTS.md) · [2026-12-24-discovery.md](2026-12-24-discovery.md) · [kaggle_reliability.csv](kaggle_reliability.csv) · [docs/pi-t3-workflow.md](docs/pi-t3-workflow.md) · [docs/t4x2-hardware.md](docs/t4x2-hardware.md)
 
 ## Repo Map
 
