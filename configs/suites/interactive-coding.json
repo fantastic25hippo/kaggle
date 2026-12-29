@@ -6,5 +6,5 @@
   "tool_call_max_tokens": 512,
   "min_tool_parity": "30/30",
   "min_soak_turns": 105,
-  "experimental_vram_bar_mib": 14000
+  "experimental_vram_bar_mib": 13887
 }
