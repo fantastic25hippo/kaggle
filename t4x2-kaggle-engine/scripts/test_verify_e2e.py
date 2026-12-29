@@ -172,6 +172,51 @@ class HttpCompletionTests(unittest.TestCase):
         with self.assertRaises(V.CompletionError):
             V.parse_completion_response(body)
 
+    def test_llama_server_7635c1fd_completion_probabilities_shape(self):
+        # Live llama-server 7635c1fd emits item['logprob'] and
+        # item['top_logprobs'][0]['logprob'] instead of item['probs'][0]['logprob'].
+        body = {
+            "tokens": [11751, 11, 264],
+            "completion_probabilities": [
+                {"id": 11751, "logprob": -0.0123,
+                 "top_logprobs": [{"id": 11751, "logprob": -0.0123},
+                                  {"id": 99, "logprob": -4.5}]},
+                {"id": 11, "logprob": -0.0456,
+                 "top_logprobs": [{"id": 11, "logprob": -0.0456}]},
+                {"id": 264, "top_logprobs": [{"id": 264, "logprob": -0.0789},
+                                             {"id": 271, "logprob": -3.1}]},
+            ],
+            "timings": {
+                "prompt_per_second": 20.9,
+                "predicted_per_second": 63.5,
+                "prompt_ms": 239.1,
+                "predicted_ms": 991.2,
+                "prompt_n": 5,
+                "predicted_n": 3,
+            },
+        }
+        res = V.parse_completion_response(body)
+        self.assertEqual(res["tokens"], [11751, 11, 264])
+        self.assertEqual(res["chosen_logprobs"], [-0.0123, -0.0456, -0.0789])
+        self.assertEqual(res["completion_probabilities_len"], 3)
+        self.assertAlmostEqual(res["timings"]["predicted_per_second"], 63.5)
+
+        # Mixed legacy + 7635c1fd items in one response.
+        body["completion_probabilities"][2] = {
+            "id": 264, "probs": [{"logprob": -0.0789}]
+        }
+        self.assertEqual(V.parse_completion_response(body)["chosen_logprobs"],
+                         [-0.0123, -0.0456, -0.0789])
+
+        # Direct top-level logprob with no top_logprobs/probs list.
+        body["completion_probabilities"] = [{"id": 11751, "logprob": -0.5}]
+        self.assertEqual(V.parse_completion_response(body)["chosen_logprobs"], [-0.5])
+
+        # Non-finite / non-numeric chosen logprob still fails loudly.
+        body["completion_probabilities"] = [{"id": 11751, "logprob": "nan"}]
+        with self.assertRaises(V.CompletionError):
+            V.parse_completion_response(body)
+
     def test_daemon_refuses_cli_prompt_flags(self):
         with tempfile.TemporaryDirectory() as td:
             args = SimpleNamespace(host="127.0.0.1", backend_arg=[], startup_timeout=1.0,
