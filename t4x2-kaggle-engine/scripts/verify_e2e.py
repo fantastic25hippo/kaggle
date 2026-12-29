@@ -32,6 +32,9 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 ENGINE_DIR = SCRIPT_DIR.parent
 REPO_ROOT = ENGINE_DIR.parent
 DEFAULT_ORACLE_DIR = ENGINE_DIR / "oracles"
+DEFAULT_HW_CONFIG = REPO_ROOT / "configs" / "hardware" / "t4x2.json"
+PHASE_PROFILES = ("phase2", "phase3")
+IMPOSSIBLE_DIAGNOSES = ("underspecified", "missing-check", "model-ceiling")
 LOCAL_BAR_MIB = 256.0
 H2D_BW_BYTES_PER_SEC = 12.34e9
 FULL_MAX_ABS_LOGP = 0.02
@@ -75,6 +78,10 @@ def parse_args(argv=None):
     p.add_argument("--cap-vram-mib", type=int, default=0,
                    help="candidate cap VRAM MiB (0 with --mode cap selects 20000; --mode full uses 0)")
     p.add_argument("--ring-mib", type=int, default=1280, help="pinned staging ring MiB (<=3072)")
+    p.add_argument("--phase-profile", choices=list(PHASE_PROFILES), default="phase3",
+                   help="qualification profile for the 9-clause receipt predicate")
+    p.add_argument("--hardware-config", default="",
+                   help="path to configs/hardware/t4x2.json (default: repo configs/hardware/t4x2.json)")
     p.add_argument("--p2p", choices=["auto", "on", "off"], default="auto", help="P2P transport mode")
     p.add_argument("--repeats", type=int, default=3, help="interleaved A/B/A repeat count (must be >=3)")
     p.add_argument("--pp-lengths", type=int, nargs="+", default=[256, 1024], help="pp M lengths")
@@ -210,6 +217,21 @@ def read_cgroup() -> dict:
                 out["available"] = True
             except Exception:
                 pass
+    stat = base / "memory.stat"
+    if stat.exists():
+        try:
+            stats = {}
+            for line in stat.read_text().splitlines():
+                parts = line.split()
+                if len(parts) == 2 and parts[1].isdigit():
+                    stats[parts[0]] = int(parts[1])
+            out["anon"] = stats.get("anon")
+            out["file"] = stats.get("file")
+            out["memory_stat"] = stats
+            if stats:
+                out["available"] = True
+        except Exception:
+            pass
     ev = base / "memory.events"
     if ev.exists():
         try:
@@ -385,6 +407,7 @@ def parse_completion_response(body: dict) -> dict:
         raise CompletionError("missing completion_probabilities in /completion response")
     cp_ids = []
     chosen = []
+    margins = []
     for idx, item in enumerate(cp):
         if not isinstance(item, dict):
             raise CompletionError(f"completion_probabilities[{idx}] is not an object")
@@ -394,6 +417,19 @@ def parse_completion_response(body: dict) -> dict:
             raise CompletionError(f"completion_probabilities[{idx}].id missing")
         cp_ids.append(int(tid))
         chosen.append(float(lp))
+        # top1-top2 margin for the governing-parity tie rule (None when only top-1 was emitted)
+        margin = None
+        second = None
+        top = item.get("top_logprobs")
+        if isinstance(top, list) and len(top) > 1 and isinstance(top[1], dict):
+            second = top[1].get("logprob")
+        if second is None:
+            probs = item.get("probs")
+            if isinstance(probs, list) and len(probs) > 1 and isinstance(probs[1], dict):
+                second = probs[1].get("logprob")
+        if isinstance(second, (int, float)) and not isinstance(second, bool) and math.isfinite(float(second)):
+            margin = float(lp) - float(second)
+        margins.append(margin)
     if "tokens" in body and body["tokens"] is not None:
         tokens_raw = body["tokens"]
         if not isinstance(tokens_raw, list) or not all(isinstance(t, int) and not isinstance(t, bool) for t in tokens_raw):
@@ -407,7 +443,8 @@ def parse_completion_response(body: dict) -> dict:
         v = timings.get(opt_key)
         if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)):
             out_timings[opt_key] = float(v)
-    return {"tokens": tokens, "chosen_logprobs": chosen, "timings": out_timings,
+    return {"tokens": tokens, "chosen_logprobs": chosen, "margins": margins,
+            "timings": out_timings,
             "completion_probabilities_len": len(cp), "tokens_len": len(tokens)}
 
 
@@ -419,7 +456,7 @@ def http_completion(base_url: str, prompt: str, n_predict: int, seed: int = 42,
         "temperature": 0,
         "top_k": 1,
         "seed": int(seed),
-        "n_probs": 1,
+        "n_probs": 2,
         "cache_prompt": False,
     }
     body = _post_json(base_url.rstrip("/") + "/completion", payload, timeout)
@@ -427,28 +464,12 @@ def http_completion(base_url: str, prompt: str, n_predict: int, seed: int = 42,
 
 
 def backend_env(args, launch: dict, cap_mib: int, obs_subdir: str) -> dict:
+    # Single source of truth: t4x2-engine --plan-only env (via launch). No harness
+    # overrides here (no forced T4X2_DONTNEED / ring / VRAM-cap / spill defaults).
     env = os.environ.copy()
     env.update({k: str(v) for k, v in launch.get("env", {}).items()})
     env["T4X2_OBS_DIR"] = obs_subdir
     env["T4X2_OBS_LEVEL"] = "step"
-    env["T4X2_RING_MIB"] = str(args.ring_mib)
-    env["T4X2_DONTNEED"] = "1"
-    if cap_mib > 0:
-        env["T4X2_VRAM_CAP_MIB"] = str(cap_mib)
-    else:
-        env.pop("T4X2_VRAM_CAP_MIB", None)
-    if launch.get("p2p"):
-        env["NCCL_P2P_LEVEL"] = "SYS"
-        env["NCCL_SHM_DISABLE"] = "1"
-    has_spill = launch.get("has_spill")
-    if has_spill is None:
-        has_spill = bool(launch.get("capacity", {}).get("spilled_routed_gib", 0.0) > 1e-9)
-    if has_spill:
-        env.setdefault("T4X2_MOE_CACHE_ENABLE", "1")
-        env.setdefault("T4X2_PIN_CAP_MIB", "2048")
-        env.setdefault("LLAMA_MOE_CACHE_DIRECT_IO", "0")
-    else:
-        env.pop("T4X2_MOE_CACHE_ENABLE", None)
     return env
 
 
@@ -707,9 +728,6 @@ def load_model_physics(args, oracle: dict) -> dict:
                 flops = float(c["active_gflops_per_tok"]) * 1e9
                 source = f"configs.models.{Path(cfg).name}"
             break
-    if active <= 0 and arch == "nemochonk":
-        active = 3.0964  # DESIGN.md documented NemoChonk IQ2_S active read GB/token
-        source = "design.documented_nemochonk_3.0964_gb_tok"
     return {
         "active_bytes_gb_per_token": active if active > 0 else None,
         "flops_per_token": flops if flops > 0 else None,
@@ -728,9 +746,15 @@ def _first_int(raw: dict, keys: tuple) -> int | None:
 
 
 def normalize_moe_record(raw: dict) -> dict:
-    hit_count = _first_int(raw, ("global_hits", "global_hit_count", "hit_count")) or 0
+    hit_count = _first_int(raw, ("global_hits", "global_hit_count", "hit_count"))
+    if hit_count is None:
+        hit_count = (_first_int(raw, ("tg_hits",)) or 0) + (_first_int(raw, ("pp_hits",)) or 0)
     hit_bytes_raw = _first_int(raw, ("global_hit_bytes", "hit_bytes"))
-    miss_bytes = _first_int(raw, ("h2d_miss_bytes", "miss_bytes")) or 0
+    miss_bytes = _first_int(raw, ("h2d_miss_bytes", "miss_bytes"))
+    if miss_bytes is None:
+        miss_bytes = ((_first_int(raw, ("tg_miss_bytes",)) or 0)
+                      + (_first_int(raw, ("pp_miss_bytes",)) or 0)
+                      + (_first_int(raw, ("sched_copy_miss_bytes",)) or 0))
     reported_pct_bytes = raw.get("global_hit_pct_bytes")
     per_gpu = raw.get("per_gpu_hit_pct", [0.0, 0.0])
     if not isinstance(per_gpu, list):
@@ -815,10 +839,26 @@ def normalize_moe_record(raw: dict) -> dict:
         "pp_misses": _first_int(raw, ("pp_misses",)) or 0,
         "pp_miss_bytes": _first_int(raw, ("pp_miss_bytes",)) or 0,
         "cpu_experts": _first_int(raw, ("cpu_experts",)) or 0,
+        "sched_copy_misses": _first_int(raw, ("sched_copy_misses",)),
+        "sched_copy_miss_bytes": _first_int(raw, ("sched_copy_miss_bytes",)),
+        "sync_counter": _first_int(raw, ("sync_counter",)),
+        "graph_recapture_count": _first_int(raw, ("graph_recapture_count",)),
+        "spilled_expert_cpu_fallback_count": _first_int(
+            raw, ("spilled_expert_cpu_fallback_count", "cpu_experts")),
+        "hot_eviction_on_miss_count": _first_int(raw, ("hot_eviction_on_miss_count",)),
+        "gguf_fd_closed": raw.get("gguf_fd_closed") if isinstance(raw.get("gguf_fd_closed"), bool) else None,
+        "gguf_post_boot_read_bytes": _first_int(raw, ("gguf_post_boot_read_bytes",)),
+        "pinned_mib": float(raw["pinned_mib"]) if isinstance(raw.get("pinned_mib"), (int, float)) else None,
+        "meta_split1_syncs": _first_int(raw, ("meta_split1_syncs",)),
+        "host_call_overhead_pct": (float(raw["host_call_overhead_pct"])
+                                  if isinstance(raw.get("host_call_overhead_pct"), (int, float)) else None),
+        "host_call_us_per_layer": (float(raw["host_call_us_per_layer"])
+                                   if isinstance(raw.get("host_call_us_per_layer"), (int, float)) else None),
         "per_gpu_hit_pct": per_gpu,
         "local_per_gpu_hit_pct": per_gpu,
         "h2d_miss_bytes": miss_bytes,
         "exposed_h2d_ms": exposed,
+        "exposed_h2d_ms_present": isinstance(raw.get("exposed_h2d_ms"), (int, float)),
         "exposed_pcie_h2d_ms": exposed,
         "nominal_h2d_ms_at_roof": nominal_ms,
         "hidden_h2d_estimate_ms": hidden_est,
@@ -1255,68 +1295,21 @@ def engine_plan_launch(args, oracle: dict, obs_dir: str, cap_mib: int | None = N
     }
 
 
-def _sm75_flags() -> list:
-    return ["-t", "4", "-fa", "on", "-ctk", "f16", "-ctv", "f16", "-ub", "1024", "-b", "2048"]
-
-
-def resolve_launch(args, oracle: dict, obs_dir: str, cap_mib: int | None = None,
-                   allow_moe_override: bool = True) -> dict:
+def resolve_launch(args, oracle: dict, obs_dir: str, cap_mib: int | None = None) -> dict:
+    # Single source of truth: t4x2-engine --plan-only. No fallback launch, no
+    # sm75 flag injection, no moe/split overrides.
+    if not getattr(args, "t4x2_engine", ""):
+        fail("resolve_launch requires --t4x2-engine (plan-only is the single source of truth; "
+             "fallback launch deleted)")
     plan = engine_plan_launch(args, oracle, obs_dir, cap_mib=cap_mib)
+    if plan is None:
+        fail("t4x2-engine --plan-only returned no plan")
     model_ref = args.model_path or str(oracle["data"].get("model_filename", "model.gguf"))
-    if plan is not None:
-        if allow_moe_override and args.moe_cache_mib > 0:
-            if "--moe-cache-size" in plan["launch_args"]:
-                plan["launch_args"] = _replace_flag(plan["launch_args"], "--moe-cache-size",
-                                                    str(args.moe_cache_mib))
-            else:
-                plan["launch_args"] += ["-cmoe", "--moe-cache-size", str(args.moe_cache_mib),
-                                        "--moe-cache-cpu-share", "0", "-lm", "none"]
-            plan["moe_cache_mib"] = args.moe_cache_mib
-        if args.split_mode != "auto":
-            plan["launch_args"] = _replace_flag(plan["launch_args"], "--split-mode", args.split_mode)
-            plan["split_mode"] = args.split_mode
-        if len(plan["launch_args"]) < 2 or plan["launch_args"][0] != "-m":
-            plan["launch_args"] = ["-m", model_ref] + plan["launch_args"]
-        else:
-            plan["launch_args"][1] = model_ref
-        return plan
-    eff_cap = args.cap_vram_mib if cap_mib is None else cap_mib
-    p2p = args.p2p == "on"
-    spill_regime = (eff_cap > 0) or (allow_moe_override and args.moe_cache_mib > 0)
-    split = args.split_mode if args.split_mode != "auto" else (
-        "layer" if spill_regime or not p2p else "tensor")
-    mib = args.moe_cache_mib if allow_moe_override else 0
-    model_under_kaggle_input = model_ref.rfind("/kaggle/input/", 0) == 0
-    use_mmap_load = not model_under_kaggle_input
-    if spill_regime:
-        if mib <= 0:
-            if getattr(args, "dry_run", False):
-                mib = 1024
-            else:
-                fail("live spill run needs --t4x2-engine for computed --moe-cache-size or explicit --moe-cache-mib")
-        launch_args = ["-m", model_ref, "--split-mode", split, "-ngl", "99", "-ts", "1,1", "-cmoe",
-                       "--moe-cache-size", str(mib), "--moe-cache-cpu-share", "0",
-                       "-lm", "mmap" if use_mmap_load else "none"]
-        env = {"T4X2_MOE_CACHE_ENABLE": "1",
-               "T4X2_PIN_CAP_MIB": str(min(2048, max(0, 3072 - args.ring_mib))),
-               "LLAMA_MOE_CACHE_DIRECT_IO": "1" if use_mmap_load else "0"}
+    if len(plan["launch_args"]) < 2 or plan["launch_args"][0] != "-m":
+        plan["launch_args"] = ["-m", model_ref] + plan["launch_args"]
     else:
-        mib = 0
-        launch_args = ["-m", model_ref, "--split-mode", split, "-ngl", "99", "-ts", "1,1"]
-        env = {}
-    launch_args += _sm75_flags()
-    return {
-        "launch_args": launch_args,
-        "env": env,
-        "split_mode": split,
-        "moe_cache_mib": mib,
-        "p2p": p2p,
-        "has_spill": spill_regime,
-        "spilled_routed_gib": None if spill_regime else 0.0,
-        "pin_cap_mib": int(env.get("T4X2_PIN_CAP_MIB", 0)) if spill_regime else 0,
-        "capacity": {},
-        "source": "args",
-    }
+        plan["launch_args"][1] = model_ref
+    return plan
 
 
 def _launch_has_spill(launch: dict) -> bool:
@@ -1380,6 +1373,7 @@ def run_parity(args, daemon: BackendDaemon, baseline: dict) -> dict:
         run_failures = []
         actual_ids = []
         actual_lp = []
+        actual_margins = []
         matched = 0
         exact = False
         max_abs = None
@@ -1391,6 +1385,8 @@ def run_parity(args, daemon: BackendDaemon, baseline: dict) -> dict:
             timings = resp.get("timings", {})
             actual_ids = [int(x) for x in resp.get("tokens", [])]
             actual_lp = [float(x) for x in resp.get("chosen_logprobs", [])]
+            _m = resp.get("margins") or []
+            actual_margins = [float(x) if isinstance(x, (int, float)) else None for x in _m]
             matched = sum(1 for a, b in zip(actual_ids, expected_ids) if a == b)
             exact = len(actual_ids) == len(expected_ids) and actual_ids == expected_ids
             if not exact:
@@ -1414,12 +1410,17 @@ def run_parity(args, daemon: BackendDaemon, baseline: dict) -> dict:
                         run_failures.append(
                             f"chosen logprob max_abs {max_abs:.6f} > {limit}")
             else:
-                lp_ok = True
+                lp_ok = False
+                run_failures.append("no expected chosen_logprobs in oracle baseline (fail-closed)")
         ok = len(run_failures) == 0
         if not ok:
             failures.extend([f"parity {pid}: {f}" for f in run_failures])
         prompts_out.append({
             "id": pid,
+            "expected_token_ids": list(expected_ids),
+            "actual_token_ids": list(actual_ids),
+            "margins": list(actual_margins),
+            "expected_margins": p.get("margins") if isinstance(p.get("margins"), list) else None,
             "expected_token_count": len(expected_ids),
             "actual_token_count": len(actual_ids),
             "matched_tokens": matched,
@@ -1586,6 +1587,376 @@ def gpu_teardown_check(gpu: GpuMonitor, post: dict, allow_no_gpu: bool) -> dict:
     }
 
 
+def load_hardware_config(path=None) -> dict:
+    p = Path(path) if path else DEFAULT_HW_CONFIG
+    try:
+        cfg = json.loads(p.read_text(encoding="utf-8"))
+    except Exception as exc:
+        fail(f"cannot read hardware config {p}: {exc}")
+    if not isinstance(cfg, dict):
+        fail(f"hardware config {p} is not a JSON object")
+    cfg = dict(cfg)
+    if "safety_ceiling_mib" not in cfg:
+        per = cfg.get("vram_per_gpu_mib")
+        head = cfg.get("vram_safety_headroom_mib")
+        if isinstance(per, (int, float)) and isinstance(head, (int, float)):
+            cfg["safety_ceiling_mib"] = float(per) - float(head)
+    return cfg
+
+
+def _deep_get(receipt: dict, path: tuple):
+    cur = receipt
+    for k in path:
+        if not isinstance(cur, dict) or k not in cur:
+            return None
+        cur = cur[k]
+    return cur
+
+
+def _pick(receipt: dict, *paths):
+    for path in paths:
+        v = _deep_get(receipt, path)
+        if v is not None:
+            return v
+    return None
+
+
+def _fnum(x):
+    if isinstance(x, bool):
+        return None
+    if isinstance(x, (int, float)) and math.isfinite(float(x)):
+        return float(x)
+    return None
+
+
+def throughput_bars(phase_profile: str, p2p_matrix, ar_count, mode: str) -> dict:
+    if phase_profile not in PHASE_PROFILES:
+        raise ValueError(f"phase_profile must be one of {PHASE_PROFILES}, got {phase_profile!r}")
+    if mode not in ("full", "cap"):
+        raise ValueError(f"mode must be 'full' or 'cap', got {mode!r}")
+    phase3 = phase_profile == "phase3"
+    if p2p_matrix:
+        return {
+            "decode_tok_s": 80.0 if mode == "full" else 60.0,
+            "pp256_tok_s": 350.0 if phase3 else None,
+            "pp1024_tok_s": 750.0 if phase3 else 650.0,
+        }
+    if mode == "full":
+        if ar_count is None:
+            raise ValueError("Regime C full decode bar requires ar_count")
+        decode = float(math.floor(80 * 12.5 / (12.5 + float(ar_count) * 0.02618)))
+    else:
+        decode = 55.0
+    return {
+        "decode_tok_s": decode,
+        "pp256_tok_s": 340.0 if phase3 else None,
+        "pp1024_tok_s": 700.0 if phase3 else 650.0,
+    }
+
+
+def _gpu_list(v):
+    if isinstance(v, list):
+        out = [_fnum(x) for x in v]
+        return out if out and all(x is not None for x in out) else None
+    if isinstance(v, dict):
+        try:
+            keys = sorted(v.keys(), key=lambda k: int(k))
+        except Exception:
+            return None
+        out = [_fnum(v[k]) for k in keys]
+        return out if out and all(x is not None for x in out) else None
+    return None
+
+
+def evaluate_receipt_ok(receipt: dict, hw_cfg: dict, phase_profile: str) -> bool:
+    """Exact fail-closed 9-clause receipt["ok"] predicate. Mutates receipt with
+    ok / clause_results / failure_reasons. Parity fail voids ALL perf PASS (clause 1)."""
+    if phase_profile not in PHASE_PROFILES:
+        raise ValueError(f"phase_profile must be one of {PHASE_PROFILES}, got {phase_profile!r}")
+    hw = hw_cfg if isinstance(hw_cfg, dict) else {}
+    mode = receipt.get("mode") or _deep_get(receipt, ("parity", "mode")) or "full"
+    results = {}
+    reasons = []
+
+    def clause(name, ok, reason):
+        results[name] = bool(ok)
+        if not ok:
+            reasons.append(reason)
+        return bool(ok)
+
+    # Clause 1: governing parity (CPU FP32-accum governs; >=256 greedy tokens x 3 prompts)
+    c1_ok, c1_reason = True, ""
+    parity = receipt.get("parity") if isinstance(receipt.get("parity"), dict) else {}
+    prompts = parity.get("prompts") if isinstance(parity.get("prompts"), list) else []
+    limit_lp = FULL_MAX_ABS_LOGP if mode == "full" else CAP_MAX_ABS_LOGP
+    dump = receipt.get("dump_layer") if isinstance(receipt.get("dump_layer"), dict) else {}
+    records = dump.get("records") if isinstance(dump.get("records"), list) else []
+    dump_checked = dump.get("checked", len(records))
+    dump_ok = isinstance(dump_checked, (int, float)) and dump_checked > 0 and len(records) > 0
+    if dump_ok:
+        for rec in records:
+            if not isinstance(rec, dict):
+                dump_ok = False
+                break
+            rel = _fnum(rec.get("relative_L2", rec.get("relative_l2", rec.get("rel_L2"))))
+            mad = _fnum(rec.get("max_abs", rec.get("max_abs_diff", rec.get("max_abs_lp"))))
+            if rel is None or mad is None or rel > 1e-2 or mad > limit_lp:
+                dump_ok = False
+                break
+    if len(prompts) < 3:
+        c1_ok, c1_reason = False, f"clause1 governing parity: need >=3 prompts, got {len(prompts)}"
+    else:
+        for p in prompts:
+            if not isinstance(p, dict):
+                c1_ok, c1_reason = False, "clause1 governing parity: malformed prompt record"
+                break
+            pid = p.get("id", "?")
+            exp_ids = p.get("expected_token_ids") or p.get("expected_ids")
+            act_ids = p.get("actual_token_ids") or p.get("actual_ids") or p.get("generated_token_ids")
+            if not isinstance(exp_ids, list) or not isinstance(act_ids, list):
+                c1_ok, c1_reason = False, f"clause1 governing parity: prompt {pid} missing token id lists"
+                break
+            if len(exp_ids) < 256:
+                c1_ok, c1_reason = False, (
+                    f"clause1 governing parity: prompt {pid} only {len(exp_ids)} expected tokens (<256)")
+                break
+            if len(act_ids) != len(exp_ids):
+                c1_ok, c1_reason = False, (
+                    f"clause1 governing parity: prompt {pid} token count {len(act_ids)} != {len(exp_ids)}")
+                break
+            mx = _fnum(p.get("max_abs_chosen_logprob_diff"))
+            if mx is not None and p.get("logprob_ok") is False and mx > limit_lp:
+                c1_ok, c1_reason = False, (
+                    f"clause1 governing parity: prompt {pid} chosen-logprob max_abs {mx} > {limit_lp}")
+                break
+            margins = p.get("margins") or p.get("actual_margins")
+            exp_margins = p.get("expected_margins")
+            bad = None
+            for i, (a, e) in enumerate(zip(act_ids, exp_ids)):
+                if a == e:
+                    continue
+                m = None
+                if isinstance(exp_margins, list) and i < len(exp_margins):
+                    m = _fnum(exp_margins[i])
+                if m is None and isinstance(margins, list) and i < len(margins):
+                    m = _fnum(margins[i])
+                if m is None or m >= 0.05:
+                    bad = (f"clause1 governing parity: prompt {pid} token {i} mismatch "
+                           f"(actual={a} expected={e}) with margin={m} >= 0.05 or missing")
+                    break
+                if not dump_ok:
+                    bad = (f"clause1 governing parity: prompt {pid} token {i} tie mismatch "
+                           f"(margin={m} < 0.05) without dump-layer proof "
+                           f"(per-layer rel_L2 <= 1e-2 and max_abs_lp <= {limit_lp})")
+                    break
+            if bad:
+                c1_ok, c1_reason = False, bad
+                break
+    clause("clause1_parity", c1_ok, c1_reason or "clause1 governing parity FAILED")
+
+    # Clause 2: zero post-boot GGUF / GCSFuse I/O
+    fd_closed = _pick(receipt, ("gguf_fd_closed",), ("moe_telemetry", "gguf_fd_closed"),
+                      ("telemetry", "gguf_fd_closed"), ("gguf", "fd_closed"))
+    post_bytes = _pick(receipt, ("gguf_post_boot_read_bytes",),
+                       ("moe_telemetry", "gguf_post_boot_read_bytes"),
+                       ("telemetry", "gguf_post_boot_read_bytes"), ("gguf", "post_boot_read_bytes"))
+    rchar = _pick(receipt, ("rchar_delta",), ("gguf", "rchar_delta"),
+                  ("telemetry", "rchar_delta"))
+    c2_ok = fd_closed is True and _fnum(post_bytes) == 0.0 and _fnum(rchar) == 0.0
+    clause("clause2_zero_post_boot_io", c2_ok,
+           f"clause2 zero post-boot GGUF IO: gguf_fd_closed={fd_closed!r} "
+           f"gguf_post_boot_read_bytes={post_bytes!r} rchar_delta={rchar!r} (need True/0/0)")
+
+    # Clause 3: cgroup safety
+    cg = receipt.get("cgroup") if isinstance(receipt.get("cgroup"), dict) else {}
+    oom = _pick(receipt, ("oom_kill",), ("cgroup", "oom_kill"))
+    anon_mib = _fnum(cg.get("anon_mib"))
+    file_mib = _fnum(cg.get("file_mib"))
+    peak_mib_cg = _fnum(cg.get("memory_peak_mib"))
+    if anon_mib is None and isinstance(cg.get("anon"), (int, float)):
+        anon_mib = float(cg["anon"]) / 1048576.0
+    if file_mib is None and isinstance(cg.get("file"), (int, float)):
+        file_mib = float(cg["file"]) / 1048576.0
+    if peak_mib_cg is None and isinstance(cg.get("memory_peak"), (int, float)):
+        peak_mib_cg = float(cg["memory_peak"]) / 1048576.0
+    ceiling = _fnum(hw.get("host_ram_ceiling_mib"))
+    headroom = _fnum(hw.get("host_ram_headroom_mib"))
+    cg_ok = (oom == 0 and ceiling is not None and headroom is not None
+             and anon_mib is not None and file_mib is not None and peak_mib_cg is not None
+             and (anon_mib + file_mib) <= ceiling - headroom
+             and peak_mib_cg <= ceiling - headroom)
+    clause("clause3_cgroup_safety", cg_ok,
+           f"clause3 cgroup safety: oom_kill={oom!r} anon+file_mib="
+           f"{(anon_mib + file_mib) if anon_mib is not None and file_mib is not None else None!r} "
+           f"memory_peak_mib={peak_mib_cg!r} ceiling={ceiling!r} headroom={headroom!r}")
+
+    # Clause 4: VRAM & ledger closure
+    peaks = _gpu_list(_pick(receipt, ("vram_peak_mib",), ("gpu_peak_mib",),
+                            ("vram", "peak_mib"), ("vram", "cuda_peak_mib"),
+                            ("nvidia_smi", "peak_mib")))
+    ledger = _gpu_list(_pick(receipt, ("ledger_mib",), ("vram", "ledger_mib")))
+    if mode == "cap":
+        vram_limit = _fnum(hw.get("engine_cap20_guard_mib"))
+        limit_name = "engine_cap20_guard_mib"
+    else:
+        vram_limit = _fnum(hw.get("safety_ceiling_mib"))
+        if vram_limit is None:
+            per = _fnum(hw.get("vram_per_gpu_mib")); hd = _fnum(hw.get("vram_safety_headroom_mib"))
+            vram_limit = (per - hd) if per is not None and hd is not None else None
+        limit_name = "safety_ceiling_mib"
+    c4_ok = True
+    c4_reason = ""
+    if peaks is None or vram_limit is None:
+        c4_ok, c4_reason = False, f"clause4 VRAM: peaks={peaks!r} {limit_name}={vram_limit!r} (missing)"
+    elif any(pk > vram_limit for pk in peaks):
+        c4_ok, c4_reason = False, f"clause4 VRAM: peak_mib={peaks!r} exceeds {limit_name}={vram_limit!r}"
+    elif ledger is None or len(ledger) != len(peaks):
+        c4_ok, c4_reason = False, f"clause4 ledger closure: ledger_mib={ledger!r} peaks={peaks!r} (missing/mismatch)"
+    elif any(abs(pk - lg) > 256.0 for pk, lg in zip(peaks, ledger)):
+        c4_ok, c4_reason = False, f"clause4 ledger closure: abs(cuda_peak - ledger) > 256 MiB/GPU peaks={peaks!r} ledger={ledger!r}"
+    clause("clause4_vram_ledger", c4_ok, c4_reason or "clause4 VRAM & ledger closure FAILED")
+
+    # Clause 5: pinned memory ceiling
+    pinned = _fnum(_pick(receipt, ("pinned_mib",), ("moe_telemetry", "pinned_mib"),
+                         ("telemetry", "pinned_mib")))
+    hard_cap = _fnum(hw.get("pinned_hard_cap_mib"))
+    c5_ok = pinned is not None and pinned <= 512.0 and hard_cap is not None and pinned <= hard_cap
+    clause("clause5_pinned_ceiling", c5_ok,
+           f"clause5 pinned ceiling: pinned_mib={pinned!r} (need <=512 and <= pinned_hard_cap_mib={hard_cap!r})")
+
+    # Clause 6: teardown
+    teardown = _pick(receipt, ("teardown_vram_mib",), ("vram", "teardown_mib"))
+    if teardown is None:
+        teardown = _gpu_list(_deep_get(receipt, ("nvidia_smi", "post_teardown_mib")))
+        # post_teardown as dict is handled by _gpu_list only for dict; list already handled above
+        if isinstance(_deep_get(receipt, ("nvidia_smi", "post_teardown_mib")), dict):
+            teardown = _gpu_list(_deep_get(receipt, ("nvidia_smi", "post_teardown_mib")))
+    c6_ok = (isinstance(teardown, list) and len(teardown) == 2
+             and all(_fnum(x) == 0.0 for x in teardown))
+    clause("clause6_teardown", c6_ok,
+           f"clause6 teardown: teardown_vram_mib={teardown!r} (need [0, 0])")
+
+    # Clause 7: graph & sync discipline
+    meta_syncs = _pick(receipt, ("meta_split1_syncs",), ("graph_sync", "meta_split1_syncs"),
+                       ("moe_telemetry", "meta_split1_syncs"))
+    hc_pct = _fnum(_pick(receipt, ("host_call_overhead_pct",), ("graph_sync", "host_call_overhead_pct"),
+                         ("moe_telemetry", "host_call_overhead_pct")))
+    hc_us = _fnum(_pick(receipt, ("host_call_us_per_layer",), ("graph_sync", "host_call_us_per_layer"),
+                        ("moe_telemetry", "host_call_us_per_layer")))
+    c7_ok = (_fnum(meta_syncs) == 0.0 and hc_pct is not None and hc_pct <= 2.0
+             and hc_us is not None and hc_us <= 6.0)
+    clause("clause7_graph_sync", c7_ok,
+           f"clause7 graph & sync: meta_split1_syncs={meta_syncs!r} (need 0) "
+           f"host_call_overhead_pct={hc_pct!r} (need <=2.0) host_call_us_per_layer={hc_us!r} (need <=6.0)")
+
+    # Clause 8: all 4 real counters present & non-theatre
+    moe = receipt.get("moe_telemetry") if isinstance(receipt.get("moe_telemetry"), dict) else {}
+    sync_c = _pick(receipt, ("sync_counter",), ("moe_telemetry", "sync_counter"))
+    recapture_c = _pick(receipt, ("graph_recapture_count",), ("moe_telemetry", "graph_recapture_count"))
+    spilled_c = _pick(receipt, ("spilled_expert_cpu_fallback_count",),
+                      ("moe_telemetry", "spilled_expert_cpu_fallback_count"))
+    hot_c = _pick(receipt, ("hot_eviction_on_miss_count",), ("moe_telemetry", "hot_eviction_on_miss_count"))
+    exposed = _pick(receipt, ("exposed_h2d_ms",), ("moe_telemetry", "exposed_h2d_ms"))
+    wired = _pick(receipt, ("counters_wired",), ("moe_telemetry", "counters_wired"))
+    exposed_present = moe.get("exposed_h2d_ms_present")
+    c8_ok = (wired is True and _fnum(sync_c) is not None and _fnum(recapture_c) is not None
+             and _fnum(spilled_c) == 0.0 and _fnum(hot_c) == 0.0
+             and _fnum(exposed) is not None and exposed_present is not False)
+    clause("clause8_counters", c8_ok,
+           f"clause8 counters: counters_wired={wired!r} sync_counter={sync_c!r} "
+           f"graph_recapture_count={recapture_c!r} spilled_expert_cpu_fallback_count={spilled_c!r} "
+           f"hot_eviction_on_miss_count={hot_c!r} exposed_h2d_ms={exposed!r} "
+           f"(missing/unwired counter = FAIL, spilled/hot must == 0)")
+
+    # Clause 9: throughput bars
+    thr = receipt.get("throughput") if isinstance(receipt.get("throughput"), dict) else {}
+    p2p_matrix = _pick(receipt, ("p2p_matrix",), ("launch_b", "p2p"))
+    ar_count = _pick(receipt, ("ar_count",), ("capacity", "ar_count"), ("launch_b", "capacity", "ar_count"))
+    ar_num = _fnum(ar_count)
+    decode_val = _fnum(thr.get("cap20_decode_tok_s") if mode == "cap" else thr.get("full_decode_tok_s"))
+    if decode_val is None:
+        decode_val = _fnum(thr.get("decode_tok_s"))
+    pp256_val = _fnum(thr.get("pp256_tok_s"))
+    pp1024_val = _fnum(thr.get("pp1024_tok_s"))
+    c9_ok, c9_reason = True, ""
+    try:
+        bars = throughput_bars(phase_profile, bool(p2p_matrix) if p2p_matrix is not None else None,
+                               int(ar_num) if ar_num is not None else None, mode)
+    except ValueError as exc:
+        bars = None
+        c9_ok, c9_reason = False, f"clause9 throughput: {exc}"
+    if bars is not None:
+        if decode_val is None or decode_val < bars["decode_tok_s"]:
+            c9_ok, c9_reason = False, (
+                f"clause9 throughput ({phase_profile}, p2p_matrix={p2p_matrix!r}, mode={mode}): "
+                f"decode_tok_s={decode_val!r} < bar {bars['decode_tok_s']!r}")
+        elif bars["pp256_tok_s"] is not None and (pp256_val is None or pp256_val < bars["pp256_tok_s"]):
+            c9_ok, c9_reason = False, (
+                f"clause9 throughput ({phase_profile}, p2p_matrix={p2p_matrix!r}, mode={mode}): "
+                f"pp256_tok_s={pp256_val!r} < bar {bars['pp256_tok_s']!r}")
+        elif pp1024_val is None or pp1024_val < bars["pp1024_tok_s"]:
+            c9_ok, c9_reason = False, (
+                f"clause9 throughput ({phase_profile}, p2p_matrix={p2p_matrix!r}, mode={mode}): "
+                f"pp1024_tok_s={pp1024_val!r} < bar {bars['pp1024_tok_s']!r}")
+    clause("clause9_throughput", c9_ok, c9_reason or "clause9 throughput FAILED")
+
+    receipt["clause_results"] = results
+    receipt["failure_reasons"] = reasons
+    receipt["ok"] = len(reasons) == 0
+    return bool(receipt["ok"])
+
+
+def format_impossible_entry(receipt: dict, diagnosis: str = "model-ceiling",
+                            goal: str = "", next_try: str = "") -> str:
+    if diagnosis not in IMPOSSIBLE_DIAGNOSES:
+        raise ValueError(f"diagnosis must be one of {IMPOSSIBLE_DIAGNOSES}, got {diagnosis!r}")
+    failing = receipt.get("failure_reasons") or []
+    if not failing:
+        cr = receipt.get("clause_results") or {}
+        failing = [k for k, v in cr.items() if not v] or ["unknown failing check"]
+    model = receipt.get("model") or receipt.get("oracle_model") or "unknown-model"
+    phase = receipt.get("phase_profile", "unknown")
+    receipt_path = receipt.get("receipt_path") or receipt.get("_receipt_path") or "<receipt path unknown>"
+    residual = receipt.get("nsys_residual_pct")
+    residual_txt = (f"{residual}% (<= 5% required)" if isinstance(residual, (int, float))
+                    else "unmeasured; rerun requires nsys <= 5% residual")
+    goal_txt = goal or f"9-clause qualification PASS ({phase})"
+    next_txt = next_try or "rerun only on check/code/model change (see Exact Failing Check)"
+    return (
+        f"## IMPOSSIBLE — {model}\n"
+        f"- Status: FAIL (receipt ok=False, phase_profile={phase})\n"
+        f"- Diagnosis: {diagnosis}\n"
+        f"- Model/Harness: {model} / verify_e2e.py\n"
+        f"- Goal: {goal_txt}\n"
+        f"- Exact Failing Check + Receipt Path: {'; '.join(str(f) for f in failing)} | receipt: {receipt_path}\n"
+        f"- nsys <= 5% residual: {residual_txt}\n"
+        f"- Next Time Try: {next_txt}\n"
+    )
+
+
+def append_impossible_entry(path, receipt: dict, diagnosis: str = "model-ceiling",
+                            goal: str = "", next_try: str = "") -> str:
+    """Append a structured IMPOSSIBLE.md entry. Called only on qualification
+    failure; never pre-seeded and a no-op for passing receipts."""
+    if receipt.get("ok") is True:
+        return ""
+    entry = format_impossible_entry(receipt, diagnosis=diagnosis, goal=goal, next_try=next_try)
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with p.open("a", encoding="utf-8") as fh:
+        fh.write(entry + "\n")
+    return entry
+
+
+def _diagnose_failure(receipt: dict) -> str:
+    reasons = " ".join(receipt.get("failure_reasons") or [])
+    if "missing" in reasons or "unwired" in reasons:
+        return "missing-check"
+    if "clause9" in reasons:
+        return "model-ceiling"
+    return "underspecified"
+
+
 def write_receipt(path: str, receipt: dict):
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -1602,8 +1973,27 @@ def _roofline_constants() -> dict:
     }
 
 
+def _read_proc_rchar(pid) -> int | None:
+    if not pid:
+        return None
+    try:
+        for line in Path(f"/proc/{int(pid)}/io").read_text().splitlines():
+            if line.startswith("rchar:"):
+                return int(line.split(":", 1)[1].strip())
+    except Exception:
+        return None
+    return None
+
+
 def main(argv=None):
     args = parse_args(argv)
+    hw_cfg = load_hardware_config(args.hardware_config or None)
+    ring_min = hw_cfg.get("ring_min_mib")
+    if isinstance(ring_min, (int, float)) and args.ring_mib < float(ring_min):
+        fail(f"--ring-mib {args.ring_mib} below hardware ring_min_mib {ring_min}")
+    pin_hard = hw_cfg.get("pinned_hard_cap_mib")
+    if isinstance(pin_hard, (int, float)) and args.ring_mib > float(pin_hard):
+        fail(f"--ring-mib {args.ring_mib} exceeds pinned_hard_cap_mib {pin_hard}")
     oracle = find_oracle(args)
     baseline_key, baseline = pick_baseline(oracle, args.mode)
     if not args.obs_dir:
@@ -1613,7 +2003,7 @@ def main(argv=None):
     cand_cap = candidate_cap_mib(args)
     physics = load_model_physics(args, oracle)
 
-    launch_a = resolve_launch(args, oracle, args.obs_dir, cap_mib=0, allow_moe_override=False)
+    launch_a = resolve_launch(args, oracle, args.obs_dir, cap_mib=0)
     launch_b = resolve_launch(args, oracle, args.obs_dir, cap_mib=cand_cap)
     launches = {"A": launch_a, "B": launch_b}
 
@@ -1625,6 +2015,15 @@ def main(argv=None):
         "oracle_model": oracle["data"].get("model"),
         "oracle_sha256": oracle["data"].get("model_sha256"),
         "mode": args.mode,
+        "phase_profile": args.phase_profile,
+        "hardware_config": {k: hw_cfg.get(k) for k in (
+            "vram_per_gpu_mib", "vram_safety_headroom_mib", "safety_ceiling_mib",
+            "engine_cap20_guard_mib", "ring_min_mib", "pinned_hard_cap_mib",
+            "host_ram_ceiling_mib", "host_ram_headroom_mib")},
+        "p2p_matrix": bool(launch_b.get("p2p")),
+        "ar_count": (launch_b.get("capacity", {}).get("ar_count")
+                     or launch_b.get("capacity", {}).get("allreduce_count")
+                     or oracle["data"].get("ar_count")),
         "baseline_key": baseline_key,
         "dry_run": bool(args.dry_run),
         "config": {
@@ -1670,7 +2069,8 @@ def main(argv=None):
             "dump_layer": bool(dump_check["pass"]),
             "step_profiles_written": os.path.exists(step_path),
         }
-        receipt["ok"] = len(receipt["failures"]) == 0
+        receipt["receipt_path"] = out_path
+        evaluate_receipt_ok(receipt, hw_cfg, args.phase_profile)
         write_receipt(out_path, receipt)
         print(f"verify_e2e: dry-run ok={receipt['ok']} oracle={oracle['path']} receipt={out_path}")
         return 0 if receipt["ok"] else 1
@@ -1691,6 +2091,8 @@ def main(argv=None):
     daemons = {}
     parsed_by_label = {}
     failures = []
+    rchar_boot = None
+    rchar_end = None
     parity = {"mode": args.mode, "max_abs_limit": FULL_MAX_ABS_LOGP if args.mode == "full" else CAP_MAX_ABS_LOGP,
               "prompts": [], "pass": False, "failures": ["not run"]}
     bench = {"order": interleaved_order(args.repeats), "repeats": args.repeats, "cases": {},
@@ -1700,6 +2102,7 @@ def main(argv=None):
         daemons["A"] = BackendDaemon("A", args.backend_a, launch_a, 0, args, obs_a)
         daemons["B"].start()
         daemons["A"].start()
+        rchar_boot = _read_proc_rchar(daemons["B"].proc.pid if daemons["B"].proc else None)
         parity = run_parity(args, daemons["B"], baseline)
         failures.extend(parity["failures"])
         bench = run_bench(args, daemons, baseline, args.obs_dir)
@@ -1709,6 +2112,8 @@ def main(argv=None):
     except Exception as exc:  # keep receipt write + teardown on unexpected errors
         failures.append(f"harness exception: {type(exc).__name__}: {exc}")
     finally:
+        if daemons.get("B") is not None and daemons["B"].proc is not None:
+            rchar_end = _read_proc_rchar(daemons["B"].proc.pid)
         for label in ("B", "A"):
             d = daemons.get(label)
             if d is not None:
@@ -1736,8 +2141,15 @@ def main(argv=None):
         "reference_lines": len(a_parsed.get("moe", [])),
     }
     if all_moe:
-        norm = normalize_moe_record(all_moe[-1])
+        last_raw = all_moe[-1]
+        moe_summary["counters_wired"] = all(
+            k in last_raw and last_raw.get(k) is not None
+            for k in ("sync_counter", "graph_recapture_count",
+                      "spilled_expert_cpu_fallback_count", "hot_eviction_on_miss_count",
+                      "exposed_h2d_ms"))
+        norm = normalize_moe_record(last_raw)
         moe_summary.update(norm)
+        moe_summary["counters_wired"] = bool(moe_summary.get("counters_wired"))
         nominal = norm["nominal_h2d_ms_at_roof"]
         exposed = norm["exposed_pcie_h2d_ms"]
         if nominal > 0:
@@ -1786,6 +2198,19 @@ def main(argv=None):
         failures.append(f"lingering processes after teardown: {ps_check['offenders']}")
 
     peaks = [v for v in (cg_start.get("memory_peak"), cg_end.get("memory_peak")) if v is not None]
+    def _bench_median(cid):
+        rec = (bench.get("cases") or {}).get(cid) or {}
+        summ = (rec.get("summary") or {}).get("B") or {}
+        v = summ.get("median_tok_s")
+        return float(v) if isinstance(v, (int, float)) else None
+    _tg_case = f"tg_n{max(args.tg_tokens)}" if args.tg_tokens else None
+    _decode = _bench_median(_tg_case)
+    _capacity_b = launch_b.get("capacity") or {}
+    _ledger_raw = (_capacity_b.get("ledger_mib") or _capacity_b.get("per_gpu_ledger_mib")
+                   or _capacity_b.get("vram_ledger_mib"))
+    _ledger = _gpu_list(_ledger_raw) if _ledger_raw is not None else None
+    if isinstance(_ledger_raw, dict) and _ledger is None:
+        _ledger = None
     receipt.update({
         "parity": parity,
         "dump_layer": dump_check,
@@ -1796,9 +2221,31 @@ def main(argv=None):
             "end": cg_end,
             "memory_current": cg_end.get("memory_current"),
             "memory_peak": max(peaks) if peaks else None,
+            "anon_mib": (float(cg_end["anon"]) / 1048576.0 if isinstance(cg_end.get("anon"), (int, float)) else None),
+            "file_mib": (float(cg_end["file"]) / 1048576.0 if isinstance(cg_end.get("file"), (int, float)) else None),
+            "memory_peak_mib": (max(peaks) / 1048576.0 if peaks else None),
             "oom_kill": cg_end.get("oom_kill"),
             "oom_kill_zero": bool(oom_ok),
         },
+        "gguf_fd_closed": moe_summary.get("gguf_fd_closed"),
+        "gguf_post_boot_read_bytes": moe_summary.get("gguf_post_boot_read_bytes"),
+        "rchar_delta": (rchar_end - rchar_boot) if (rchar_boot is not None and rchar_end is not None) else None,
+        "vram_peak_mib": _gpu_list(gpu_check.get("peak_mib")),
+        "ledger_mib": _ledger,
+        "pinned_mib": moe_summary.get("pinned_mib"),
+        "teardown_vram_mib": _gpu_list(gpu_check.get("post_teardown_mib")),
+        "meta_split1_syncs": moe_summary.get("meta_split1_syncs"),
+        "host_call_overhead_pct": moe_summary.get("host_call_overhead_pct"),
+        "host_call_us_per_layer": moe_summary.get("host_call_us_per_layer"),
+        "counters_wired": bool(moe_summary.get("counters_wired")),
+        "throughput": {
+            "full_decode_tok_s": _decode if args.mode == "full" else None,
+            "cap20_decode_tok_s": _decode if args.mode == "cap" else None,
+            "decode_tok_s": _decode,
+            "pp256_tok_s": _bench_median("pp_m256"),
+            "pp1024_tok_s": _bench_median("pp_m1024"),
+        },
+        "receipt_path": out_path,
         "nvidia_smi": gpu_check,
         "ps": ps_check,
         "checks": {
@@ -1817,8 +2264,13 @@ def main(argv=None):
             "ps_clean": bool(ps_check["clean"]),
         },
         "failures": failures,
-        "ok": len(failures) == 0,
     })
+    evaluate_receipt_ok(receipt, hw_cfg, args.phase_profile)
+    failures = list(receipt.get("failure_reasons") or []) or failures
+    receipt["failures"] = failures
+    if not receipt["ok"]:
+        append_impossible_entry(Path(args.obs_dir) / "IMPOSSIBLE.md", receipt,
+                                diagnosis=_diagnose_failure(receipt))
     write_receipt(out_path, receipt)
     print(f"verify_e2e: ok={receipt['ok']} parity_pass={parity['pass']} "
           f"bench_pass={bench['pass']} teardown_pass={gpu_check['pass']} "
