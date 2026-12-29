@@ -12,3 +12,6 @@
 
 ## Open
 - 2026-12-28: Muse-Glimmer `dflash` draft with `-sm tensor` aborts at startup (`exit -6`, `GGML_ASSERT(src_ss[0].axis != GGML_BACKEND_SPLIT_AXIS_0)` in `ggml-backend-meta.cpp:587`, `MEASURED`); workaround: keep `draft-dflash` OFF (`-sm layer` reaches `16.77 tok/s`, beating Rung 2 layer baseline `14.17` and tensor P2P run `12.70` but below `supp_muse_default` `19.24` and Phase 1 tensor `18.434`; split-mode/NCCL/startup confounds noted); upstream fix is `GAP`.
+- 2026-12-29: `llama.cpp @ 7635c1fd` `llama_moe_cache` throws unconditionally under `--split-mode tensor` (`MEASURED`), forcing serial `-sm layer` `277.4 GB/s` solo ceiling on spilled NemoChonk despite `99.48%` hit rate (`MEASURED`); upstream fix is `GAP`.
+- 2026-12-29: `LLAMA_MOE_CACHE_DIRECT_IO=1` bypasses Linux's `~26.5 GiB` free DDR4 page cache on Kaggle `/tmp` overlayfs (`DOCUMENTED`), dropping cold H2D to `0.436 GB/s` (`28x` below PCIe, `MEASURED`/`DERIVED`) unless replaced by `T4X2_PINNED_STAGE=1` + one-shot `T4X2_POST_WARMUP_DONTNEED=1` (`MEASURED`).
+- 2026-12-29: `posix_fadvise(DONTNEED)` / `-lm none` on `/kaggle/input` (`fuse.gcsfuse`) evicts page cache and drops single-fd reload throughput to `~25 MB/s` (`~15 min` load, `MEASURED`); upstream/fuse-safe fix is `GAP`.

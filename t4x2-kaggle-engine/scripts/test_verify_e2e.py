@@ -1,0 +1,711 @@
+#!/usr/bin/env python3
+"""Fast local unit tests for verify_e2e.py (no GPU / no llama-server needed)."""
+from __future__ import annotations
+
+import json
+import math
+import os
+import sys
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from types import SimpleNamespace
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import verify_e2e as V  # noqa: E402
+
+
+class _FixtureHandler(BaseHTTPRequestHandler):
+    response_queue = []
+    requests = []
+
+    def log_message(self, fmt, *args):
+        return
+
+    def _send(self, status, payload):
+        raw = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self):
+        type(self).requests.append({"method": "GET", "path": self.path, "body": None})
+        if self.path == "/health":
+            self._send(200, {"status": "ok"})
+        else:
+            self._send(404, {"error": "not found"})
+
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", "0") or 0)
+        raw = self.rfile.read(n) if n else b"{}"
+        try:
+            body = json.loads(raw.decode("utf-8"))
+        except Exception:
+            body = {}
+        type(self).requests.append({"method": "POST", "path": self.path, "body": body})
+        if not type(self).response_queue:
+            self._send(500, {"error": "no fixture response queued"})
+            return
+        item = type(self).response_queue.pop(0)
+        if callable(item):
+            item = item(body)
+        if isinstance(item, tuple):
+            status, payload = item
+        else:
+            status, payload = 200, item
+        self._send(status, payload)
+
+
+class _FixtureServer:
+    def __enter__(self):
+        _FixtureHandler.response_queue = []
+        _FixtureHandler.requests = []
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), _FixtureHandler)
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+        host, port = self.httpd.server_address
+        self.base_url = f"http://{host}:{port}"
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=2)
+
+
+def _completion_body(tokens, logprobs, pp=100.0, tg=50.0, prompt_ms=10.0, predicted_ms=20.0):
+    return {
+        "tokens": list(tokens),
+        "completion_probabilities": [
+            {"id": int(t), "probs": [{"logprob": float(lp)}]} for t, lp in zip(tokens, logprobs)
+        ],
+        "timings": {
+            "prompt_per_second": pp,
+            "predicted_per_second": tg,
+            "prompt_ms": prompt_ms,
+            "predicted_ms": predicted_ms,
+            "prompt_n": 4,
+            "predicted_n": len(tokens),
+        },
+    }
+
+
+class _FakeDaemon:
+    def __init__(self, pp=100.0, tg=100.0, tokens=None, logprobs=None, error=None):
+        self.pp = pp
+        self.tg = tg
+        self.tokens = tokens
+        self.logprobs = logprobs
+        self.error = error
+        self.calls = []
+
+    def complete(self, prompt, n_predict):
+        self.calls.append((prompt, n_predict))
+        if self.error is not None:
+            raise V.CompletionError(self.error)
+        toks = self.tokens if self.tokens is not None else [7] * int(n_predict)
+        lps = self.logprobs if self.logprobs is not None else [-0.1] * len(toks)
+        return {
+            "tokens": list(toks),
+            "chosen_logprobs": list(lps),
+            "timings": {
+                "prompt_per_second": self.pp,
+                "predicted_per_second": self.tg,
+                "prompt_ms": 10.0,
+                "predicted_ms": 50.0,
+            },
+            "completion_probabilities_len": len(toks),
+            "tokens_len": len(toks),
+        }
+
+
+class HttpCompletionTests(unittest.TestCase):
+    def test_happy_path_extracts_tokens_logprobs_and_timings(self):
+        body = _completion_body([11, 22, 33], [-0.1, -0.2, -0.3], pp=123.5, tg=45.5)
+        with _FixtureServer() as srv:
+            _FixtureHandler.response_queue.append(body)
+            self.assertTrue(V.http_health(srv.base_url))
+            res = V.http_completion(srv.base_url, "hello", 3, seed=42, timeout=5.0)
+            sent = [r for r in _FixtureHandler.requests if r["method"] == "POST"][0]
+            self.assertEqual(sent["path"], "/completion")
+            self.assertEqual(sent["body"]["prompt"], "hello")
+            self.assertEqual(sent["body"]["n_predict"], 3)
+            self.assertEqual(sent["body"]["temperature"], 0)
+            self.assertEqual(sent["body"]["top_k"], 1)
+            self.assertEqual(sent["body"]["seed"], 42)
+            self.assertEqual(sent["body"]["n_probs"], 1)
+            self.assertIs(sent["body"]["cache_prompt"], False)
+        self.assertEqual(res["tokens"], [11, 22, 33])
+        self.assertEqual(res["chosen_logprobs"], [-0.1, -0.2, -0.3])
+        self.assertAlmostEqual(res["timings"]["prompt_per_second"], 123.5)
+        self.assertAlmostEqual(res["timings"]["predicted_per_second"], 45.5)
+        self.assertEqual(res["timings"]["predicted_n"], 3.0)
+
+    def test_missing_timings_raises_loudly(self):
+        body = _completion_body([1, 2], [-0.1, -0.2])
+        del body["timings"]
+        with self.assertRaises(V.CompletionError):
+            V.parse_completion_response(body)
+        with self.assertRaises(V.CompletionError):
+            V.parse_completion_response({"timings": {}, "completion_probabilities": [{"id": 1, "probs": [{"logprob": 0.0}]}]})
+
+    def test_missing_completion_probabilities_raises_loudly(self):
+        body = _completion_body([1, 2], [-0.1, -0.2])
+        del body["completion_probabilities"]
+        with self.assertRaises(V.CompletionError):
+            V.parse_completion_response(body)
+        with self.assertRaises(V.CompletionError):
+            V.parse_completion_response({"timings": {"prompt_per_second": 1, "predicted_per_second": 1,
+                                                     "prompt_ms": 1, "predicted_ms": 1},
+                                         "completion_probabilities": []})
+
+    def test_missing_logprob_raises_loudly(self):
+        body = _completion_body([1, 2], [-0.1, -0.2])
+        body["completion_probabilities"][0]["probs"] = [{}]
+        with self.assertRaises(V.CompletionError):
+            V.parse_completion_response(body)
+
+    def test_llama_server_7635c1fd_completion_probabilities_shape(self):
+        # Live llama-server 7635c1fd emits item['logprob'] and
+        # item['top_logprobs'][0]['logprob'] instead of item['probs'][0]['logprob'].
+        body = {
+            "tokens": [11751, 11, 264],
+            "completion_probabilities": [
+                {"id": 11751, "logprob": -0.0123,
+                 "top_logprobs": [{"id": 11751, "logprob": -0.0123},
+                                  {"id": 99, "logprob": -4.5}]},
+                {"id": 11, "logprob": -0.0456,
+                 "top_logprobs": [{"id": 11, "logprob": -0.0456}]},
+                {"id": 264, "top_logprobs": [{"id": 264, "logprob": -0.0789},
+                                             {"id": 271, "logprob": -3.1}]},
+            ],
+            "timings": {
+                "prompt_per_second": 20.9,
+                "predicted_per_second": 63.5,
+                "prompt_ms": 239.1,
+                "predicted_ms": 991.2,
+                "prompt_n": 5,
+                "predicted_n": 3,
+            },
+        }
+        res = V.parse_completion_response(body)
+        self.assertEqual(res["tokens"], [11751, 11, 264])
+        self.assertEqual(res["chosen_logprobs"], [-0.0123, -0.0456, -0.0789])
+        self.assertEqual(res["completion_probabilities_len"], 3)
+        self.assertAlmostEqual(res["timings"]["predicted_per_second"], 63.5)
+
+        # Mixed legacy + 7635c1fd items in one response.
+        body["completion_probabilities"][2] = {
+            "id": 264, "probs": [{"logprob": -0.0789}]
+        }
+        self.assertEqual(V.parse_completion_response(body)["chosen_logprobs"],
+                         [-0.0123, -0.0456, -0.0789])
+
+        # Direct top-level logprob with no top_logprobs/probs list.
+        body["completion_probabilities"] = [{"id": 11751, "logprob": -0.5}]
+        self.assertEqual(V.parse_completion_response(body)["chosen_logprobs"], [-0.5])
+
+        # Non-finite / non-numeric chosen logprob still fails loudly.
+        body["completion_probabilities"] = [{"id": 11751, "logprob": "nan"}]
+        with self.assertRaises(V.CompletionError):
+            V.parse_completion_response(body)
+
+    def test_daemon_refuses_cli_prompt_flags(self):
+        with tempfile.TemporaryDirectory() as td:
+            args = SimpleNamespace(host="127.0.0.1", backend_arg=[], startup_timeout=1.0,
+                                   timeout=1.0, ring_mib=1280)
+            daemon = V.BackendDaemon("B", "/bin/true", {"launch_args": ["-p", "hello"]}, 0, args, td)
+            with self.assertRaises(V.BackendStartError):
+                daemon.start()
+
+
+class InterleavedBenchTests(unittest.TestCase):
+    def _args(self, mode="full"):
+        return SimpleNamespace(mode=mode, repeats=3, pp_lengths=[64], tg_tokens=[8],
+                               cap_vram_mib=0, ring_mib=1280)
+
+    def _baseline(self):
+        return {"prompts": [{"id": "p1", "prompt_text": "The capital of France is",
+                             "prompt_token_count": 5,
+                             "generated_token_ids": [1, 2, 3, 4],
+                             "chosen_logprobs": [-0.1, -0.2, -0.3, -0.4]}]}
+
+    def test_interleaved_aba_order_and_aggregation(self):
+        self.assertEqual(V.interleaved_order(3), ["A", "B", "A", "A", "B", "A", "A", "B", "A"])
+        args = self._args()
+        da = _FakeDaemon(pp=100.0, tg=40.0)
+        db = _FakeDaemon(pp=200.0, tg=80.0)
+        with tempfile.TemporaryDirectory() as td:
+            res = V.run_bench(args, {"A": da, "B": db}, self._baseline(), td)
+        self.assertTrue(res["pass"], res["failures"])
+        self.assertEqual(len(res["cases"]), 3)
+        self.assertEqual(len(da.calls), 3 * 6)
+        self.assertEqual(len(db.calls), 3 * 3)
+        self.assertEqual(set(res["cases"].keys()), {"pp_m64", "pp_p1", "tg_n8"})
+        for rec in res["cases"].values():
+            labels = [r["label"] for r in rec["runs"]]
+            self.assertEqual(labels, ["A", "B", "A"] * 3)
+            self.assertEqual(rec["summary"]["A"]["n"], 6)
+            self.assertEqual(rec["summary"]["B"]["n"], 3)
+            self.assertAlmostEqual(rec["summary"]["B_over_A"], 2.0)
+            for run in rec["runs"]:
+                self.assertTrue(run["ok"])
+                self.assertIn("timings", run)
+                self.assertNotIn("elapsed_s", run)
+        self.assertAlmostEqual(res["pp"]["pp_m64"]["B"]["median_tok_s"], 200.0)
+        self.assertAlmostEqual(res["tg"]["tg_n8"]["B"]["median_tok_s"], 80.0)
+        phase_tok_s, phase_elapsed_s = V.bench_phase_metrics(args, res)
+        self.assertAlmostEqual(phase_tok_s["pp"], 200.0)
+        self.assertAlmostEqual(phase_tok_s["tg"], 80.0)
+        self.assertAlmostEqual(phase_elapsed_s["pp"], 0.01)
+        self.assertAlmostEqual(phase_elapsed_s["tg"], 0.05)
+
+    def test_completion_error_marks_bench_failed(self):
+        args = self._args()
+        da = _FakeDaemon(pp=100.0, tg=40.0)
+        db = _FakeDaemon(error="boom")
+        with tempfile.TemporaryDirectory() as td:
+            res = V.run_bench(args, {"A": da, "B": db}, self._baseline(), td)
+        self.assertFalse(res["pass"])
+        self.assertTrue(any("boom" in f for f in res["failures"]))
+        self.assertNotIn("B", res["pp"]["pp_m64"])
+        self.assertEqual(res["pp"]["pp_m64"]["A"]["n"], 6)
+
+
+class ParityTests(unittest.TestCase):
+    def _baseline(self, ids=None, lps=None):
+        return {"prompts": [{
+            "id": "p1", "prompt_text": "prompt",
+            "generated_token_ids": ids if ids is not None else [1, 2, 3, 4],
+            "chosen_logprobs": lps if lps is not None else [-0.1, -0.2, -0.3, -0.4],
+        }]}
+
+    def test_exact_parity_pass(self):
+        args = SimpleNamespace(mode="full")
+        daemon = _FakeDaemon(tokens=[1, 2, 3, 4], logprobs=[-0.1, -0.2, -0.3, -0.4])
+        res = V.run_parity(args, daemon, self._baseline())
+        self.assertTrue(res["pass"], res["failures"])
+        self.assertEqual(daemon.calls, [("prompt", 4)])
+        p = res["prompts"][0]
+        self.assertTrue(p["exact_token_match"])
+        self.assertTrue(p["logprob_ok"])
+        self.assertAlmostEqual(p["max_abs_chosen_logprob_diff"], 0.0)
+        self.assertEqual(p["actual_token_count"], 4)
+
+    def test_token_mismatch_fails(self):
+        args = SimpleNamespace(mode="full")
+        daemon = _FakeDaemon(tokens=[1, 9, 3, 4], logprobs=[-0.1, -0.2, -0.3, -0.4])
+        res = V.run_parity(args, daemon, self._baseline())
+        self.assertFalse(res["pass"])
+        p = res["prompts"][0]
+        self.assertFalse(p["exact_token_match"])
+        self.assertEqual(p["matched_tokens"], 3)
+        self.assertTrue(any("first_diff=1" in f for f in res["failures"]))
+
+    def test_length_mismatch_fails_without_slice_masking(self):
+        args = SimpleNamespace(mode="full")
+        for toks in ([1, 2, 3], [1, 2, 3, 4, 5]):
+            daemon = _FakeDaemon(tokens=toks, logprobs=[-0.1] * len(toks))
+            res = V.run_parity(args, daemon, self._baseline())
+            self.assertFalse(res["pass"])
+            self.assertTrue(any("length mismatch" in f for f in res["failures"]))
+            self.assertFalse(res["prompts"][0]["exact_token_match"])
+            self.assertFalse(res["prompts"][0]["logprob_ok"])
+
+    def test_logprob_bound_full_vs_cap(self):
+        lps = [-0.1, -0.2, -0.3, -0.4]
+        offset = [-0.1, -0.2, -0.33, -0.4]  # max abs diff 0.03
+        base = self._baseline(lps=lps)
+        daemon = _FakeDaemon(tokens=[1, 2, 3, 4], logprobs=offset)
+        full = V.run_parity(SimpleNamespace(mode="full"), daemon, base)
+        self.assertFalse(full["pass"])
+        self.assertFalse(full["prompts"][0]["logprob_ok"])
+        self.assertAlmostEqual(full["prompts"][0]["max_abs_chosen_logprob_diff"], 0.03, places=6)
+        cap = V.run_parity(SimpleNamespace(mode="cap"), daemon, base)
+        self.assertTrue(cap["pass"], cap["failures"])
+        self.assertTrue(cap["prompts"][0]["logprob_ok"])
+
+
+class MoeAndRooflineTests(unittest.TestCase):
+    def test_moe_hit_pct_uses_bytes_and_estimate(self):
+        raw = {
+            "global_hit_count": 75, "global_hit_bytes": 7500,
+            "global_hit_pct_bytes": 99.0, "per_gpu_hit_pct": [50.0, 100.0],
+            "h2d_miss_bytes": 2500, "exposed_h2d_ms": 1.0,
+        }
+        out = V.normalize_moe_record(raw)
+        self.assertAlmostEqual(out["global_hit_pct_bytes"], 75.0)
+        self.assertEqual(out["global_hit_pct_bytes_method"], "computed_hit_over_total_bytes")
+        self.assertAlmostEqual(out["global_hit_pct_count"], 75.0)
+        self.assertEqual(out["global_hit_pct_count_method"], "estimated_from_avg_hit_bytes")
+        self.assertEqual(out["per_gpu_hit_pct"], [50.0, 100.0])
+        self.assertEqual(out["local_per_gpu_hit_pct"], [50.0, 100.0])
+        self.assertEqual(out["global_hit_count"], 75)
+        self.assertEqual(out["h2d_miss_bytes"], 2500)
+        self.assertEqual(out["exposed_pcie_h2d_ms"], 1.0)
+
+        explicit = dict(raw, global_miss_count=25)
+        out2 = V.normalize_moe_record(explicit)
+        self.assertAlmostEqual(out2["global_hit_pct_count"], 75.0)
+        self.assertEqual(out2["global_hit_pct_count_method"], "hit_count_over_hit_plus_miss_count")
+        self.assertEqual(out2["miss_count_est"], 25)
+
+        zero = V.normalize_moe_record({"global_hit_count": 0, "global_hit_bytes": 0, "h2d_miss_bytes": 0})
+        self.assertEqual(zero["global_hit_pct_count"], 0.0)
+        self.assertEqual(zero["global_hit_pct_bytes"], 0.0)
+
+    def test_verbatim_c5_obs_moe_line_fixture(self):
+        # Verbatim C5 fprintf layout from patches/ggml_t4x2_hooks.patch (145f6e5).
+        line = ('T4X2_OBS_MOE {"tg_hits":100,"tg_misses":20,"tg_miss_bytes":12800,'
+                '"pp_hits":60,"pp_misses":20,"pp_miss_bytes":12800,'
+                '"global_hits":160,"global_misses":40,'
+                '"global_hit_pct_count":80.00,"global_hit_pct_bytes":75.00,'
+                '"per_gpu_hit_pct":[82.50,77.50],"h2d_miss_bytes":25600,'
+                '"cpu_experts":4,"exposed_h2d_ms":1.250}')
+        parsed = V.parse_backend_output("prefix log line\n" + line + "\n")
+        self.assertEqual(len(parsed["moe"]), 1)
+        raw = parsed["moe"][0]
+        expected_raw = {
+            "tg_hits": 100, "tg_misses": 20, "tg_miss_bytes": 12800,
+            "pp_hits": 60, "pp_misses": 20, "pp_miss_bytes": 12800,
+            "global_hits": 160, "global_misses": 40,
+            "global_hit_pct_count": 80.0, "global_hit_pct_bytes": 75.0,
+            "per_gpu_hit_pct": [82.5, 77.5], "h2d_miss_bytes": 25600,
+            "cpu_experts": 4, "exposed_h2d_ms": 1.25,
+        }
+        self.assertEqual(raw, expected_raw)
+        norm = V.normalize_moe_record(raw)
+        self.assertEqual(norm["global_hits"], 160)
+        self.assertEqual(norm["global_hit_count"], 160)
+        self.assertEqual(norm["global_misses"], 40)
+        self.assertEqual(norm["miss_count_est"], 40)
+        self.assertAlmostEqual(norm["global_hit_pct_count"], 80.0)
+        self.assertEqual(norm["global_hit_pct_count_method"], "reported")
+        self.assertAlmostEqual(norm["global_hit_pct_bytes"], 75.0)
+        self.assertEqual(norm["global_hit_pct_bytes_method"], "reported")
+        self.assertEqual(norm["global_hit_bytes"], 76800)  # derived from 75% + 25600 miss bytes
+        self.assertEqual(norm["tg_hits"], 100)
+        self.assertEqual(norm["tg_misses"], 20)
+        self.assertEqual(norm["tg_miss_bytes"], 12800)
+        self.assertEqual(norm["pp_hits"], 60)
+        self.assertEqual(norm["pp_misses"], 20)
+        self.assertEqual(norm["pp_miss_bytes"], 12800)
+        self.assertEqual(norm["cpu_experts"], 4)
+        self.assertEqual(norm["per_gpu_hit_pct"], [82.5, 77.5])
+        self.assertEqual(norm["h2d_miss_bytes"], 25600)
+        self.assertAlmostEqual(norm["exposed_h2d_ms"], 1.25)
+        self.assertAlmostEqual(norm["exposed_pcie_h2d_ms"], 1.25)
+        recs = V.build_step_profiles(
+            [raw], {"pp": 200.0, "tg": 50.0},
+            {"active_bytes_gb_per_token": 2.6262, "flops_per_token": 5.893e9, "source": "test"},
+            {"pp": 0.01, "tg": 1.0}, source="fixture")
+        self.assertEqual([r["phase"] for r in recs], ["pp", "tg"])
+        for rec in recs:
+            self.assertAlmostEqual(rec["global_hit_pct_count"], 80.0)
+            self.assertAlmostEqual(rec["global_hit_pct_bytes"], 75.0)
+            self.assertEqual(rec["per_gpu_hit_pct"], [82.5, 77.5])
+            self.assertEqual(rec["tg_hits"], 100)
+            self.assertEqual(rec["pp_miss_bytes"], 12800)
+            self.assertEqual(rec["cpu_experts"], 4)
+            self.assertAlmostEqual(rec["exposed_pcie_h2d_ms"], 1.25)
+            self.assertEqual(rec["h2d_miss_bytes"], 25600)
+
+    def test_roofline_math(self):
+        ro = V.compute_roofline_metrics(
+            "tg", tok_s=50.0, active_bytes_gb_per_token=2.6262, flops_per_token=5.893e9,
+            h2d_miss_bytes=12340000, exposed_pcie_h2d_ms=0.8, elapsed_s=2.0)
+        self.assertEqual(ro["roofs"]["dual_gddr6_gb_s"], 554.93)
+        self.assertEqual(ro["roofs"]["dual_fp16_tflops"], 41.95)
+        self.assertEqual(ro["roofs"]["pcie_gen3_gb_s"], 12.34)
+        bw = 2.6262 * 50.0
+        self.assertAlmostEqual(ro["achieved_bw_gb_s"], bw)
+        self.assertAlmostEqual(ro["gddr6_dual_utilization_pct"], 100.0 * bw / 554.93)
+        tf = 5.893e9 * 50.0 / 1e12
+        self.assertAlmostEqual(ro["achieved_tflops"], tf)
+        self.assertAlmostEqual(ro["fp16_dual_utilization_pct"], 100.0 * tf / 41.95)
+        self.assertAlmostEqual(ro["h2d_nominal_ms_at_roof"], 1.0)
+        self.assertAlmostEqual(ro["h2d_hidden_estimate_ms"], 0.2)
+        self.assertAlmostEqual(ro["h2d_exposed_fraction_of_nominal_pct"], 80.0)
+        self.assertAlmostEqual(ro["pcie_effective_gb_s"], 12340000 / 2.0 / 1e9)
+        self.assertAlmostEqual(ro["pcie_gen3_utilization_pct"], 100.0 * (12340000 / 2.0 / 1e9) / 12.34)
+        self.assertEqual(ro["pcie_utilization_method"], "wall_elapsed")
+
+        ro_exposed = V.compute_roofline_metrics(
+            "pp", tok_s=None, active_bytes_gb_per_token=2.6262, flops_per_token=5.893e9,
+            h2d_miss_bytes=12340000, exposed_pcie_h2d_ms=1.0, elapsed_s=None)
+        self.assertIsNone(ro_exposed["achieved_bw_gb_s"])
+        self.assertAlmostEqual(ro_exposed["pcie_effective_gb_s"], 12.34)
+        self.assertAlmostEqual(ro_exposed["pcie_gen3_utilization_pct"], 100.0)
+        self.assertEqual(ro_exposed["pcie_utilization_method"], "exposed_window")
+
+    def test_model_physics_lookup_qwen_and_nemochonk(self):
+        oracles = SCRIPT_DIR.parent / "oracles"
+        qwen = json.loads((oracles / "qwen36_oracle_summary.json").read_text())
+        nemo = json.loads((oracles / "nemochonk_iq2s_oracle_summary.json").read_text())
+        args_q = SimpleNamespace(active_bytes_gb_per_token=0.0, flops_per_token=0.0, model="qwen36")
+        phys_q = V.load_model_physics(args_q, {"path": "q.json", "data": qwen})
+        self.assertAlmostEqual(phys_q["active_bytes_gb_per_token"], 2.6262)
+        self.assertAlmostEqual(phys_q["flops_per_token"], 5.893e9)
+        self.assertTrue(phys_q["source"].startswith("configs.models."))
+        args_n = SimpleNamespace(active_bytes_gb_per_token=0.0, flops_per_token=0.0, model="nemochonk")
+        phys_n = V.load_model_physics(args_n, {"path": "n.json", "data": nemo})
+        self.assertAlmostEqual(phys_n["active_bytes_gb_per_token"], 3.0964)
+        self.assertIsNone(phys_n["flops_per_token"])
+
+    def test_step_profiles_jsonl_pp_tg(self):
+        physics = {"active_bytes_gb_per_token": 2.6262, "flops_per_token": 5.893e9,
+                   "source": "test"}
+        moe_lines = [
+            {"phase": "pp", "global_hit_count": 3, "global_hit_bytes": 3000,
+             "h2d_miss_bytes": 1000, "per_gpu_hit_pct": [75.0, 75.0], "exposed_h2d_ms": 0.01},
+            {"phase": "tg", "global_hit_count": 9, "global_hit_bytes": 9000,
+             "h2d_miss_bytes": 1000, "per_gpu_hit_pct": [90.0, 90.0], "exposed_h2d_ms": 0.02},
+        ]
+        recs = V.build_step_profiles(moe_lines, {"pp": 200.0, "tg": 50.0}, physics,
+                                     {"pp": 0.01, "tg": 1.0}, source="test")
+        self.assertEqual([r["phase"] for r in recs], ["pp", "tg"])
+        for rec in recs:
+            self.assertEqual(rec["event"], "step_profile")
+            self.assertEqual(rec["schema"], "t4x2_step_profile_v1")
+            self.assertTrue(rec["moe_telemetry_present"])
+            self.assertEqual(rec["global_hit_pct_count_method"], "estimated_from_avg_hit_bytes")
+            self.assertIn("roofline", rec)
+        self.assertAlmostEqual(recs[0]["global_hit_pct_bytes"], 75.0)
+        self.assertAlmostEqual(recs[1]["global_hit_pct_bytes"], 90.0)
+        self.assertAlmostEqual(recs[0]["roofline"]["achieved_bw_gb_s"], 2.6262 * 200.0)
+        self.assertAlmostEqual(recs[1]["roofline"]["achieved_bw_gb_s"], 2.6262 * 50.0)
+        with tempfile.TemporaryDirectory() as td:
+            path = V.write_step_profiles(td, recs)
+            lines = Path(path).read_text().splitlines()
+            self.assertEqual(len(lines), 2)
+            self.assertEqual([json.loads(line)["phase"] for line in lines], ["pp", "tg"])
+        # Unphased destructor snapshot is mapped to both pp and tg.
+        unphased = V.build_step_profiles(
+            [{"global_hit_count": 1, "global_hit_bytes": 100, "h2d_miss_bytes": 0}],
+            {"pp": 10.0, "tg": 5.0}, physics, {}, source="log")
+        self.assertEqual([r["phase"] for r in unphased], ["pp", "tg"])
+
+
+class TeardownTests(unittest.TestCase):
+    def test_gpu_teardown_bar_and_target(self):
+        gpu = SimpleNamespace(available=True, peak_mib={0: 1000.0, 1: 900.0}, samples=7)
+        post_zero = {0: {"used_mib": 0.0, "total_mib": 15000.0},
+                     1: {"used_mib": 0.0, "total_mib": 15000.0}}
+        res = V.gpu_teardown_check(gpu, post_zero, False)
+        self.assertTrue(res["pass"])
+        self.assertTrue(res["within_hard_bar"])
+        self.assertTrue(res["at_target_0_0"])
+        self.assertEqual(res["post_teardown_mib"], {"0": 0.0, "1": 0.0})
+        self.assertEqual(res["peak_mib"], {"0": 1000.0, "1": 900.0})
+
+        post_bar = {0: {"used_mib": 256.0, "total_mib": 15000.0},
+                    1: {"used_mib": 128.0, "total_mib": 15000.0}}
+        res_bar = V.gpu_teardown_check(gpu, post_bar, False)
+        self.assertTrue(res_bar["pass"])
+        self.assertTrue(res_bar["within_hard_bar"])
+        self.assertFalse(res_bar["at_target_0_0"])
+
+        post_over = {0: {"used_mib": 256.5, "total_mib": 15000.0},
+                     1: {"used_mib": 0.0, "total_mib": 15000.0}}
+        res_over = V.gpu_teardown_check(gpu, post_over, False)
+        self.assertFalse(res_over["pass"])
+        self.assertFalse(res_over["within_hard_bar"])
+
+        gpu_off = SimpleNamespace(available=False, peak_mib={}, samples=0)
+        self.assertTrue(V.gpu_teardown_check(gpu_off, {}, True)["pass"])
+        self.assertFalse(V.gpu_teardown_check(gpu_off, {}, False)["pass"])
+
+    def test_cgroup_oom_kill_zero_gate(self):
+        self.assertTrue(V.cgroup_oom_ok({"available": True, "oom_kill": 0}, False))
+        self.assertFalse(V.cgroup_oom_ok({"available": True, "oom_kill": 1}, True))
+        self.assertTrue(V.cgroup_oom_ok({"available": False, "oom_kill": None}, True))
+        self.assertFalse(V.cgroup_oom_ok({"available": False, "oom_kill": None}, False))
+
+
+class DumpLayerTests(unittest.TestCase):
+    def test_resident_and_spilled_numeric_bounds(self):
+        resident_ok = V.evaluate_dump_record(
+            {"layer": 0, "residency": "resident", "nan_count": 0, "inf_count": 0,
+             "relative_l2": 0.001, "max_abs_diff": 0.0005}, "resident")
+        self.assertTrue(resident_ok["pass"], resident_ok["failures"])
+        self.assertEqual(resident_ok["max_abs_limit"], 1e-3)
+
+        resident_bad = V.evaluate_dump_record(
+            {"layer": 0, "residency": "resident", "nan_count": 0, "inf_count": 0,
+             "relative_l2": 0.001, "max_abs_diff": 0.002}, "resident")
+        self.assertFalse(resident_bad["pass"])
+        self.assertTrue(any("max_abs" in f for f in resident_bad["failures"]))
+
+        spilled_ok = V.evaluate_dump_record(
+            {"layer": 1, "residency": "spilled", "nan_count": 0, "inf_count": 0,
+             "relative_l2": 0.004, "max_abs_diff": 0.04}, "spilled")
+        self.assertTrue(spilled_ok["pass"], spilled_ok["failures"])
+        self.assertEqual(spilled_ok["max_abs_limit"], 5e-2)
+        spilled_bad = V.evaluate_dump_record(
+            {"layer": 1, "residency": "spilled", "nan_count": 0, "inf_count": 0,
+             "relative_l2": 0.004, "max_abs_diff": 0.06}, "spilled")
+        self.assertFalse(spilled_bad["pass"])
+        # Resident bound is stricter than spilled for the same tensor.
+        same_as_resident = V.evaluate_dump_record(
+            {"layer": 1, "residency": "resident", "nan_count": 0, "inf_count": 0,
+             "relative_l2": 0.004, "max_abs_diff": 0.04}, "resident")
+        self.assertFalse(same_as_resident["pass"])
+
+        rel_bad = V.evaluate_dump_record(
+            {"layer": 2, "residency": "spilled", "nan_count": 0, "inf_count": 0,
+             "relative_l2": 0.02, "max_abs_diff": 0.001}, "spilled")
+        self.assertFalse(rel_bad["pass"])
+        self.assertTrue(any("relative_L2" in f for f in rel_bad["failures"]))
+
+    def test_nonfinite_and_error_flags_fail(self):
+        nan = V.evaluate_dump_record(
+            {"layer": 0, "residency": "spilled", "nan_count": 1, "inf_count": 0,
+             "relative_l2": 0.0, "max_abs_diff": 0.0}, "spilled")
+        self.assertFalse(nan["pass"])
+        self.assertFalse(nan["nan_inf_ok"])
+        inf = V.evaluate_dump_record(
+            {"layer": 0, "residency": "spilled", "nan_count": 0, "inf_count": 2,
+             "relative_l2": 0.0, "max_abs_diff": 0.0}, "spilled")
+        self.assertFalse(inf["pass"])
+        self.assertFalse(inf["nan_inf_ok"])
+        err = V.evaluate_dump_record(
+            {"layer": 3, "residency": "spilled", "ok": True, "error": "bad tap",
+             "relative_l2": 0.0, "max_abs_diff": 0.0}, "spilled")
+        self.assertFalse(err["pass"])
+        self.assertTrue(any("error=" in f for f in err["failures"]))
+
+    def test_ref_parity_diff_and_length_mismatch(self):
+        actual = {"layer": 0, "values": [10.0, 20.0]}
+        ref_ok = {"layer": 0, "values": [10.0, 20.04]}
+        spilled = V.evaluate_dump_record(actual, "spilled", ref_ok)
+        self.assertTrue(spilled["pass"], spilled["failures"])
+        self.assertAlmostEqual(spilled["max_abs"], 0.04, places=6)
+        self.assertTrue(spilled["relative_L2"] <= 1e-2)
+        resident = V.evaluate_dump_record(actual, "resident", ref_ok)
+        self.assertFalse(resident["pass"])
+        self.assertTrue(any("max_abs" in f for f in resident["failures"]))
+
+        ref_len = {"layer": 0, "values": [10.0, 20.0, 30.0]}
+        bad_len = V.evaluate_dump_record(actual, "spilled", ref_len)
+        self.assertFalse(bad_len["pass"])
+        self.assertTrue(any("length mismatch" in f for f in bad_len["failures"]))
+
+        embedded = V.evaluate_dump_record(
+            {"layer": 2, "residency": "spilled", "values": [1.0, 2.0], "reference": [1.0, 2.001]},
+            "spilled")
+        self.assertTrue(embedded["pass"], embedded["failures"])
+
+    def test_collect_layer_dumps_files_and_ref_parity(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            cand_dir = td_path / "cand"
+            ok_dir = td_path / "ref_ok"
+            bad_dir = td_path / "ref_bad"
+            cand_dir.mkdir()
+            ok_dir.mkdir()
+            bad_dir.mkdir()
+            (cand_dir / "layer_0.jsonl").write_text(json.dumps(
+                {"layer": 0, "residency": "spilled", "ok": True, "nan_count": 0, "inf_count": 0,
+                 "relative_l2": 0.002, "max_abs_diff": 0.03}) + "\n")
+            (ok_dir / "layer_0.jsonl").write_text(json.dumps({"layer": 0, "residency": "spilled"}) + "\n")
+            (bad_dir / "layer_0.jsonl").write_text(json.dumps({"layer": 7, "residency": "spilled"}) + "\n")
+            args_ok = SimpleNamespace(mode="cap", dump_layer=str(cand_dir), dump_layer_ref=str(ok_dir))
+            res_ok = V.collect_layer_dumps(args_ok, td, [])
+            self.assertTrue(res_ok["pass"], res_ok["failures"])
+            self.assertEqual(res_ok["checked"], 1)
+            self.assertTrue(res_ok["nan_inf_zero"])
+            args_bad = SimpleNamespace(mode="cap", dump_layer=str(cand_dir), dump_layer_ref=str(bad_dir))
+            res_bad = V.collect_layer_dumps(args_bad, td, [])
+            self.assertFalse(res_bad["pass"])
+            self.assertTrue(any("no matching reference dump" in f for f in res_bad["failures"]))
+
+            obs_dir = td_path / "obs"
+            obs_dir.mkdir()
+            (obs_dir / "layer_dump.jsonl").write_text(json.dumps(
+                {"layer": 4, "residency": "resident", "ok": True, "nan_count": 0, "inf_count": 0,
+                 "relative_l2": 0.001, "max_abs_diff": 0.0002}) + "\n")
+            args_scan = SimpleNamespace(mode="full", dump_layer="", dump_layer_ref="")
+            res_scan = V.collect_layer_dumps(args_scan, str(obs_dir), [])
+            self.assertTrue(res_scan["pass"], res_scan["failures"])
+            self.assertEqual(res_scan["checked"], 1)
+
+            args_missing = SimpleNamespace(mode="full", dump_layer=str(td_path / "nope.jsonl"),
+                                           dump_layer_ref="")
+            res_missing = V.collect_layer_dumps(args_missing, str(obs_dir), [])
+            self.assertFalse(res_missing["pass"])
+            self.assertTrue(any("no layer dump found" in f for f in res_missing["failures"]))
+
+
+class LaunchResolutionTests(unittest.TestCase):
+    def _args(self, **kw):
+        base = dict(t4x2_engine="", model_path="", moe_cache_mib=0, split_mode="auto",
+                    p2p="auto", mode="full", ring_mib=1280, cap_vram_mib=0,
+                    dry_run=True, timeout=10.0)
+        base.update(kw)
+        return SimpleNamespace(**base)
+
+    def _oracle(self):
+        return {"path": "oracle.json", "data": {"model_filename": "model.gguf",
+                                                "architecture": "qwen35moe"}}
+
+    def test_full_vram_has_no_moe_cache_flags_or_env(self):
+        launch = V.resolve_launch(self._args(), self._oracle(), "/tmp", cap_mib=0)
+        self.assertFalse(launch["has_spill"])
+        self.assertEqual(launch["split_mode"], "layer")
+        self.assertIn("-ngl", launch["launch_args"])
+        self.assertNotIn("-cmoe", launch["launch_args"])
+        self.assertNotIn("--moe-cache-size", launch["launch_args"])
+        self.assertNotIn("T4X2_MOE_CACHE_ENABLE", launch["env"])
+        self.assertEqual(launch["env"], {})
+        # Proven sm_75 flags and equal dual-GPU split are always present.
+        args = launch["launch_args"]
+        for pair in (("-t", "4"), ("-fa", "on"), ("-ctk", "f16"), ("-ctv", "f16"),
+                     ("-ub", "1024"), ("-b", "2048"), ("-ts", "1,1")):
+            self.assertIn(pair[0], args)
+            self.assertEqual(args[args.index(pair[0]) + 1], pair[1])
+        p2p_launch = V.resolve_launch(self._args(p2p="on"), self._oracle(), "/tmp", cap_mib=0)
+        self.assertFalse(p2p_launch["has_spill"])
+        self.assertEqual(p2p_launch["split_mode"], "tensor")
+        self.assertNotIn("-cmoe", p2p_launch["launch_args"])
+        self.assertEqual(p2p_launch["launch_args"][p2p_launch["launch_args"].index("-ts") + 1], "1,1")
+
+    def test_spill_regime_uses_layer_cmoe_and_pin_env(self):
+        # Local/non-/kaggle/input model path -> mmap + DIRECT_IO=1 (avoid cgroup heap bloat).
+        launch = V.resolve_launch(self._args(mode="cap"), self._oracle(), "/tmp", cap_mib=20000)
+        self.assertTrue(launch["has_spill"])
+        self.assertEqual(launch["split_mode"], "layer")
+        args = launch["launch_args"]
+        for pair in (("--split-mode", "layer"), ("-cmoe", None), ("-lm", "mmap"),
+                     ("-ts", "1,1"), ("--moe-cache-cpu-share", "0"), ("--moe-cache-size", "1024")):
+            self.assertIn(pair[0], args)
+            if pair[1] is not None:
+                self.assertEqual(args[args.index(pair[0]) + 1], pair[1])
+        self.assertEqual(launch["env"]["T4X2_MOE_CACHE_ENABLE"], "1")
+        self.assertEqual(launch["env"]["T4X2_PIN_CAP_MIB"], "1792")
+        self.assertEqual(launch["env"]["LLAMA_MOE_CACHE_DIRECT_IO"], "1")
+        self.assertEqual(launch["pin_cap_mib"], 1792)
+        # /kaggle/input model path -> -lm none + DIRECT_IO=0 (avoid fuse.gcsfuse O_DIRECT hang).
+        kaggle_args = self._args(mode="cap", model_path="/kaggle/input/models/Qwen.gguf")
+        kaggle_launch = V.resolve_launch(kaggle_args, self._oracle(), "/tmp", cap_mib=20000)
+        kargs = kaggle_launch["launch_args"]
+        self.assertEqual(kargs[kargs.index("-lm") + 1], "none")
+        self.assertEqual(kaggle_launch["env"]["LLAMA_MOE_CACHE_DIRECT_IO"], "0")
+        self.assertEqual(kargs[kargs.index("-ts") + 1], "1,1")
+        override = V.resolve_launch(self._args(mode="cap", moe_cache_mib=512),
+                                    self._oracle(), "/tmp", cap_mib=20000)
+        self.assertEqual(override["moe_cache_mib"], 512)
+        self.assertEqual(override["launch_args"][override["launch_args"].index("--moe-cache-size") + 1], "512")
+        high_ring = V.resolve_launch(self._args(mode="cap", ring_mib=1536),
+                                     self._oracle(), "/tmp", cap_mib=20000)
+        self.assertEqual(high_ring["env"]["T4X2_PIN_CAP_MIB"], "1536")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -1,0 +1,5590 @@
+{
+ "schema": "m2_qwen36_live_e2e_v1",
+ "captured_at_utc": "2026-12-29T13:45:00Z",
+ "host": "e93da92301fb",
+ "model_path": "/kaggle/input/datasets/zainzulu/qwen3-6-35b-a3b-gguf/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
+ "oracle_path": "/tmp/t4x2-src/oracles/qwen36_oracle_summary.json",
+ "model_sha256_verified": "ac0e2c1189e055faa36eff361580e79c5bd6f8e76bffb4ce547f167d53e31a61  /kaggle/input/datasets/zainzulu/qwen3-6-35b-a3b-gguf/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
+ "patched_bin": "/tmp/t4x2-bin/patched/llama-server",
+ "stock_bin": "/tmp/t4x2-bin/stock/llama-server",
+ "cells": {
+  "full_parity": {
+   "cell": "full",
+   "args": [
+    "/tmp/t4x2-bin/patched/llama-server",
+    "-m",
+    "/kaggle/input/datasets/zainzulu/qwen3-6-35b-a3b-gguf/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
+    "-sm",
+    "tensor",
+    "-ts",
+    "1,1",
+    "-ngl",
+    "99",
+    "-c",
+    "4096",
+    "-fa",
+    "on",
+    "-ctk",
+    "f16",
+    "-ctv",
+    "f16",
+    "-t",
+    "4",
+    "-tb",
+    "4",
+    "-b",
+    "2048",
+    "-ub",
+    "1024",
+    "-lm",
+    "mmap",
+    "-lv",
+    "4",
+    "--host",
+    "127.0.0.1",
+    "--port",
+    "60837"
+   ],
+   "started": true,
+   "prompts": [
+    {
+     "id": "p1_short",
+     "expected_token_count": 64,
+     "actual_token_count": 64,
+     "matched_tokens": 64,
+     "exact_token_match": true,
+     "exact_token_match_vs_full": true,
+     "max_abs_chosen_logprob_diff": 3.564184539794901e-05,
+     "max_abs_chosen_logprob_diff_vs_full": 3.564184539794901e-05,
+     "max_abs_limit": 0.02,
+     "logprob_ok": true,
+     "logprob_ok_vs_full": true,
+     "timings": {
+      "cache_n": 0,
+      "prompt_n": 5,
+      "prompt_ms": 239.139,
+      "prompt_per_token_ms": 47.8278,
+      "prompt_per_second": 20.908342010295268,
+      "predicted_n": 64,
+      "predicted_ms": 991.248,
+      "predicted_per_token_ms": 15.73409523809524,
+      "predicted_per_second": 63.55624424967313
+     },
+     "first10": [
+      11751,
+      11,
+      264,
+      3177,
+      34756,
+      364,
+      1141,
+      25438,
+      57902,
+      1680
+     ]
+    },
+    {
+     "id": "p2_math",
+     "expected_token_count": 64,
+     "actual_token_count": 64,
+     "matched_tokens": 64,
+     "exact_token_match": true,
+     "exact_token_match_vs_full": true,
+     "max_abs_chosen_logprob_diff": 4.7699571228410065e-06,
+     "max_abs_chosen_logprob_diff_vs_full": 4.7699571228410065e-06,
+     "max_abs_limit": 0.02,
+     "logprob_ok": true,
+     "logprob_ok_vs_full": true,
+     "timings": {
+      "cache_n": 0,
+      "prompt_n": 18,
+      "prompt_ms": 355.632,
+      "prompt_per_token_ms": 19.757333333333335,
+      "prompt_per_second": 50.6141179646376,
+      "predicted_n": 64,
+      "predicted_ms": 898.401,
+      "predicted_per_token_ms": 14.260333333333332,
+      "predicted_per_second": 70.1245880180454
+     },
+     "first10": [
+      271,
+      248068,
+      271,
+      248069,
+      271,
+      1206,
+      12204,
+      393,
+      16,
+      22
+     ]
+    },
+    {
+     "id": "p3_code",
+     "expected_token_count": 64,
+     "actual_token_count": 64,
+     "matched_tokens": 64,
+     "exact_token_match": true,
+     "exact_token_match_vs_full": true,
+     "max_abs_chosen_logprob_diff": 1.0683566283864465e-06,
+     "max_abs_chosen_logprob_diff_vs_full": 1.0683566283864465e-06,
+     "max_abs_limit": 0.02,
+     "logprob_ok": true,
+     "logprob_ok_vs_full": true,
+     "timings": {
+      "cache_n": 0,
+      "prompt_n": 28,
+      "prompt_ms": 221.346,
+      "prompt_per_token_ms": 7.905214285714286,
+      "prompt_per_second": 126.49878470810404,
+      "predicted_n": 64,
+      "predicted_ms": 893.831,
+      "predicted_per_token_ms": 14.187793650793651,
+      "predicted_per_second": 70.48312264846487
+     },
+     "first10": [
+      2416,
+      18,
+      17,
+      516,
+      2341,
+      15387,
+      18,
+      17,
+      8228,
+      18
+     ]
+    }
+   ],
+   "determinism": null,
+   "startup_s": 10.58,
+   "vram_ready": [
+    {
+     "index": 0,
+     "total_mib": 15360,
+     "used_mib": 10971,
+     "free_mib": 3941
+    },
+    {
+     "index": 1,
+     "total_mib": 15360,
+     "used_mib": 10971,
+     "free_mib": 3941
+    }
+   ],
+   "cgroup_ready": {
+    "memory_current": 31977320448,
+    "memory_max": 32212254720,
+    "events": {
+     "low": 0,
+     "high": 0,
+     "max": 440240,
+     "oom": 0,
+     "oom_kill": 0,
+     "oom_group_kill": 0
+    },
+    "oom_kill": 0,
+    "stat": {
+     "anon": 1179271168,
+     "file": 30520836096,
+     "inactive_file": 4492701696,
+     "active_file": 25944350720
+    }
+   },
+   "max_abs_limit": 0.02,
+   "failures": [],
+   "pass": true,
+   "stop": {
+    "exit_code": 0,
+    "vram_final": [
+     {
+      "index": 0,
+      "total_mib": 15360,
+      "used_mib": 0,
+      "free_mib": 14912
+     },
+     {
+      "index": 1,
+      "total_mib": 15360,
+      "used_mib": 0,
+      "free_mib": 14912
+     }
+    ],
+    "at_target_0_0": true,
+    "residual_llama_procs": [],
+    "cgroup_final": {
+     "memory_current": 30986559488,
+     "memory_max": 32212254720,
+     "events": {
+      "low": 0,
+      "high": 0,
+      "max": 442024,
+      "oom": 0,
+      "oom_kill": 0,
+      "oom_group_kill": 0
+     },
+     "oom_kill": 0,
+     "stat": {
+      "anon": 495091712,
+      "file": 30223896576,
+      "inactive_file": 4221300736,
+      "active_file": 26002595840
+     }
+    },
+    "peak_mib": [
+     10997,
+     10997
+    ],
+    "rss_peak_kb": 22091288,
+    "rss_hwm_kb": null
+   },
+   "boot_lines": [
+    "0.09.992.336 I cmn  common_init_: warming up the model with an empty run - please wait ... (--no-warmup to disable)"
+   ],
+   "obs_moe": []
+  },
+  "cap_parity": {
+   "cell": "cap",
+   "args": [
+    "/tmp/t4x2-bin/patched/llama-server",
+    "-m",
+    "/kaggle/input/datasets/zainzulu/qwen3-6-35b-a3b-gguf/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
+    "-cmoe",
+    "-sm",
+    "layer",
+    "-ts",
+    "1,1",
+    "-ngl",
+    "99",
+    "--moe-cache-size",
+    "11289",
+    "--moe-cache-cpu-share",
+    "0",
+    "-c",
+    "4096",
+    "-fa",
+    "on",
+    "-ctk",
+    "f16",
+    "-ctv",
+    "f16",
+    "-t",
+    "4",
+    "-tb",
+    "4",
+    "-b",
+    "2048",
+    "-ub",
+    "1024",
+    "-lm",
+    "mmap",
+    "-lv",
+    "4",
+    "--host",
+    "127.0.0.1",
+    "--port",
+    "39001"
+   ],
+   "started": true,
+   "prompts": [
+    {
+     "id": "p1_short",
+     "expected_token_count": 64,
+     "actual_token_count": 64,
+     "matched_tokens": 2,
+     "exact_token_match": false,
+     "exact_token_match_vs_full": false,
+     "max_abs_chosen_logprob_diff": 1.6066670161614227,
+     "max_abs_chosen_logprob_diff_vs_full": 1.5881168561614227,
+     "max_abs_limit": 0.1,
+     "logprob_ok": false,
+     "logprob_ok_vs_full": false,
+     "timings": {
+      "cache_n": 0,
+      "prompt_n": 5,
+      "prompt_ms": 215.325,
+      "prompt_per_token_ms": 43.065,
+      "prompt_per_second": 23.22071287588529,
+      "predicted_n": 64,
+      "predicted_ms": 1724.713,
+      "predicted_per_token_ms": 27.376396825396824,
+      "predicted_per_second": 36.52781651208056
+     },
+     "first10": [
+      11751,
+      13,
+      198,
+      760,
+      6511,
+      314,
+      9338,
+      369,
+      11751,
+      13
+     ],
+     "second_pass": {
+      "actual_token_count": 64,
+      "exact_ids_equal": true,
+      "max_abs_logprob_diff": 0.0,
+      "content_equal": true,
+      "first10": [
+       11751,
+       13,
+       198,
+       760,
+       6511,
+       314,
+       9338,
+       369,
+       11751,
+       13
+      ]
+     }
+    },
+    {
+     "id": "p2_math",
+     "expected_token_count": 64,
+     "actual_token_count": 64,
+     "matched_tokens": 25,
+     "exact_token_match": false,
+     "exact_token_match_vs_full": false,
+     "max_abs_chosen_logprob_diff": 1.054841028943897,
+     "max_abs_chosen_logprob_diff_vs_full": 1.0735657089438968,
+     "max_abs_limit": 0.1,
+     "logprob_ok": false,
+     "logprob_ok_vs_full": false,
+     "timings": {
+      "cache_n": 0,
+      "prompt_n": 18,
+      "prompt_ms": 371.355,
+      "prompt_per_token_ms": 20.630833333333335,
+      "prompt_per_second": 48.471139475703836,
+      "predicted_n": 64,
+      "predicted_ms": 1681.201,
+      "predicted_per_token_ms": 26.68573015873016,
+      "predicted_per_second": 37.473211115149226
+     },
+     "first10": [
+      271,
+      248068,
+      271,
+      248069,
+      271,
+      1206,
+      12204,
+      393,
+      16,
+      22
+     ],
+     "second_pass": {
+      "actual_token_count": 64,
+      "exact_ids_equal": true,
+      "max_abs_logprob_diff": 0.0,
+      "content_equal": true,
+      "first10": [
+       271,
+       248068,
+       271,
+       248069,
+       271,
+       1206,
+       12204,
+       393,
+       16,
+       22
+      ]
+     }
+    },
+    {
+     "id": "p3_code",
+     "expected_token_count": 64,
+     "actual_token_count": 64,
+     "matched_tokens": 64,
+     "exact_token_match": true,
+     "exact_token_match_vs_full": true,
+     "max_abs_chosen_logprob_diff": 0.1873433542585754,
+     "max_abs_chosen_logprob_diff_vs_full": 0.19668853425857546,
+     "max_abs_limit": 0.1,
+     "logprob_ok": false,
+     "logprob_ok_vs_full": false,
+     "timings": {
+      "cache_n": 0,
+      "prompt_n": 28,
+      "prompt_ms": 294.554,
+      "prompt_per_token_ms": 10.519785714285714,
+      "prompt_per_second": 95.05897051134937,
+      "predicted_n": 64,
+      "predicted_ms": 1588.723,
+      "predicted_per_token_ms": 25.217825396825397,
+      "predicted_per_second": 39.65448980092816
+     },
+     "first10": [
+      2416,
+      18,
+      17,
+      516,
+      2341,
+      15387,
+      18,
+      17,
+      8228,
+      18
+     ],
+     "second_pass": {
+      "actual_token_count": 64,
+      "exact_ids_equal": true,
+      "max_abs_logprob_diff": 0.0,
+      "content_equal": true,
+      "first10": [
+       2416,
+       18,
+       17,
+       516,
+       2341,
+       15387,
+       18,
+       17,
+       8228,
+       18
+      ]
+     }
+    }
+   ],
+   "determinism": {
+    "second_pass": true,
+    "all_ids_equal": true,
+    "max_abs_lp_diff": 0.0,
+    "all_content_equal": true
+   },
+   "startup_s": 4.29,
+   "vram_ready": [
+    {
+     "index": 0,
+     "total_mib": 15360,
+     "used_mib": 7125,
+     "free_mib": 7787
+    },
+    {
+     "index": 1,
+     "total_mib": 15360,
+     "used_mib": 7199,
+     "free_mib": 7713
+    }
+   ],
+   "cgroup_ready": {
+    "memory_current": 31636516864,
+    "memory_max": 32212254720,
+    "events": {
+     "low": 0,
+     "high": 0,
+     "max": 442024,
+     "oom": 0,
+     "oom_kill": 0,
+     "oom_group_kill": 0
+    },
+    "oom_kill": 0,
+    "stat": {
+     "anon": 890974208,
+     "file": 30438080512,
+     "inactive_file": 4221546496,
+     "active_file": 26002726912
+    }
+   },
+   "max_abs_limit": 0.1,
+   "failures": [
+    "p1_short: token mismatch 2/64",
+    "p1_short: logprob max_abs cap=1.6066670161614227 full=1.5881168561614227 > 0.1",
+    "p2_math: token mismatch 25/64",
+    "p2_math: logprob max_abs cap=1.054841028943897 full=1.0735657089438968 > 0.1",
+    "p3_code: logprob max_abs cap=0.1873433542585754 full=0.19668853425857546 > 0.1"
+   ],
+   "pass": false,
+   "stop": {
+    "exit_code": 0,
+    "vram_final": [
+     {
+      "index": 0,
+      "total_mib": 15360,
+      "used_mib": 0,
+      "free_mib": 14912
+     },
+     {
+      "index": 1,
+      "total_mib": 15360,
+      "used_mib": 0,
+      "free_mib": 14912
+     }
+    ],
+    "at_target_0_0": true,
+    "residual_llama_procs": [],
+    "cgroup_final": {
+     "memory_current": 30879543296,
+     "memory_max": 32212254720,
+     "events": {
+      "low": 0,
+      "high": 0,
+      "max": 442024,
+      "oom": 0,
+      "oom_kill": 0,
+      "oom_group_kill": 0
+     },
+     "oom_kill": 0,
+     "stat": {
+      "anon": 495124480,
+      "file": 30116794368,
+      "inactive_file": 4392210432,
+      "active_file": 25724583936
+     }
+    },
+    "peak_mib": [
+     7161,
+     7233
+    ],
+    "rss_peak_kb": 20077348,
+    "rss_hwm_kb": null
+   },
+   "boot_lines": [
+    "0.02.015.576 I moe_cache_reader: staging uploaded experts via pinned memcpy ring, 4 threads, 32 pinned slots of 2 MiB per device",
+    "0.02.015.628 I impl:      CUDA0 MoE cache size =  5644.12 MiB for 9744.00 MiB of host experts, 0% of the misses on the CPU",
+    "0.02.015.636 I impl:      CUDA1 MoE cache size =  5643.42 MiB for 8918.00 MiB of host experts, 0% of the misses on the CPU",
+    "0.02.079.454 I borrow_create: CUDA0: the MoE cache does not use the compute buffer: 361.24 MiB are free during generation and one layer needs 451.31 MiB",
+    "0.02.079.462 I borrow_create: CUDA1: the MoE cache does not use the compute buffer: 134.61 MiB are free during generation and one layer needs 451.31 MiB",
+    "0.03.758.878 I warmup: populated 6189/6189 MoE cache slots, 11.02 GiB in 1.68 s",
+    "0.03.769.296 I cmn  common_init_: warming up the model with an empty run - please wait ... (--no-warmup to disable)",
+    "0.14.660.635 I llama_moe_cache: ubatch <= 8: hits = 122197, misses = 5269 (0 on the CPU), hit rate = 95.87%, uploaded = 9604.25 MiB",
+    "0.14.660.659 I llama_moe_cache: ubatch  > 8: hits = 7050, misses = 1586 (0 on the CPU), hit rate = 81.64%, uploaded = 2882.06 MiB",
+    "0.14.660.662 I llama_moe_cache: direct I/O: 23768.29 MiB read",
+    "0.14.660.674 I T4X2_OBS_MOE {\"tg_hits\":122197,\"tg_misses\":5269,\"tg_miss_bytes\":10070786048,\"pp_hits\":7050,\"pp_misses\":1586,\"pp_miss_bytes\":3022061568,\"global_hits\":129247,\"global_misses\":6855,\"global_hit_pct_count\":94.96,\"global_hit_pct_bytes\":94.97,\"per_gpu_hit_pct\":[94.15,95.86],\"h2d_miss_bytes\":13092847616,\"cpu_experts\":0,\"exposed_h2d_ms\":1792.453}"
+   ],
+   "obs_moe": [
+    {
+     "line": "0.14.660.674 I T4X2_OBS_MOE {\"tg_hits\":122197,\"tg_misses\":5269,\"tg_miss_bytes\":10070786048,\"pp_hits\":7050,\"pp_misses\":1586,\"pp_miss_bytes\":3022061568,\"global_hits\":129247,\"global_misses\":6855,\"global_hit_pct_count\":94.96,\"global_hit_pct_bytes\":94.97,\"per_gpu_hit_pct\":[94.15,95.86],\"h2d_miss_bytes\":13092847616,\"cpu_experts\":0,\"exposed_h2d_ms\":1792.453}",
+     "obj": {
+      "tg_hits": 122197,
+      "tg_misses": 5269,
+      "tg_miss_bytes": 10070786048,
+      "pp_hits": 7050,
+      "pp_misses": 1586,
+      "pp_miss_bytes": 3022061568,
+      "global_hits": 129247,
+      "global_misses": 6855,
+      "global_hit_pct_count": 94.96,
+      "global_hit_pct_bytes": 94.97,
+      "per_gpu_hit_pct": [
+       94.15,
+       95.86
+      ],
+      "h2d_miss_bytes": 13092847616,
+      "cpu_experts": 0,
+      "exposed_h2d_ms": 1792.453
+     }
+    }
+   ]
+  },
+  "full_bench": {
+   "order": [
+    "A",
+    "B",
+    "A",
+    "A",
+    "B",
+    "A",
+    "A",
+    "B",
+    "A"
+   ],
+   "repeats": 3,
+   "runs": [
+    {
+     "tag": "full_A_0",
+     "cell": "full",
+     "label": "A",
+     "args": [
+      "/tmp/t4x2-bin/patched/llama-server",
+      "-m",
+      "/kaggle/input/datasets/zainzulu/qwen3-6-35b-a3b-gguf/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
+      "-sm",
+      "tensor",
+      "-ts",
+      "1,1",
+      "-ngl",
+      "99",
+      "-c",
+      "4096",
+      "-fa",
+      "on",
+      "-ctk",
+      "f16",
+      "-ctv",
+      "f16",
+      "-t",
+      "4",
+      "-tb",
+      "4",
+      "-b",
+      "2048",
+      "-ub",
+      "1024",
+      "-lm",
+      "mmap",
+      "-lv",
+      "4",
+      "--host",
+      "127.0.0.1",
+      "--port",
+      "43485"
+     ],
+     "env": {
+      "NCCL_VERSION": "2.28.3-1",
+      "LD_LIBRARY_PATH": "/tmp/t4x2-bin/patched:/usr/local/nvidia/lib64",
+      "NCCL_P2P_LEVEL": "SYS",
+      "NCCL_SHM_DISABLE": "1",
+      "T4X2_DONTNEED": "0"
+     },
+     "started": true,
+     "startup_s": 9.54,
+     "vram_pre": [
+      {
+       "index": 0,
+       "total_mib": 15360,
+       "used_mib": 0,
+       "free_mib": 14912
+      },
+      {
+       "index": 1,
+       "total_mib": 15360,
+       "used_mib": 0,
+       "free_mib": 14912
+      }
+     ],
+     "vram_ready": [
+      {
+       "index": 0,
+       "total_mib": 15360,
+       "used_mib": 10971,
+       "free_mib": 3941
+      },
+      {
+       "index": 1,
+       "total_mib": 15360,
+       "used_mib": 10971,
+       "free_mib": 3941
+      }
+     ],
+     "cgroup_pre": {
+      "memory_current": 30879326208,
+      "memory_max": 32212254720,
+      "events": {
+       "low": 0,
+       "high": 0,
+       "max": 442024,
+       "oom": 0,
+       "oom_kill": 0,
+       "oom_group_kill": 0
+      },
+      "oom_kill": 0,
+      "stat": {
+       "anon": 495124480,
+       "file": 30116794368,
+       "inactive_file": 4392210432,
+       "active_file": 25724583936
+      }
+     },
+     "cgroup_ready": {
+      "memory_current": 31656927232,
+      "memory_max": 32212254720,
+      "events": {
+       "low": 0,
+       "high": 0,
+       "max": 442024,
+       "oom": 0,
+       "oom_kill": 0,
+       "oom_group_kill": 0
+      },
+      "oom_kill": 0,
+      "stat": {
+       "anon": 1179328512,
+       "file": 30200598528,
+       "inactive_file": 4392062976,
+       "active_file": 25724751872
+      }
+     },
+     "cases": {
+      "pp256": {
+       "n_predict": 1,
+       "prompt_n": 291,
+       "predicted_n": 1,
+       "prompt_ms": 500.539,
+       "predicted_ms": 0.001,
+       "prompt_per_second": 581.3732796045863,
+       "predicted_per_second": 0.0,
+       "first10": [
+        561
+       ],
+       "generated_count": 1,
+       "wall_ms": 505.49,
+       "ok": true
+      },
+      "pp1024": {
+       "n_predict": 1,
+       "prompt_n": 1141,
+       "predicted_n": 1,
+       "prompt_ms": 821.515,
+       "predicted_ms": 0.001,
+       "prompt_per_second": 1388.8973421057437,
+       "predicted_per_second": 0.0,
+       "first10": [
+        561
+       ],
+       "generated_count": 1,
+       "wall_ms": 829.95,
+       "ok": true
+      },
+      "tg_short": {
+       "n_predict": 64,
+       "prompt_n": 5,
+       "predicted_n": 64,
+       "prompt_ms": 211.205,
+       "predicted_ms": 907.095,
+       "prompt_per_second": 23.673681967756444,
+       "predicted_per_second": 69.45248292626461,
+       "first10": [
+        11751,
+        11,
+        264,
+        3177,
+        34756,
+        364,
+        1141,
+        25438,
+        57902,
+        1680
+       ],
+       "generated_count": 64,
+       "wall_ms": 1216.68,
+       "ok": true
+      },
+      "tg_suite": {
+       "n_predict": 256,
+       "prompt_n": 5,
+       "predicted_n": 256,
+       "prompt_ms": 189.479,
+       "predicted_ms": 3581.94,
+       "prompt_per_second": 26.3881485547211,
+       "predicted_per_second": 71.19047220221444,
+       "first10": [
+        11751,
+        11,
+        264,
+        3177,
+        34756,
+        364,
+        1141,
+        25438,
+        57902,
+        1680
+       ],
+       "generated_count": 256,
+       "wall_ms": 3850.22,
+       "ok": true
+      }
+     },
+     "stop": {
+      "exit_code": 0,
+      "vram_final": [
+       {
+        "index": 0,
+        "total_mib": 15360,
+        "used_mib": 0,
+        "free_mib": 14912
+       },
+       {
+        "index": 1,
+        "total_mib": 15360,
+        "used_mib": 0,
+        "free_mib": 14912
+       }
+      ],
+      "at_target_0_0": true,
+      "residual_llama_procs": [],
+      "cgroup_final": {
+       "memory_current": 30875684864,
+       "memory_max": 32212254720,
+       "events": {
+        "low": 0,
+        "high": 0,
+        "max": 442024,
+        "oom": 0,
+        "oom_kill": 0,
+        "oom_group_kill": 0
+       },
+       "oom_kill": 0,
+       "stat": {
+        "anon": 495333376,
+        "file": 30112747520,
+        "inactive_file": 4386185216,
+        "active_file": 25726562304
+       }
+      },
+      "peak_mib": [
+       11077,
+       11077
+      ],
+      "rss_peak_kb": 22091020,
+      "rss_hwm_kb": null
+     },
+     "boot_lines": [
+      "0.09.164.776 I cmn  common_init_: warming up the model with an empty run - please wait ... (--no-warmup to disable)"
+     ],
+     "obs_moe": [],
+     "order_index": 0
+    },
+    {
+     "tag": "full_B_1",
+     "cell": "full",
+     "label": "B",
+     "args": [
+      "/tmp/t4x2-bin/stock/llama-server",
+      "-m",
+      "/kaggle/input/datasets/zainzulu/qwen3-6-35b-a3b-gguf/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
+      "-sm",
+      "tensor",
+      "-ts",
+      "1,1",
+      "-ngl",
+      "99",
+      "-c",
+      "4096",
+      "-fa",
+      "on",
+      "-ctk",
+      "f16",
+      "-ctv",
+      "f16",
+      "-t",
+      "4",
+      "-tb",
+      "4",
+      "-b",
+      "2048",
+      "-ub",
+      "1024",
+      "-lm",
+      "mmap",
+      "-lv",
+      "4",
+      "--host",
+      "127.0.0.1",
+      "--port",
+      "43941"
+     ],
+     "env": {
+      "NCCL_VERSION": "2.28.3-1",
+      "LD_LIBRARY_PATH": "/tmp/t4x2-bin/stock:/usr/local/nvidia/lib64",
+      "NCCL_P2P_LEVEL": "SYS",
+      "NCCL_SHM_DISABLE": "1",
+      "T4X2_DONTNEED": "0"
+     },
+     "started": true,
+     "startup_s": 10.3,
+     "vram_pre": [
+      {
+       "index": 0,
+       "total_mib": 15360,
+       "used_mib": 0,
+       "free_mib": 14912
+      },
+      {
+       "index": 1,
+       "total_mib": 15360,
+       "used_mib": 0,
+       "free_mib": 14912
+      }
+     ],
+     "vram_ready": [
+      {
+       "index": 0,
+       "total_mib": 15360,
+       "used_mib": 10971,
+       "free_mib": 3941
+      },
+      {
+       "index": 1,
+       "total_mib": 15360,
+       "used_mib": 10971,
+       "free_mib": 3941
+      }
+     ],
+     "cgroup_pre": {
+      "memory_current": 30875684864,
+      "memory_max": 32212254720,
+      "events": {
+       "low": 0,
+       "high": 0,
+       "max": 442024,
+       "oom": 0,
+       "oom_kill": 0,
+       "oom_group_kill": 0
+      },
+      "oom_kill": 0,
+      "stat": {
+       "anon": 495333376,
+       "file": 30112747520,
+       "inactive_file": 4386185216,
+       "active_file": 25726562304
+      }
+     },
+     "cgroup_ready": {
+      "memory_current": 31773655040,
+      "memory_max": 32212254720,
+      "events": {
+       "low": 0,
+       "high": 0,
+       "max": 442024,
+       "oom": 0,
+       "oom_kill": 0,
+       "oom_group_kill": 0
+      },
+      "oom_kill": 0,
+      "stat": {
+       "anon": 1195032576,
+       "file": 30301130752,
+       "inactive_file": 4490473472,
+       "active_file": 25726869504
+      }
+     },
+     "cases": {
+      "pp256": {
+       "n_predict": 1,
+       "prompt_n": 291,
+       "predicted_n": 1,
+       "prompt_ms": 576.204,
+       "predicted_ms": 0.001,
+       "prompt_per_second": 505.0294687298249,
+       "predicted_per_second": 0.0,
+       "first10": [
+        561
+       ],
+       "generated_count": 1,
+       "wall_ms": 587.17,
+       "ok": true
+      },
+      "pp1024": {
+       "n_predict": 1,
+       "prompt_n": 1141,
+       "predicted_n": 1,
+       "prompt_ms": 826.242,
+       "predicted_ms": 0.001,
+       "prompt_per_second": 1380.9513435530996,
+       "predicted_per_second": 0.0,
+       "first10": [
+        561
+       ],
+       "generated_count": 1,
+       "wall_ms": 832.88,
+       "ok": true
+      },
+      "tg_short": {
+       "n_predict": 64,
+       "prompt_n": 5,
+       "predicted_n": 64,
+       "prompt_ms": 233.613,
+       "predicted_ms": 910.935,
+       "prompt_per_second": 21.40291850196693,
+       "predicted_per_second": 69.15970952921998,
+       "first10": [
+        11751,
+        11,
+        264,
+        3177,
+        34756,
+        364,
+        1141,
+        25438,
+        57902,
+        1680
+       ],
+       "generated_count": 64,
+       "wall_ms": 1245.99,
+       "ok": true
+      },
+      "tg_suite": {
+       "n_predict": 256,
+       "prompt_n": 5,
+       "predicted_n": 256,
+       "prompt_ms": 192.662,
+       "predicted_ms": 3602.041,
+       "prompt_per_second": 25.95218569307907,
+       "predicted_per_second": 70.79319752329305,
+       "first10": [
+        11751,
+        11,
+        264,
+        3177,
+        34756,
+        364,
+        1141,
+        25438,
+        57902,
+        1680
+       ],
+       "generated_count": 256,
+       "wall_ms": 3873.95,
+       "ok": true
+      }
+     },
+     "stop": {
+      "exit_code": 0,
+      "vram_final": [
+       {
+        "index": 0,
+        "total_mib": 15360,
+        "used_mib": 0,
+        "free_mib": 14912
+       },
+       {
+        "index": 1,
+        "total_mib": 15360,
+        "used_mib": 0,
+        "free_mib": 14912
+       }
+      ],
+      "at_target_0_0": true,
+      "residual_llama_procs": [],
+      "cgroup_final": {
+       "memory_current": 30760103936,
+       "memory_max": 32212254720,
+       "events": {
+        "low": 0,
+        "high": 0,
+        "max": 442024,
+        "oom": 0,
+        "oom_kill": 0,
+        "oom_group_kill": 0
+       },
+       "oom_kill": 0,
+       "stat": {
+        "anon": 495370240,
+        "file": 29997047808,
+        "inactive_file": 4276015104,
+        "active_file": 25721032704
+       }
+      },
+      "peak_mib": [
+       11077,
+       11077
+      ],
+      "rss_peak_kb": 22089232,
+      "rss_hwm_kb": null
+     },
+     "boot_lines": [
+      "0.09.355.663 I cmn  common_init_: warming up the model with an empty run - please wait ... (--no-warmup to disable)"
+     ],
+     "obs_moe": [],
+     "order_index": 1
+    },
+    {
+     "tag": "full_A_2",
+     "cell": "full",
+     "label": "A",
+     "args": [
+      "/tmp/t4x2-bin/patched/llama-server",
+      "-m",
+      "/kaggle/input/datasets/zainzulu/qwen3-6-35b-a3b-gguf/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
+      "-sm",
+      "tensor",
+      "-ts",
+      "1,1",
+      "-ngl",
+      "99",
+      "-c",
+      "4096",
+      "-fa",
+      "on",
+      "-ctk",
+      "f16",
+      "-ctv",
+      "f16",
+      "-t",
+      "4",
+      "-tb",
+      "4",
+      "-b",
+      "2048",
+      "-ub",
+      "1024",
+      "-lm",
+      "mmap",
+      "-lv",
+      "4",
+      "--host",
+      "127.0.0.1",
+      "--port",
+      "56319"
+     ],
+     "env": {
+      "NCCL_VERSION": "2.28.3-1",
+      "LD_LIBRARY_PATH": "/tmp/t4x2-bin/patched:/usr/local/nvidia/lib64",
+      "NCCL_P2P_LEVEL": "SYS",
+      "NCCL_SHM_DISABLE": "1",
+      "T4X2_DONTNEED": "0"
+     },
+     "started": true,
+     "startup_s": 9.54,
+     "vram_pre": [
+      {
+       "index": 0,
+       "total_mib": 15360,
+       "used_mib": 0,
+       "free_mib": 14912
+      },
+      {
+       "index": 1,
+       "total_mib": 15360,
+       "used_mib": 0,
+       "free_mib": 14912
+      }
+     ],
+     "vram_ready": [
+      {
+       "index": 0,
+       "total_mib": 15360,
+       "used_mib": 10971,
+       "free_mib": 3941
+      },
+      {
+       "index": 1,
+       "total_mib": 15360,
+       "used_mib": 10971,
+       "free_mib": 3941
+      }
+     ],
+     "cgroup_pre": {
+      "memory_current": 30760103936,
+      "memory_max": 32212254720,
+      "events": {
+       "low": 0,
+       "high": 0,
+       "max": 442024,
+       "oom": 0,
+       "oom_kill": 0,
+       "oom_group_kill": 0
+      },
+      "oom_kill": 0,
+      "stat": {
+       "anon": 495370240,
+       "file": 29997047808,
+       "inactive_file": 4276015104,
+       "active_file": 25721032704
+      }
+     },
+     "cgroup_ready": {
+      "memory_current": 31537315840,
+      "memory_max": 32212254720,
+      "events": {
+       "low": 0,
+       "high": 0,
+       "max": 442024,
+       "oom": 0,
+       "oom_kill": 0,
+       "oom_group_kill": 0
+      },
+      "oom_kill": 0,
+      "stat": {
+       "anon": 1179611136,
+       "file": 30080851968,
+       "inactive_file": 4275990528,
+       "active_file": 25721073664
+      }
+     },
+     "cases": {
+      "pp256": {
+       "n_predict": 1,
+       "prompt_n": 291,
+       "predicted_n": 1,
+       "prompt_ms": 518.105,
+       "predicted_ms": 0.001,
+       "prompt_per_second": 561.6622113278196,
+       "predicted_per_second": 0.0,
+       "first10": [
+        561
+       ],
+       "generated_count": 1,
+       "wall_ms": 522.63,
+       "ok": true
+      },
+      "pp1024": {
+       "n_predict": 1,
+       "prompt_n": 1141,
+       "predicted_n": 1,
+       "prompt_ms": 824.051,
+       "predicted_ms": 0.001,
+       "prompt_per_second": 1384.6230391080162,
+       "predicted_per_second": 0.0,
+       "first10": [
+        561
+       ],
+       "generated_count": 1,
+       "wall_ms": 830.72,
+       "ok": true
+      },
+      "tg_short": {
+       "n_predict": 64,
+       "prompt_n": 5,
+       "predicted_n": 64,
+       "prompt_ms": 212.101,
+       "predicted_ms": 915.055,
+       "prompt_per_second": 23.57367480587079,
+       "predicted_per_second": 68.84832059275126,
+       "first10": [
+        11751,
+        11,
+        264,
+        3177,
+        34756,
+        364,
+        1141,
+        25438,
+        57902,
+        1680
+       ],
+       "generated_count": 64,
+       "wall_ms": 1225.35,
+       "ok": true
+      },
+      "tg_suite": {
+       "n_predict": 256,
+       "prompt_n": 5,
+       "predicted_n": 256,
+       "prompt_ms": 204.494,
+       "predicted_ms": 3604.86,
+       "prompt_per_second": 24.4505951274854,
+       "predicted_per_second": 70.73783725304172,
+       "first10": [
+        11751,
+        11,
+        264,
+        3177,
+        34756,
+        364,
+        1141,
+        25438,
+        57902,
+        1680
+       ],
+       "generated_count": 256,
+       "wall_ms": 3887.38,
+       "ok": true
+      }
+     },
+     "stop": {
+      "exit_code": 0,
+      "vram_final": [
+       {
+        "index": 0,
+        "total_mib": 15360,
+        "used_mib": 0,
+        "free_mib": 14912
+       },
+       {
+        "index": 1,
+        "total_mib": 15360,
+        "used_mib": 0,
+        "free_mib": 14912
+       }
+      ],
+      "at_target_0_0": true,
+      "residual_llama_procs": [],
+      "cgroup_final": {
+       "memory_current": 30760091648,
+       "memory_max": 32212254720,
+       "events": {
+        "low": 0,
+        "high": 0,
+        "max": 442024,
+        "oom": 0,
+        "oom_kill": 0,
+        "oom_group_kill": 0
+       },
+       "oom_kill": 0,
+       "stat": {
+        "anon": 495411200,
+        "file": 29997088768,
+        "inactive_file": 4275490816,
+        "active_file": 25721597952
+       }
+      },
+      "peak_mib": [
+       11077,
+       11077
+      ],
+      "rss_peak_kb": 22091348,
+      "rss_hwm_kb": null
+     },
+     "boot_lines": [
+      "0.09.131.367 I cmn  common_init_: warming up the model with an empty run - please wait ... (--no-warmup to disable)"
+     ],
+     "obs_moe": [],
+     "order_index": 2
+    },
+    {
+     "tag": "full_A_3",
+     "cell": "full",
+     "label": "A",
+     "args": [
+      "/tmp/t4x2-bin/patched/llama-server",
+      "-m",
+      "/kaggle/input/datasets/zainzulu/qwen3-6-35b-a3b-gguf/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
+      "-sm",
+      "tensor",
+      "-ts",
+      "1,1",
+      "-ngl",
+      "99",
+      "-c",
+      "4096",
+      "-fa",
+      "on",
+      "-ctk",
+      "f16",
+      "-ctv",
+      "f16",
+      "-t",
+      "4",
+      "-tb",
+      "4",
+      "-b",
+      "2048",
+      "-ub",
+      "1024",
+      "-lm",
+      "mmap",
+      "-lv",
+      "4",
+      "--host",
+      "127.0.0.1",
+      "--port",
+      "60043"
+     ],
+     "env": {
+      "NCCL_VERSION": "2.28.3-1",
+      "LD_LIBRARY_PATH": "/tmp/t4x2-bin/patched:/usr/local/nvidia/lib64",
+      "NCCL_P2P_LEVEL": "SYS",
+      "NCCL_SHM_DISABLE": "1",
+      "T4X2_DONTNEED": "0"
+     },
+     "started": true,
+     "startup_s": 9.54,
+     "vram_pre": [
+      {
+       "index": 0,
+       "total_mib": 15360,
+       "used_mib": 0,
+       "free_mib": 14912
+      },
+      {
+       "index": 1,
+       "total_mib": 15360,
+       "used_mib": 0,
+       "free_mib": 14912
+      }
+     ],
+     "vram_ready": [
+      {
+       "index": 0,
+       "total_mib": 15360,
+       "used_mib": 10971,
+       "free_mib": 3941
+      },
+      {
+       "index": 1,
+       "total_mib": 15360,
+       "used_mib": 10971,
+       "free_mib": 3941
+      }
+     ],
+     "cgroup_pre": {
+      "memory_current": 30760091648,
+      "memory_max": 32212254720,
+      "events": {
+       "low": 0,
+       "high": 0,
+       "max": 442024,
+       "oom": 0,
+       "oom_kill": 0,
+       "oom_group_kill": 0
+      },
+      "oom_kill": 0,
+      "stat": {
+       "anon": 495411200,
+       "file": 29997088768,
+       "inactive_file": 4275490816,
+       "active_file": 25721597952
+      }
+     },
+     "cgroup_ready": {
+      "memory_current": 31537569792,
+      "memory_max": 32212254720,
+      "events": {
+       "low": 0,
+       "high": 0,
+       "max": 442024,
+       "oom": 0,
+       "oom_kill": 0,
+       "oom_group_kill": 0
+      },
+      "oom_kill": 0,
+      "stat": {
+       "anon": 1179643904,
+       "file": 30080892928,
+       "inactive_file": 4275474432,
+       "active_file": 25721634816
+      }
+     },
+     "cases": {
+      "pp256": {
+       "n_predict": 1,
+       "prompt_n": 291,
+       "predicted_n": 1,
+       "prompt_ms": 514.274,
+       "predicted_ms": 0.001,
+       "prompt_per_second": 565.8462220528356,
+       "predicted_per_second": 0.0,
+       "first10": [
+        561
+       ],
+       "generated_count": 1,
+       "wall_ms": 518.88,
+       "ok": true
+      },
+      "pp1024": {
+       "n_predict": 1,
+       "prompt_n": 1141,
+       "predicted_n": 1,
+       "prompt_ms": 828.258,
+       "predicted_ms": 0.001,
+       "prompt_per_second": 1377.5900745902848,
+       "predicted_per_second": 0.0,
+       "first10": [
+        561
+       ],
+       "generated_count": 1,
+       "wall_ms": 835.33,
+       "ok": true
+      },
+      "tg_short": {
+       "n_predict": 64,
+       "prompt_n": 5,
+       "predicted_n": 64,
+       "prompt_ms": 213.745,
+       "predicted_ms": 914.554,
+       "prompt_per_second": 23.39236005520597,
+       "predicted_per_second": 68.88603625373679,
+       "first10": [
+        11751,
+        11,
+        264,
+        3177,
+        34756,
+        364,
+        1141,
+        25438,
+        57902,
+        1680
+       ],
+       "generated_count": 64,
+       "wall_ms": 1225.99,
+       "ok": true
+      },
+      "tg_suite": {
+       "n_predict": 256,
+       "prompt_n": 5,
+       "predicted_n": 256,
+       "prompt_ms": 187.948,
+       "predicted_ms": 3621.539,
+       "prompt_per_second": 26.603102985932278,
+       "predicted_per_second": 70.41205410186112,
+       "first10": [
+        11751,
+        11,
+        264,
+        3177,
+        34756,
+        364,
+        1141,
+        25438,
+        57902,
+        1680
+       ],
+       "generated_count": 256,
+       "wall_ms": 3883.73,
+       "ok": true
+      }
+     },
+     "stop": {
+      "exit_code": 0,
+      "vram_final": [
+       {
+        "index": 0,
+        "total_mib": 15360,
+        "used_mib": 0,
+        "free_mib": 14912
+       },
+       {
+        "index": 1,
+        "total_mib": 15360,
+        "used_mib": 0,
+        "free_mib": 14912
+       }
+      ],
+      "at_target_0_0": true,
+      "residual_llama_procs": [],
+      "cgroup_final": {
+       "memory_current": 30760390656,
+       "memory_max": 32212254720,
+       "events": {
+        "low": 0,
+        "high": 0,
+        "max": 442024,
+        "oom": 0,
+        "oom_kill": 0,
+        "oom_group_kill": 0
+       },
+       "oom_kill": 0,
+       "stat": {
+        "anon": 495435776,
+        "file": 29997125632,
+        "inactive_file": 4275212288,
+        "active_file": 25721913344
+       }
+      },
+      "peak_mib": [
+       11077,
+       11077
+      ],
+      "rss_peak_kb": 22091312,
+      "rss_hwm_kb": null
+     },
+     "boot_lines": [
+      "0.09.108.833 I cmn  common_init_: warming up the model with an empty run - please wait ... (--no-warmup to disable)"
+     ],
+     "obs_moe": [],
+     "order_index": 3
+    },
+    {
+     "tag": "full_B_4",
+     "cell": "full",
+     "label": "B",
+     "args": [
+      "/tmp/t4x2-bin/stock/llama-server",
+      "-m",
+      "/kaggle/input/datasets/zainzulu/qwen3-6-35b-a3b-gguf/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
+      "-sm",
+      "tensor",
+      "-ts",
+      "1,1",
+      "-ngl",
+      "99",
+      "-c",
+      "4096",
+      "-fa",
+      "on",
+      "-ctk",
+      "f16",
+      "-ctv",
+      "f16",
+      "-t",
+      "4",
+      "-tb",
+      "4",
+      "-b",
+      "2048",
+      "-ub",
+      "1024",
+      "-lm",
+      "mmap",
+      "-lv",
+      "4",
+      "--host",
+      "127.0.0.1",
+      "--port",
+      "47185"
+     ],
+     "env": {
+      "NCCL_VERSION": "2.28.3-1",
+      "LD_LIBRARY_PATH": "/tmp/t4x2-bin/stock:/usr/local/nvidia/lib64",
+      "NCCL_P2P_LEVEL": "SYS",
+      "NCCL_SHM_DISABLE": "1",
+      "T4X2_DONTNEED": "0"
+     },
+     "started": true,
+     "startup_s": 9.54,
+     "vram_pre": [
+      {
+       "index": 0,
+       "total_mib": 15360,
+       "used_mib": 0,
+       "free_mib": 14912
+      },
+      {
+       "index": 1,
+       "total_mib": 15360,
+       "used_mib": 0,
+       "free_mib": 14912
+      }
+     ],
+     "vram_ready": [
+      {
+       "index": 0,
+       "total_mib": 15360,
+       "used_mib": 10971,
+       "free_mib": 3941
+      },
+      {
+       "index": 1,
+       "total_mib": 15360,
+       "used_mib": 10971,
+       "free_mib": 3941
+      }
+     ],
+     "cgroup_pre": {
+      "memory_current": 30760390656,
+      "memory_max": 32212254720,
+      "events": {
+       "low": 0,
+       "high": 0,
+       "max": 442024,
+       "oom": 0,
+       "oom_kill": 0,
+       "oom_group_kill": 0
+      },
+      "oom_kill": 0,
+      "stat": {
+       "anon": 495435776,
+       "file": 29997125632,
+       "inactive_file": 4275212288,
+       "active_file": 25721913344
+      }
+     },
+     "cgroup_ready": {
+      "memory_current": 31537532928,
+      "memory_max": 32212254720,
+      "events": {
+       "low": 0,
+       "high": 0,
+       "max": 442024,
+       "oom": 0,
+       "oom_kill": 0,
+       "oom_group_kill": 0
+      },
+      "oom_kill": 0,
+      "stat": {
+       "anon": 1179672576,
+       "file": 30080929792,
+       "inactive_file": 4275191808,
+       "active_file": 25721950208
+      }
+     },
+     "cases": {
+      "pp256": {
+       "n_predict": 1,
+       "prompt_n": 291,
+       "predicted_n": 1,
+       "prompt_ms": 516.154,
+       "predicted_ms": 0.001,
+       "prompt_per_second": 563.7852268896492,
+       "predicted_per_second": 0.0,
+       "first10": [
+        561
+       ],
+       "generated_count": 1,
+       "wall_ms": 520.78,
+       "ok": true
+      },
+      "pp1024": {
+       "n_predict": 1,
+       "prompt_n": 1141,
+       "predicted_n": 1,
+       "prompt_ms": 833.515,
+       "predicted_ms": 0.001,
+       "prompt_per_second": 1368.9015794556788,
+       "predicted_per_second": 0.0,
+       "first10": [
+        561
+       ],
+       "generated_count": 1,
+       "wall_ms": 840.18,
+       "ok": true
+      },
+      "tg_short": {
+       "n_predict": 64,
+       "prompt_n": 5,
+       "predicted_n": 64,
+       "prompt_ms": 205.319,
+       "predicted_ms": 914.593,
+       "prompt_per_second": 24.352349271134187,
+       "predicted_per_second": 68.88309882100563,
+       "first10": [
+        11751,
+        11,
+        264,
+        3177,
+        34756,
+        364,
+        1141,
+        25438,
+        57902,
+        1680
+       ],
+       "generated_count": 64,
+       "wall_ms": 1219.19,
+       "ok": true
+      },
+      "tg_suite": {
+       "n_predict": 256,
+       "prompt_n": 5,
+       "predicted_n": 256,
+       "prompt_ms": 187.088,
+       "predicted_ms": 3622.029,
+       "prompt_per_second": 26.725391259728042,
+       "predicted_per_second": 70.4025285275187,
+       "first10": [
+        11751,
+        11,
+        264,
+        3177,
+        34756,
+        364,
+        1141,
+        25438,
+        57902,
+        1680
+       ],
+       "generated_count": 256,
+       "wall_ms": 3884.47,
+       "ok": true
+      }
+     },
+     "stop": {
+      "exit_code": 0,
+      "vram_final": [
+       {
+        "index": 0,
+        "total_mib": 15360,
+        "used_mib": 0,
+        "free_mib": 14912
+       },
+       {
+        "index": 1,
+        "total_mib": 15360,
+        "used_mib": 0,
+        "free_mib": 14912
+       }
+      ],
+      "at_target_0_0": true,
+      "residual_llama_procs": [],
+      "cgroup_final": {
+       "memory_current": 30759964672,
+       "memory_max": 32212254720,
+       "events": {
+        "low": 0,
+        "high": 0,
+        "max": 442024,
+        "oom": 0,
+        "oom_kill": 0,
+        "oom_group_kill": 0
+       },
+       "oom_kill": 0,
+       "stat": {
+        "anon": 495464448,
+        "file": 29997170688,
+        "inactive_file": 4212097024,
+        "active_file": 25785073664
+       }
+      },
+      "peak_mib": [
+       11077,
+       11077
+      ],
+      "rss_peak_kb": 22090056,
+      "rss_hwm_kb": null
+     },
+     "boot_lines": [
+      "0.09.135.637 I cmn  common_init_: warming up the model with an empty run - please wait ... (--no-warmup to disable)"
+     ],
+     "obs_moe": [],
+     "order_index": 4
+    },
+    {
+     "tag": "full_A_5",
+     "cell": "full",
+     "label": "A",
+     "args": [
+      "/tmp/t4x2-bin/patched/llama-server",
+      "-m",
+      "/kaggle/input/datasets/zainzulu/qwen3-6-35b-a3b-gguf/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
+      "-sm",
+      "tensor",
+      "-ts",
+      "1,1",
+      "-ngl",
+      "99",
+      "-c",
+      "4096",
+      "-fa",
+      "on",
+      "-ctk",
+      "f16",
+      "-ctv",
+      "f16",
+      "-t",
+      "4",
+      "-tb",
+      "4",
+      "-b",
+      "2048",
+      "-ub",
+      "1024",
+      "-lm",
+      "mmap",
+      "-lv",
+      "4",
+      "--host",
+      "127.0.0.1",
+      "--port",
+      "45021"
+     ],
+     "env": {
+      "NCCL_VERSION": "2.28.3-1",
+      "LD_LIBRARY_PATH": "/tmp/t4x2-bin/patched:/usr/local/nvidia/lib64",
+      "NCCL_P2P_LEVEL": "SYS",
+      "NCCL_SHM_DISABLE": "1",
+      "T4X2_DONTNEED": "0"
+     },
+     "started": true,
+     "startup_s": 9.79,
+     "vram_pre": [
+      {
+       "index": 0,
+       "total_mib": 15360,
+       "used_mib": 0,
+       "free_mib": 14912
+      },
+      {
+       "index": 1,
+       "total_mib": 15360,
+       "used_mib": 0,
+       "free_mib": 14912
+      }
+     ],
+     "vram_ready": [
+      {
+       "index": 0,
+       "total_mib": 15360,
+       "used_mib": 10971,
+       "free_mib": 3941
+      },
+      {
+       "index": 1,
+       "total_mib": 15360,
+       "used_mib": 10971,
+       "free_mib": 3941
+      }
+     ],
+     "cgroup_pre": {
+      "memory_current": 30759964672,
+      "memory_max": 32212254720,
+      "events": {
+       "low": 0,
+       "high": 0,
+       "max": 442024,
+       "oom": 0,
+       "oom_kill": 0,
+       "oom_group_kill": 0
+      },
+      "oom_kill": 0,
+      "stat": {
+       "anon": 495464448,
+       "file": 29997170688,
+       "inactive_file": 4212097024,
+       "active_file": 25785073664
+      }
+     },
+     "cgroup_ready": {
+      "memory_current": 31537549312,
+      "memory_max": 32212254720,
+      "events": {
+       "low": 0,
+       "high": 0,
+       "max": 442024,
+       "oom": 0,
+       "oom_kill": 0,
+       "oom_group_kill": 0
+      },
+      "oom_kill": 0,
+      "stat": {
+       "anon": 1179729920,
+       "file": 30080974848,
+       "inactive_file": 4212080640,
+       "active_file": 25785110528
+      }
+     },
+     "cases": {
+      "pp256": {
+       "n_predict": 1,
+       "prompt_n": 291,
+       "predicted_n": 1,
+       "prompt_ms": 549.449,
+       "predicted_ms": 0.001,
+       "prompt_per_second": 529.6214935326118,
+       "predicted_per_second": 0.0,
+       "first10": [
+        561
+       ],
+       "generated_count": 1,
+       "wall_ms": 553.99,
+       "ok": true
+      },
+      "pp1024": {
+       "n_predict": 1,
+       "prompt_n": 1141,
+       "predicted_n": 1,
+       "prompt_ms": 837.27,
+       "predicted_ms": 0.001,
+       "prompt_per_second": 1362.7623108435748,
+       "predicted_per_second": 0.0,
+       "first10": [
+        561
+       ],
+       "generated_count": 1,
+       "wall_ms": 843.97,
+       "ok": true
+      },
+      "tg_short": {
+       "n_predict": 64,
+       "prompt_n": 5,
+       "predicted_n": 64,
+       "prompt_ms": 209.491,
+       "predicted_ms": 917.031,
+       "prompt_per_second": 23.867373777393777,
+       "predicted_per_second": 68.69996761287241,
+       "first10": [
+        11751,
+        11,
+        264,
+        3177,
+        34756,
+        364,
+        1141,
+        25438,
+        57902,
+        1680
+       ],
+       "generated_count": 64,
+       "wall_ms": 1225.59,
+       "ok": true
+      },
+      "tg_suite": {
+       "n_predict": 256,
+       "prompt_n": 5,
+       "predicted_n": 256,
+       "prompt_ms": 185.206,
+       "predicted_ms": 3638.615,
+       "prompt_per_second": 26.996965541073187,
+       "predicted_per_second": 70.08161072276128,
+       "first10": [
+        11751,
+        11,
+        264,
+        3177,
+        34756,
+        364,
+        1141,
+        25438,
+        57902,
+        1680
+       ],
+       "generated_count": 256,
+       "wall_ms": 3902.64,
+       "ok": true
+      }
+     },
+     "stop": {
+      "exit_code": 0,
+      "vram_final": [
+       {
+        "index": 0,
+        "total_mib": 15360,
+        "used_mib": 0,
+        "free_mib": 14912
+       },
+       {
+        "index": 1,
+        "total_mib": 15360,
+        "used_mib": 0,
+        "free_mib": 14912
+       }
+      ],
+      "at_target_0_0": true,
+      "residual_llama_procs": [],
+      "cgroup_final": {
+       "memory_current": 30760230912,
+       "memory_max": 32212254720,
+       "events": {
+        "low": 0,
+        "high": 0,
+        "max": 442024,
+        "oom": 0,
+        "oom_kill": 0,
+        "oom_group_kill": 0
+       },
+       "oom_kill": 0,
+       "stat": {
+        "anon": 495509504,
+        "file": 29997207552,
+        "inactive_file": 4211757056,
+        "active_file": 25785450496
+       }
+      },
+      "peak_mib": [
+       11077,
+       11077
+      ],
+      "rss_peak_kb": 22091492,
+      "rss_hwm_kb": null
+     },
+     "boot_lines": [
+      "0.09.180.219 I cmn  common_init_: warming up the model with an empty run - please wait ... (--no-warmup to disable)"
+     ],
+     "obs_moe": [],
+     "order_index": 5
+    },
+    {
+     "tag": "full_A_6",
+     "cell": "full",
+     "label": "A",
+     "args": [
+      "/tmp/t4x2-bin/patched/llama-server",
+      "-m",
+      "/kaggle/input/datasets/zainzulu/qwen3-6-35b-a3b-gguf/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
+      "-sm",
+      "tensor",
+      "-ts",
+      "1,1",
+      "-ngl",
+      "99",
+      "-c",
+      "4096",
+      "-fa",
+      "on",
+      "-ctk",
+      "f16",
+      "-ctv",
+      "f16",
+      "-t",
+      "4",
+      "-tb",
+      "4",
+      "-b",
+      "2048",
+      "-ub",
+      "1024",
+      "-lm",
+      "mmap",
+      "-lv",
+      "4",
+      "--host",
+      "127.0.0.1",
+      "--port",
+      "59101"
+     ],
+     "env": {
+      "NCCL_VERSION": "2.28.3-1",
+      "LD_LIBRARY_PATH": "/tmp/t4x2-bin/patched:/usr/local/nvidia/lib64",
+      "NCCL_P2P_LEVEL": "SYS",
+      "NCCL_SHM_DISABLE": "1",
+      "T4X2_DONTNEED": "0"
+     },
+     "started": true,
+     "startup_s": 9.54,
+     "vram_pre": [
+      {
+       "index": 0,
+       "total_mib": 15360,
+       "used_mib": 0,
+       "free_mib": 14912
+      },
+      {
+       "index": 1,
+       "total_mib": 15360,
+       "used_mib": 0,
+       "free_mib": 14912
+      }
+     ],
+     "vram_ready": [
+      {
+       "index": 0,
+       "total_mib": 15360,
+       "used_mib": 10971,
+       "free_mib": 3941
+      },
+      {
+       "index": 1,
+       "total_mib": 15360,
+       "used_mib": 10971,
+       "free_mib": 3941
+      }
+     ],
+     "cgroup_pre": {
+      "memory_current": 30760218624,
+      "memory_max": 32212254720,
+      "events": {
+       "low": 0,
+       "high": 0,
+       "max": 442024,
+       "oom": 0,
+       "oom_kill": 0,
+       "oom_group_kill": 0
+      },
+      "oom_kill": 0,
+      "stat": {
+       "anon": 495509504,
+       "file": 29997207552,
+       "inactive_file": 4211757056,
+       "active_file": 25785450496
+      }
+     },
+     "cgroup_ready": {
+      "memory_current": 31537651712,
+      "memory_max": 32212254720,
+      "events": {
+       "low": 0,
+       "high": 0,
+       "max": 442024,
+       "oom": 0,
+       "oom_kill": 0,
+       "oom_group_kill": 0
+      },
+      "oom_kill": 0,
+      "stat": {
+       "anon": 1179652096,
+       "file": 30081011712,
+       "inactive_file": 4211736576,
+       "active_file": 25785487360
+      }
+     },
+     "cases": {
+      "pp256": {
+       "n_predict": 1,
+       "prompt_n": 291,
+       "predicted_n": 1,
+       "prompt_ms": 489.054,
+       "predicted_ms": 0.001,
+       "prompt_per_second": 595.0263161123312,
+       "predicted_per_second": 0.0,
+       "first10": [
+        561
+       ],
+       "generated_count": 1,
+       "wall_ms": 493.88,
+       "ok": true
+      },
+      "pp1024": {
+       "n_predict": 1,
+       "prompt_n": 1141,
+       "predicted_n": 1,
+       "prompt_ms": 859.023,
+       "predicted_ms": 0.001,
+       "prompt_per_second": 1328.2531433966262,
+       "predicted_per_second": 0.0,
+       "first10": [
+        561
+       ],
+       "generated_count": 1,
+       "wall_ms": 865.9,
+       "ok": true
+      },
+      "tg_short": {
+       "n_predict": 64,
+       "prompt_n": 5,
+       "predicted_n": 64,
+       "prompt_ms": 208.344,
+       "predicted_ms": 928.459,
+       "prompt_per_second": 23.99877126291134,
+       "predicted_per_second": 67.85436944442351,
+       "first10": [
+        11751,
+        11,
+        264,
+        3177,
+        34756,
+        364,
+        1141,
+        25438,
+        57902,
+        1680
+       ],
+       "generated_count": 64,
+       "wall_ms": 1235.85,
+       "ok": true
+      },
+      "tg_suite": {
+       "n_predict": 256,
+       "prompt_n": 5,
+       "predicted_n": 256,
+       "prompt_ms": 185.657,
+       "predicted_ms": 3655.565,
+       "prompt_per_second": 26.9313842192861,
+       "predicted_per_second": 69.75665868340461,
+       "first10": [
+        11751,
+        11,
+        264,
+        3177,
+        34756,
+        364,
+        1141,
+        25438,
+        57902,
+        1680
+       ],
+       "generated_count": 256,
+       "wall_ms": 3917.91,
+       "ok": true
+      }
+     },
+     "stop": {
+      "exit_code": 0,
+      "vram_final": [
+       {
+        "index": 0,
+        "total_mib": 15360,
+        "used_mib": 0,
+        "free_mib": 14912
+       },
+       {
+        "index": 1,
+        "total_mib": 15360,
+        "used_mib": 0,
+        "free_mib": 14912
+       }
+      ],
+      "at_target_0_0": true,
+      "residual_llama_procs": [],
+      "cgroup_final": {
+       "memory_current": 30760464384,
+       "memory_max": 32212254720,
+       "events": {
+        "low": 0,
+        "high": 0,
+        "max": 442024,
+        "oom": 0,
+        "oom_kill": 0,
+        "oom_group_kill": 0
+       },
+       "oom_kill": 0,
+       "stat": {
+        "anon": 495538176,
+        "file": 29997244416,
+        "inactive_file": 4211109888,
+        "active_file": 25786134528
+       }
+      },
+      "peak_mib": [
+       11077,
+       11077
+      ],
+      "rss_peak_kb": 22091340,
+      "rss_hwm_kb": null
+     },
+     "boot_lines": [
+      "0.09.163.461 I cmn  common_init_: warming up the model with an empty run - please wait ... (--no-warmup to disable)"
+     ],
+     "obs_moe": [],
+     "order_index": 6
+    },
+    {
+     "tag": "full_B_7",
+     "cell": "full",
+     "label": "B",
+     "args": [
+      "/tmp/t4x2-bin/stock/llama-server",
+      "-m",
+      "/kaggle/input/datasets/zainzulu/qwen3-6-35b-a3b-gguf/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
+      "-sm",
+      "tensor",
+      "-ts",
+      "1,1",
+      "-ngl",
+      "99",
+      "-c",
+      "4096",
+      "-fa",
+      "on",
+      "-ctk",
+      "f16",
+      "-ctv",
+      "f16",
+      "-t",
+      "4",
+      "-tb",
+      "4",
+      "-b",
+      "2048",
+      "-ub",
+      "1024",
+      "-lm",
+      "mmap",
+      "-lv",
+      "4",
+      "--host",
+      "127.0.0.1",
+      "--port",
+      "48211"
+     ],
+     "env": {
+      "NCCL_VERSION": "2.28.3-1",
+      "LD_LIBRARY_PATH": "/tmp/t4x2-bin/stock:/usr/local/nvidia/lib64",
+      "NCCL_P2P_LEVEL": "SYS",
+      "NCCL_SHM_DISABLE": "1",
+      "T4X2_DONTNEED": "0"
+     },
+     "started": true,
+     "startup_s": 9.79,
+     "vram_pre": [
+      {
+       "index": 0,
+       "total_mib": 15360,
+       "used_mib": 0,
+       "free_mib": 14912
+      },
+      {
+       "index": 1,
+       "total_mib": 15360,
+       "used_mib": 0,
+       "free_mib": 14912
+      }
+     ],
+     "vram_ready": [
+      {
+       "index": 0,
+       "total_mib": 15360,
+       "used_mib": 10971,
+       "free_mib": 3941
+      },
+      {
+       "index": 1,
+       "total_mib": 15360,
+       "used_mib": 10971,
+       "free_mib": 3941
+      }
+     ],
+     "cgroup_pre": {
+      "memory_current": 30760464384,
+      "memory_max": 32212254720,
+      "events": {
+       "low": 0,
+       "high": 0,
+       "max": 442024,
+       "oom": 0,
+       "oom_kill": 0,
+       "oom_group_kill": 0
+      },
+      "oom_kill": 0,
+      "stat": {
+       "anon": 495538176,
+       "file": 29997244416,
+       "inactive_file": 4211109888,
+       "active_file": 25786134528
+      }
+     },
+     "cgroup_ready": {
+      "memory_current": 31553236992,
+      "memory_max": 32212254720,
+      "events": {
+       "low": 0,
+       "high": 0,
+       "max": 442024,
+       "oom": 0,
+       "oom_kill": 0,
+       "oom_group_kill": 0
+      },
+      "oom_kill": 0,
+      "stat": {
+       "anon": 1195151360,
+       "file": 30081048576,
+       "inactive_file": 4211130368,
+       "active_file": 25786134528
+      }
+     },
+     "cases": {
+      "pp256": {
+       "n_predict": 1,
+       "prompt_n": 291,
+       "predicted_n": 1,
+       "prompt_ms": 511.827,
+       "predicted_ms": 0.001,
+       "prompt_per_second": 568.5514832160086,
+       "predicted_per_second": 0.0,
+       "first10": [
+        561
+       ],
+       "generated_count": 1,
+       "wall_ms": 516.71,
+       "ok": true
+      },
+      "pp1024": {
+       "n_predict": 1,
+       "prompt_n": 1141,
+       "predicted_n": 1,
+       "prompt_ms": 843.865,
+       "predicted_ms": 0.001,
+       "prompt_per_second": 1352.1120084373686,
+       "predicted_per_second": 0.0,
+       "first10": [
+        561
+       ],
+       "generated_count": 1,
+       "wall_ms": 851.13,
+       "ok": true
+      },
+      "tg_short": {
+       "n_predict": 64,
+       "prompt_n": 5,
+       "predicted_n": 64,
+       "prompt_ms": 211.539,
+       "predicted_ms": 923.584,
+       "prompt_per_second": 23.636303471227528,
+       "predicted_per_second": 68.21252858429769,
+       "first10": [
+        11751,
+        11,
+        264,
+        3177,
+        34756,
+        364,
+        1141,
+        25438,
+        57902,
+        1680
+       ],
+       "generated_count": 64,
+       "wall_ms": 1234.62,
+       "ok": true
+      },
+      "tg_suite": {
+       "n_predict": 256,
+       "prompt_n": 5,
+       "predicted_n": 256,
+       "prompt_ms": 187.09,
+       "predicted_ms": 3669.145,
+       "prompt_per_second": 26.72510556416698,
+       "predicted_per_second": 69.49847989109179,
+       "first10": [
+        11751,
+        11,
+        264,
+        3177,
+        34756,
+        364,
+        1141,
+        25438,
+        57902,
+        1680
+       ],
+       "generated_count": 256,
+       "wall_ms": 3931.53,
+       "ok": true
+      }
+     },
+     "stop": {
+      "exit_code": 0,
+      "vram_final": [
+       {
+        "index": 0,
+        "total_mib": 15360,
+        "used_mib": 0,
+        "free_mib": 14912
+       },
+       {
+        "index": 1,
+        "total_mib": 15360,
+        "used_mib": 0,
+        "free_mib": 14912
+       }
+      ],
+      "at_target_0_0": true,
+      "residual_llama_procs": [],
+      "cgroup_final": {
+       "memory_current": 30760636416,
+       "memory_max": 32212254720,
+       "events": {
+        "low": 0,
+        "high": 0,
+        "max": 442024,
+        "oom": 0,
+        "oom_kill": 0,
+        "oom_group_kill": 0
+       },
+       "oom_kill": 0,
+       "stat": {
+        "anon": 495558656,
+        "file": 29997281280,
+        "inactive_file": 4207333376,
+        "active_file": 25789947904
+       }
+      },
+      "peak_mib": [
+       11077,
+       11077
+      ],
+      "rss_peak_kb": 22089852,
+      "rss_hwm_kb": null
+     },
+     "boot_lines": [
+      "0.09.212.049 I cmn  common_init_: warming up the model with an empty run - please wait ... (--no-warmup to disable)"
+     ],
+     "obs_moe": [],
+     "order_index": 7
+    },
+    {
+     "tag": "full_A_8",
+     "cell": "full",
+     "label": "A",
+     "args": [
+      "/tmp/t4x2-bin/patched/llama-server",
+      "-m",
+      "/kaggle/input/datasets/zainzulu/qwen3-6-35b-a3b-gguf/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
+      "-sm",
+      "tensor",
+      "-ts",
+      "1,1",
+      "-ngl",
+      "99",
+      "-c",
+      "4096",
+      "-fa",
+      "on",
+      "-ctk",
+      "f16",
+      "-ctv",
+      "f16",
+      "-t",
+      "4",
+      "-tb",
+      "4",
+      "-b",
+      "2048",
+      "-ub",
+      "1024",
+      "-lm",
+      "mmap",
+      "-lv",
+      "4",
+      "--host",
+      "127.0.0.1",
+      "--port",
+      "44283"
+     ],
+     "env": {
+      "NCCL_VERSION": "2.28.3-1",
+      "LD_LIBRARY_PATH": "/tmp/t4x2-bin/patched:/usr/local/nvidia/lib64",
+      "NCCL_P2P_LEVEL": "SYS",
+      "NCCL_SHM_DISABLE": "1",
+      "T4X2_DONTNEED": "0"
+     },
+     "started": true,
+     "startup_s": 9.79,
+     "vram_pre": [
+      {
+       "index": 0,
+       "total_mib": 15360,
+       "used_mib": 0,
+       "free_mib": 14912
+      },
+      {
+       "index": 1,
+       "total_mib": 15360,
+       "used_mib": 0,
+       "free_mib": 14912
+      }
+     ],
+     "vram_ready": [
+      {
+       "index": 0,
+       "total_mib": 15360,
+       "used_mib": 10971,
+       "free_mib": 3941
+      },
+      {
+       "index": 1,
+       "total_mib": 15360,
+       "used_mib": 10971,
+       "free_mib": 3941
+      }
+     ],
+     "cgroup_pre": {
+      "memory_current": 30760636416,
+      "memory_max": 32212254720,
+      "events": {
+       "low": 0,
+       "high": 0,
+       "max": 442024,
+       "oom": 0,
+       "oom_kill": 0,
+       "oom_group_kill": 0
+      },
+      "oom_kill": 0,
+      "stat": {
+       "anon": 495558656,
+       "file": 29997281280,
+       "inactive_file": 4207333376,
+       "active_file": 25789947904
+      }
+     },
+     "cgroup_ready": {
+      "memory_current": 31553458176,
+      "memory_max": 32212254720,
+      "events": {
+       "low": 0,
+       "high": 0,
+       "max": 442024,
+       "oom": 0,
+       "oom_kill": 0,
+       "oom_group_kill": 0
+      },
+      "oom_kill": 0,
+      "stat": {
+       "anon": 1195159552,
+       "file": 30081085440,
+       "inactive_file": 4207316992,
+       "active_file": 25789984768
+      }
+     },
+     "cases": {
+      "pp256": {
+       "n_predict": 1,
+       "prompt_n": 291,
+       "predicted_n": 1,
+       "prompt_ms": 513.173,
+       "predicted_ms": 0.001,
+       "prompt_per_second": 567.060231150119,
+       "predicted_per_second": 0.0,
+       "first10": [
+        561
+       ],
+       "generated_count": 1,
+       "wall_ms": 517.97,
+       "ok": true
+      },
+      "pp1024": {
+       "n_predict": 1,
+       "prompt_n": 1141,
+       "predicted_n": 1,
+       "prompt_ms": 850.509,
+       "predicted_ms": 0.001,
+       "prompt_per_second": 1341.5495897162757,
+       "predicted_per_second": 0.0,
+       "first10": [
+        561
+       ],
+       "generated_count": 1,
+       "wall_ms": 857.3,
+       "ok": true
+      },
+      "tg_short": {
+       "n_predict": 64,
+       "prompt_n": 5,
+       "predicted_n": 64,
+       "prompt_ms": 210.765,
+       "predicted_ms": 929.57,
+       "prompt_per_second": 23.72310393091832,
+       "predicted_per_second": 67.77327151263488,
+       "first10": [
+        11751,
+        11,
+        264,
+        3177,
+        34756,
+        364,
+        1141,
+        25438,
+        57902,
+        1680
+       ],
+       "generated_count": 64,
+       "wall_ms": 1240.14,
+       "ok": true
+      },
+      "tg_suite": {
+       "n_predict": 256,
+       "prompt_n": 5,
+       "predicted_n": 256,
+       "prompt_ms": 203.176,
+       "predicted_ms": 3699.877,
+       "prompt_per_second": 24.609205811710044,
+       "predicted_per_second": 68.92121008347034,
+       "first10": [
+        11751,
+        11,
+        264,
+        3177,
+        34756,
+        364,
+        1141,
+        25438,
+        57902,
+        1680
+       ],
+       "generated_count": 256,
+       "wall_ms": 3987.25,
+       "ok": true
+      }
+     },
+     "stop": {
+      "exit_code": 0,
+      "vram_final": [
+       {
+        "index": 0,
+        "total_mib": 15360,
+        "used_mib": 0,
+        "free_mib": 14912
+       },
+       {
+        "index": 1,
+        "total_mib": 15360,
+        "used_mib": 0,
+        "free_mib": 14912
+       }
+      ],
+      "at_target_0_0": true,
+      "residual_llama_procs": [],
+      "cgroup_final": {
+       "memory_current": 30760325120,
+       "memory_max": 32212254720,
+       "events": {
+        "low": 0,
+        "high": 0,
+        "max": 442024,
+        "oom": 0,
+        "oom_kill": 0,
+        "oom_group_kill": 0
+       },
+       "oom_kill": 0,
+       "stat": {
+        "anon": 495583232,
+        "file": 29997318144,
+        "inactive_file": 4207259648,
+        "active_file": 25790058496
+       }
+      },
+      "peak_mib": [
+       11077,
+       11077
+      ],
+      "rss_peak_kb": 22091420,
+      "rss_hwm_kb": null
+     },
+     "boot_lines": [
+      "0.09.220.624 I cmn  common_init_: warming up the model with an empty run - please wait ... (--no-warmup to disable)"
+     ],
+     "obs_moe": [],
+     "order_index": 8
+    }
+   ]
+  },
+  "cap_bench": {
+   "order": [
+    "A",
+    "B",
+    "A",
+    "A",
+    "B",
+    "A",
+    "A",
+    "B",
+    "A"
+   ],
+   "repeats": 3,
+   "runs": [
+    {
+     "tag": "cap_A_0",
+     "cell": "cap",
+     "label": "A",
+     "args": [
+      "/tmp/t4x2-bin/patched/llama-server",
+      "-m",
+      "/kaggle/input/datasets/zainzulu/qwen3-6-35b-a3b-gguf/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
+      "-cmoe",
+      "-sm",
+      "layer",
+      "-ts",
+      "1,1",
+      "-ngl",
+      "99",
+      "--moe-cache-size",
+      "11289",
+      "--moe-cache-cpu-share",
+      "0",
+      "-c",
+      "4096",
+      "-fa",
+      "on",
+      "-ctk",
+      "f16",
+      "-ctv",
+      "f16",
+      "-t",
+      "4",
+      "-tb",
+      "4",
+      "-b",
+      "2048",
+      "-ub",
+      "1024",
+      "-lm",
+      "mmap",
+      "-lv",
+      "4",
+      "--host",
+      "127.0.0.1",
+      "--port",
+      "48413"
+     ],
+     "env": {
+      "NCCL_VERSION": "2.28.3-1",
+      "LD_LIBRARY_PATH": "/tmp/t4x2-bin/patched:/usr/local/nvidia/lib64",
+      "T4X2_MOE_CACHE_ENABLE": "1",
+      "T4X2_PINNED_STAGE": "1",
+      "T4X2_RING_MIB": "128",
+      "T4X2_PIN_CAP_MIB": "2048",
+      "T4X2_DONTNEED": "0",
+      "LLAMA_MOE_CACHE_DIRECT_IO": "0"
+     },
+     "started": true,
+     "startup_s": 4.28,
+     "vram_pre": [
+      {
+       "index": 0,
+       "total_mib": 15360,
+       "used_mib": 0,
+       "free_mib": 14912
+      },
+      {
+       "index": 1,
+       "total_mib": 15360,
+       "used_mib": 0,
+       "free_mib": 14912
+      }
+     ],
+     "vram_ready": [
+      {
+       "index": 0,
+       "total_mib": 15360,
+       "used_mib": 7125,
+       "free_mib": 7787
+      },
+      {
+       "index": 1,
+       "total_mib": 15360,
+       "used_mib": 7199,
+       "free_mib": 7713
+      }
+     ],
+     "cgroup_pre": {
+      "memory_current": 30760325120,
+      "memory_max": 32212254720,
+      "events": {
+       "low": 0,
+       "high": 0,
+       "max": 442024,
+       "oom": 0,
+       "oom_kill": 0,
+       "oom_group_kill": 0
+      },
+      "oom_kill": 0,
+      "stat": {
+       "anon": 495583232,
+       "file": 29997318144,
+       "inactive_file": 4207259648,
+       "active_file": 25790058496
+      }
+     },
+     "cgroup_ready": {
+      "memory_current": 31410139136,
+      "memory_max": 32212254720,
+      "events": {
+       "low": 0,
+       "high": 0,
+       "max": 442024,
+       "oom": 0,
+       "oom_kill": 0,
+       "oom_group_kill": 0
+      },
+      "oom_kill": 0,
+      "stat": {
+       "anon": 891449344,
+       "file": 30211162112,
+       "inactive_file": 4207255552,
+       "active_file": 25790099456
+      }
+     },
+     "cases": {
+      "pp256": {
+       "n_predict": 1,
+       "prompt_n": 291,
+       "predicted_n": 1,
+       "prompt_ms": 1541.768,
+       "predicted_ms": 0.001,
+       "prompt_per_second": 188.74435064160107,
+       "predicted_per_second": 0.0,
+       "first10": [
+        561
+       ],
+       "generated_count": 1,
+       "wall_ms": 1548.13,
+       "ok": true
+      },
+      "pp1024": {
+       "n_predict": 1,
+       "prompt_n": 1141,
+       "predicted_n": 1,
+       "prompt_ms": 2996.429,
+       "predicted_ms": 0.001,
+       "prompt_per_second": 380.7865963118098,
+       "predicted_per_second": 0.0,
+       "first10": [
+        561
+       ],
+       "generated_count": 1,
+       "wall_ms": 3002.8,
+       "ok": true
+      },
+      "tg_short": {
+       "n_predict": 64,
+       "prompt_n": 5,
+       "predicted_n": 64,
+       "prompt_ms": 201.955,
+       "predicted_ms": 1920.861,
+       "prompt_per_second": 24.757990641479534,
+       "predicted_per_second": 32.797792240042355,
+       "first10": [
+        11751,
+        13,
+        198,
+        760,
+        6511,
+        314,
+        9338,
+        369,
+        11751,
+        13
+       ],
+       "generated_count": 64,
+       "wall_ms": 2181.84,
+       "ok": true
+      },
+      "tg_suite": {
+       "n_predict": 256,
+       "prompt_n": 5,
+       "predicted_n": 256,
+       "prompt_ms": 128.354,
+       "predicted_ms": 5079.572,
+       "prompt_per_second": 38.954765726038914,
+       "predicted_per_second": 50.20107993350621,
+       "first10": [
+        11751,
+        13,
+        198,
+        760,
+        6511,
+        314,
+        9338,
+        369,
+        11751,
+        13
+       ],
+       "generated_count": 256,
+       "wall_ms": 5261.24,
+       "ok": true
+      }
+     },
+     "stop": {
+      "exit_code": 0,
+      "vram_final": [
+       {
+        "index": 0,
+        "total_mib": 15360,
+        "used_mib": 0,
+        "free_mib": 14912
+       },
+       {
+        "index": 1,
+        "total_mib": 15360,
+        "used_mib": 0,
+        "free_mib": 14912
+       }
+      ],
+      "at_target_0_0": true,
+      "residual_llama_procs": [],
+      "cgroup_final": {
+       "memory_current": 30727503872,
+       "memory_max": 32212254720,
+       "events": {
+        "low": 0,
+        "high": 0,
+        "max": 442024,
+        "oom": 0,
+        "oom_kill": 0,
+        "oom_group_kill": 0
+       },
+       "oom_kill": 0,
+       "stat": {
+        "anon": 495599616,
+        "file": 29964099584,
+        "inactive_file": 4384710656,
+        "active_file": 25579388928
+       }
+      },
+      "peak_mib": [
+       7169,
+       7231
+      ],
+      "rss_peak_kb": 19965700,
+      "rss_hwm_kb": null
+     },
+     "boot_lines": [
+      "0.01.941.396 I impl: 18.22 GiB of mmap'd host experts, 29.06 GiB of memory available, direct I/O off (LLAMA_MOE_CACHE_DIRECT_IO)",
+      "0.02.011.374 I moe_cache_reader: staging uploaded experts via pinned memcpy ring, 4 threads, 32 pinned slots of 2 MiB per device",
+      "0.02.011.432 I impl:      CUDA0 MoE cache size =  5644.12 MiB for 9744.00 MiB of host experts, 0% of the misses on the CPU",
+      "0.02.011.438 I impl:      CUDA1 MoE cache size =  5643.42 MiB for 8918.00 MiB of host experts, 0% of the misses on the CPU",
+      "0.02.076.967 I borrow_create: CUDA0: the MoE cache does not use the compute buffer: 361.24 MiB are free during generation and one layer needs 451.31 MiB",
+      "0.02.076.978 I borrow_create: CUDA1: the MoE cache does not use the compute buffer: 134.61 MiB are free during generation and one layer needs 451.31 MiB",
+      "0.03.614.969 I warmup: populated 6189/6189 MoE cache slots, 11.02 GiB in 1.54 s",
+      "0.03.627.274 I cmn  common_init_: warming up the model with an empty run - please wait ... (--no-warmup to disable)",
+      "0.16.209.422 I llama_moe_cache: ubatch <= 8: hits = 104205, misses = 3048 (0 on the CPU), hit rate = 97.16%, uploaded = 5548.41 MiB",
+      "0.16.209.432 I llama_moe_cache: large batches: 11196 experts copied from the cache, 6764.25 MiB",
+      "0.16.209.433 I llama_moe_cache: direct I/O: 35045.47 MiB read",
+      "0.16.209.441 I T4X2_OBS_MOE {\"tg_hits\":104205,\"tg_misses\":3048,\"tg_miss_bytes\":5817925632,\"pp_hits\":0,\"pp_misses\":0,\"pp_miss_bytes\":0,\"global_hits\":115401,\"global_misses\":3048,\"global_hit_pct_count\":97.43,\"global_hit_pct_bytes\":97.26,\"per_gpu_hit_pct\":[97.31,96.99],\"h2d_miss_bytes\":5817925632,\"cpu_experts\":0,\"exposed_h2d_ms\":824.346}"
+     ],
+     "obs_moe": [
+      {
+       "line": "0.16.209.441 I T4X2_OBS_MOE {\"tg_hits\":104205,\"tg_misses\":3048,\"tg_miss_bytes\":5817925632,\"pp_hits\":0,\"pp_misses\":0,\"pp_miss_bytes\":0,\"global_hits\":115401,\"global_misses\":3048,\"global_hit_pct_count\":97.43,\"global_hit_pct_bytes\":97.26,\"per_gpu_hit_pct\":[97.31,96.99],\"h2d_miss_bytes\":5817925632,\"cpu_experts\":0,\"exposed_h2d_ms\":824.346}",
+       "obj": {
+        "tg_hits": 104205,
+        "tg_misses": 3048,
+        "tg_miss_bytes": 5817925632,
+        "pp_hits": 0,
+        "pp_misses": 0,
+        "pp_miss_bytes": 0,
+        "global_hits": 115401,
+        "global_misses": 3048,
+        "global_hit_pct_count": 97.43,
+        "global_hit_pct_bytes": 97.26,
+        "per_gpu_hit_pct": [
+         97.31,
+         96.99
+        ],
+        "h2d_miss_bytes": 5817925632,
+        "cpu_experts": 0,
+        "exposed_h2d_ms": 824.346
+       }
+      }
+     ],
+     "order_index": 0
+    },
+    {
+     "tag": "cap_B_1",
+     "cell": "cap",
+     "label": "B",
+     "args": [
+      "/tmp/t4x2-bin/stock/llama-server",
+      "-m",
+      "/kaggle/input/datasets/zainzulu/qwen3-6-35b-a3b-gguf/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
+      "-sm",
+      "tensor",
+      "-c",
+      "4096",
+      "-t",
+      "4",
+      "-fa",
+      "on",
+      "--cache-type-k",
+      "f16",
+      "--cache-type-v",
+      "f16",
+      "-ngl",
+      "999",
+      "-np",
+      "1",
+      "-ot",
+      "blk\\.(2[4-9]|3[0-9])\\.ffn_(gate|up|down)_exps=CPU",
+      "-lv",
+      "4",
+      "--host",
+      "127.0.0.1",
+      "--port",
+      "55503"
+     ],
+     "env": {
+      "NCCL_VERSION": "2.28.3-1",
+      "LD_LIBRARY_PATH": "/tmp/t4x2-bin/stock:/usr/local/nvidia/lib64",
+      "NCCL_P2P_LEVEL": "SYS",
+      "NCCL_SHM_DISABLE": "1",
+      "T4X2_DONTNEED": "0"
+     },
+     "started": true,
+     "startup_s": 6.28,
+     "vram_pre": [
+      {
+       "index": 0,
+       "total_mib": 15360,
+       "used_mib": 0,
+       "free_mib": 14912
+      },
+      {
+       "index": 1,
+       "total_mib": 15360,
+       "used_mib": 0,
+       "free_mib": 14912
+      }
+     ],
+     "vram_ready": [
+      {
+       "index": 0,
+       "total_mib": 15360,
+       "used_mib": 7025,
+       "free_mib": 7887
+      },
+      {
+       "index": 1,
+       "total_mib": 15360,
+       "used_mib": 7025,
+       "free_mib": 7887
+      }
+     ],
+     "cgroup_pre": {
+      "memory_current": 30727503872,
+      "memory_max": 32212254720,
+      "events": {
+       "low": 0,
+       "high": 0,
+       "max": 442024,
+       "oom": 0,
+       "oom_kill": 0,
+       "oom_group_kill": 0
+      },
+      "oom_kill": 0,
+      "stat": {
+       "anon": 495599616,
+       "file": 29964099584,
+       "inactive_file": 4384710656,
+       "active_file": 25579388928
+      }
+     },
+     "cgroup_ready": {
+      "memory_current": 31528800256,
+      "memory_max": 32212254720,
+      "events": {
+       "low": 0,
+       "high": 0,
+       "max": 442024,
+       "oom": 0,
+       "oom_kill": 0,
+       "oom_group_kill": 0
+      },
+      "oom_kill": 0,
+      "stat": {
+       "anon": 1166053376,
+       "file": 30055288832,
+       "inactive_file": 4385624064,
+       "active_file": 25579438080
+      }
+     },
+     "cases": {
+      "pp256": {
+       "n_predict": 1,
+       "prompt_n": 291,
+       "predicted_n": 1,
+       "prompt_ms": 2966.823,
+       "predicted_ms": 0.001,
+       "prompt_per_second": 98.08471890638573,
+       "predicted_per_second": 0.0,
+       "first10": [
+        561
+       ],
+       "generated_count": 1,
+       "wall_ms": 2973.67,
+       "ok": true
+      },
+      "pp1024": {
+       "n_predict": 1,
+       "prompt_n": 1141,
+       "predicted_n": 1,
+       "prompt_ms": 9627.457,
+       "predicted_ms": 0.001,
+       "prompt_per_second": 118.51520084691109,
+       "predicted_per_second": 0.0,
+       "first10": [
+        561
+       ],
+       "generated_count": 1,
+       "wall_ms": 9636.04,
+       "ok": true
+      },
+      "tg_short": {
+       "n_predict": 64,
+       "prompt_n": 5,
+       "predicted_n": 64,
+       "prompt_ms": 303.323,
+       "predicted_ms": 3210.425,
+       "prompt_per_second": 16.48407802903176,
+       "predicted_per_second": 19.62357008807245,
+       "first10": [
+        11751,
+        11,
+        264,
+        3177,
+        34756,
+        364,
+        1141,
+        25438,
+        57902,
+        1680
+       ],
+       "generated_count": 64,
+       "wall_ms": 3615.15,
+       "ok": true
+      },
+      "tg_suite": {
+       "n_predict": 256,
+       "prompt_n": 5,
+       "predicted_n": 256,
+       "prompt_ms": 280.096,
+       "predicted_ms": 12480.824,
+       "prompt_per_second": 17.851022506569176,
+       "predicted_per_second": 20.431343315152912,
+       "first10": [
+        11751,
+        11,
+        264,
+        3177,
+        34756,
+        364,
+        1141,
+        25438,
+        57902,
+        1680
+       ],
+       "generated_count": 256,
+       "wall_ms": 12850.94,
+       "ok": true
+      }
+     },
+     "stop": {
+      "exit_code": 0,
+      "vram_final": [
+       {
+        "index": 0,
+        "total_mib": 15360,
+        "used_mib": 0,
+        "free_mib": 14912
+       },
+       {
+        "index": 1,
+        "total_mib": 15360,
+        "used_mib": 0,
+        "free_mib": 14912
+       }
+      ],
+      "at_target_0_0": true,
+      "residual_llama_procs": [],
+      "cgroup_final": {
+       "memory_current": 30728159232,
+       "memory_max": 32212254720,
+       "events": {
+        "low": 0,
+        "high": 0,
+        "max": 442024,
+        "oom": 0,
+        "oom_kill": 0,
+        "oom_group_kill": 0
+       },
+       "oom_kill": 0,
+       "stat": {
+        "anon": 495656960,
+        "file": 29965094912,
+        "inactive_file": 4383797248,
+        "active_file": 25581297664
+       }
+      },
+      "peak_mib": [
+       7089,
+       7089
+      ],
+      "rss_peak_kb": 20856584,
+      "rss_hwm_kb": null
+     },
+     "boot_lines": [
+      "0.05.642.867 I cmn  common_init_: warming up the model with an empty run - please wait ... (--no-warmup to disable)"
+     ],
+     "obs_moe": [],
+     "order_index": 1
+    },
+    {
+     "tag": "cap_A_2",
+     "cell": "cap",
+     "label": "A",
+     "args": [
+      "/tmp/t4x2-bin/patched/llama-server",
+      "-m",
+      "/kaggle/input/datasets/zainzulu/qwen3-6-35b-a3b-gguf/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
+      "-cmoe",
+      "-sm",
+      "layer",
+      "-ts",
+      "1,1",
+      "-ngl",
+      "99",
+      "--moe-cache-size",
+      "11289",
+      "--moe-cache-cpu-share",
+      "0",
+      "-c",
+      "4096",
+      "-fa",
+      "on",
+      "-ctk",
+      "f16",
+      "-ctv",
+      "f16",
+      "-t",
+      "4",
+      "-tb",
+      "4",
+      "-b",
+      "2048",
+      "-ub",
+      "1024",
+      "-lm",
+      "mmap",
+      "-lv",
+      "4",
+      "--host",
+      "127.0.0.1",
+      "--port",
+      "52711"
+     ],
+     "env": {
+      "NCCL_VERSION": "2.28.3-1",
+      "LD_LIBRARY_PATH": "/tmp/t4x2-bin/patched:/usr/local/nvidia/lib64",
+      "T4X2_MOE_CACHE_ENABLE": "1",
+      "T4X2_PINNED_STAGE": "1",
+      "T4X2_RING_MIB": "128",
+      "T4X2_PIN_CAP_MIB": "2048",
+      "T4X2_DONTNEED": "0",
+      "LLAMA_MOE_CACHE_DIRECT_IO": "0"
+     },
+     "started": true,
+     "startup_s": 4.29,
+     "vram_pre": [
+      {
+       "index": 0,
+       "total_mib": 15360,
+       "used_mib": 0,
+       "free_mib": 14912
+      },
+      {
+       "index": 1,
+       "total_mib": 15360,
+       "used_mib": 0,
+       "free_mib": 14912
+      }
+     ],
+     "vram_ready": [
+      {
+       "index": 0,
+       "total_mib": 15360,
+       "used_mib": 7125,
+       "free_mib": 7787
+      },
+      {
+       "index": 1,
+       "total_mib": 15360,
+       "used_mib": 7199,
+       "free_mib": 7713
+      }
+     ],
+     "cgroup_pre": {
+      "memory_current": 30728159232,
+      "memory_max": 32212254720,
+      "events": {
+       "low": 0,
+       "high": 0,
+       "max": 442024,
+       "oom": 0,
+       "oom_kill": 0,
+       "oom_group_kill": 0
+      },
+      "oom_kill": 0,
+      "stat": {
+       "anon": 495656960,
+       "file": 29965094912,
+       "inactive_file": 4383797248,
+       "active_file": 25581297664
+      }
+     },
+     "cgroup_ready": {
+      "memory_current": 31328489472,
+      "memory_max": 32212254720,
+      "events": {
+       "low": 0,
+       "high": 0,
+       "max": 442024,
+       "oom": 0,
+       "oom_kill": 0,
+       "oom_group_kill": 0
+      },
+      "oom_kill": 0,
+      "stat": {
+       "anon": 891580416,
+       "file": 30129344512,
+       "inactive_file": 4496248832,
+       "active_file": 25419288576
+      }
+     },
+     "cases": {
+      "pp256": {
+       "n_predict": 1,
+       "prompt_n": 291,
+       "predicted_n": 1,
+       "prompt_ms": 1449.745,
+       "predicted_ms": 0.001,
+       "prompt_per_second": 200.7249550783069,
+       "predicted_per_second": 0.0,
+       "first10": [
+        561
+       ],
+       "generated_count": 1,
+       "wall_ms": 1455.86,
+       "ok": true
+      },
+      "pp1024": {
+       "n_predict": 1,
+       "prompt_n": 1141,
+       "predicted_n": 1,
+       "prompt_ms": 2869.436,
+       "predicted_ms": 0.001,
+       "prompt_per_second": 397.6391179311892,
+       "predicted_per_second": 0.0,
+       "first10": [
+        561
+       ],
+       "generated_count": 1,
+       "wall_ms": 2875.64,
+       "ok": true
+      },
+      "tg_short": {
+       "n_predict": 64,
+       "prompt_n": 5,
+       "predicted_n": 64,
+       "prompt_ms": 209.101,
+       "predicted_ms": 1815.832,
+       "prompt_per_second": 23.911889469682116,
+       "predicted_per_second": 34.69483961071288,
+       "first10": [
+        11751,
+        13,
+        198,
+        760,
+        6511,
+        314,
+        9338,
+        369,
+        11751,
+        13
+       ],
+       "generated_count": 64,
+       "wall_ms": 2086.38,
+       "ok": true
+      },
+      "tg_suite": {
+       "n_predict": 256,
+       "prompt_n": 5,
+       "predicted_n": 256,
+       "prompt_ms": 129.14,
+       "predicted_ms": 5121.436,
+       "prompt_per_second": 38.717670744927986,
+       "predicted_per_second": 49.79072275822641,
+       "first10": [
+        11751,
+        13,
+        198,
+        760,
+        6511,
+        314,
+        9338,
+        369,
+        11751,
+        13
+       ],
+       "generated_count": 256,
+       "wall_ms": 5308.02,
+       "ok": true
+      }
+     },
+     "stop": {
+      "exit_code": 0,
+      "vram_final": [
+       {
+        "index": 0,
+        "total_mib": 15360,
+        "used_mib": 0,
+        "free_mib": 14912
+       },
+       {
+        "index": 1,
+        "total_mib": 15360,
+        "used_mib": 0,
+        "free_mib": 14912
+       }
+      ],
+      "at_target_0_0": true,
+      "residual_llama_procs": [],
+      "cgroup_final": {
+       "memory_current": 30630064128,
+       "memory_max": 32212254720,
+       "events": {
+        "low": 0,
+        "high": 0,
+        "max": 442024,
+        "oom": 0,
+        "oom_kill": 0,
+        "oom_group_kill": 0
+       },
+       "oom_kill": 0,
+       "stat": {
+        "anon": 495673344,
+        "file": 29866983424,
+        "inactive_file": 4651307008,
+        "active_file": 25215676416
+       }
+      },
+      "peak_mib": [
+       7169,
+       7231
+      ],
+      "rss_peak_kb": 19962048,
+      "rss_hwm_kb": null
+     },
+     "boot_lines": [
+      "0.01.952.377 I impl: 18.22 GiB of mmap'd host experts, 28.34 GiB of memory available, direct I/O off (LLAMA_MOE_CACHE_DIRECT_IO)",
+      "0.02.025.540 I moe_cache_reader: staging uploaded experts via pinned memcpy ring, 4 threads, 32 pinned slots of 2 MiB per device",
+      "0.02.025.609 I impl:      CUDA0 MoE cache size =  5644.12 MiB for 9744.00 MiB of host experts, 0% of the misses on the CPU",
+      "0.02.025.621 I impl:      CUDA1 MoE cache size =  5643.42 MiB for 8918.00 MiB of host experts, 0% of the misses on the CPU",
+      "0.02.111.516 I borrow_create: CUDA0: the MoE cache does not use the compute buffer: 361.24 MiB are free during generation and one layer needs 451.31 MiB",
+      "0.02.111.523 I borrow_create: CUDA1: the MoE cache does not use the compute buffer: 134.61 MiB are free during generation and one layer needs 451.31 MiB",
+      "0.03.789.881 I warmup: populated 6189/6189 MoE cache slots, 11.02 GiB in 1.68 s",
+      "0.03.800.667 I cmn  common_init_: warming up the model with an empty run - please wait ... (--no-warmup to disable)",
+      "0.15.955.694 I llama_moe_cache: ubatch <= 8: hits = 104205, misses = 3048 (0 on the CPU), hit rate = 97.16%, uploaded = 5548.41 MiB",
+      "0.15.955.704 I llama_moe_cache: large batches: 11196 experts copied from the cache, 6764.25 MiB",
+      "0.15.955.706 I llama_moe_cache: direct I/O: 35045.47 MiB read",
+      "0.15.955.714 I T4X2_OBS_MOE {\"tg_hits\":104205,\"tg_misses\":3048,\"tg_miss_bytes\":5817925632,\"pp_hits\":0,\"pp_misses\":0,\"pp_miss_bytes\":0,\"global_hits\":115401,\"global_misses\":3048,\"global_hit_pct_count\":97.43,\"global_hit_pct_bytes\":97.26,\"per_gpu_hit_pct\":[97.31,96.99],\"h2d_miss_bytes\":5817925632,\"cpu_experts\":0,\"exposed_h2d_ms\":831.868}"
+     ],
+     "obs_moe": [
+      {
+       "line": "0.15.955.714 I T4X2_OBS_MOE {\"tg_hits\":104205,\"tg_misses\":3048,\"tg_miss_bytes\":5817925632,\"pp_hits\":0,\"pp_misses\":0,\"pp_miss_bytes\":0,\"global_hits\":115401,\"global_misses\":3048,\"global_hit_pct_count\":97.43,\"global_hit_pct_bytes\":97.26,\"per_gpu_hit_pct\":[97.31,96.99],\"h2d_miss_bytes\":5817925632,\"cpu_experts\":0,\"exposed_h2d_ms\":831.868}",
+       "obj": {
+        "tg_hits": 104205,
+        "tg_misses": 3048,
+        "tg_miss_bytes": 5817925632,
+        "pp_hits": 0,
+        "pp_misses": 0,
+        "pp_miss_bytes": 0,
+        "global_hits": 115401,
+        "global_misses": 3048,
+        "global_hit_pct_count": 97.43,
+        "global_hit_pct_bytes": 97.26,
+        "per_gpu_hit_pct": [
+         97.31,
+         96.99
+        ],
+        "h2d_miss_bytes": 5817925632,
+        "cpu_experts": 0,
+        "exposed_h2d_ms": 831.868
+       }
+      }
+     ],
+     "order_index": 2
+    },
+    {
+     "tag": "cap_A_3",
+     "cell": "cap",
+     "label": "A",
+     "args": [
+      "/tmp/t4x2-bin/patched/llama-server",
+      "-m",
+      "/kaggle/input/datasets/zainzulu/qwen3-6-35b-a3b-gguf/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
+      "-cmoe",
+      "-sm",
+      "layer",
+      "-ts",
+      "1,1",
+      "-ngl",
+      "99",
+      "--moe-cache-size",
+      "11289",
+      "--moe-cache-cpu-share",
+      "0",
+      "-c",
+      "4096",
+      "-fa",
+      "on",
+      "-ctk",
+      "f16",
+      "-ctv",
+      "f16",
+      "-t",
+      "4",
+      "-tb",
+      "4",
+      "-b",
+      "2048",
+      "-ub",
+      "1024",
+      "-lm",
+      "mmap",
+      "-lv",
+      "4",
+      "--host",
+      "127.0.0.1",
+      "--port",
+      "41295"
+     ],
+     "env": {
+      "NCCL_VERSION": "2.28.3-1",
+      "LD_LIBRARY_PATH": "/tmp/t4x2-bin/patched:/usr/local/nvidia/lib64",
+      "T4X2_MOE_CACHE_ENABLE": "1",
+      "T4X2_PINNED_STAGE": "1",
+      "T4X2_RING_MIB": "128",
+      "T4X2_PIN_CAP_MIB": "2048",
+      "T4X2_DONTNEED": "0",
+      "LLAMA_MOE_CACHE_DIRECT_IO": "0"
+     },
+     "started": true,
+     "startup_s": 4.28,
+     "vram_pre": [
+      {
+       "index": 0,
+       "total_mib": 15360,
+       "used_mib": 0,
+       "free_mib": 14912
+      },
+      {
+       "index": 1,
+       "total_mib": 15360,
+       "used_mib": 0,
+       "free_mib": 14912
+      }
+     ],
+     "vram_ready": [
+      {
+       "index": 0,
+       "total_mib": 15360,
+       "used_mib": 7125,
+       "free_mib": 7787
+      },
+      {
+       "index": 1,
+       "total_mib": 15360,
+       "used_mib": 7199,
+       "free_mib": 7713
+      }
+     ],
+     "cgroup_pre": {
+      "memory_current": 30630064128,
+      "memory_max": 32212254720,
+      "events": {
+       "low": 0,
+       "high": 0,
+       "max": 442024,
+       "oom": 0,
+       "oom_kill": 0,
+       "oom_group_kill": 0
+      },
+      "oom_kill": 0,
+      "stat": {
+       "anon": 495673344,
+       "file": 29866983424,
+       "inactive_file": 4651307008,
+       "active_file": 25215676416
+      }
+     },
+     "cgroup_ready": {
+      "memory_current": 31279656960,
+      "memory_max": 32212254720,
+      "events": {
+       "low": 0,
+       "high": 0,
+       "max": 442024,
+       "oom": 0,
+       "oom_kill": 0,
+       "oom_group_kill": 0
+      },
+      "oom_kill": 0,
+      "stat": {
+       "anon": 891564032,
+       "file": 30080823296,
+       "inactive_file": 4651290624,
+       "active_file": 25215725568
+      }
+     },
+     "cases": {
+      "pp256": {
+       "n_predict": 1,
+       "prompt_n": 291,
+       "predicted_n": 1,
+       "prompt_ms": 1562.088,
+       "predicted_ms": 0.001,
+       "prompt_per_second": 186.28912071535024,
+       "predicted_per_second": 0.0,
+       "first10": [
+        561
+       ],
+       "generated_count": 1,
+       "wall_ms": 1568.39,
+       "ok": true
+      },
+      "pp1024": {
+       "n_predict": 1,
+       "prompt_n": 1141,
+       "predicted_n": 1,
+       "prompt_ms": 2959.641,
+       "predicted_ms": 0.001,
+       "prompt_per_second": 385.5197302645828,
+       "predicted_per_second": 0.0,
+       "first10": [
+        561
+       ],
+       "generated_count": 1,
+       "wall_ms": 2965.95,
+       "ok": true
+      },
+      "tg_short": {
+       "n_predict": 64,
+       "prompt_n": 5,
+       "predicted_n": 64,
+       "prompt_ms": 209.61,
+       "predicted_ms": 1753.274,
+       "prompt_per_second": 23.85382376795,
+       "predicted_per_second": 35.93277491139434,
+       "first10": [
+        11751,
+        13,
+        198,
+        760,
+        6511,
+        314,
+        9338,
+        369,
+        11751,
+        13
+       ],
+       "generated_count": 64,
+       "wall_ms": 2021.21,
+       "ok": true
+      },
+      "tg_suite": {
+       "n_predict": 256,
+       "prompt_n": 5,
+       "predicted_n": 256,
+       "prompt_ms": 124.663,
+       "predicted_ms": 5072.036,
+       "prompt_per_second": 40.10813152258489,
+       "predicted_per_second": 50.27566839036631,
+       "first10": [
+        11751,
+        13,
+        198,
+        760,
+        6511,
+        314,
+        9338,
+        369,
+        11751,
+        13
+       ],
+       "generated_count": 256,
+       "wall_ms": 5251.52,
+       "ok": true
+      }
+     },
+     "stop": {
+      "exit_code": 0,
+      "vram_final": [
+       {
+        "index": 0,
+        "total_mib": 15360,
+        "used_mib": 0,
+        "free_mib": 14912
+       },
+       {
+        "index": 1,
+        "total_mib": 15360,
+        "used_mib": 0,
+        "free_mib": 14912
+       }
+      ],
+      "at_target_0_0": true,
+      "residual_llama_procs": [],
+      "cgroup_final": {
+       "memory_current": 30630252544,
+       "memory_max": 32212254720,
+       "events": {
+        "low": 0,
+        "high": 0,
+        "max": 442024,
+        "oom": 0,
+        "oom_kill": 0,
+        "oom_group_kill": 0
+       },
+       "oom_kill": 0,
+       "stat": {
+        "anon": 495702016,
+        "file": 29867032576,
+        "inactive_file": 4651298816,
+        "active_file": 25215733760
+       }
+      },
+      "peak_mib": [
+       7169,
+       7231
+      ],
+      "rss_peak_kb": 19962168,
+      "rss_hwm_kb": null
+     },
+     "boot_lines": [
+      "0.01.985.279 I impl: 18.22 GiB of mmap'd host experts, 28.82 GiB of memory available, direct I/O off (LLAMA_MOE_CACHE_DIRECT_IO)",
+      "0.02.056.250 I moe_cache_reader: staging uploaded experts via pinned memcpy ring, 4 threads, 32 pinned slots of 2 MiB per device",
+      "0.02.056.291 I impl:      CUDA0 MoE cache size =  5644.12 MiB for 9744.00 MiB of host experts, 0% of the misses on the CPU",
+      "0.02.056.295 I impl:      CUDA1 MoE cache size =  5643.42 MiB for 8918.00 MiB of host experts, 0% of the misses on the CPU",
+      "0.02.120.305 I borrow_create: CUDA0: the MoE cache does not use the compute buffer: 361.24 MiB are free during generation and one layer needs 451.31 MiB",
+      "0.02.120.312 I borrow_create: CUDA1: the MoE cache does not use the compute buffer: 134.61 MiB are free during generation and one layer needs 451.31 MiB",
+      "0.03.649.131 I warmup: populated 6189/6189 MoE cache slots, 11.02 GiB in 1.53 s",
+      "0.03.661.580 I cmn  common_init_: warming up the model with an empty run - please wait ... (--no-warmup to disable)",
+      "0.16.031.178 I llama_moe_cache: ubatch <= 8: hits = 104205, misses = 3048 (0 on the CPU), hit rate = 97.16%, uploaded = 5548.41 MiB",
+      "0.16.031.188 I llama_moe_cache: large batches: 11196 experts copied from the cache, 6764.25 MiB",
+      "0.16.031.189 I llama_moe_cache: direct I/O: 35045.47 MiB read",
+      "0.16.031.197 I T4X2_OBS_MOE {\"tg_hits\":104205,\"tg_misses\":3048,\"tg_miss_bytes\":5817925632,\"pp_hits\":0,\"pp_misses\":0,\"pp_miss_bytes\":0,\"global_hits\":115401,\"global_misses\":3048,\"global_hit_pct_count\":97.43,\"global_hit_pct_bytes\":97.26,\"per_gpu_hit_pct\":[97.31,96.99],\"h2d_miss_bytes\":5817925632,\"cpu_experts\":0,\"exposed_h2d_ms\":783.585}"
+     ],
+     "obs_moe": [
+      {
+       "line": "0.16.031.197 I T4X2_OBS_MOE {\"tg_hits\":104205,\"tg_misses\":3048,\"tg_miss_bytes\":5817925632,\"pp_hits\":0,\"pp_misses\":0,\"pp_miss_bytes\":0,\"global_hits\":115401,\"global_misses\":3048,\"global_hit_pct_count\":97.43,\"global_hit_pct_bytes\":97.26,\"per_gpu_hit_pct\":[97.31,96.99],\"h2d_miss_bytes\":5817925632,\"cpu_experts\":0,\"exposed_h2d_ms\":783.585}",
+       "obj": {
+        "tg_hits": 104205,
+        "tg_misses": 3048,
+        "tg_miss_bytes": 5817925632,
+        "pp_hits": 0,
+        "pp_misses": 0,
+        "pp_miss_bytes": 0,
+        "global_hits": 115401,
+        "global_misses": 3048,
+        "global_hit_pct_count": 97.43,
+        "global_hit_pct_bytes": 97.26,
+        "per_gpu_hit_pct": [
+         97.31,
+         96.99
+        ],
+        "h2d_miss_bytes": 5817925632,
+        "cpu_experts": 0,
+        "exposed_h2d_ms": 783.585
+       }
+      }
+     ],
+     "order_index": 3
+    },
+    {
+     "tag": "cap_B_4",
+     "cell": "cap",
+     "label": "B",
+     "args": [
+      "/tmp/t4x2-bin/stock/llama-server",
+      "-m",
+      "/kaggle/input/datasets/zainzulu/qwen3-6-35b-a3b-gguf/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
+      "-sm",
+      "tensor",
+      "-c",
+      "4096",
+      "-t",
+      "4",
+      "-fa",
+      "on",
+      "--cache-type-k",
+      "f16",
+      "--cache-type-v",
+      "f16",
+      "-ngl",
+      "999",
+      "-np",
+      "1",
+      "-ot",
+      "blk\\.(2[4-9]|3[0-9])\\.ffn_(gate|up|down)_exps=CPU",
+      "-lv",
+      "4",
+      "--host",
+      "127.0.0.1",
+      "--port",
+      "45095"
+     ],
+     "env": {
+      "NCCL_VERSION": "2.28.3-1",
+      "LD_LIBRARY_PATH": "/tmp/t4x2-bin/stock:/usr/local/nvidia/lib64",
+      "NCCL_P2P_LEVEL": "SYS",
+      "NCCL_SHM_DISABLE": "1",
+      "T4X2_DONTNEED": "0"
+     },
+     "started": true,
+     "startup_s": 6.28,
+     "vram_pre": [
+      {
+       "index": 0,
+       "total_mib": 15360,
+       "used_mib": 0,
+       "free_mib": 14912
+      },
+      {
+       "index": 1,
+       "total_mib": 15360,
+       "used_mib": 0,
+       "free_mib": 14912
+      }
+     ],
+     "vram_ready": [
+      {
+       "index": 0,
+       "total_mib": 15360,
+       "used_mib": 7025,
+       "free_mib": 7887
+      },
+      {
+       "index": 1,
+       "total_mib": 15360,
+       "used_mib": 7025,
+       "free_mib": 7887
+      }
+     ],
+     "cgroup_pre": {
+      "memory_current": 30630252544,
+      "memory_max": 32212254720,
+      "events": {
+       "low": 0,
+       "high": 0,
+       "max": 442024,
+       "oom": 0,
+       "oom_kill": 0,
+       "oom_group_kill": 0
+      },
+      "oom_kill": 0,
+      "stat": {
+       "anon": 495702016,
+       "file": 29867032576,
+       "inactive_file": 4651298816,
+       "active_file": 25215733760
+      }
+     },
+     "cgroup_ready": {
+      "memory_current": 31430795264,
+      "memory_max": 32212254720,
+      "events": {
+       "low": 0,
+       "high": 0,
+       "max": 442024,
+       "oom": 0,
+       "oom_kill": 0,
+       "oom_group_kill": 0
+      },
+      "oom_kill": 0,
+      "stat": {
+       "anon": 1166188544,
+       "file": 29957267456,
+       "inactive_file": 4651327488,
+       "active_file": 25215733760
+      }
+     },
+     "cases": {
+      "pp256": {
+       "n_predict": 1,
+       "prompt_n": 291,
+       "predicted_n": 1,
+       "prompt_ms": 3038.048,
+       "predicted_ms": 0.001,
+       "prompt_per_second": 95.78518838412033,
+       "predicted_per_second": 0.0,
+       "first10": [
+        561
+       ],
+       "generated_count": 1,
+       "wall_ms": 3045.61,
+       "ok": true
+      },
+      "pp1024": {
+       "n_predict": 1,
+       "prompt_n": 1141,
+       "predicted_n": 1,
+       "prompt_ms": 9455.084,
+       "predicted_ms": 0.001,
+       "prompt_per_second": 120.67581842741957,
+       "predicted_per_second": 0.0,
+       "first10": [
+        561
+       ],
+       "generated_count": 1,
+       "wall_ms": 9463.24,
+       "ok": true
+      },
+      "tg_short": {
+       "n_predict": 64,
+       "prompt_n": 5,
+       "predicted_n": 64,
+       "prompt_ms": 339.592,
+       "predicted_ms": 3083.309,
+       "prompt_per_second": 14.72355061367759,
+       "predicted_per_second": 20.432593684252858,
+       "first10": [
+        11751,
+        11,
+        264,
+        3177,
+        34756,
+        364,
+        1141,
+        25438,
+        57902,
+        1680
+       ],
+       "generated_count": 64,
+       "wall_ms": 3522.99,
+       "ok": true
+      },
+      "tg_suite": {
+       "n_predict": 256,
+       "prompt_n": 5,
+       "predicted_n": 256,
+       "prompt_ms": 299.039,
+       "predicted_ms": 12405.798,
+       "prompt_per_second": 16.720227127565302,
+       "predicted_per_second": 20.55490505326622,
+       "first10": [
+        11751,
+        11,
+        264,
+        3177,
+        34756,
+        364,
+        1141,
+        25438,
+        57902,
+        1680
+       ],
+       "generated_count": 256,
+       "wall_ms": 12787.96,
+       "ok": true
+      }
+     },
+     "stop": {
+      "exit_code": 0,
+      "vram_final": [
+       {
+        "index": 0,
+        "total_mib": 15360,
+        "used_mib": 0,
+        "free_mib": 14912
+       },
+       {
+        "index": 1,
+        "total_mib": 15360,
+        "used_mib": 0,
+        "free_mib": 14912
+       }
+      ],
+      "at_target_0_0": true,
+      "residual_llama_procs": [],
+      "cgroup_final": {
+       "memory_current": 30630428672,
+       "memory_max": 32212254720,
+       "events": {
+        "low": 0,
+        "high": 0,
+        "max": 442024,
+        "oom": 0,
+        "oom_kill": 0,
+        "oom_group_kill": 0
+       },
+       "oom_kill": 0,
+       "stat": {
+        "anon": 495775744,
+        "file": 29867073536,
+        "inactive_file": 4650487808,
+        "active_file": 25216585728
+       }
+      },
+      "peak_mib": [
+       7089,
+       7089
+      ],
+      "rss_peak_kb": 20856776,
+      "rss_hwm_kb": null
+     },
+     "boot_lines": [
+      "0.05.635.733 I cmn  common_init_: warming up the model with an empty run - please wait ... (--no-warmup to disable)"
+     ],
+     "obs_moe": [],
+     "order_index": 4
+    },
+    {
+     "tag": "cap_A_5",
+     "cell": "cap",
+     "label": "A",
+     "args": [
+      "/tmp/t4x2-bin/patched/llama-server",
+      "-m",
+      "/kaggle/input/datasets/zainzulu/qwen3-6-35b-a3b-gguf/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
+      "-cmoe",
+      "-sm",
+      "layer",
+      "-ts",
+      "1,1",
+      "-ngl",
+      "99",
+      "--moe-cache-size",
+      "11289",
+      "--moe-cache-cpu-share",
+      "0",
+      "-c",
+      "4096",
+      "-fa",
+      "on",
+      "-ctk",
+      "f16",
+      "-ctv",
+      "f16",
+      "-t",
+      "4",
+      "-tb",
+      "4",
+      "-b",
+      "2048",
+      "-ub",
+      "1024",
+      "-lm",
+      "mmap",
+      "-lv",
+      "4",
+      "--host",
+      "127.0.0.1",
+      "--port",
+      "51785"
+     ],
+     "env": {
+      "NCCL_VERSION": "2.28.3-1",
+      "LD_LIBRARY_PATH": "/tmp/t4x2-bin/patched:/usr/local/nvidia/lib64",
+      "T4X2_MOE_CACHE_ENABLE": "1",
+      "T4X2_PINNED_STAGE": "1",
+      "T4X2_RING_MIB": "128",
+      "T4X2_PIN_CAP_MIB": "2048",
+      "T4X2_DONTNEED": "0",
+      "LLAMA_MOE_CACHE_DIRECT_IO": "0"
+     },
+     "started": true,
+     "startup_s": 4.29,
+     "vram_pre": [
+      {
+       "index": 0,
+       "total_mib": 15360,
+       "used_mib": 0,
+       "free_mib": 14912
+      },
+      {
+       "index": 1,
+       "total_mib": 15360,
+       "used_mib": 0,
+       "free_mib": 14912
+      }
+     ],
+     "vram_ready": [
+      {
+       "index": 0,
+       "total_mib": 15360,
+       "used_mib": 7125,
+       "free_mib": 7787
+      },
+      {
+       "index": 1,
+       "total_mib": 15360,
+       "used_mib": 7199,
+       "free_mib": 7713
+      }
+     ],
+     "cgroup_pre": {
+      "memory_current": 30630428672,
+      "memory_max": 32212254720,
+      "events": {
+       "low": 0,
+       "high": 0,
+       "max": 442024,
+       "oom": 0,
+       "oom_kill": 0,
+       "oom_group_kill": 0
+      },
+      "oom_kill": 0,
+      "stat": {
+       "anon": 495775744,
+       "file": 29867073536,
+       "inactive_file": 4650487808,
+       "active_file": 25216585728
+      }
+     },
+     "cgroup_ready": {
+      "memory_current": 31285608448,
+      "memory_max": 32212254720,
+      "events": {
+       "low": 0,
+       "high": 0,
+       "max": 442024,
+       "oom": 0,
+       "oom_kill": 0,
+       "oom_group_kill": 0
+      },
+      "oom_kill": 0,
+      "stat": {
+       "anon": 898072576,
+       "file": 30079778816,
+       "inactive_file": 4655845376,
+       "active_file": 25210126336
+      }
+     },
+     "cases": {
+      "pp256": {
+       "n_predict": 1,
+       "prompt_n": 291,
+       "predicted_n": 1,
+       "prompt_ms": 1432.154,
+       "predicted_ms": 0.001,
+       "prompt_per_second": 203.1904390170331,
+       "predicted_per_second": 0.0,
+       "first10": [
+        561
+       ],
+       "generated_count": 1,
+       "wall_ms": 1438.74,
+       "ok": true
+      },
+      "pp1024": {
+       "n_predict": 1,
+       "prompt_n": 1141,
+       "predicted_n": 1,
+       "prompt_ms": 2848.23,
+       "predicted_ms": 0.001,
+       "prompt_per_second": 400.59967067266336,
+       "predicted_per_second": 0.0,
+       "first10": [
+        561
+       ],
+       "generated_count": 1,
+       "wall_ms": 2854.49,
+       "ok": true
+      },
+      "tg_short": {
+       "n_predict": 64,
+       "prompt_n": 5,
+       "predicted_n": 64,
+       "prompt_ms": 211.239,
+       "predicted_ms": 1890.73,
+       "prompt_per_second": 23.66987156727688,
+       "predicted_per_second": 33.320463524670366,
+       "first10": [
+        11751,
+        13,
+        198,
+        760,
+        6511,
+        314,
+        9338,
+        369,
+        11751,
+        13
+       ],
+       "generated_count": 64,
+       "wall_ms": 2162.57,
+       "ok": true
+      },
+      "tg_suite": {
+       "n_predict": 256,
+       "prompt_n": 5,
+       "predicted_n": 256,
+       "prompt_ms": 130.737,
+       "predicted_ms": 5202.187,
+       "prompt_per_second": 38.24472031636033,
+       "predicted_per_second": 49.01784576371438,
+       "first10": [
+        11751,
+        13,
+        198,
+        760,
+        6511,
+        314,
+        9338,
+        369,
+        11751,
+        13
+       ],
+       "generated_count": 256,
+       "wall_ms": 5387.09,
+       "ok": true
+      }
+     },
+     "stop": {
+      "exit_code": 0,
+      "vram_final": [
+       {
+        "index": 0,
+        "total_mib": 15360,
+        "used_mib": 0,
+        "free_mib": 14912
+       },
+       {
+        "index": 1,
+        "total_mib": 15360,
+        "used_mib": 0,
+        "free_mib": 14912
+       }
+      ],
+      "at_target_0_0": true,
+      "residual_llama_procs": [],
+      "cgroup_final": {
+       "memory_current": 30251651072,
+       "memory_max": 32212254720,
+       "events": {
+        "low": 0,
+        "high": 0,
+        "max": 442024,
+        "oom": 0,
+        "oom_kill": 0,
+        "oom_group_kill": 0
+       },
+       "oom_kill": 0,
+       "stat": {
+        "anon": 495812608,
+        "file": 29488193536,
+        "inactive_file": 4278042624,
+        "active_file": 25210150912
+       }
+      },
+      "peak_mib": [
+       7169,
+       7231
+      ],
+      "rss_peak_kb": 19968568,
+      "rss_hwm_kb": null
+     },
+     "boot_lines": [
+      "0.01.995.427 I impl: 18.22 GiB of mmap'd host experts, 28.27 GiB of memory available, direct I/O off (LLAMA_MOE_CACHE_DIRECT_IO)",
+      "0.02.069.076 I moe_cache_reader: staging uploaded experts via pinned memcpy ring, 4 threads, 32 pinned slots of 2 MiB per device",
+      "0.02.069.150 I impl:      CUDA0 MoE cache size =  5644.12 MiB for 9744.00 MiB of host experts, 0% of the misses on the CPU",
+      "0.02.069.167 I impl:      CUDA1 MoE cache size =  5643.42 MiB for 8918.00 MiB of host experts, 0% of the misses on the CPU",
+      "0.02.135.513 I borrow_create: CUDA0: the MoE cache does not use the compute buffer: 361.24 MiB are free during generation and one layer needs 451.31 MiB",
+      "0.02.135.526 I borrow_create: CUDA1: the MoE cache does not use the compute buffer: 134.61 MiB are free during generation and one layer needs 451.31 MiB",
+      "0.03.727.944 I warmup: populated 6189/6189 MoE cache slots, 11.02 GiB in 1.59 s",
+      "0.03.739.044 I cmn  common_init_: warming up the model with an empty run - please wait ... (--no-warmup to disable)",
+      "0.16.069.102 I llama_moe_cache: ubatch <= 8: hits = 104205, misses = 3048 (0 on the CPU), hit rate = 97.16%, uploaded = 5548.41 MiB",
+      "0.16.069.131 I llama_moe_cache: large batches: 11196 experts copied from the cache, 6764.25 MiB",
+      "0.16.069.133 I llama_moe_cache: direct I/O: 35045.47 MiB read",
+      "0.16.069.145 I T4X2_OBS_MOE {\"tg_hits\":104205,\"tg_misses\":3048,\"tg_miss_bytes\":5817925632,\"pp_hits\":0,\"pp_misses\":0,\"pp_miss_bytes\":0,\"global_hits\":115401,\"global_misses\":3048,\"global_hit_pct_count\":97.43,\"global_hit_pct_bytes\":97.26,\"per_gpu_hit_pct\":[97.31,96.99],\"h2d_miss_bytes\":5817925632,\"cpu_experts\":0,\"exposed_h2d_ms\":838.552}"
+     ],
+     "obs_moe": [
+      {
+       "line": "0.16.069.145 I T4X2_OBS_MOE {\"tg_hits\":104205,\"tg_misses\":3048,\"tg_miss_bytes\":5817925632,\"pp_hits\":0,\"pp_misses\":0,\"pp_miss_bytes\":0,\"global_hits\":115401,\"global_misses\":3048,\"global_hit_pct_count\":97.43,\"global_hit_pct_bytes\":97.26,\"per_gpu_hit_pct\":[97.31,96.99],\"h2d_miss_bytes\":5817925632,\"cpu_experts\":0,\"exposed_h2d_ms\":838.552}",
+       "obj": {
+        "tg_hits": 104205,
+        "tg_misses": 3048,
+        "tg_miss_bytes": 5817925632,
+        "pp_hits": 0,
+        "pp_misses": 0,
+        "pp_miss_bytes": 0,
+        "global_hits": 115401,
+        "global_misses": 3048,
+        "global_hit_pct_count": 97.43,
+        "global_hit_pct_bytes": 97.26,
+        "per_gpu_hit_pct": [
+         97.31,
+         96.99
+        ],
+        "h2d_miss_bytes": 5817925632,
+        "cpu_experts": 0,
+        "exposed_h2d_ms": 838.552
+       }
+      }
+     ],
+     "order_index": 5
+    },
+    {
+     "tag": "cap_A_6",
+     "cell": "cap",
+     "label": "A",
+     "args": [
+      "/tmp/t4x2-bin/patched/llama-server",
+      "-m",
+      "/kaggle/input/datasets/zainzulu/qwen3-6-35b-a3b-gguf/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
+      "-cmoe",
+      "-sm",
+      "layer",
+      "-ts",
+      "1,1",
+      "-ngl",
+      "99",
+      "--moe-cache-size",
+      "11289",
+      "--moe-cache-cpu-share",
+      "0",
+      "-c",
+      "4096",
+      "-fa",
+      "on",
+      "-ctk",
+      "f16",
+      "-ctv",
+      "f16",
+      "-t",
+      "4",
+      "-tb",
+      "4",
+      "-b",
+      "2048",
+      "-ub",
+      "1024",
+      "-lm",
+      "mmap",
+      "-lv",
+      "4",
+      "--host",
+      "127.0.0.1",
+      "--port",
+      "41055"
+     ],
+     "env": {
+      "NCCL_VERSION": "2.28.3-1",
+      "LD_LIBRARY_PATH": "/tmp/t4x2-bin/patched:/usr/local/nvidia/lib64",
+      "T4X2_MOE_CACHE_ENABLE": "1",
+      "T4X2_PINNED_STAGE": "1",
+      "T4X2_RING_MIB": "128",
+      "T4X2_PIN_CAP_MIB": "2048",
+      "T4X2_DONTNEED": "0",
+      "LLAMA_MOE_CACHE_DIRECT_IO": "0"
+     },
+     "started": true,
+     "startup_s": 4.28,
+     "vram_pre": [
+      {
+       "index": 0,
+       "total_mib": 15360,
+       "used_mib": 0,
+       "free_mib": 14912
+      },
+      {
+       "index": 1,
+       "total_mib": 15360,
+       "used_mib": 0,
+       "free_mib": 14912
+      }
+     ],
+     "vram_ready": [
+      {
+       "index": 0,
+       "total_mib": 15360,
+       "used_mib": 7125,
+       "free_mib": 7787
+      },
+      {
+       "index": 1,
+       "total_mib": 15360,
+       "used_mib": 7199,
+       "free_mib": 7713
+      }
+     ],
+     "cgroup_pre": {
+      "memory_current": 30251384832,
+      "memory_max": 32212254720,
+      "events": {
+       "low": 0,
+       "high": 0,
+       "max": 442024,
+       "oom": 0,
+       "oom_kill": 0,
+       "oom_group_kill": 0
+      },
+      "oom_kill": 0,
+      "stat": {
+       "anon": 495812608,
+       "file": 29488193536,
+       "inactive_file": 4278042624,
+       "active_file": 25210150912
+      }
+     },
+     "cgroup_ready": {
+      "memory_current": 30901346304,
+      "memory_max": 32212254720,
+      "events": {
+       "low": 0,
+       "high": 0,
+       "max": 442024,
+       "oom": 0,
+       "oom_kill": 0,
+       "oom_group_kill": 0
+      },
+      "oom_kill": 0,
+      "stat": {
+       "anon": 891723776,
+       "file": 29702033408,
+       "inactive_file": 4278013952,
+       "active_file": 25210212352
+      }
+     },
+     "cases": {
+      "pp256": {
+       "n_predict": 1,
+       "prompt_n": 291,
+       "predicted_n": 1,
+       "prompt_ms": 1464.697,
+       "predicted_ms": 0.001,
+       "prompt_per_second": 198.67590361692555,
+       "predicted_per_second": 0.0,
+       "first10": [
+        561
+       ],
+       "generated_count": 1,
+       "wall_ms": 1470.76,
+       "ok": true
+      },
+      "pp1024": {
+       "n_predict": 1,
+       "prompt_n": 1141,
+       "predicted_n": 1,
+       "prompt_ms": 2905.804,
+       "predicted_ms": 0.001,
+       "prompt_per_second": 392.6624094398659,
+       "predicted_per_second": 0.0,
+       "first10": [
+        561
+       ],
+       "generated_count": 1,
+       "wall_ms": 2911.93,
+       "ok": true
+      },
+      "tg_short": {
+       "n_predict": 64,
+       "prompt_n": 5,
+       "predicted_n": 64,
+       "prompt_ms": 212.162,
+       "predicted_ms": 1749.792,
+       "prompt_per_second": 23.566896993806623,
+       "predicted_per_second": 36.00427936577605,
+       "first10": [
+        11751,
+        13,
+        198,
+        760,
+        6511,
+        314,
+        9338,
+        369,
+        11751,
+        13
+       ],
+       "generated_count": 64,
+       "wall_ms": 2022.47,
+       "ok": true
+      },
+      "tg_suite": {
+       "n_predict": 256,
+       "prompt_n": 5,
+       "predicted_n": 256,
+       "prompt_ms": 126.659,
+       "predicted_ms": 5103.544,
+       "prompt_per_second": 39.476073551820235,
+       "predicted_per_second": 49.965279029631176,
+       "first10": [
+        11751,
+        13,
+        198,
+        760,
+        6511,
+        314,
+        9338,
+        369,
+        11751,
+        13
+       ],
+       "generated_count": 256,
+       "wall_ms": 5286.61,
+       "ok": true
+      }
+     },
+     "stop": {
+      "exit_code": 0,
+      "vram_final": [
+       {
+        "index": 0,
+        "total_mib": 15360,
+        "used_mib": 0,
+        "free_mib": 14912
+       },
+       {
+        "index": 1,
+        "total_mib": 15360,
+        "used_mib": 0,
+        "free_mib": 14912
+       }
+      ],
+      "at_target_0_0": true,
+      "residual_llama_procs": [],
+      "cgroup_final": {
+       "memory_current": 30251487232,
+       "memory_max": 32212254720,
+       "events": {
+        "low": 0,
+        "high": 0,
+        "max": 442024,
+        "oom": 0,
+        "oom_kill": 0,
+        "oom_group_kill": 0
+       },
+       "oom_kill": 0,
+       "stat": {
+        "anon": 495837184,
+        "file": 29488242688,
+        "inactive_file": 4278030336,
+        "active_file": 25210212352
+       }
+      },
+      "peak_mib": [
+       7169,
+       7231
+      ],
+      "rss_peak_kb": 19960744,
+      "rss_hwm_kb": null
+     },
+     "boot_lines": [
+      "0.02.021.798 I impl: 18.22 GiB of mmap'd host experts, 28.91 GiB of memory available, direct I/O off (LLAMA_MOE_CACHE_DIRECT_IO)",
+      "0.02.095.271 I moe_cache_reader: staging uploaded experts via pinned memcpy ring, 4 threads, 32 pinned slots of 2 MiB per device",
+      "0.02.095.322 I impl:      CUDA0 MoE cache size =  5644.12 MiB for 9744.00 MiB of host experts, 0% of the misses on the CPU",
+      "0.02.095.326 I impl:      CUDA1 MoE cache size =  5643.42 MiB for 8918.00 MiB of host experts, 0% of the misses on the CPU",
+      "0.02.161.165 I borrow_create: CUDA0: the MoE cache does not use the compute buffer: 361.24 MiB are free during generation and one layer needs 451.31 MiB",
+      "0.02.161.171 I borrow_create: CUDA1: the MoE cache does not use the compute buffer: 134.61 MiB are free during generation and one layer needs 451.31 MiB",
+      "0.03.726.447 I warmup: populated 6189/6189 MoE cache slots, 11.02 GiB in 1.57 s",
+      "0.03.737.388 I cmn  common_init_: warming up the model with an empty run - please wait ... (--no-warmup to disable)",
+      "0.15.913.385 I llama_moe_cache: ubatch <= 8: hits = 104205, misses = 3048 (0 on the CPU), hit rate = 97.16%, uploaded = 5548.41 MiB",
+      "0.15.913.395 I llama_moe_cache: large batches: 11196 experts copied from the cache, 6764.25 MiB",
+      "0.15.913.397 I llama_moe_cache: direct I/O: 35045.47 MiB read",
+      "0.15.913.404 I T4X2_OBS_MOE {\"tg_hits\":104205,\"tg_misses\":3048,\"tg_miss_bytes\":5817925632,\"pp_hits\":0,\"pp_misses\":0,\"pp_miss_bytes\":0,\"global_hits\":115401,\"global_misses\":3048,\"global_hit_pct_count\":97.43,\"global_hit_pct_bytes\":97.26,\"per_gpu_hit_pct\":[97.31,96.99],\"h2d_miss_bytes\":5817925632,\"cpu_experts\":0,\"exposed_h2d_ms\":791.048}"
+     ],
+     "obs_moe": [
+      {
+       "line": "0.15.913.404 I T4X2_OBS_MOE {\"tg_hits\":104205,\"tg_misses\":3048,\"tg_miss_bytes\":5817925632,\"pp_hits\":0,\"pp_misses\":0,\"pp_miss_bytes\":0,\"global_hits\":115401,\"global_misses\":3048,\"global_hit_pct_count\":97.43,\"global_hit_pct_bytes\":97.26,\"per_gpu_hit_pct\":[97.31,96.99],\"h2d_miss_bytes\":5817925632,\"cpu_experts\":0,\"exposed_h2d_ms\":791.048}",
+       "obj": {
+        "tg_hits": 104205,
+        "tg_misses": 3048,
+        "tg_miss_bytes": 5817925632,
+        "pp_hits": 0,
+        "pp_misses": 0,
+        "pp_miss_bytes": 0,
+        "global_hits": 115401,
+        "global_misses": 3048,
+        "global_hit_pct_count": 97.43,
+        "global_hit_pct_bytes": 97.26,
+        "per_gpu_hit_pct": [
+         97.31,
+         96.99
+        ],
+        "h2d_miss_bytes": 5817925632,
+        "cpu_experts": 0,
+        "exposed_h2d_ms": 791.048
+       }
+      }
+     ],
+     "order_index": 6
+    },
+    {
+     "tag": "cap_B_7",
+     "cell": "cap",
+     "label": "B",
+     "args": [
+      "/tmp/t4x2-bin/stock/llama-server",
+      "-m",
+      "/kaggle/input/datasets/zainzulu/qwen3-6-35b-a3b-gguf/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
+      "-sm",
+      "tensor",
+      "-c",
+      "4096",
+      "-t",
+      "4",
+      "-fa",
+      "on",
+      "--cache-type-k",
+      "f16",
+      "--cache-type-v",
+      "f16",
+      "-ngl",
+      "999",
+      "-np",
+      "1",
+      "-ot",
+      "blk\\.(2[4-9]|3[0-9])\\.ffn_(gate|up|down)_exps=CPU",
+      "-lv",
+      "4",
+      "--host",
+      "127.0.0.1",
+      "--port",
+      "44773"
+     ],
+     "env": {
+      "NCCL_VERSION": "2.28.3-1",
+      "LD_LIBRARY_PATH": "/tmp/t4x2-bin/stock:/usr/local/nvidia/lib64",
+      "NCCL_P2P_LEVEL": "SYS",
+      "NCCL_SHM_DISABLE": "1",
+      "T4X2_DONTNEED": "0"
+     },
+     "started": true,
+     "startup_s": 6.28,
+     "vram_pre": [
+      {
+       "index": 0,
+       "total_mib": 15360,
+       "used_mib": 0,
+       "free_mib": 14912
+      },
+      {
+       "index": 1,
+       "total_mib": 15360,
+       "used_mib": 0,
+       "free_mib": 14912
+      }
+     ],
+     "vram_ready": [
+      {
+       "index": 0,
+       "total_mib": 15360,
+       "used_mib": 7025,
+       "free_mib": 7887
+      },
+      {
+       "index": 1,
+       "total_mib": 15360,
+       "used_mib": 7025,
+       "free_mib": 7887
+      }
+     ],
+     "cgroup_pre": {
+      "memory_current": 30251487232,
+      "memory_max": 32212254720,
+      "events": {
+       "low": 0,
+       "high": 0,
+       "max": 442024,
+       "oom": 0,
+       "oom_kill": 0,
+       "oom_group_kill": 0
+      },
+      "oom_kill": 0,
+      "stat": {
+       "anon": 495837184,
+       "file": 29488242688,
+       "inactive_file": 4278030336,
+       "active_file": 25210212352
+      }
+     },
+     "cgroup_ready": {
+      "memory_current": 31052492800,
+      "memory_max": 32212254720,
+      "events": {
+       "low": 0,
+       "high": 0,
+       "max": 442024,
+       "oom": 0,
+       "oom_kill": 0,
+       "oom_group_kill": 0
+      },
+      "oom_kill": 0,
+      "stat": {
+       "anon": 1166229504,
+       "file": 29578473472,
+       "inactive_file": 4277972992,
+       "active_file": 25210294272
+      }
+     },
+     "cases": {
+      "pp256": {
+       "n_predict": 1,
+       "prompt_n": 291,
+       "predicted_n": 1,
+       "prompt_ms": 3098.381,
+       "predicted_ms": 0.001,
+       "prompt_per_second": 93.92001822887502,
+       "predicted_per_second": 0.0,
+       "first10": [
+        561
+       ],
+       "generated_count": 1,
+       "wall_ms": 3105.16,
+       "ok": true
+      },
+      "pp1024": {
+       "n_predict": 1,
+       "prompt_n": 1141,
+       "predicted_n": 1,
+       "prompt_ms": 9715.732,
+       "predicted_ms": 0.001,
+       "prompt_per_second": 117.43839784794395,
+       "predicted_per_second": 0.0,
+       "first10": [
+        561
+       ],
+       "generated_count": 1,
+       "wall_ms": 9724.81,
+       "ok": true
+      },
+      "tg_short": {
+       "n_predict": 64,
+       "prompt_n": 5,
+       "predicted_n": 64,
+       "prompt_ms": 326.682,
+       "predicted_ms": 3152.969,
+       "prompt_per_second": 15.305404032055637,
+       "predicted_per_second": 19.981166957239353,
+       "first10": [
+        11751,
+        11,
+        264,
+        3177,
+        34756,
+        364,
+        1141,
+        25438,
+        57902,
+        1680
+       ],
+       "generated_count": 64,
+       "wall_ms": 3583.35,
+       "ok": true
+      },
+      "tg_suite": {
+       "n_predict": 256,
+       "prompt_n": 5,
+       "predicted_n": 256,
+       "prompt_ms": 302.607,
+       "predicted_ms": 12821.005,
+       "prompt_per_second": 16.52308109197738,
+       "predicted_per_second": 19.889236452212604,
+       "first10": [
+        11751,
+        11,
+        264,
+        3177,
+        34756,
+        364,
+        1141,
+        25438,
+        57902,
+        1680
+       ],
+       "generated_count": 256,
+       "wall_ms": 13202.85,
+       "ok": true
+      }
+     },
+     "stop": {
+      "exit_code": 0,
+      "vram_final": [
+       {
+        "index": 0,
+        "total_mib": 15360,
+        "used_mib": 0,
+        "free_mib": 14912
+       },
+       {
+        "index": 1,
+        "total_mib": 15360,
+        "used_mib": 0,
+        "free_mib": 14912
+       }
+      ],
+      "at_target_0_0": true,
+      "residual_llama_procs": [],
+      "cgroup_final": {
+       "memory_current": 30251962368,
+       "memory_max": 32212254720,
+       "events": {
+        "low": 0,
+        "high": 0,
+        "max": 442024,
+        "oom": 0,
+        "oom_kill": 0,
+        "oom_group_kill": 0
+       },
+       "oom_kill": 0,
+       "stat": {
+        "anon": 495874048,
+        "file": 29488279552,
+        "inactive_file": 4277776384,
+        "active_file": 25210503168
+       }
+      },
+      "peak_mib": [
+       7089,
+       7089
+      ],
+      "rss_peak_kb": 20854040,
+      "rss_hwm_kb": null
+     },
+     "boot_lines": [
+      "0.05.563.453 I cmn  common_init_: warming up the model with an empty run - please wait ... (--no-warmup to disable)"
+     ],
+     "obs_moe": [],
+     "order_index": 7
+    },
+    {
+     "tag": "cap_A_8",
+     "cell": "cap",
+     "label": "A",
+     "args": [
+      "/tmp/t4x2-bin/patched/llama-server",
+      "-m",
+      "/kaggle/input/datasets/zainzulu/qwen3-6-35b-a3b-gguf/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
+      "-cmoe",
+      "-sm",
+      "layer",
+      "-ts",
+      "1,1",
+      "-ngl",
+      "99",
+      "--moe-cache-size",
+      "11289",
+      "--moe-cache-cpu-share",
+      "0",
+      "-c",
+      "4096",
+      "-fa",
+      "on",
+      "-ctk",
+      "f16",
+      "-ctv",
+      "f16",
+      "-t",
+      "4",
+      "-tb",
+      "4",
+      "-b",
+      "2048",
+      "-ub",
+      "1024",
+      "-lm",
+      "mmap",
+      "-lv",
+      "4",
+      "--host",
+      "127.0.0.1",
+      "--port",
+      "34717"
+     ],
+     "env": {
+      "NCCL_VERSION": "2.28.3-1",
+      "LD_LIBRARY_PATH": "/tmp/t4x2-bin/patched:/usr/local/nvidia/lib64",
+      "T4X2_MOE_CACHE_ENABLE": "1",
+      "T4X2_PINNED_STAGE": "1",
+      "T4X2_RING_MIB": "128",
+      "T4X2_PIN_CAP_MIB": "2048",
+      "T4X2_DONTNEED": "0",
+      "LLAMA_MOE_CACHE_DIRECT_IO": "0"
+     },
+     "started": true,
+     "startup_s": 4.28,
+     "vram_pre": [
+      {
+       "index": 0,
+       "total_mib": 15360,
+       "used_mib": 0,
+       "free_mib": 14912
+      },
+      {
+       "index": 1,
+       "total_mib": 15360,
+       "used_mib": 0,
+       "free_mib": 14912
+      }
+     ],
+     "vram_ready": [
+      {
+       "index": 0,
+       "total_mib": 15360,
+       "used_mib": 7125,
+       "free_mib": 7787
+      },
+      {
+       "index": 1,
+       "total_mib": 15360,
+       "used_mib": 7199,
+       "free_mib": 7713
+      }
+     ],
+     "cgroup_pre": {
+      "memory_current": 30251962368,
+      "memory_max": 32212254720,
+      "events": {
+       "low": 0,
+       "high": 0,
+       "max": 442024,
+       "oom": 0,
+       "oom_kill": 0,
+       "oom_group_kill": 0
+      },
+      "oom_kill": 0,
+      "stat": {
+       "anon": 495874048,
+       "file": 29488279552,
+       "inactive_file": 4277776384,
+       "active_file": 25210503168
+      }
+     },
+     "cgroup_ready": {
+      "memory_current": 30907707392,
+      "memory_max": 32212254720,
+      "events": {
+       "low": 0,
+       "high": 0,
+       "max": 442024,
+       "oom": 0,
+       "oom_kill": 0,
+       "oom_group_kill": 0
+      },
+      "oom_kill": 0,
+      "stat": {
+       "anon": 898117632,
+       "file": 29702119424,
+       "inactive_file": 4277649408,
+       "active_file": 25210662912
+      }
+     },
+     "cases": {
+      "pp256": {
+       "n_predict": 1,
+       "prompt_n": 291,
+       "predicted_n": 1,
+       "prompt_ms": 1483.385,
+       "predicted_ms": 0.001,
+       "prompt_per_second": 196.17294229077416,
+       "predicted_per_second": 0.0,
+       "first10": [
+        561
+       ],
+       "generated_count": 1,
+       "wall_ms": 1489.77,
+       "ok": true
+      },
+      "pp1024": {
+       "n_predict": 1,
+       "prompt_n": 1141,
+       "predicted_n": 1,
+       "prompt_ms": 2967.296,
+       "predicted_ms": 0.001,
+       "prompt_per_second": 384.5251703908205,
+       "predicted_per_second": 0.0,
+       "first10": [
+        561
+       ],
+       "generated_count": 1,
+       "wall_ms": 2973.5,
+       "ok": true
+      },
+      "tg_short": {
+       "n_predict": 64,
+       "prompt_n": 5,
+       "predicted_n": 64,
+       "prompt_ms": 210.008,
+       "predicted_ms": 1784.297,
+       "prompt_per_second": 23.80861681459754,
+       "predicted_per_second": 35.30802327191045,
+       "first10": [
+        11751,
+        13,
+        198,
+        760,
+        6511,
+        314,
+        9338,
+        369,
+        11751,
+        13
+       ],
+       "generated_count": 64,
+       "wall_ms": 2053.06,
+       "ok": true
+      },
+      "tg_suite": {
+       "n_predict": 256,
+       "prompt_n": 5,
+       "predicted_n": 256,
+       "prompt_ms": 127.649,
+       "predicted_ms": 5217.476,
+       "prompt_per_second": 39.16991124098112,
+       "predicted_per_second": 48.874206608712726,
+       "first10": [
+        11751,
+        13,
+        198,
+        760,
+        6511,
+        314,
+        9338,
+        369,
+        11751,
+        13
+       ],
+       "generated_count": 256,
+       "wall_ms": 5400.39,
+       "ok": true
+      }
+     },
+     "stop": {
+      "exit_code": 0,
+      "vram_final": [
+       {
+        "index": 0,
+        "total_mib": 15360,
+        "used_mib": 0,
+        "free_mib": 14912
+       },
+       {
+        "index": 1,
+        "total_mib": 15360,
+        "used_mib": 0,
+        "free_mib": 14912
+       }
+      ],
+      "at_target_0_0": true,
+      "residual_llama_procs": [],
+      "cgroup_final": {
+       "memory_current": 30251794432,
+       "memory_max": 32212254720,
+       "events": {
+        "low": 0,
+        "high": 0,
+        "max": 442024,
+        "oom": 0,
+        "oom_kill": 0,
+        "oom_group_kill": 0
+       },
+       "oom_kill": 0,
+       "stat": {
+        "anon": 495919104,
+        "file": 29488328704,
+        "inactive_file": 4277645312,
+        "active_file": 25210683392
+       }
+      },
+      "peak_mib": [
+       7169,
+       7231
+      ],
+      "rss_peak_kb": 19968816,
+      "rss_hwm_kb": null
+     },
+     "boot_lines": [
+      "0.02.076.514 I impl: 18.22 GiB of mmap'd host experts, 29.04 GiB of memory available, direct I/O off (LLAMA_MOE_CACHE_DIRECT_IO)",
+      "0.02.148.457 I moe_cache_reader: staging uploaded experts via pinned memcpy ring, 4 threads, 32 pinned slots of 2 MiB per device",
+      "0.02.148.532 I impl:      CUDA0 MoE cache size =  5644.12 MiB for 9744.00 MiB of host experts, 0% of the misses on the CPU",
+      "0.02.148.544 I impl:      CUDA1 MoE cache size =  5643.42 MiB for 8918.00 MiB of host experts, 0% of the misses on the CPU",
+      "0.02.213.841 I borrow_create: CUDA0: the MoE cache does not use the compute buffer: 361.24 MiB are free during generation and one layer needs 451.31 MiB",
+      "0.02.213.853 I borrow_create: CUDA1: the MoE cache does not use the compute buffer: 134.61 MiB are free during generation and one layer needs 451.31 MiB",
+      "0.03.785.648 I warmup: populated 6189/6189 MoE cache slots, 11.02 GiB in 1.57 s",
+      "0.03.796.393 I cmn  common_init_: warming up the model with an empty run - please wait ... (--no-warmup to disable)",
+      "0.16.137.036 I llama_moe_cache: ubatch <= 8: hits = 104205, misses = 3048 (0 on the CPU), hit rate = 97.16%, uploaded = 5548.41 MiB",
+      "0.16.137.045 I llama_moe_cache: large batches: 11196 experts copied from the cache, 6764.25 MiB",
+      "0.16.137.046 I llama_moe_cache: direct I/O: 35045.47 MiB read",
+      "0.16.137.055 I T4X2_OBS_MOE {\"tg_hits\":104205,\"tg_misses\":3048,\"tg_miss_bytes\":5817925632,\"pp_hits\":0,\"pp_misses\":0,\"pp_miss_bytes\":0,\"global_hits\":115401,\"global_misses\":3048,\"global_hit_pct_count\":97.43,\"global_hit_pct_bytes\":97.26,\"per_gpu_hit_pct\":[97.31,96.99],\"h2d_miss_bytes\":5817925632,\"cpu_experts\":0,\"exposed_h2d_ms\":822.031}"
+     ],
+     "obs_moe": [
+      {
+       "line": "0.16.137.055 I T4X2_OBS_MOE {\"tg_hits\":104205,\"tg_misses\":3048,\"tg_miss_bytes\":5817925632,\"pp_hits\":0,\"pp_misses\":0,\"pp_miss_bytes\":0,\"global_hits\":115401,\"global_misses\":3048,\"global_hit_pct_count\":97.43,\"global_hit_pct_bytes\":97.26,\"per_gpu_hit_pct\":[97.31,96.99],\"h2d_miss_bytes\":5817925632,\"cpu_experts\":0,\"exposed_h2d_ms\":822.031}",
+       "obj": {
+        "tg_hits": 104205,
+        "tg_misses": 3048,
+        "tg_miss_bytes": 5817925632,
+        "pp_hits": 0,
+        "pp_misses": 0,
+        "pp_miss_bytes": 0,
+        "global_hits": 115401,
+        "global_misses": 3048,
+        "global_hit_pct_count": 97.43,
+        "global_hit_pct_bytes": 97.26,
+        "per_gpu_hit_pct": [
+         97.31,
+         96.99
+        ],
+        "h2d_miss_bytes": 5817925632,
+        "cpu_experts": 0,
+        "exposed_h2d_ms": 822.031
+       }
+      }
+     ],
+     "order_index": 8
+    }
+   ]
+  },
+  "cap_lm_none": {
+   "cell": "cap_lm_none",
+   "args": [
+    "/tmp/t4x2-bin/patched/llama-server",
+    "-m",
+    "/kaggle/input/datasets/zainzulu/qwen3-6-35b-a3b-gguf/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
+    "-cmoe",
+    "-sm",
+    "layer",
+    "-ts",
+    "1,1",
+    "-ngl",
+    "99",
+    "--moe-cache-size",
+    "11289",
+    "--moe-cache-cpu-share",
+    "0",
+    "-c",
+    "4096",
+    "-fa",
+    "on",
+    "-ctk",
+    "f16",
+    "-ctv",
+    "f16",
+    "-t",
+    "4",
+    "-tb",
+    "4",
+    "-b",
+    "2048",
+    "-ub",
+    "1024",
+    "-lm",
+    "none",
+    "-lv",
+    "4",
+    "--host",
+    "127.0.0.1",
+    "--port",
+    "56693"
+   ],
+   "started": false,
+   "startup_s": 180.21,
+   "vram_pre": [
+    {
+     "index": 0,
+     "total_mib": 15360,
+     "used_mib": 0,
+     "free_mib": 14912
+    },
+    {
+     "index": 1,
+     "total_mib": 15360,
+     "used_mib": 0,
+     "free_mib": 14912
+    }
+   ],
+   "cgroup_pre": {
+    "memory_current": 30251794432,
+    "memory_max": 32212254720,
+    "events": {
+     "low": 0,
+     "high": 0,
+     "max": 442024,
+     "oom": 0,
+     "oom_kill": 0,
+     "oom_group_kill": 0
+    },
+    "oom_kill": 0,
+    "stat": {
+     "anon": 495919104,
+     "file": 29488328704,
+     "inactive_file": 4277645312,
+     "active_file": 25210683392
+    }
+   },
+   "vram_ready": [
+    {
+     "index": 0,
+     "total_mib": 15360,
+     "used_mib": 943,
+     "free_mib": 13969
+    },
+    {
+     "index": 1,
+     "total_mib": 15360,
+     "used_mib": 1261,
+     "free_mib": 13651
+    }
+   ],
+   "cgroup_ready": {
+    "memory_current": 31851528192,
+    "memory_max": 32212254720,
+    "events": {
+     "low": 0,
+     "high": 0,
+     "max": 442024,
+     "oom": 0,
+     "oom_kill": 0,
+     "oom_group_kill": 0
+    },
+    "oom_kill": 0,
+    "stat": {
+     "anon": 736546816,
+     "file": 30777995264,
+     "inactive_file": 3364802560,
+     "active_file": 7283163136
+    }
+   },
+   "log_tail": [
+    "0.01.360.383 I print_info: LF token              = 198 '\u010a'",
+    "0.01.360.383 I print_info: FIM PRE token         = 248060 '<|fim_prefix|>'",
+    "0.01.360.384 I print_info: FIM SUF token         = 248062 '<|fim_suffix|>'",
+    "0.01.360.384 I print_info: FIM MID token         = 248061 '<|fim_middle|>'",
+    "0.01.360.385 I print_info: FIM PAD token         = 248063 '<|fim_pad|>'",
+    "0.01.360.385 I print_info: FIM REP token         = 248064 '<|repo_name|>'",
+    "0.01.360.385 I print_info: FIM SEP token         = 248065 '<|file_sep|>'",
+    "0.01.360.386 I print_info: EOG token             = 248044 '<|endoftext|>'",
+    "0.01.360.387 I print_info: EOG token             = 248046 '<|im_end|>'",
+    "0.01.360.387 I print_info: EOG token             = 248063 '<|fim_pad|>'",
+    "0.01.360.387 I print_info: EOG token             = 248064 '<|repo_name|>'",
+    "0.01.360.388 I print_info: EOG token             = 248065 '<|file_sep|>'",
+    "0.01.360.388 I print_info: max token length      = 256",
+    "0.01.360.467 I load_tensors: loading model tensors, this can take a while... (load_mode = none)",
+    "0.17.230.139 I load_tensors: offloading output layer to GPU",
+    "0.17.230.155 I load_tensors: offloading 39 repeating layers to GPU",
+    "0.17.230.164 I load_tensors: offloaded 41/41 layers to GPU",
+    "0.17.230.190 I load_tensors:        CUDA0 model buffer size =   801.58 MiB",
+    "0.17.230.192 I load_tensors:        CUDA1 model buffer size =  1119.76 MiB",
+    "0.17.234.426 I load_tensors:    CUDA_Host model buffer size = 19177.31 MiB"
+   ],
+   "stop": {
+    "exit_code": -15,
+    "vram_final": [
+     {
+      "index": 0,
+      "total_mib": 15360,
+      "used_mib": 0,
+      "free_mib": 14912
+     },
+     {
+      "index": 1,
+      "total_mib": 15360,
+      "used_mib": 0,
+      "free_mib": 14912
+     }
+    ],
+    "at_target_0_0": true,
+    "residual_llama_procs": [],
+    "cgroup_final": {
+     "memory_current": 11389456384,
+     "memory_max": 32212254720,
+     "events": {
+      "low": 0,
+      "high": 0,
+      "max": 442024,
+      "oom": 0,
+      "oom_kill": 0,
+      "oom_group_kill": 0
+     },
+     "oom_kill": 0,
+     "stat": {
+      "anon": 496009216,
+      "file": 10648203264,
+      "inactive_file": 3364814848,
+      "active_file": 7283380224
+     }
+    },
+    "peak_mib": [
+     943,
+     1261
+    ],
+    "rss_peak_kb": 20122160
+   },
+   "boot_lines": [],
+   "obs_moe": []
+  }
+ },
+ "summary": {
+  "full": {
+   "A": {
+    "cases": {
+     "pp256": {
+      "n": 6,
+      "median": 567.060231150119,
+      "min": 529.6214935326118,
+      "max": 595.0263161123312
+     },
+     "pp1024": {
+      "n": 6,
+      "median": 1377.5900745902848,
+      "min": 1328.2531433966262,
+      "max": 1388.8973421057437
+     },
+     "tg_short": {
+      "n": 6,
+      "median": 68.84832059275126,
+      "min": 67.77327151263488,
+      "max": 69.45248292626461
+     },
+     "tg_suite": {
+      "n": 6,
+      "median": 70.41205410186112,
+      "min": 68.92121008347034,
+      "max": 71.19047220221444
+     }
+    },
+    "runs": 6,
+    "vram_peak_max_mib": 11077,
+    "all_teardown_0_0": true,
+    "all_oom_kill_zero": true,
+    "obs_moe_last": null
+   },
+   "B": {
+    "cases": {
+     "pp256": {
+      "n": 3,
+      "median": 563.7852268896492,
+      "min": 505.0294687298249,
+      "max": 568.5514832160086
+     },
+     "pp1024": {
+      "n": 3,
+      "median": 1368.9015794556788,
+      "min": 1352.1120084373686,
+      "max": 1380.9513435530996
+     },
+     "tg_short": {
+      "n": 3,
+      "median": 68.88309882100563,
+      "min": 68.21252858429769,
+      "max": 69.15970952921998
+     },
+     "tg_suite": {
+      "n": 3,
+      "median": 70.4025285275187,
+      "min": 69.49847989109179,
+      "max": 70.79319752329305
+     }
+    },
+    "runs": 3,
+    "vram_peak_max_mib": 11077,
+    "all_teardown_0_0": true,
+    "all_oom_kill_zero": true,
+    "obs_moe_last": null
+   },
+   "A_over_B": {
+    "pp256": 1.0058089572132596,
+    "pp1024": 1.0063470561105357,
+    "tg_short": 0.9994951123156532,
+    "tg_suite": 1.0001353015941565
+   }
+  },
+  "cap": {
+   "A": {
+    "cases": {
+     "pp256": {
+      "n": 6,
+      "median": 198.67590361692555,
+      "min": 186.28912071535024,
+      "max": 203.1904390170331
+     },
+     "pp1024": {
+      "n": 6,
+      "median": 392.6624094398659,
+      "min": 380.7865963118098,
+      "max": 400.59967067266336
+     },
+     "tg_short": {
+      "n": 6,
+      "median": 35.30802327191045,
+      "min": 32.797792240042355,
+      "max": 36.00427936577605
+     },
+     "tg_suite": {
+      "n": 6,
+      "median": 49.965279029631176,
+      "min": 48.874206608712726,
+      "max": 50.27566839036631
+     }
+    },
+    "runs": 6,
+    "vram_peak_max_mib": 7231,
+    "all_teardown_0_0": true,
+    "all_oom_kill_zero": true,
+    "obs_moe_last": {
+     "tg_hits": 104205,
+     "tg_misses": 3048,
+     "tg_miss_bytes": 5817925632,
+     "pp_hits": 0,
+     "pp_misses": 0,
+     "pp_miss_bytes": 0,
+     "global_hits": 115401,
+     "global_misses": 3048,
+     "global_hit_pct_count": 97.43,
+     "global_hit_pct_bytes": 97.26,
+     "per_gpu_hit_pct": [
+      97.31,
+      96.99
+     ],
+     "h2d_miss_bytes": 5817925632,
+     "cpu_experts": 0,
+     "exposed_h2d_ms": 822.031
+    }
+   },
+   "B": {
+    "cases": {
+     "pp256": {
+      "n": 3,
+      "median": 95.78518838412033,
+      "min": 93.92001822887502,
+      "max": 98.08471890638573
+     },
+     "pp1024": {
+      "n": 3,
+      "median": 118.51520084691109,
+      "min": 117.43839784794395,
+      "max": 120.67581842741957
+     },
+     "tg_short": {
+      "n": 3,
+      "median": 19.981166957239353,
+      "min": 19.62357008807245,
+      "max": 20.432593684252858
+     },
+     "tg_suite": {
+      "n": 3,
+      "median": 20.431343315152912,
+      "min": 19.889236452212604,
+      "max": 20.55490505326622
+     }
+    },
+    "runs": 3,
+    "vram_peak_max_mib": 7089,
+    "all_teardown_0_0": true,
+    "all_oom_kill_zero": true,
+    "obs_moe_last": null
+   },
+   "A_over_B": {
+    "pp256": 2.0741818956412144,
+    "pp1024": 3.313181825064595,
+    "tg_short": 1.7670651242478128,
+    "tg_suite": 2.4455209948224215
+   }
+  }
+ },
+ "ok": true
+}
