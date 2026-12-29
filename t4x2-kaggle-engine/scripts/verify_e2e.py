@@ -344,6 +344,29 @@ def _post_json(url: str, payload: dict, timeout: float) -> dict:
     return body
 
 
+def _chosen_logprob(item: dict, idx: int) -> float:
+    """Extract the chosen-token logprob across llama-server /completion JSON shapes.
+
+    llama-server 7635c1fd emits item['logprob'] and item['top_logprobs'][0]['logprob'];
+    older builds emit item['probs'][0]['logprob']. Validate numerically rather than
+    assuming any single key exists.
+    """
+    prefix = f"completion_probabilities[{idx}]"
+    candidates = []
+    if "logprob" in item:
+        candidates.append((f"{prefix}.logprob", item["logprob"]))
+    top = item.get("top_logprobs")
+    if isinstance(top, list) and top and isinstance(top[0], dict):
+        candidates.append((f"{prefix}.top_logprobs[0].logprob", top[0].get("logprob")))
+    probs = item.get("probs")
+    if isinstance(probs, list) and probs and isinstance(probs[0], dict):
+        candidates.append((f"{prefix}.probs[0].logprob", probs[0].get("logprob")))
+    for label, lp in candidates:
+        if isinstance(lp, (int, float)) and not isinstance(lp, bool) and math.isfinite(float(lp)):
+            return float(lp)
+    raise CompletionError(f"{prefix} logprob missing (checked logprob, top_logprobs[0].logprob, probs[0].logprob)")
+
+
 def parse_completion_response(body: dict) -> dict:
     if not isinstance(body, dict):
         raise CompletionError("completion response is not a JSON object")
@@ -365,12 +388,7 @@ def parse_completion_response(body: dict) -> dict:
     for idx, item in enumerate(cp):
         if not isinstance(item, dict):
             raise CompletionError(f"completion_probabilities[{idx}] is not an object")
-        probs = item.get("probs")
-        if not isinstance(probs, list) or not probs or not isinstance(probs[0], dict):
-            raise CompletionError(f"completion_probabilities[{idx}].probs[0] missing")
-        lp = probs[0].get("logprob")
-        if not isinstance(lp, (int, float)) or isinstance(lp, bool) or not math.isfinite(float(lp)):
-            raise CompletionError(f"completion_probabilities[{idx}].probs[0].logprob missing")
+        lp = _chosen_logprob(item, idx)
         tid = item.get("id")
         if not isinstance(tid, int) or isinstance(tid, bool):
             raise CompletionError(f"completion_probabilities[{idx}].id missing")
