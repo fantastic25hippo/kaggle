@@ -1,4 +1,4 @@
-# `T4x2-kaggle-engine` — Milestone 0 Design Lock (AHP R2 revised)
+# `T4x2-kaggle-engine` — Milestone 0 Design Lock (AHP R3 revised)
 
 Sources: `docs/t4x2-hardware.md`, `configs/hardware/t4x2.json`, `configs/models/qwen3.6-35b-a3b-ud-q4km.json`, `KAGGLE_DISCOVERY_LOG.md`, `oracles/*.json`. Rule-4 labels on quantitative claims only. External Strata PoC receipts: OptMem kaggle #94–#97 (`DOCUMENTED` external bar; mirrored in `KAGGLE_DISCOVERY_LOG.md` at PR closeout).
 
@@ -34,8 +34,8 @@ Stock `llama.cpp` `7635c1fd` alone fails on Kaggle `2×T4`:
 
 | Cell | Accounted VRAM layout vs binding guard | Peak/budget VRAM/GPU | Host RAM (no-mmap) | Cgroup headroom below `30.0 GiB` (`32,212,254,720 B`) |
 |---|---|---|---|---|
-| **Qwen3.6 Full** | `20.61 GiB` weights 100% GPU + `~1.50 GiB` fixed runtime/KV/scratch; measured peak `10,815 MiB`/GPU (**MEASURED** M0-4) | `10,815 <=13,600 MiB`/GPU; `4,545 MiB`/GPU physical headroom, `2,785` below guard (**DERIVED**) | `~2–3 GiB` (**ESTIMATE**) | **`~27 GiB`** (**DERIVED**) |
-| **Qwen3.6 `20,000 MiB` Cap** | 40.3% routed spill = `7.35 GiB` host (**MEASURED** M0-8); `13.26 GiB` weights + `~1.50 GiB` runtime/scratch = `~14.76 GiB` (`~7,557 MiB`/GPU) <=`18.75 GiB` guard (**DERIVED**) | `~7,557 <=9,600 MiB`/GPU; `5,625 MiB`/GPU physical at guard (**DERIVED**) | `7.35` cold + `1.0–1.5` ring + `1.5–2.0` runtime = **`9.85–10.85 GiB`** (**DERIVED/ESTIMATE**) | **`19.15–20.15 GiB`** (**DERIVED**) |
+| **Qwen3.6 Full** | `20.61 GiB` weights 100% GPU + `~1.50 GiB` fixed runtime/KV/scratch; accounted budget `22.11 GiB` (`11,320 MiB`/GPU; `2,280` below guard / `4,040` physical); M0-4 measured peak `10,815 MiB`/GPU (`2,785` below guard / `4,545` physical) (**MEASURED** M0-4, **DERIVED**) | budget `11,320 <=13,600 MiB`/GPU, measured `10,815 <=13,600` (**DERIVED**) | `~2–3 GiB` (**ESTIMATE**) | **`~27 GiB`** (**DERIVED**) |
+| **Qwen3.6 `20,000 MiB` Cap** | 40.3% routed spill = `7.35 GiB` host (**MEASURED** M0-8); `13.26 GiB` weights + `~1.50 GiB` runtime/scratch = `~14.76 GiB` (`~7,557 MiB`/GPU) <=`18.75 GiB` guard (**DERIVED**) | `~7,557 <=9,600 MiB`/GPU; `5,760 MiB`/GPU physical at guard (**DERIVED**) | `7.35` cold + `1.0–1.5` ring + `1.5–2.0` runtime = **`9.85–10.85 GiB`** (**DERIVED/ESTIMATE**) | **`19.15–20.15 GiB`** (**DERIVED**) |
 | **NemoChonk IQ2_S Full** | `4.99 GiB` fixed + `21.57 GiB` hot routed (`77.4%` of `27.86 GiB`) = `26.56 GiB` guard; spills **`>=6.29 GiB`** routed (**DERIVED**) | `26.56 GiB` total = `13,600 MiB`/GPU guard; `1,760 MiB = 1.72 GiB`/GPU physical headroom (**DERIVED**) | `6.29` cold + `1.50` `token_embd` + `1.0–1.5` ring + `1.5–2.0` runtime = **`10.29–11.29 GiB`** (**DERIVED/ESTIMATE**) | **`18.71–19.71 GiB`** (**DERIVED**) |
 | **NemoChonk IQ2_S `20,000 MiB` Cap** | `4.99 GiB` fixed + `13.76 GiB` hot routed (`49.4%` of `27.86 GiB`) = `18.75 GiB` guard; spills **`>=14.10 GiB`** routed (**DERIVED**) | `18.75 GiB` total = `9,600 MiB`/GPU guard; `5,760 MiB = 5.625 GiB`/GPU physical headroom (**DERIVED**) | `14.10` cold + `1.50` `token_embd` + `1.0–1.5` ring + `1.5–2.0` runtime = **`18.10–19.10 GiB`** (**DERIVED/ESTIMATE**) | **`10.90–11.90 GiB`** (**DERIVED**) |
 
@@ -75,7 +75,7 @@ Surgical anchors in pinned `7635c1fd...`:
 - `llama_model_loader::load_all_data` (`src/llama-model-loader.cpp`); `llama_context_params::cb_eval` (`ggml_backend_sched_eval_callback` in `ggml/include/ggml-backend.h`).
 - Stock `7635c1fd` has no `stream_h2d` symbol; hook adds a dedicated per-device `stream_h2d` to `ggml_backend_cuda_context` for async ring→scratch H2D.
 
-**M1 Step 0 hook spike (`<=1 GPU session`) + kill/fallback:** prove (1) patch applies cleanly to `7635c1fd...`; (2) Ninja `sm_75` compiles; (3) `llama_moe_cache` streams a cold expert to GPU scratch on `stream_h2d`; (4) `nemochonk` loads under `TP=2`; (5) `cb_eval` dumps layer tensor stats. **Kill trigger:** any proof 1–5 fails -> balanced `EP=2` layer-split + tiered GPU-scratch cache fallback, log in `GRIEVANCES.md`.
+**M1 Step 0 hook spike (`<=1 GPU session`) + kill/fallback:** prove (1) patch applies cleanly to `7635c1fd...`; (2) Ninja `sm_75` compiles; (3) `llama_moe_cache` streams a cold expert to GPU scratch on `stream_h2d`; (4) `nemochonk` loads under `TP=2`; (5) `cb_eval` dumps layer tensor stats. **Kill/fallback trigger:** proofs 1–4 (TP/cache) fail -> balanced `EP=2` layer-split + tiered GPU-scratch cache fallback; proof 5 (`cb_eval` dump) fails -> add/fix layer-tap hook before M2, log in `GRIEVANCES.md`.
 
 ## 5. Pillar 0 `obs/` Contract and `ncu`-free 3-Layer Profiling
 
@@ -115,11 +115,11 @@ Build: Ninja, `sm_75`-only (`compute_75,code=sm_75`), `nvcc 13.0.88`, `GGML_NATI
 
 **L2 parity gates (per-cell oracle binding):** full-VRAM GPU-to-GPU cells vs `baseline_full_vram`: `64/64` exact greedy IDs + chosen-token logprob `max_abs <=0.02`. Spilled/`20 GiB`-cap cells vs `baseline_full_vram` (Qwen3.6) / `baseline_cpu_spillover` (NemoChonk): `64/64` exact greedy IDs + chosen-token logprob `max_abs <=0.10` (M0-8 spread `0.0626–0.0701`). `--dump-layer` vs stock `7635c1fd` `cb_eval`: `nan_count==0 && inf_count==0`, `relative_L2 <=1e-2`, `max_abs <=5e-2` (`<=1e-3` max_abs resident GPU-to-GPU), fail loud on breach. Add 2nd-pass determinism on Qwen `20 GiB` cap & NemoChonk.
 
-**Model Integrity Preflight Gate (`model_integrity_hash_gate`):** verify `file_size + GGUF magic + header tensor_count + SHA-256` before M2/M3; Qwen3.6 pinned `ac0e2c1189e055faa36eff361580e79c5bd6f8e76bffb4ce547f167d53e31a61` (`configs/models/qwen3.6-35b-a3b-ud-q4km.json`); M1 Step-0 computes/pins NemoChonk `sha256sum` into `oracles/nemochonk_iq2s_oracle_summary.json` before M3.
+**Model Integrity Preflight Gate (`model_integrity_hash_gate`):** verify `file_size + GGUF magic + header tensor_count + SHA-256` before M2/M3; Qwen3.6 pinned `ac0e2c1189e055faa36eff361580e79c5bd6f8e76bffb4ce547f167d53e31a61` (`configs/models/qwen3.6-35b-a3b-ud-q4km.json`; size+magic verified M0-11); NemoChonk pinned `b069ce9b8cccaf8d7fd03c632e9558d175b5d6b530da5990813cab950755816d` (M0-11 measured on live VM), both in `oracles/*.json`.
 
 **L3 numeric throughput gates** (`n>=3` interleaved, plain MTP-off parity; if hardware wall hit, report honest roofline ceiling):
 - Qwen3.6 Full: **`tg >=78 tok/s`** suite, **`>=70.76 tok/s`** short p3 (`>= stock interleaved`); **`pp >=120 tok/s`** short p3 / **`>=1,000 tok/s`** long `M=1024`. Qwen3.6 `20 GiB` Cap (`50.5 tok/s` H2D roof): **`tg >=32 tok/s`** (`>=1.6×` stock `19.4–20.3 tok/s`).
-- NemoChonk Full: **`tg >=52.9 tok/s`** (`10×` stock `5.29 tok/s` floor; stretch **`>=66.09 tok/s`** plain parity vs `DOCUMENTED` external `66.09 tok/s` MTP bar / `~29.3 tok/s` MTP-normalized; OptMem kaggle #94–#97, mirrored in `KAGGLE_DISCOVERY_LOG.md`), **`pp >=100 tok/s`** (`>=21×` stock `4.65 tok/s`).
+- NemoChonk Full: **`tg >=52.9 tok/s`** (`10×` stock `5.29 tok/s` floor; stretch **`>=66.09 tok/s`** plain parity vs `DOCUMENTED` external `66.09 tok/s` MTP bar / `~29.3 tok/s` MTP-normalized; OptMem kaggle #94–#97, mirrored in `KAGGLE_DISCOVERY_LOG.md`), **`pp >=100 tok/s`** (`M=256/1024`; `>=21×` stock `4.65 tok/s`).
 - NemoChonk `20 GiB` Cap: `49.4%` static hot -> uniform spill `0.506 × 0.584 = 0.296 GB/tok` -> `24.0 ms` H2D -> `41.7 tok/s` uniform overlapped roof; hard gate **`tg >=40 tok/s` AND `global_hit_pct_bytes >=65%`** (`<=0.204 GB/tok` cold H2D; stretch **`>=52.9 tok/s`** at `>=72%` hit rate), **`pp >=60 tok/s`** (`M=256/1024` prompts).
 - Regime C (`p2p=false`) numeric fallback floor: **`>=50%`** of Regime A `tg` floor, logged explicitly when VM boots `p2p=false`.
 
@@ -127,7 +127,7 @@ Build: Ninja, `sm_75`-only (`compute_75,code=sm_75`), `nvcc 13.0.88`, `GGML_NATI
 
 **Radical subtraction (v0 critical path):** keep Regimes A, B, C; defer Regime D multi-batch and `generic_moe` stub to v1; one canonical CLI flag surface (env overrides map 1:1 inside unified parser).
 
-**Doc Lint & Post-M1 Prune Rule:** `t4x2-kaggle-engine/scripts/doc_lint.sh` asserts Rule-4 labels on numeric tables, zero `/tmp/` citations in `DESIGN.md`, and pre-registers pruning duplicated CLI/JSONL prose from `DESIGN.md` once `obs/` code + `obs_tests` enforce them in M1.
+**Doc Lint & Post-M1 Prune Rule:** `t4x2-kaggle-engine/scripts/doc_lint.sh` asserts Rule-4 labels on numeric tables, zero ephemeral scratch path citations in `DESIGN.md`, and pre-registers pruning duplicated CLI/JSONL prose from `DESIGN.md` once `obs/` code + `obs_tests` enforce them in M1.
 
 **Invariant → executable check traceability:**
 
