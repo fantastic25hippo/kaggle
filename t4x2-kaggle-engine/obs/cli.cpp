@@ -22,6 +22,12 @@ const char* kUsage =
     "  --ring-mib <n>            pinned staging ring MiB, 1..3072 hard cap (T4X2_RING_MIB)\n"
     "  --p2p auto|on|off         P2P transport mode (default: auto; T4X2_P2P_MODE)\n"
     "  --parity-oracle <path>    parity oracle JSON path (T4X2_PARITY_ORACLE)\n"
+    "  --model-path <path>       GGUF model file for size/magic/SHA-256 preflight (T4X2_MODEL_PATH)\n"
+    "  --oracle-dir <path>       directory holding oracles/*.json (T4X2_ORACLE_DIR)\n"
+    "  --verify-sha256           verify full model SHA-256 against oracle (T4X2_VERIFY_SHA256)\n"
+    "  --plan-only               emit boot + memory_plan JSONL, print launch args, exit cleanly\n"
+    "  --exec-backend <path>     spawn patched t4x2-llama-server/llama-server (T4X2_EXEC_BACKEND)\n"
+    "  --backend-arg <arg>       extra arg appended to backend argv (repeatable)\n"
     "  --help                    show this message\n"
     "Unknown flags and unknown T4X2_* env vars fail loud (non-zero).\n";
 
@@ -29,8 +35,22 @@ const std::set<std::string>& known_env_keys() {
   static const std::set<std::string> keys = {
       "T4X2_OBS_DIR",    "T4X2_OBS_JSONL", "T4X2_DUMP_LAYER", "T4X2_OBS_LEVEL",
       "T4X2_MODEL",      "T4X2_VRAM_CAP_MIB", "T4X2_RING_MIB", "T4X2_P2P_MODE",
-      "T4X2_PARITY_ORACLE"};
+      "T4X2_PARITY_ORACLE", "T4X2_MODEL_PATH", "T4X2_ORACLE_DIR",
+      "T4X2_VERIFY_SHA256", "T4X2_PLAN_ONLY", "T4X2_EXEC_BACKEND",
+      "T4X2_BACKEND_ARG"};
   return keys;
+}
+
+bool parse_bool_env(const std::string& v, bool* out) {
+  if (v == "1" || v == "true" || v == "TRUE" || v == "on" || v == "ON") {
+    *out = true;
+    return true;
+  }
+  if (v == "0" || v == "false" || v == "FALSE" || v == "off" || v == "OFF") {
+    *out = false;
+    return true;
+  }
+  return false;
 }
 
 bool parse_int_strict(const std::string& s, long long* out) {
@@ -53,13 +73,13 @@ CliResult fail(const std::string& msg) {
 
 bool validate_and_finalize(ObsConfig* cfg, CliResult* r) {
   // Validate ring hard cap and range.
-  if (cfg->ring_mib <= 0 || cfg->ring_mib > kRingHardCapMib) {
+  if (cfg->ring_mib <= 0 || cfg->ring_mib > kObsRingHardCapMib) {
     *r = fail("invalid --ring-mib " + std::to_string(cfg->ring_mib) + ": must be in 1.." +
-              std::to_string(kRingHardCapMib) + " (hard cap below 4096 MiB)");
+              std::to_string(kObsRingHardCapMib) + " (hard cap below 4096 MiB)");
     return false;
   }
-  if (cfg->cap_vram_mib < 0 || cfg->cap_vram_mib > kMaxTotalVramMib) {
-    *r = fail("invalid --cap-vram-mib: must be in 1.." + std::to_string(kMaxTotalVramMib));
+  if (cfg->cap_vram_mib < 0 || cfg->cap_vram_mib > kObsMaxTotalVramMib) {
+    *r = fail("invalid --cap-vram-mib: must be in 1.." + std::to_string(kObsMaxTotalVramMib));
     return false;
   }
   if (cfg->profile != "off" && cfg->profile != "step" && cfg->profile != "full") {
@@ -101,9 +121,9 @@ CliResult parse_impl(const std::vector<std::string>& args,
       *r = fail("invalid " + src + " '" + val + "': not an integer");
       return false;
     }
-    if (v <= 0 || v > kRingHardCapMib) {
+    if (v <= 0 || v > kObsRingHardCapMib) {
       *r = fail("invalid " + src + " " + val + ": ring_mib must be in 1.." +
-                std::to_string(kRingHardCapMib) + " (hard cap below 4096 MiB)");
+                std::to_string(kObsRingHardCapMib) + " (hard cap below 4096 MiB)");
       return false;
     }
     cfg.ring_mib = static_cast<int>(v);
@@ -116,9 +136,9 @@ CliResult parse_impl(const std::vector<std::string>& args,
       *r = fail("invalid " + src + " '" + val + "': cap-vram-mib is not an integer");
       return false;
     }
-    if (v <= 0 || v > kMaxTotalVramMib) {
+    if (v <= 0 || v > kObsMaxTotalVramMib) {
       *r = fail("invalid " + src + " " + val + ": cap_vram_mib must be in 1.." +
-                std::to_string(kMaxTotalVramMib));
+                std::to_string(kObsMaxTotalVramMib));
       return false;
     }
     cfg.cap_vram_mib = static_cast<int>(v);
@@ -157,6 +177,22 @@ CliResult parse_impl(const std::vector<std::string>& args,
       cfg.p2p_mode = val;
     } else if (key == "T4X2_PARITY_ORACLE") {
       cfg.parity_oracle = val;
+    } else if (key == "T4X2_MODEL_PATH") {
+      cfg.model_path = val;
+    } else if (key == "T4X2_ORACLE_DIR") {
+      cfg.oracle_dir = val;
+    } else if (key == "T4X2_VERIFY_SHA256") {
+      if (!parse_bool_env(val, &cfg.verify_sha256)) {
+        return fail("invalid T4X2_VERIFY_SHA256 '" + val + "'");
+      }
+    } else if (key == "T4X2_PLAN_ONLY") {
+      if (!parse_bool_env(val, &cfg.plan_only)) {
+        return fail("invalid T4X2_PLAN_ONLY '" + val + "'");
+      }
+    } else if (key == "T4X2_EXEC_BACKEND") {
+      cfg.exec_backend = val;
+    } else if (key == "T4X2_BACKEND_ARG") {
+      cfg.backend_args.push_back(val);
     }
   }
 
@@ -221,6 +257,31 @@ CliResult parse_impl(const std::vector<std::string>& args,
       std::string v;
       if (!need_value(&v)) return fail("missing value for --parity-oracle");
       cfg.parity_oracle = v;
+    } else if (name == "--model-path") {
+      std::string v;
+      if (!need_value(&v)) return fail("missing value for --model-path");
+      if (v.empty()) return fail("--model-path is empty");
+      cfg.model_path = v;
+    } else if (name == "--oracle-dir") {
+      std::string v;
+      if (!need_value(&v)) return fail("missing value for --oracle-dir");
+      if (v.empty()) return fail("--oracle-dir is empty");
+      cfg.oracle_dir = v;
+    } else if (name == "--verify-sha256") {
+      if (has_inline_value) return fail("--verify-sha256 does not take a value");
+      cfg.verify_sha256 = true;
+    } else if (name == "--plan-only") {
+      if (has_inline_value) return fail("--plan-only does not take a value");
+      cfg.plan_only = true;
+    } else if (name == "--exec-backend") {
+      std::string v;
+      if (!need_value(&v)) return fail("missing value for --exec-backend");
+      if (v.empty()) return fail("--exec-backend is empty");
+      cfg.exec_backend = v;
+    } else if (name == "--backend-arg") {
+      std::string v;
+      if (!need_value(&v)) return fail("missing value for --backend-arg");
+      cfg.backend_args.push_back(v);
     } else if (!name.empty() && name[0] == '-') {
       return fail("unknown flag " + name);
     } else {

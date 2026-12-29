@@ -75,3 +75,29 @@ endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/bench/CMakeLists.txt")
   add_subdirectory(bench)
 endif()
+
+if(TARGET t4x2_runtime AND TARGET t4x2_models)
+  add_executable(t4x2-engine src/t4x2_engine_main.cpp)
+  target_include_directories(t4x2-engine PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/obs"
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime"
+    "${CMAKE_CURRENT_SOURCE_DIR}/models"
+  )
+  target_compile_definitions(t4x2-engine PRIVATE T4X2_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+  target_compile_options(t4x2-engine PRIVATE -Wall -Wextra)
+  target_link_libraries(t4x2-engine PRIVATE t4x2_obs t4x2_runtime t4x2_models)
+
+  add_test(NAME t4x2_engine_help COMMAND t4x2-engine --help)
+  add_test(NAME t4x2_engine_plan_only_nemochonk
+    COMMAND t4x2-engine --plan-only --model nemochonk --ring-mib 1280
+            --obs-dir "${CMAKE_CURRENT_BINARY_DIR}/ctest_obs_plan_nemochonk")
+  add_test(NAME t4x2_engine_plan_only_qwen35moe
+    COMMAND t4x2-engine --plan-only --model qwen35moe --ring-mib 1280
+            --obs-dir "${CMAKE_CURRENT_BINARY_DIR}/ctest_obs_plan_qwen35moe")
+endif()
+
+find_program(T4X2_BASH_PROGRAM bash)
+if(T4X2_BASH_PROGRAM AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_doc_lint.sh")
+  add_test(NAME test_doc_lint
+    COMMAND "${T4X2_BASH_PROGRAM}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_doc_lint.sh")
+endif()

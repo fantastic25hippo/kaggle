@@ -269,8 +269,8 @@ PreflightReport PreflightProbe::run() const {
 
   // Ring assertion: hard cap <= 3,072 MiB (and <= pinned cap when CUDA present).
   const uint64_t ring_mib_u = options_.ring_mib > 0 ? static_cast<uint64_t>(options_.ring_mib) : 0;
-  const uint64_t ring_bytes = ring_mib_u * kMiB;
-  rep.ring_ok = options_.ring_mib > 0 && options_.ring_mib <= kRingHardCapMib;
+  const uint64_t ring_bytes = ring_mib_u * kObsMiB;
+  rep.ring_ok = options_.ring_mib > 0 && options_.ring_mib <= kObsRingHardCapMib;
   if (rep.ring_ok && rep.cuda.has_cuda && ring_bytes > rep.cuda.pinned_cap_bytes) {
     rep.ring_ok = false;
   }
@@ -293,13 +293,13 @@ PreflightReport PreflightProbe::run() const {
 
   // VRAM cap validation against total physical VRAM when available.
   rep.cap_vram_ok = true;
-  if (options_.cap_vram_mib < 0 || options_.cap_vram_mib > kMaxTotalVramMib) {
+  if (options_.cap_vram_mib < 0 || options_.cap_vram_mib > kObsMaxTotalVramMib) {
     rep.cap_vram_ok = false;
   }
   if (rep.cap_vram_ok && options_.cap_vram_mib > 0 && rep.cuda.has_cuda) {
     uint64_t total_mib = 0;
     for (int i = 0; i < kGpuCount && i < rep.cuda.device_count; ++i) {
-      total_mib += rep.cuda.total_vram_bytes[i] / kMiB;
+      total_mib += rep.cuda.total_vram_bytes[i] / kObsMiB;
     }
     if (total_mib > 0 && static_cast<uint64_t>(options_.cap_vram_mib) > total_mib) {
       rep.cap_vram_ok = false;
@@ -351,7 +351,7 @@ JsonObject PreflightReport::to_json() const {
       .str_array("ecc_mode", {cuda.ecc_mode[0], cuda.ecc_mode[1]})
       .bool_matrix("p2p_matrix", cuda.p2p_matrix)
       .u64("pinned_cap_bytes", cuda.pinned_cap_bytes)
-      .u64("pinned_cap_mib", cuda.pinned_cap_bytes / kMiB)
+      .u64("pinned_cap_mib", cuda.pinned_cap_bytes / kObsMiB)
       .i32("ring_mib", ring_mib)
       .i32("cap_vram_mib", cap_vram_mib)
       .boolean("oom_kill_zero", oom_kill_zero)

@@ -34,6 +34,10 @@ struct CachePhaseStats {
   uint64_t spilled_expert_cpu_fallback_count = 0;
   uint64_t graph_recapture_count = 0;
   uint64_t sync_counter = 0;
+  // Optional externally reported percentages (e.g. T4X2_OBS_MOE lines); <0 = derive.
+  double reported_hit_pct_count = -1.0;
+  double reported_hit_pct_bytes = -1.0;
+  double reported_per_gpu_hit_pct[2] = {-1.0, -1.0};
 };
 
 // 100%-sum CUDA event waterfall with pp/tg cache hit accounting.
@@ -60,6 +64,9 @@ class WaterfallTracker {
 
   void record_cache_access(StepPhase phase, int gpu, uint64_t bytes, bool hit);
   void add_h2d_miss_bytes(StepPhase phase, uint64_t bytes);
+  void set_moe_obs_snapshot(StepPhase phase, uint64_t hit_count, uint64_t hit_bytes,
+                            double hit_pct_count, double hit_pct_bytes, double per_gpu0,
+                            double per_gpu1, uint64_t h2d_miss_bytes);
   const CachePhaseStats& cache(StepPhase phase) const;
   CachePhaseStats& cache_mut(StepPhase phase);
 

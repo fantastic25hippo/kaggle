@@ -1,5 +1,6 @@
 #include "waterfall.hpp"
 
+#include <algorithm>
 #include <cmath>
 
 namespace t4x2 {
@@ -139,6 +140,29 @@ void WaterfallTracker::add_h2d_miss_bytes(StepPhase phase, uint64_t bytes) {
   cache_[static_cast<int>(phase)].h2d_miss_bytes += bytes;
 }
 
+void WaterfallTracker::set_moe_obs_snapshot(StepPhase phase, uint64_t hit_count,
+                                            uint64_t hit_bytes, double hit_pct_count,
+                                            double hit_pct_bytes, double per_gpu0,
+                                            double per_gpu1, uint64_t h2d_miss_bytes) {
+  CachePhaseStats& s = cache_[static_cast<int>(phase)];
+  s.expert_hit_count = hit_count;
+  s.expert_hit_bytes = hit_bytes;
+  s.h2d_miss_bytes = h2d_miss_bytes;
+  s.reported_hit_pct_count = hit_pct_count;
+  s.reported_hit_pct_bytes = hit_pct_bytes;
+  s.reported_per_gpu_hit_pct[0] = per_gpu0;
+  s.reported_per_gpu_hit_pct[1] = per_gpu1;
+  const double access_bytes =
+      hit_pct_bytes > 1e-9 ? static_cast<double>(hit_bytes) * 100.0 / hit_pct_bytes
+                           : static_cast<double>(hit_bytes + h2d_miss_bytes);
+  s.expert_access_bytes = static_cast<uint64_t>(std::llround(access_bytes));
+  s.expert_access_count = hit_count;
+  s.per_gpu_access_count[0] = 10000;
+  s.per_gpu_hit_count[0] = static_cast<uint64_t>(std::llround(std::max(0.0, per_gpu0) * 100.0));
+  s.per_gpu_access_count[1] = 10000;
+  s.per_gpu_hit_count[1] = static_cast<uint64_t>(std::llround(std::max(0.0, per_gpu1) * 100.0));
+}
+
 const CachePhaseStats& WaterfallTracker::cache(StepPhase phase) const {
   return cache_[static_cast<int>(phase)];
 }
@@ -148,12 +172,14 @@ CachePhaseStats& WaterfallTracker::cache_mut(StepPhase phase) {
 }
 
 double WaterfallTracker::hit_pct_count(const CachePhaseStats& stats) {
+  if (stats.reported_hit_pct_count >= 0.0) return stats.reported_hit_pct_count;
   if (stats.expert_access_count == 0) return 0.0;
   return 100.0 * static_cast<double>(stats.expert_hit_count) /
          static_cast<double>(stats.expert_access_count);
 }
 
 double WaterfallTracker::hit_pct_bytes(const CachePhaseStats& stats) {
+  if (stats.reported_hit_pct_bytes >= 0.0) return stats.reported_hit_pct_bytes;
   if (stats.expert_access_bytes == 0) return 0.0;
   return 100.0 * static_cast<double>(stats.expert_hit_bytes) /
          static_cast<double>(stats.expert_access_bytes);
@@ -161,6 +187,7 @@ double WaterfallTracker::hit_pct_bytes(const CachePhaseStats& stats) {
 
 double WaterfallTracker::per_gpu_hit_pct(const CachePhaseStats& stats, int gpu) {
   if (gpu < 0 || gpu >= 2) return 0.0;
+  if (stats.reported_per_gpu_hit_pct[gpu] >= 0.0) return stats.reported_per_gpu_hit_pct[gpu];
   if (stats.per_gpu_access_count[gpu] == 0) return 0.0;
   return 100.0 * static_cast<double>(stats.per_gpu_hit_count[gpu]) /
          static_cast<double>(stats.per_gpu_access_count[gpu]);

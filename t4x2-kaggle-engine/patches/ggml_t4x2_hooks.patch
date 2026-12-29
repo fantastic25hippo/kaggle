@@ -19,6 +19,17 @@ index bfd0b65..f3fb8d7 100644
          case LLM_ARCH_MELLUM: // [TAG_MOE_AMAX_SCALE]
          case LLM_ARCH_FLINT:  // [TAG_MOE_AMAX_SCALE]
          case LLM_ARCH_LAGUNA: // [TAG_MOE_AMAX_SCALE]
+diff --git a/common/arg.cpp b/common/arg.cpp
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -2878,6 +2878,6 @@ static void common_params_parser_init(common_params & params, llama_example ex,
+     ).set_env("LLAMA_ARG_N_CPU_MOE"));
+     add_opt(common_arg(
+-        {"--moe-cache-mib"}, "N",
++        {"--moe-cache-mib", "--moe-cache-size"}, "N",
+         "GPU cache size in MiB for the MoE experts kept in the CPU. with multiple GPUs, it is split among them like the layers (--tensor-split) (default: 0, disabled)",
+         [](common_params & params, int value) {
+             if (value < 0) {
 diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
 index 43d001b..60efb5e 100644
 --- a/src/llama-model-loader.cpp
@@ -182,18 +193,25 @@ index 8a6bc72..d21b719 100644
          if (is_dsv4) {
              if (std::regex_match(tensor_name, pattern_kv_cache) ||
                      std::regex_match(tensor_name, pattern_dsv4_state)) {
-@@ -889,6 +963,24 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
+@@ -889,6 +963,31 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
  
      auto get_split_granularity = [&](int64_t blck_size, uint32_t il, const std::vector<std::pair<int64_t, uint32_t>> & segments) -> std::vector<int64_t> {
          // for better performance it may make sense to round up blck_size to a higher power of 2 so that more efficient kernels can be used
 +        if (is_nemochonk) {
 +            const int64_t blck_size_perf = std::lcm(blck_size, 128);
++            auto nc_gran_ends = [&](const char * suffix) {
++                const size_t n = strlen(suffix);
++                return tensor_name.size() >= n && tensor_name.compare(tensor_name.size() - n, n, suffix) == 0;
++            };
 +            if (std::regex_match(tensor_name, pattern_q_weight) || std::regex_match(tensor_name, pattern_attn_out_weight)) {
 +                // DSA Q/O: whole Q heads per device, aligned to the quant block size
 +                const int64_t head_dim = hparams.n_embd_head_k(il);
 +                return {std::lcm(blck_size_perf, head_dim)};
 +            }
-+            if (std::regex_match(tensor_name, pattern_ffn_up_weight) || std::regex_match(tensor_name, pattern_ffn_up_bias) ||
++            // 256-block quant tensors (IQ3_XXS/IQ2_S/IQ4_XS) must split on blck_size_perf boundaries.
++            if (nc_gran_ends(".ffn_up_exps.weight") || nc_gran_ends(".ffn_gate_exps.weight") ||
++                    nc_gran_ends(".ffn_down_exps.weight") || tensor_name == "output.weight" ||
++                    std::regex_match(tensor_name, pattern_ffn_up_weight) || std::regex_match(tensor_name, pattern_ffn_up_bias) ||
 +                    std::regex_match(tensor_name, pattern_ffn_gate_weight) || std::regex_match(tensor_name, pattern_ffn_gate_bias) ||
 +                    std::regex_match(tensor_name, pattern_ffn_gate_up_weight) || std::regex_match(tensor_name, pattern_ffn_down_weight) ||
 +                    std::regex_match(tensor_name, pattern_ffn_up_shexp_weight) || std::regex_match(tensor_name, pattern_ffn_gate_shexp_weight) ||

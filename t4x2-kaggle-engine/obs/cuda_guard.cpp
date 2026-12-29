@@ -249,7 +249,7 @@ TeardownResult TeardownGuard::teardown(const std::string& reason) {
     res.within_hard_bar = false;
     res.at_target = false;
     for (int g = 0; g < 2; ++g) {
-      res.leaked_mib[g] = (snap.used_bytes[g] + kMiB - 1) / kMiB;
+      res.leaked_mib[g] = (snap.used_bytes[g] + kObsMiB - 1) / kObsMiB;
     }
   } else {
     res.oom_kill = snap.oom_kill;
@@ -259,7 +259,7 @@ TeardownResult TeardownGuard::teardown(const std::string& reason) {
     res.within_hard_bar = true;
     res.at_target = true;
     for (int g = 0; g < 2; ++g) {
-      res.leaked_mib[g] = (snap.used_bytes[g] + kMiB - 1) / kMiB;
+      res.leaked_mib[g] = (snap.used_bytes[g] + kObsMiB - 1) / kObsMiB;
       if (snap.used_bytes[g] > kTeardownHardBarBytes) res.within_hard_bar = false;
       if (snap.used_bytes[g] != 0) res.at_target = false;
     }
