@@ -1,0 +1,458 @@
+{
+  "all_gates_pass": true,
+  "branch": "wt/m1-bench-gpu",
+  "build": {
+    "arch_flags": "-gencode arch=compute_75,code=sm_75 --ptxas-options=-v -O3 -Xcompiler=-O3,-mavx2",
+    "cmake": {
+      "build_rc": 0,
+      "configure_rc": 0,
+      "generator": "Ninja",
+      "targets": [
+        "microbench_t4x2",
+        "l1_cgroup_no_mmap_gate"
+      ]
+    },
+    "cuda_release": "13.0",
+    "cuobjdump_list_elf": [
+      "ELF file    1: microbench_t4x2.1.sm_75.cubin",
+      "ELF file    2: microbench_t4x2.2.sm_75.cubin"
+    ],
+    "evidence_label": "MEASURED",
+    "host_cxx": "g++ -std=c++17 -O3 -pthread",
+    "nvcc_version": "13.0.88",
+    "persisted_binaries": [
+      "/tmp/t4x2-bench/bin/microbench_t4x2",
+      "/tmp/t4x2-bench/bin/l1_cgroup_no_mmap_gate"
+    ],
+    "sm75_only_elf": true,
+    "spill_summary": [
+      {
+        "kernel": "_ZN47_GLOBAL__N__41b7e1d1_18_microbench_t4x2_cu_main20wmma_gemm_f16_kernelEPK6__halfS2_Pfiii",
+        "ptxas_properties": "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads"
+      },
+      {
+        "kernel": "_ZN47_GLOBAL__N__41b7e1d1_18_microbench_t4x2_cu_main25p2p_allreduce_loop_kernelEPfPKfiiPNS_8ArSharedES4_",
+        "ptxas_properties": "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads"
+      },
+      {
+        "kernel": "_ZN47_GLOBAL__N__41b7e1d1_18_microbench_t4x2_cu_main24p2p_allreduce_f32_kernelEPfPKfiPNS_8ArSharedES4_",
+        "ptxas_properties": "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads"
+      },
+      {
+        "kernel": "_ZN47_GLOBAL__N__41b7e1d1_18_microbench_t4x2_cu_main16dp4a_gemv_kernelEPKaS1_PKfPfii",
+        "ptxas_properties": "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads"
+      },
+      {
+        "kernel": "_ZN47_GLOBAL__N__41b7e1d1_18_microbench_t4x2_cu_main19pure_read_4x_kernelEPK5uint4mPy",
+        "ptxas_properties": "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads"
+      }
+    ],
+    "spills_zero": true
+  },
+  "evidence_label": "MEASURED",
+  "gates": {
+    "gate1_dual_pure_read": {
+      "block_threads": 256,
+      "buffer_bytes_per_gpu": 1073741824,
+      "gate": "dual_t4_pure_read_gddr6",
+      "gate_pass": true,
+      "gbs_best": 540.22,
+      "gbs_median": 539.94,
+      "gbs_runs": [
+        540.22,
+        539.23,
+        539.94
+      ],
+      "gpu0_gbs_runs": [
+        271.09,
+        270.52,
+        270.67
+      ],
+      "gpu1_gbs_runs": [
+        270.11,
+        269.62,
+        269.97
+      ],
+      "grid_blocks": 640,
+      "pct_of_dual_roof": 97.3,
+      "repeats": 3,
+      "roof_dual_gbs": 554.93,
+      "target_gbs": 443.94,
+      "target_pct_of_roof": 80.0,
+      "total_bytes_read": 2147483648
+    },
+    "gate2_graphed_tp2_decode_layer": {
+      "K": 4096,
+      "allreduce_correctness_max_abs_err": 0.0,
+      "allreduce_correctness_pass": true,
+      "allreduce_payloads_bytes": [
+        6144,
+        12288
+      ],
+      "gate": "graphed_tp2_decode_layer",
+      "gate_pass": true,
+      "gbs_best": 531.08,
+      "gbs_median": 530.8,
+      "gbs_runs": [
+        465.93,
+        530.8,
+        531.08
+      ],
+      "graph_nodes_per_gpu": [
+        4,
+        4
+      ],
+      "graphed": true,
+      "host_sync_inside_step_loop": false,
+      "pct_of_dual_roof": 95.65,
+      "repeats": 3,
+      "routed_expert_gemv_bytes_per_gpu": 268435456,
+      "rows_expert": 65536,
+      "rows_trunk": 65536,
+      "steps_per_run": 16,
+      "target_pct_of_roof": 70.0,
+      "trunk_gemv_bytes_per_gpu": 268435456,
+      "weight_bytes_dual_per_step": 1073741824
+    },
+    "gate3_phb_allreduce_contention": {
+      "gate": "phb_allreduce_contention",
+      "gate_limit_us": 12.0,
+      "gate_pass": true,
+      "iterations_per_replay": 512,
+      "payloads": {
+        "12288": {
+          "concurrent_h2d_gbs_median": 9.73,
+          "concurrent_h2d_gbs_runs": [
+            9.73,
+            9.73,
+            9.75
+          ],
+          "concurrent_h2d_us_median": 9.06,
+          "concurrent_h2d_us_runs": [
+            9.07,
+            9.06,
+            9.06
+          ],
+          "correctness_max_abs_err": 0.0,
+          "correctness_pass": true,
+          "gate_pass": true,
+          "graph_nodes_per_gpu": [
+            1,
+            1
+          ],
+          "payload_bytes": 12288,
+          "standalone_us_median": 6.93,
+          "standalone_us_runs": [
+            7.95,
+            6.93,
+            6.93
+          ]
+        },
+        "6144": {
+          "concurrent_h2d_gbs_median": 10.68,
+          "concurrent_h2d_gbs_runs": [
+            10.67,
+            10.68,
+            10.68
+          ],
+          "concurrent_h2d_us_median": 8.31,
+          "concurrent_h2d_us_runs": [
+            8.32,
+            8.3,
+            8.31
+          ],
+          "correctness_max_abs_err": 0.0,
+          "correctness_pass": true,
+          "gate_pass": true,
+          "graph_nodes_per_gpu": [
+            1,
+            1
+          ],
+          "payload_bytes": 6144,
+          "standalone_us_median": 6.69,
+          "standalone_us_runs": [
+            6.69,
+            6.68,
+            6.69
+          ]
+        }
+      },
+      "repeats": 3,
+      "replay_method": "single_loop_kernel_graph_node",
+      "transport": "direct_p2p",
+      "worst_latency_us": 9.06
+    },
+    "gate4_spill_async_h2d_overlap": {
+      "chunk_bytes": 4194304,
+      "chunks": 64,
+      "cold_stream_gate_gbs": 10.0,
+      "cold_stream_gbs_median": 11.33,
+      "cold_stream_gbs_runs": [
+        11.51,
+        10.67,
+        11.33
+      ],
+      "compute_alone_ms_median": 27.86,
+      "compute_alone_ms_runs": [
+        27.861,
+        27.86,
+        27.855
+      ],
+      "compute_passes": 7,
+      "compute_resident_weight_bytes": 1073741824,
+      "exposed_gate_pct": 20.0,
+      "exposed_pcie_h2d_ms_median": 2.407,
+      "exposed_pcie_h2d_ms_runs": [
+        2.405,
+        2.407,
+        2.41
+      ],
+      "exposed_pct_of_theoretical_h2d": 11.07,
+      "gate": "spill_async_h2d_overlap",
+      "gate_pass": true,
+      "h2d_with_compute_gbs_median": 11.85,
+      "h2d_with_compute_ms_median": 22.65,
+      "h2d_with_compute_ms_runs": [
+        22.662,
+        22.629,
+        22.65
+      ],
+      "hidden_pcie_h2d_ms_median": 21.293,
+      "miss_bytes": 268435456,
+      "overlap_wall_ms_median": 30.267,
+      "overlap_wall_ms_runs": [
+        30.265,
+        30.267,
+        30.27
+      ],
+      "pinned_ring_bytes": 1073741824,
+      "pinned_ring_mib": 1024,
+      "pinned_ring_write_combined": false,
+      "pipeline_ms_median": 23.7,
+      "pipeline_ms_runs": [
+        23.318,
+        25.153,
+        23.7
+      ],
+      "producer_avx2": true,
+      "producer_only_ms_median": 21.622,
+      "producer_only_ms_runs": [
+        21.622,
+        21.793,
+        21.48
+      ],
+      "producer_threads": 4,
+      "pure_h2d_gbs_median": 11.96,
+      "pure_h2d_gbs_runs": [
+        11.95,
+        11.96,
+        11.96
+      ],
+      "stream_compute": true,
+      "stream_h2d": true,
+      "theoretical_h2d_ms": 21.753
+    },
+    "gate5_sm75_kernel_parity": {
+      "dp4a_gemv": {
+        "K": 256,
+        "M": 64,
+        "float_mismatch_count": 0,
+        "gate_pass": true,
+        "max_abs_err_vs_cpu_fp32": 0.0,
+        "tolerance": 0.0001
+      },
+      "gate": "sm75_kernel_parity",
+      "gate_pass": true,
+      "wmma_f16_gemm": {
+        "K": 256,
+        "M": 256,
+        "N": 256,
+        "gate_pass": true,
+        "max_abs_err_vs_cpu_fp32": 0.0,
+        "mean_abs_err_vs_cpu_fp32": 0.0,
+        "tolerance": 0.0001
+      }
+    }
+  },
+  "hardware": {
+    "cuda_driver_version": 13000,
+    "cuda_runtime_version": 13000,
+    "device_count": 2,
+    "devices": [
+      {
+        "index": 0,
+        "name": "Tesla T4",
+        "sm_major": 7,
+        "sm_minor": 5,
+        "total_mem_mib": 14911
+      },
+      {
+        "index": 1,
+        "name": "Tesla T4",
+        "sm_major": 7,
+        "sm_minor": 5,
+        "total_mem_mib": 14911
+      }
+    ],
+    "p2p_enabled": true,
+    "p2p_matrix": [
+      [
+        1,
+        1
+      ],
+      [
+        1,
+        1
+      ]
+    ],
+    "repeats": 3
+  },
+  "l1_cgroup_no_mmap_gate": {
+    "cgroup": {
+      "available": true,
+      "meminfo_available_after_bytes": 32019296256,
+      "meminfo_cached_after_bytes": 31585763328,
+      "meminfo_cached_before_bytes": 31574339584,
+      "memory_current_after_bytes": 31993532416,
+      "memory_current_before_bytes": 31978467328,
+      "memory_events_after": {
+        "high": 0,
+        "low": 0,
+        "max": 142026,
+        "oom": 0,
+        "oom_group_kill": 0,
+        "oom_kill": 0
+      },
+      "memory_events_before": {
+        "high": 0,
+        "low": 0,
+        "max": 79885,
+        "oom": 0,
+        "oom_group_kill": 0,
+        "oom_kill": 0
+      },
+      "memory_max_bytes": 32212254720,
+      "memory_peak_after_bytes": 32212258816,
+      "memory_peak_before_bytes": 32212258816,
+      "memory_peak_delta_bytes": 0,
+      "memory_peak_is_preexisting_highwater": true,
+      "oom_kill_delta": 0,
+      "vm_hwm_bytes": 138092544
+    },
+    "config": {
+      "chunk_bytes": 4194304,
+      "mmap_used": false,
+      "mode": "both",
+      "posix_fadvise_dontneed_per_chunk": true,
+      "posix_fadvise_dontneed_readahead_tail": true,
+      "posix_fadvise_random_per_fd": true,
+      "pread_separate_fds": true,
+      "slice_bytes": 4294967296,
+      "workers": 32
+    },
+    "evidence_label": "MEASURED",
+    "file_size_bytes": 34051706464,
+    "gate": "l1_cgroup_no_mmap_gate",
+    "gate_checks": {
+      "all_streams_read_ok": true,
+      "full_file_gate_pass": true,
+      "memory_peak_not_raised_beyond_preexisting": true,
+      "oom_kill_zero": true,
+      "slice_gate_pass": true
+    },
+    "gate_pass": true,
+    "notes": "DONTNEED invariant checked on incremental cgroup memory.current peak vs accounted worker anonymous buffers + 1.5 GiB; cgroup mount is read-only so monotonic memory.peak may include a pre-existing high-water mark (reported before/after; must not rise beyond max(preexisting, accounted+1.5GiB)).",
+    "path": "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_S.gguf",
+    "phases": {
+      "full_file": {
+        "accounted_ram_bytes": 134217728,
+        "accounted_ram_plus_1p5gib_bytes": 1744830464,
+        "baseline_cached_bytes": 31561113600,
+        "baseline_current_bytes": 31965302784,
+        "bytes": 34051706464,
+        "cgroup_peak_after_bytes": 32212258816,
+        "cgroup_peak_before_bytes": 32212258816,
+        "cgroup_peak_delta_bytes": 0,
+        "checksum_xor": 13445743395978186156,
+        "chunk_bytes": 4194304,
+        "dontneed_peak_delta_within_accounted_plus_1p5gib": true,
+        "elapsed_s": 51.9756,
+        "fadvise_dontneed_errors": 0,
+        "file_offset": 0,
+        "gate_pass": true,
+        "observed_peak_cached_bytes": 0,
+        "observed_peak_current_bytes": 32212471808,
+        "observed_peak_delta_bytes": 247169024,
+        "ok": true,
+        "oom_kill_after": 0,
+        "oom_kill_before": 0,
+        "open_alloc_s": 0.091887,
+        "phase": "full_file",
+        "read_errors": 0,
+        "throughput_mib_s": 624.798,
+        "worker_anon_bytes": 134217728,
+        "workers": 32
+      },
+      "slice_4gib": {
+        "accounted_ram_bytes": 134217728,
+        "accounted_ram_plus_1p5gib_bytes": 1744830464,
+        "baseline_cached_bytes": 31574339584,
+        "baseline_current_bytes": 31978467328,
+        "bytes": 4294967296,
+        "cgroup_peak_after_bytes": 32212258816,
+        "cgroup_peak_before_bytes": 32212258816,
+        "cgroup_peak_delta_bytes": 0,
+        "checksum_xor": 14339369543612690571,
+        "chunk_bytes": 4194304,
+        "dontneed_peak_delta_within_accounted_plus_1p5gib": true,
+        "elapsed_s": 4.446553,
+        "fadvise_dontneed_errors": 0,
+        "file_offset": 0,
+        "gate_pass": true,
+        "observed_peak_cached_bytes": 0,
+        "observed_peak_current_bytes": 32212254720,
+        "observed_peak_delta_bytes": 233787392,
+        "ok": true,
+        "oom_kill_after": 0,
+        "oom_kill_before": 0,
+        "open_alloc_s": 0.091033,
+        "phase": "slice_4gib",
+        "read_errors": 0,
+        "throughput_mib_s": 921.163,
+        "worker_anon_bytes": 134217728,
+        "workers": 32
+      }
+    },
+    "timestamp_utc": "2026-12-29T11:46:28Z"
+  },
+  "receipt": "m1_physics_receipt",
+  "recorded_at_utc": "2026-12-29T11:47:00Z",
+  "roofline": {
+    "dual_gddr6_gbs": 554.93,
+    "pcie_h2d_gbs": 12.34,
+    "solo_gddr6_gbs": 277.4
+  },
+  "summary": {
+    "all_pass": true,
+    "gate1_dual_pure_read_pass": true,
+    "gate2_graphed_tp2_decode_layer_pass": true,
+    "gate3_phb_allreduce_contention_pass": true,
+    "gate4_spill_async_h2d_overlap_pass": true,
+    "gate5_sm75_kernel_parity_pass": true
+  },
+  "teardown": {
+    "cgroup_oom_kill_delta": 0,
+    "clean_teardown_pass": true,
+    "evidence_label": "MEASURED",
+    "microbench_all_allocations_freed": true,
+    "microbench_device_vram_used_mib_after_free": [
+      104.88,
+      104.88
+    ],
+    "remote_nvidia_smi_memory_used_mib": [
+      0,
+      0
+    ],
+    "remote_ps_residual_bench_processes": 0
+  }
+}
