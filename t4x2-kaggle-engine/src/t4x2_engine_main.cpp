@@ -409,8 +409,10 @@ struct EnginePlan {
   TransportPlan transport_tg;
   TransportPlan transport_pp;
   bool effective_p2p = false;
+  bool has_spill = false;
   std::string split_mode;
   int64_t moe_cache_mib = 0;
+  int64_t pin_cap_mib = 0;
   std::vector<std::string> launch_args;
   std::vector<std::pair<std::string, std::string>> env_vars;
   std::string launch_command;
@@ -509,20 +511,53 @@ int prepare_plan(const ObsConfig& cfg, TelemetryLogger* logger, EnginePlan* ep) 
     return log_engine_error(logger, "transport_select", ep->desc->arch, e.what());
   }
 
-  ep->split_mode = ep->effective_p2p ? "tensor" : "layer";
+  ep->has_spill = ep->cell.spilled_routed_gib > 1e-9;
+  const double total_routed_gib = ep->cell.hot_routed_gib + ep->cell.spilled_routed_gib;
+  const double vram_headroom_mib = static_cast<double>(ep->cell.guard_mib_per_gpu) -
+                                   ep->cell.budget_vram_mib_per_gpu;
   ep->moe_cache_mib = std::max<int64_t>(1, static_cast<int64_t>(std::llround(ep->cell.hot_routed_gib * 1024.0)));
+  if (vram_headroom_mib < 512.0) {
+    // Keep a small per-GPU-plus-ubatch safety margin when the planner is at the guard.
+    ep->moe_cache_mib = std::max<int64_t>(0, ep->moe_cache_mib - 512);
+  }
   const std::string model_ref = cfg.model_path.empty() ? ep->oracle.model_filename : cfg.model_path;
-  ep->launch_args = {"-m", model_ref, "--split-mode", ep->split_mode,
-                     "--moe-cache-size", std::to_string(ep->moe_cache_mib),
-                     "--moe-cache-cpu-share", "0", "-c", "4096", "-ngl", "99"};
+  const bool model_under_kaggle_input = model_ref.rfind("/kaggle/input/", 0) == 0;
+  // -cmoe -lm none allocates all routed experts in anonymous heap RAM; keep it below
+  // the 30 GiB cgroup ceiling only for <=22 GiB routed models on /kaggle/input (fuse.gcsfuse),
+  // otherwise use mmap + O_DIRECT/DONTNEED (local overlayfs or >22 GiB routed).
+  const bool use_mmap_load = (total_routed_gib > 22.0) || !model_under_kaggle_input;
+  // Proven sm_75 runtime flags common to both regimes.
+  const std::vector<std::string> sm75_flags = {"-t", "4", "-fa", "on", "-ctk", "f16", "-ctv", "f16",
+                                               "-ub", "1024", "-b", "2048"};
+  if (!ep->has_spill) {
+    // Full-VRAM: upstream llama_moe_cache rejects split-mode tensor + moe-cache-size,
+    // and only caches CPU-offloaded experts; keep cache disabled entirely.
+    ep->split_mode = ep->effective_p2p ? "tensor" : "layer";
+    ep->launch_args = {"-m", model_ref, "--split-mode", ep->split_mode, "-ngl", "99", "-ts", "1,1"};
+  } else {
+    // Spilled experts: llama_moe_cache requires layer split + CPU-offloaded experts.
+    ep->split_mode = "layer";
+    ep->launch_args = {"-m", model_ref, "--split-mode", "layer", "-ngl", "99", "-ts", "1,1", "-cmoe",
+                       "--moe-cache-size", std::to_string(ep->moe_cache_mib),
+                       "--moe-cache-cpu-share", "0", "-lm", use_mmap_load ? "mmap" : "none"};
+  }
+  ep->launch_args.insert(ep->launch_args.end(), sm75_flags.begin(), sm75_flags.end());
 
   ep->env_vars = {
       {"T4X2_OBS_DIR", cfg.obs_dir},
       {"T4X2_OBS_LEVEL", cfg.profile},
-      {"T4X2_MOE_CACHE_ENABLE", "1"},
       {"T4X2_RING_MIB", std::to_string(cfg.ring_mib)},
       {"T4X2_DONTNEED", "1"},
   };
+  if (ep->has_spill) {
+    // Keep ring + pin <= 3072 MiB (hard cap <= 4096 MiB); 2048 MiB when ring <= 1024.
+    ep->pin_cap_mib = std::min<int64_t>(2048, std::max<int64_t>(0, 3072 - cfg.ring_mib));
+    ep->env_vars.emplace_back("T4X2_MOE_CACHE_ENABLE", "1");
+    ep->env_vars.emplace_back("T4X2_PIN_CAP_MIB", std::to_string(ep->pin_cap_mib));
+    ep->env_vars.emplace_back("LLAMA_MOE_CACHE_DIRECT_IO", use_mmap_load ? "1" : "0");
+  } else {
+    ep->pin_cap_mib = 0;
+  }
   if (cfg.cap_vram_mib > 0) ep->env_vars.emplace_back("T4X2_VRAM_CAP_MIB", std::to_string(cfg.cap_vram_mib));
   if (ep->effective_p2p) {
     ep->env_vars.emplace_back("NCCL_P2P_LEVEL", "SYS");
@@ -571,6 +606,10 @@ int prepare_plan(const ObsConfig& cfg, TelemetryLogger* logger, EnginePlan* ep) 
       .i64("cap_vram_mib", cfg.cap_vram_mib)
       .i64("ring_mib", cfg.ring_mib)
       .boolean("spill_set_ok", true)
+      .boolean("has_spill", ep->has_spill)
+      .dbl("spilled_routed_gib", ep->cell.spilled_routed_gib)
+      .i64("pin_cap_mib", ep->pin_cap_mib)
+      .boolean("pinned_budget_ok", ep->pin_cap_mib + cfg.ring_mib <= 3072)
       .str_array("cold_pool_tensors", ep->cell.cold_pool_tensors)
       .i32("tp_degree", ep->desc->tp_ep.tp_degree)
       .i32("ep_degree", ep->desc->tp_ep.ep_degree)
@@ -597,7 +636,25 @@ struct MoeObs {
   double hit_pct_bytes = 0.0;
   double per_gpu[2] = {0.0, 0.0};
   double exposed_ms = 0.0;
+  bool has_miss_count = false;
+  uint64_t miss_count = 0;
 };
+
+double moe_count_hit_pct(const MoeObs& moe) {
+  if (moe.has_miss_count) {
+    const uint64_t total = moe.hit_count + moe.miss_count;
+    return total > 0 ? 100.0 * static_cast<double>(moe.hit_count) / static_cast<double>(total) : 0.0;
+  }
+  if (moe.hit_count == 0) return 0.0;
+  if (moe.miss_bytes == 0) return 100.0;
+  if (moe.hit_bytes > 0) {
+    const double avg_hit_bytes = static_cast<double>(moe.hit_bytes) / static_cast<double>(moe.hit_count);
+    const uint64_t miss_est = static_cast<uint64_t>(std::llround(static_cast<double>(moe.miss_bytes) / avg_hit_bytes));
+    const uint64_t total = moe.hit_count + miss_est;
+    return total > 0 ? 100.0 * static_cast<double>(moe.hit_count) / static_cast<double>(total) : 0.0;
+  }
+  return 0.0;
+}
 
 bool parse_moe_obs_line(const std::string& line, MoeObs* out) {
   const std::string marker = "T4X2_OBS_MOE";
@@ -612,6 +669,12 @@ bool parse_moe_obs_line(const std::string& line, MoeObs* out) {
   if (extract_json_number(body, "global_hit_pct_bytes", &v)) out->hit_pct_bytes = v;
   if (extract_json_number(body, "h2d_miss_bytes", &v)) out->miss_bytes = static_cast<uint64_t>(std::llround(v));
   if (extract_json_number(body, "exposed_h2d_ms", &v)) out->exposed_ms = v;
+  if (extract_json_number(body, "global_miss_count", &v) ||
+      extract_json_number(body, "misses", &v) ||
+      extract_json_number(body, "global_miss_count_est", &v)) {
+    out->has_miss_count = true;
+    out->miss_count = static_cast<uint64_t>(std::llround(v));
+  }
   size_t p = body.find("\"per_gpu_hit_pct\"");
   if (p != std::string::npos) {
     p = body.find('[', p);
@@ -707,10 +770,11 @@ int run_backend(const ObsConfig& cfg, TelemetryLogger* logger, const EnginePlan&
     exit_code = 128 + WTERMSIG(status);
   }
 
-  bool telem_ok = moe.seen;
+  const bool has_spill = ep.has_spill;
+  bool telem_ok = moe.seen || !has_spill;
   if (moe.seen) {
     WaterfallTracker wf;
-    const double reported_count_pct = (moe.hit_count > 0) ? 100.0 : 0.0;
+    const double reported_count_pct = moe_count_hit_pct(moe);
     wf.set_moe_obs_snapshot(StepPhase::TG, moe.hit_count, moe.hit_bytes, reported_count_pct,
                             moe.hit_pct_bytes, moe.per_gpu[0], moe.per_gpu[1], moe.miss_bytes);
     const double exposed = std::max(0.0, moe.exposed_ms);
@@ -729,7 +793,7 @@ int run_backend(const ObsConfig& cfg, TelemetryLogger* logger, const EnginePlan&
          .u64("moe_obs_lines", static_cast<uint64_t>(moe.lines))
          .u64("exposed_h2d_ms_scaled", static_cast<uint64_t>(std::llround(exposed * 1000.0)));
     if (logger) logger->log_step_profile(stepj);
-  } else {
+  } else if (has_spill) {
     log_engine_error(logger, "exec_backend", cfg.exec_backend,
                      "no T4X2_OBS_MOE telemetry lines captured from backend");
   }
