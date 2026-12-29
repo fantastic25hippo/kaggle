@@ -316,6 +316,62 @@ class MoeAndRooflineTests(unittest.TestCase):
         self.assertEqual(zero["global_hit_pct_count"], 0.0)
         self.assertEqual(zero["global_hit_pct_bytes"], 0.0)
 
+    def test_verbatim_c5_obs_moe_line_fixture(self):
+        # Verbatim C5 fprintf layout from patches/ggml_t4x2_hooks.patch (145f6e5).
+        line = ('T4X2_OBS_MOE {"tg_hits":100,"tg_misses":20,"tg_miss_bytes":12800,'
+                '"pp_hits":60,"pp_misses":20,"pp_miss_bytes":12800,'
+                '"global_hits":160,"global_misses":40,'
+                '"global_hit_pct_count":80.00,"global_hit_pct_bytes":75.00,'
+                '"per_gpu_hit_pct":[82.50,77.50],"h2d_miss_bytes":25600,'
+                '"cpu_experts":4,"exposed_h2d_ms":1.250}')
+        parsed = V.parse_backend_output("prefix log line\n" + line + "\n")
+        self.assertEqual(len(parsed["moe"]), 1)
+        raw = parsed["moe"][0]
+        expected_raw = {
+            "tg_hits": 100, "tg_misses": 20, "tg_miss_bytes": 12800,
+            "pp_hits": 60, "pp_misses": 20, "pp_miss_bytes": 12800,
+            "global_hits": 160, "global_misses": 40,
+            "global_hit_pct_count": 80.0, "global_hit_pct_bytes": 75.0,
+            "per_gpu_hit_pct": [82.5, 77.5], "h2d_miss_bytes": 25600,
+            "cpu_experts": 4, "exposed_h2d_ms": 1.25,
+        }
+        self.assertEqual(raw, expected_raw)
+        norm = V.normalize_moe_record(raw)
+        self.assertEqual(norm["global_hits"], 160)
+        self.assertEqual(norm["global_hit_count"], 160)
+        self.assertEqual(norm["global_misses"], 40)
+        self.assertEqual(norm["miss_count_est"], 40)
+        self.assertAlmostEqual(norm["global_hit_pct_count"], 80.0)
+        self.assertEqual(norm["global_hit_pct_count_method"], "reported")
+        self.assertAlmostEqual(norm["global_hit_pct_bytes"], 75.0)
+        self.assertEqual(norm["global_hit_pct_bytes_method"], "reported")
+        self.assertEqual(norm["global_hit_bytes"], 76800)  # derived from 75% + 25600 miss bytes
+        self.assertEqual(norm["tg_hits"], 100)
+        self.assertEqual(norm["tg_misses"], 20)
+        self.assertEqual(norm["tg_miss_bytes"], 12800)
+        self.assertEqual(norm["pp_hits"], 60)
+        self.assertEqual(norm["pp_misses"], 20)
+        self.assertEqual(norm["pp_miss_bytes"], 12800)
+        self.assertEqual(norm["cpu_experts"], 4)
+        self.assertEqual(norm["per_gpu_hit_pct"], [82.5, 77.5])
+        self.assertEqual(norm["h2d_miss_bytes"], 25600)
+        self.assertAlmostEqual(norm["exposed_h2d_ms"], 1.25)
+        self.assertAlmostEqual(norm["exposed_pcie_h2d_ms"], 1.25)
+        recs = V.build_step_profiles(
+            [raw], {"pp": 200.0, "tg": 50.0},
+            {"active_bytes_gb_per_token": 2.6262, "flops_per_token": 5.893e9, "source": "test"},
+            {"pp": 0.01, "tg": 1.0}, source="fixture")
+        self.assertEqual([r["phase"] for r in recs], ["pp", "tg"])
+        for rec in recs:
+            self.assertAlmostEqual(rec["global_hit_pct_count"], 80.0)
+            self.assertAlmostEqual(rec["global_hit_pct_bytes"], 75.0)
+            self.assertEqual(rec["per_gpu_hit_pct"], [82.5, 77.5])
+            self.assertEqual(rec["tg_hits"], 100)
+            self.assertEqual(rec["pp_miss_bytes"], 12800)
+            self.assertEqual(rec["cpu_experts"], 4)
+            self.assertAlmostEqual(rec["exposed_pcie_h2d_ms"], 1.25)
+            self.assertEqual(rec["h2d_miss_bytes"], 25600)
+
     def test_roofline_math(self):
         ro = V.compute_roofline_metrics(
             "tg", tok_s=50.0, active_bytes_gb_per_token=2.6262, flops_per_token=5.893e9,
