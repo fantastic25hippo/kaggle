@@ -123,10 +123,11 @@ int main() {
     ggml_backend_buffer_t nbuf = ggml_backend_buft_alloc_buffer(buft, 4u << 20);
     ggml_backend_buffer_set_usage(nbuf, GGML_BACKEND_BUFFER_USAGE_COMPUTE);
     char * base = (char *) ggml_backend_buffer_get_base(nbuf); size_t off = 0;
-    for (ggml_tensor * t : { assign, host_call, mmid, moe_out, out }) {
-        off = (off + 127) & ~(size_t) 127; ggml_backend_tensor_alloc(nbuf, t, base + off); off += (ggml_backend_buft_get_alloc_size(buft, t) + 127) & ~(size_t) 127;
-    }
-    for (ggml_tensor * t : { fill, book, slots, v0, v1 }) ggml_backend_view_init(t);
+    for (ggml_tensor * t : { assign, host_call, fill, book, slots, mmid, v0, v1, moe_out, out }) t->flags |= GGML_TENSOR_FLAG_COMPUTE;
+    auto alloc_one = [&](ggml_tensor * t) { off = (off + 127) & ~(size_t) 127; ggml_backend_tensor_alloc(nbuf, t, base + off); off += (ggml_backend_buft_get_alloc_size(buft, t) + 127) & ~(size_t) 127; };
+    alloc_one(assign); alloc_one(host_call);
+    ggml_backend_view_init(fill); ggml_backend_view_init(book); ggml_backend_view_init(slots);
+    alloc_one(mmid); ggml_backend_view_init(v0); ggml_backend_view_init(v1); alloc_one(moe_out); alloc_one(out);
     ggml_cgraph * gfull = ggml_new_graph_custom(ctxn, 128, false), * gbase = ggml_new_graph_custom(ctxn, 128, false);
     ggml_build_forward_expand(gfull, host_call); ggml_build_forward_expand(gfull, fill); ggml_build_forward_expand(gfull, book); ggml_build_forward_expand(gfull, out); gfull->uid = 1;
     ggml_build_forward_expand(gbase, fill); ggml_build_forward_expand(gbase, book); ggml_build_forward_expand(gbase, out); gbase->uid = 2;
