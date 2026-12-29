@@ -283,7 +283,7 @@ func TestStageAndStartChunkedFakeJWS(t *testing.T) {
 
 	bundle := &config.Bundle{
 		Defaults: config.Defaults{SchemaVersion: 2, DefaultHardware: "t4x2", DefaultEngine: "eng-a", DefaultSuite: "s1", ProxyListen: "127.0.0.1:18080", ProviderID: "kaggle"},
-		Hardware: map[string]config.Hardware{"t4x2": {ID: "t4x2", Arch: "sm_75", GPUCount: 2, VRAMPerGPUMiB: 15360, VRAMSafetyHeadroomMiB: 1024}},
+		Hardware: map[string]config.Hardware{"t4x2": {ID: "t4x2", Arch: "sm_75", GPUCount: 2, VRAMPerGPUMiB: 14911, VRAMSafetyHeadroomMiB: 1024}},
 		Engines: map[string]config.Engine{"eng-a": {
 			ID: "eng-a", Kind: "llamacpp", Version: "v1",
 			Artifacts: config.EngineArtifacts{KaggleInputPath: "eng/eng.tar.gz", KaggleBinaryPath: "eng/srv"},
@@ -1016,7 +1016,7 @@ func TestStageAndStartSingleShotAndFallback(t *testing.T) {
 
 	bundle := &config.Bundle{
 		Defaults: config.Defaults{SchemaVersion: 2, DefaultHardware: "t4x2", DefaultEngine: "eng-a", DefaultSuite: "s1", ProxyListen: "127.0.0.1:18080", ProviderID: "kaggle"},
-		Hardware: map[string]config.Hardware{"t4x2": {ID: "t4x2", Arch: "sm_75", GPUCount: 2, VRAMPerGPUMiB: 15360, VRAMSafetyHeadroomMiB: 1024}},
+		Hardware: map[string]config.Hardware{"t4x2": {ID: "t4x2", Arch: "sm_75", GPUCount: 2, VRAMPerGPUMiB: 14911, VRAMSafetyHeadroomMiB: 1024}},
 		Engines: map[string]config.Engine{"eng-a": {
 			ID: "eng-a", Kind: "llamacpp", Version: "v1",
 			Artifacts: config.EngineArtifacts{KaggleInputPath: "eng/eng.tar.gz", KaggleBinaryPath: "eng/srv"},

@@ -85,6 +85,32 @@ bool read_cgroup_uint(const std::string& path, bool* found, bool* unlimited, uin
 
 }  // namespace
 
+bool parse_memory_stat_text(const std::string& text, CgroupInfo* out, std::string* err) {
+  if (err) err->clear();
+  CgroupInfo info = *out;
+  info.has_memory_stat = true;
+  std::istringstream iss(text);
+  std::string line;
+  while (std::getline(iss, line)) {
+    std::istringstream ls(line);
+    std::string key;
+    std::string raw;
+    if (!(ls >> key >> raw)) continue;
+    const bool known = key == "anon" || key == "file" || key == "memory.peak";
+    if (!known) continue;
+    uint64_t v = 0;
+    if (!parse_u64(raw, &v)) {
+      if (err) *err = "malformed memory.stat value for '" + key + "': '" + raw + "'";
+      return false;
+    }
+    if (key == "anon") { info.has_stat_anon = true; info.stat_anon_bytes = v; }
+    if (key == "file") { info.has_stat_file = true; info.stat_file_bytes = v; }
+    if (key == "memory.peak") { info.has_stat_memory_peak = true; info.stat_memory_peak_bytes = v; }
+  }
+  *out = info;
+  return true;
+}
+
 bool PreflightProbe::parse_cgroup_dir(const std::string& cgroup_dir, const std::string& proc_dir,
                                       uint64_t page_cache_baseline_bytes, CgroupInfo* out,
                                       std::string* err) {
@@ -122,6 +148,12 @@ bool PreflightProbe::parse_cgroup_dir(const std::string& cgroup_dir, const std::
       if (key == "oom_kill") info.oom_kill = value;
       if (key == "oom") info.oom = value;
     }
+  }
+
+  // memory.stat (anon/file split). Absent on older kernels: fields stay unset.
+  std::string stat_text;
+  if (read_text_file(cgroup_dir + "/memory.stat", &stat_text)) {
+    if (!parse_memory_stat_text(stat_text, &info, err)) return false;
   }
 
   // Fallback when memory.peak is absent: VmHWM + /proc/meminfo page-cache delta.
@@ -251,6 +283,16 @@ PreflightReport PreflightProbe::run() const {
         rl.rlim_max == RLIM_INFINITY ? ~0ull : static_cast<uint64_t>(rl.rlim_max);
   }
 
+  // Per-process IO snapshot (rchar is the fuse.gcsfuse-safe read counter).
+  {
+    std::string io_text;
+    ProcIoSnapshot io_start;
+    if (read_text_file(options_.proc_dir + "/self/io", &io_text) &&
+        parse_proc_io_text(io_text, &io_start)) {
+      rep.proc_io = io_start;
+    }
+  }
+
   rep.cuda = probe_->probe();
   rep.oom_kill_zero = rep.cgroup.oom_kill == 0;
   rep.p2p_matrix_valid = true;
@@ -335,6 +377,15 @@ JsonObject PreflightReport::to_json() const {
       .u64("page_cache_delta_bytes", cgroup.page_cache_delta_bytes)
       .u64("oom_kill", cgroup.oom_kill)
       .u64("oom", cgroup.oom)
+      .boolean("has_memory_stat", cgroup.has_memory_stat)
+      .u64("stat_anon_bytes", cgroup.stat_anon_bytes)
+      .u64("stat_file_bytes", cgroup.stat_file_bytes)
+      .u64("stat_memory_peak_bytes", cgroup.stat_memory_peak_bytes)
+      .u64("proc_io_rchar", proc_io.rchar)
+      .u64("proc_io_read_bytes", proc_io.read_bytes)
+      .boolean("proc_io_rchar_found", proc_io.rchar_found)
+      .boolean("gguf_fd_closed", gguf_fd_closed)
+      .u64("gguf_post_boot_read_bytes", gguf_post_boot_read_bytes)
       .u64("rlimit_memlock_bytes", rlimit_memlock_soft_bytes)
       .u64("rlimit_memlock_hard_bytes", rlimit_memlock_hard_bytes)
       .boolean("has_cuda", cuda.has_cuda)

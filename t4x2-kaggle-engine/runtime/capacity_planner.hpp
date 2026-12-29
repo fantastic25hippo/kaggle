@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../models/arch_descriptor.hpp"
+#include "t4x2_hardware_config.hpp"
 
 #include <cstdint>
 #include <string>
@@ -8,14 +9,17 @@
 
 namespace t4x2 {
 
-constexpr int64_t kFullGuardMibPerGpu = 13600; // 26.5625 GiB total
-constexpr int64_t kCap20000GuardMibPerGpu = 9600; // 18.75 GiB total for 20,000 MiB cap
+// Hardware guards come from the CMake-generated header (single source:
+// configs/hardware/t4x2.json). Full guard = 14911 - 1024 = 13887 MiB/GPU.
+constexpr int64_t kFullGuardMibPerGpu = hw::kFullGuardMibPerGpu;
+constexpr int64_t kCap20000GuardMibPerGpu = hw::kCap20000GuardMibPerGpu; // 18.75 GiB total for 20,000 MiB cap
 constexpr int64_t kCap20000Mib = 20000;
-constexpr int64_t kRingMinMib = 1024;
-constexpr int64_t kRingDefaultMib = 1280;
+constexpr int64_t kRingMinMib = hw::kRingMinMib;
+constexpr int64_t kRingDefaultMib = 256;
 constexpr int64_t kRingMaxDefaultMib = 1536;
-constexpr int64_t kRingHardMaxMib = 3072;
-constexpr double kHostCgroupCeilingGib = 30.0;
+constexpr int64_t kRingHardMaxMib = hw::kPinnedHardCapMib;
+constexpr double kHostCgroupCeilingGib =
+    static_cast<double>(hw::kHostRamCeilingMib) / 1024.0;
 
 struct CapacityConfig {
     int64_t cap_vram_mib = 0; // 0 => full, 20000 => 20,000 MiB cap tier

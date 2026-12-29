@@ -761,10 +761,12 @@ static void test_waterfall() {
     CHECK_TRUE(contains(js, "\"global_hit_pct_bytes\":71.4285714286"));
     CHECK_TRUE(contains(js, "\"per_gpu_hit_pct\":[50,100]"));
     CHECK_TRUE(contains(js, "\"h2d_miss_bytes\":500"));
-    CHECK_TRUE(contains(js, "\"hot_eviction_on_miss_count\":0"));
-    CHECK_TRUE(contains(js, "\"spilled_expert_cpu_fallback_count\":0"));
-    CHECK_TRUE(contains(js, "\"graph_recapture_count\":0"));
-    CHECK_TRUE(contains(js, "\"sync_counter\":0"));
+    // Unwired live counters must not masquerade as measured zeros.
+    CHECK_TRUE(contains(js, "\"counters_wired\":false"));
+    CHECK_TRUE(contains(js, "\"hot_eviction_on_miss_count\":null"));
+    CHECK_TRUE(contains(js, "\"spilled_expert_cpu_fallback_count\":null"));
+    CHECK_TRUE(contains(js, "\"graph_recapture_count\":null"));
+    CHECK_TRUE(contains(js, "\"sync_counter\":null"));
     CHECK_TRUE(approx(json_number(js, "global_hit_pct_count"), 66.6666667, 1e-6));
 
     std::string js_tg = w.to_step_profile_json(StepPhase::TG).dump();
@@ -1235,6 +1237,159 @@ static void test_teardown_signals_and_atexit() {
   }
 }
 
+static void test_obs_producers_and_live_counters() {
+  // /proc/<pid>/io rchar parsing: read_bytes is 0 on fuse.gcsfuse, rchar is
+  // the counter that must be captured explicitly.
+  {
+    ProcIoSnapshot snap;
+    const std::string text =
+        "rchar: 1234567\n"
+        "wchar: 890\n"
+        "syscr: 42\n"
+        "syscw: 7\n"
+        "read_bytes: 0\n"
+        "write_bytes: 4096\n"
+        "cancelled_write_bytes: 0\n";
+    CHECK_TRUE(parse_proc_io_text(text, &snap));
+    CHECK_TRUE(snap.ok && snap.rchar_found);
+    CHECK_EQ_INT(snap.rchar, 1234567);
+    CHECK_EQ_INT(snap.read_bytes, 0);
+    CHECK_EQ_INT(snap.wchar, 890);
+    std::string js = proc_io_to_json(snap).dump();
+    CHECK_TRUE(contains(js, "\"rchar\":1234567"));
+    CHECK_TRUE(contains(js, "\"read_bytes\":0"));
+  }
+  {
+    ProcIoSnapshot snap;
+    CHECK_TRUE(read_proc_io_self(&snap));
+    CHECK_TRUE(snap.rchar_found);
+  }
+  // GGUF post-boot read tracking via rchar deltas.
+  {
+    GgufReadTracker tr;
+    CHECK_TRUE(!tr.gguf_fd_closed);
+    CHECK_EQ_INT(tr.post_boot_read_bytes(5000), 0);
+    tr.mark_fd_closed(1000);
+    CHECK_TRUE(tr.gguf_fd_closed);
+    CHECK_EQ_INT(tr.post_boot_read_bytes(1000), 0);
+    CHECK_EQ_INT(tr.post_boot_read_bytes(1500), 500);
+    std::string js = tr.to_json(1500).dump();
+    CHECK_TRUE(contains(js, "\"gguf_fd_closed\":true"));
+    CHECK_TRUE(contains(js, "\"gguf_post_boot_read_bytes\":500"));
+  }
+  // Strict JSON parser: nested values, escapes, literals; trailing/bad input fails.
+  {
+    JsonValue root;
+    std::string err;
+    CHECK_TRUE(parse_json(
+        "{\"a\":[1,2.5,true,null,\"x\\n\\u0041\"],\"b\":{\"c\":-3e2}}", &root, &err));
+    uint64_t u = 0;
+    CHECK_TRUE(!root.get_u64("a", &u));  // array is not a u64
+    double d = 0.0;
+    CHECK_TRUE(root.get_double("b", &d) == false);  // b is an object
+    const JsonValue* b = root.find("b");
+    CHECK_TRUE(b != nullptr && b->get_double("c", &d) && approx(d, -300.0));
+    const JsonValue* a = root.find("a");
+    CHECK_TRUE(a != nullptr && a->array_value.size() == 5);
+    CHECK_TRUE(a != nullptr && a->array_value[4].string_value == std::string("x\nA"));
+    CHECK_TRUE(!parse_json("{\"a\":1} trailing", &root, &err));
+    CHECK_TRUE(!parse_json("{\"a\":}", &root, &err));
+    CHECK_TRUE(!parse_json("{\"a\":\"\\q\"}", &root, &err));
+    CHECK_TRUE(!parse_json("[1,]", &root, &err));
+  }
+  // cgroup memory.stat parsing (anon/file/memory.peak).
+  {
+    CgroupInfo info;
+    CHECK_TRUE(parse_memory_stat_text(
+        "anon 1048576\nfile 2097152\nmemory.peak 4194304\nkernel 1024\n", &info));
+    CHECK_TRUE(info.has_memory_stat && info.has_stat_anon && info.has_stat_file);
+    CHECK_EQ_INT(info.stat_anon_bytes, 1048576);
+    CHECK_EQ_INT(info.stat_file_bytes, 2097152);
+    CHECK_TRUE(info.has_stat_memory_peak);
+    CHECK_EQ_INT(info.stat_memory_peak_bytes, 4194304);
+    CgroupInfo bad;
+    std::string err;
+    CHECK_TRUE(!parse_memory_stat_text("anon notanumber\n", &bad, &err));
+    CHECK_TRUE(!err.empty());
+  }
+  // Preflight directory parse picks up memory.stat beside memory.events.
+  {
+    TempDir td("memstat");
+    auto cg = td.path / "cgroup";
+    auto pr = td.path / "proc";
+    write_file(cg / "memory.max", "max\n");
+    write_file(cg / "memory.current", "1048576\n");
+    write_file(cg / "memory.peak", "8388608\n");
+    write_file(cg / "memory.events", "oom 0\nmax 0\noom_kill 0\n");
+    write_file(cg / "memory.stat", "anon 1048576\nfile 2097152\n");
+    write_file(pr / "self" / "status", "Name:\tt\nVmHWM:\t 1024 kB\n");
+    write_file(pr / "meminfo", "Cached: 2048 kB\n");
+    CgroupInfo info;
+    std::string err;
+    CHECK_TRUE(PreflightProbe::parse_cgroup_dir(cg.string(), pr.string(), 0, &info, &err));
+    CHECK_TRUE(info.has_memory_stat);
+    CHECK_EQ_INT(info.stat_anon_bytes, 1048576);
+    CHECK_EQ_INT(info.stat_file_bytes, 2097152);
+    CHECK_EQ_INT(info.oom_kill, 0);
+  }
+  // Unwired counters: fail-closed nulls + counters_wired:false.
+  {
+    WaterfallTracker w;
+    std::string js = w.cache_json(StepPhase::TG).dump();
+    CHECK_TRUE(valid_json(js));
+    CHECK_TRUE(contains(js, "\"counters_wired\":false"));
+    CHECK_TRUE(contains(js, "\"sync_counter\":null"));
+    CHECK_TRUE(contains(js, "\"exposed_h2d_ms\":null"));
+    CHECK_TRUE(contains(js, "\"sched_copy_misses\":null"));
+    CHECK_TRUE(contains(js, "\"gguf_fd_closed\":null"));
+    CHECK_TRUE(contains(js, "\"gguf_post_boot_read_bytes\":null"));
+    CHECK_TRUE(!w.apply_t4x2_obs_moe("T4X2_OBS_MOE {not json"));
+    CHECK_TRUE(!w.cache(StepPhase::TG).counters_wired);
+  }
+  // Wired counters from a live T4X2_OBS_MOE contract line.
+  {
+    WaterfallTracker w;
+    const std::string line =
+        "T4X2_OBS_MOE {\"tg_hits\":10,\"tg_misses\":5,\"tg_miss_bytes\":5000,"
+        "\"pp_hits\":20,\"pp_misses\":4,\"pp_miss_bytes\":4000,"
+        "\"sched_copy_misses\":3,\"sched_copy_miss_bytes\":3000,\"cpu_experts\":2,"
+        "\"exposed_h2d_ms\":12.5,\"sync_counter\":7,\"graph_recapture_count\":2,"
+        "\"spilled_expert_cpu_fallback_count\":1,\"hot_eviction_on_miss_count\":4,"
+        "\"gguf_fd_closed\":false,\"gguf_post_boot_read_bytes\":0}";
+    CHECK_TRUE(w.apply_t4x2_obs_moe(line));
+    const CachePhaseStats& tg = w.cache(StepPhase::TG);
+    CHECK_TRUE(tg.counters_wired);
+    CHECK_EQ_INT(tg.expert_hit_count, 10);
+    CHECK_EQ_INT(tg.expert_access_count, 15);
+    CHECK_EQ_INT(tg.h2d_miss_bytes, 5000);
+    CHECK_EQ_INT(tg.sync_counter, 7);
+    CHECK_EQ_INT(tg.graph_recapture_count, 2);
+    CHECK_EQ_INT(tg.spilled_expert_cpu_fallback_count, 1);
+    CHECK_EQ_INT(tg.hot_eviction_on_miss_count, 4);
+    CHECK_TRUE(tg.has_exposed_h2d_ms && approx(tg.exposed_h2d_ms, 12.5));
+    CHECK_EQ_INT(tg.sched_copy_misses, 3);
+    CHECK_EQ_INT(tg.sched_copy_miss_bytes, 3000);
+    CHECK_TRUE(tg.has_gguf_fd_closed && !tg.gguf_fd_closed);
+    CHECK_TRUE(tg.has_gguf_post_boot_read_bytes);
+    CHECK_EQ_INT(tg.gguf_post_boot_read_bytes, 0);
+    const CachePhaseStats& pp = w.cache(StepPhase::PP);
+    CHECK_EQ_INT(pp.expert_hit_count, 20);
+    CHECK_EQ_INT(pp.expert_access_count, 24);
+    CHECK_EQ_INT(pp.h2d_miss_bytes, 4000);
+    std::string js = w.to_step_profile_json(StepPhase::TG).dump();
+    CHECK_TRUE(valid_json(js));
+    CHECK_TRUE(contains(js, "\"counters_wired\":true"));
+    CHECK_TRUE(contains(js, "\"sync_counter\":7"));
+    CHECK_TRUE(contains(js, "\"graph_recapture_count\":2"));
+    CHECK_TRUE(contains(js, "\"spilled_expert_cpu_fallback_count\":1"));
+    CHECK_TRUE(contains(js, "\"hot_eviction_on_miss_count\":4"));
+    CHECK_TRUE(contains(js, "\"exposed_h2d_ms\":12.5"));
+    CHECK_TRUE(contains(js, "\"sched_copy_misses\":3"));
+    CHECK_TRUE(contains(js, "\"gguf_fd_closed\":false"));
+    CHECK_TRUE(contains(js, "\"gguf_post_boot_read_bytes\":0"));
+  }
+}
+
 int main() {
   test_cli();
   test_telemetry();
@@ -1244,6 +1399,7 @@ int main() {
   test_cuda_guard();
   test_teardown_guard();
   test_teardown_signals_and_atexit();
+  test_obs_producers_and_live_counters();
   std::printf("obs_tests: %d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

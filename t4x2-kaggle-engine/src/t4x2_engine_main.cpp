@@ -46,84 +46,65 @@ namespace {
 
 constexpr double kH2dBandwidthBytesPerSec = 12.34e9; // shared half-duplex PHB model
 
-// ---------- Compact SHA-256 (for optional --verify-sha256) ----------
-class Sha256 {
- public:
-  Sha256() { reset(); }
-  void reset() {
-    h_[0] = 0x6a09e667u; h_[1] = 0xbb67ae85u; h_[2] = 0x3c6ef372u; h_[3] = 0xa54ff53au;
-    h_[4] = 0x510e527fu; h_[5] = 0x9b05688cu; h_[6] = 0x1f83d9abu; h_[7] = 0x5be0cd19u;
-    len_ = 0; buf_len_ = 0;
+// SHA-256 via external `sha256sum` (fork/execvp over pipe, no shell, no
+// OpenSSL dev headers). Works identically on the local host and Kaggle VM.
+bool sha256_of_file(const std::string& path, std::string* out_hex, std::string* err) {
+  int pipefd[2];
+  if (::pipe(pipefd) != 0) {
+    if (err) *err = std::string("pipe failed: ") + std::strerror(errno);
+    return false;
   }
-  void update(const uint8_t* data, size_t len) {
-    for (size_t i = 0; i < len; ++i) {
-      buf_[buf_len_++] = data[i];
-      if (buf_len_ == 64) {
-        transform(buf_);
-        buf_len_ = 0;
-        len_ += 512;
-      }
-    }
+  pid_t pid = ::fork();
+  if (pid < 0) {
+    ::close(pipefd[0]);
+    ::close(pipefd[1]);
+    if (err) *err = std::string("fork failed: ") + std::strerror(errno);
+    return false;
   }
-  std::string final_hex() {
-    uint64_t bit_len = (len_ + static_cast<uint64_t>(buf_len_) * 8u);
-    buf_[buf_len_++] = 0x80;
-    if (buf_len_ > 56) {
-      while (buf_len_ < 64) buf_[buf_len_++] = 0;
-      transform(buf_);
-      buf_len_ = 0;
-    }
-    while (buf_len_ < 56) buf_[buf_len_++] = 0;
-    for (int i = 7; i >= 0; --i) buf_[buf_len_++] = static_cast<uint8_t>((bit_len >> (i * 8)) & 0xffu);
-    transform(buf_);
-    std::ostringstream ss;
-    for (int i = 0; i < 8; ++i) ss << std::hex << std::setw(8) << std::setfill('0') << h_[i];
-    return ss.str();
+  if (pid == 0) {
+    ::close(pipefd[0]);
+    ::dup2(pipefd[1], STDOUT_FILENO);
+    ::close(pipefd[1]);
+    char* argv[] = {const_cast<char*>("sha256sum"), const_cast<char*>("--"),
+                    const_cast<char*>(path.c_str()), nullptr};
+    ::execvp("sha256sum", argv);
+    ::_exit(127);
   }
- private:
-  static uint32_t rotr(uint32_t x, uint32_t n) { return (x >> n) | (x << (32 - n)); }
-  void transform(const uint8_t* block) {
-    static const uint32_t k[64] = {
-        0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
-        0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
-        0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
-        0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
-        0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
-        0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
-        0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
-        0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u};
-    uint32_t w[64];
-    for (int i = 0; i < 16; ++i) {
-      w[i] = (static_cast<uint32_t>(block[i * 4]) << 24) |
-             (static_cast<uint32_t>(block[i * 4 + 1]) << 16) |
-             (static_cast<uint32_t>(block[i * 4 + 2]) << 8) |
-             static_cast<uint32_t>(block[i * 4 + 3]);
+  ::close(pipefd[1]);
+  std::string output;
+  char buf[4096];
+  for (;;) {
+    ssize_t n = ::read(pipefd[0], buf, sizeof(buf));
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      break;
     }
-    for (int i = 16; i < 64; ++i) {
-      uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
-      uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
-      w[i] = w[i - 16] + s0 + w[i - 7] + s1;
-    }
-    uint32_t a = h_[0], b = h_[1], c = h_[2], d = h_[3];
-    uint32_t e = h_[4], f = h_[5], g = h_[6], h = h_[7];
-    for (int i = 0; i < 64; ++i) {
-      uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
-      uint32_t ch = (e & f) ^ ((~e) & g);
-      uint32_t t1 = h + S1 + ch + k[i] + w[i];
-      uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
-      uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
-      uint32_t t2 = S0 + maj;
-      h = g; g = f; f = e; e = d + t1;
-      d = c; c = b; b = a; a = t1 + t2;
-    }
-    h_[0] += a; h_[1] += b; h_[2] += c; h_[3] += d;
-    h_[4] += e; h_[5] += f; h_[6] += g; h_[7] += h;
+    if (n == 0) break;
+    output.append(buf, static_cast<size_t>(n));
   }
-  uint32_t h_[8]{};
-  uint64_t len_ = 0;
-  uint8_t buf_[64]{};
-  size_t buf_len_ = 0;
-};
+  ::close(pipefd[0]);
+  int status = 0;
+  pid_t wr = 0;
+  do { wr = ::waitpid(pid, &status, 0); } while (wr < 0 && errno == EINTR);
+  if (wr < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+    if (err) *err = "sha256sum failed for: " + path;
+    return false;
+  }
+  // Output is "<64-hex>  <path>"; take the first whitespace-delimited token.
+  size_t sp = output.find_first_of(" \t\r\n");
+  std::string hex = output.substr(0, sp);
+  bool valid = hex.size() == 64;
+  for (char c : hex) {
+    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) valid = false;
+  }
+  if (!valid) {
+    if (err) *err = "sha256sum returned malformed digest for: " + path;
+    return false;
+  }
+  for (char& c : hex) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  *out_hex = hex;
+  return true;
+}
 
 std::string lower_copy(std::string s) {
   for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -143,50 +124,6 @@ std::string read_all(const std::string& path, bool* ok = nullptr) {
   return ss.str();
 }
 
-bool extract_json_string(const std::string& text, const std::string& key, std::string* out) {
-  const std::string pat = "\"" + key + "\"";
-  size_t pos = 0;
-  while ((pos = text.find(pat, pos)) != std::string::npos) {
-    size_t i = pos + pat.size();
-    while (i < text.size() && std::isspace(static_cast<unsigned char>(text[i]))) ++i;
-    if (i >= text.size() || text[i] != ':') { pos = i; continue; }
-    ++i;
-    while (i < text.size() && std::isspace(static_cast<unsigned char>(text[i]))) ++i;
-    if (i >= text.size() || text[i] != '"') { pos = i; continue; }
-    ++i;
-    std::string val;
-    while (i < text.size()) {
-      char c = text[i++];
-      if (c == '"') { *out = val; return true; }
-      if (c == '\\' && i < text.size()) {
-        char e = text[i++];
-        if (e == 'n') val.push_back('\n');
-        else if (e == 't') val.push_back('\t');
-        else if (e == 'r') val.push_back('\r');
-        else if (e == 'u' && i + 4 <= text.size()) i += 4;
-        else val.push_back(e);
-      } else {
-        val.push_back(c);
-      }
-    }
-    return false;
-  }
-  return false;
-}
-
-bool extract_json_number(const std::string& text, const std::string& key, double* out) {
-  const std::string pat = "\"" + key + "\":";
-  size_t pos = text.find(pat);
-  if (pos == std::string::npos) return false;
-  const char* p = text.c_str() + pos + pat.size();
-  while (*p == ' ' || *p == '\t') ++p;
-  char* end = nullptr;
-  double v = std::strtod(p, &end);
-  if (end == p) return false;
-  *out = v;
-  return true;
-}
-
 struct OracleInfo {
   std::string path;
   std::string model;
@@ -202,19 +139,25 @@ bool parse_oracle_file(const std::string& path, OracleInfo* out, std::string* er
   bool ok = false;
   std::string text = read_all(path, &ok);
   if (!ok) { if (err) *err = "cannot read oracle file: " + path; return false; }
+  JsonValue root;
+  std::string jerr;
+  if (!parse_json(text, &root, &jerr)) {
+    if (err) *err = "oracle JSON parse failed (" + jerr + "): " + path;
+    return false;
+  }
   OracleInfo o;
   o.path = path;
-  if (!extract_json_string(text, "architecture", &o.architecture)) {
+  if (!root.get_string("architecture", &o.architecture) || o.architecture.empty()) {
     if (err) *err = "oracle missing architecture: " + path;
     return false;
   }
-  extract_json_string(text, "model", &o.model);
-  extract_json_string(text, "model_filename", &o.model_filename);
-  extract_json_string(text, "model_sha256", &o.model_sha256);
+  root.get_string("model", &o.model);
+  root.get_string("model_filename", &o.model_filename);
+  root.get_string("model_sha256", &o.model_sha256);
   std::string magic;
-  if (extract_json_string(text, "gguf_magic", &magic) && !magic.empty()) o.gguf_magic = magic;
+  if (root.get_string("gguf_magic", &magic) && !magic.empty()) o.gguf_magic = magic;
   double sz = 0.0;
-  if (!extract_json_number(text, "model_size_bytes", &sz) || sz <= 0.0) {
+  if (!root.get_double("model_size_bytes", &sz) || sz <= 0.0) {
     if (err) *err = "oracle missing model_size_bytes: " + path;
     return false;
   }
@@ -312,6 +255,13 @@ ModelIntegrity verify_model_integrity(const ObsConfig& cfg, const OracleInfo& or
   mi.path = cfg.model_path;
   if (mi.path.empty()) {
     mi.checked = false;
+    // Fail closed: an empty model path must never silently pass when the
+    // caller asked for SHA-256 verification or will exec a backend on it.
+    if (cfg.verify_sha256 || !cfg.exec_backend.empty()) {
+      mi.ok = false;
+      mi.error = "empty model_path but verify_sha256/exec_backend requires a model file";
+      return mi;
+    }
     mi.ok = true;
     return mi;
   }
@@ -348,15 +298,13 @@ ModelIntegrity verify_model_integrity(const ObsConfig& cfg, const OracleInfo& or
       mi.error = "oracle has no model_sha256 to verify";
       return mi;
     }
-    Sha256 sha;
-    std::ifstream f(mi.path, std::ios::binary);
-    std::vector<char> buf(1u << 20);
-    while (f) {
-      f.read(buf.data(), static_cast<std::streamsize>(buf.size()));
-      std::streamsize n = f.gcount();
-      if (n > 0) sha.update(reinterpret_cast<const uint8_t*>(buf.data()), static_cast<size_t>(n));
+    std::string sha_err;
+    if (!sha256_of_file(mi.path, &mi.actual_sha256, &sha_err)) {
+      mi.ok = false;
+      mi.sha256_ok = false;
+      mi.error = sha_err;
+      return mi;
     }
-    mi.actual_sha256 = sha.final_hex();
     mi.sha256_ok = mi.actual_sha256 == mi.expected_sha256;
     if (!mi.sha256_ok) {
       mi.ok = false;
@@ -500,8 +448,8 @@ int prepare_plan(const ObsConfig& cfg, TelemetryLogger* logger, EnginePlan* ep) 
   BootProbeCaps caps;
   caps.p2p_matrix = ep->effective_p2p;
   caps.gpu_count = ep->preflight.cuda.has_cuda ? ep->preflight.cuda.device_count : 2;
-  caps.allreduce_per_block = 2;
-  caps.gdp_allreduce_per_block = 0;
+  caps.allreduce_per_block = ep->desc->tp_ep.allreduce_per_block;
+  caps.gdp_allreduce_per_block = ep->desc->tp_ep.gdp_allreduce_per_block;
   caps.sm75_only = !ep->preflight.cuda.has_cuda ||
                    (ep->preflight.cuda.compute_major == 7 && ep->preflight.cuda.compute_minor == 5);
   try {
@@ -645,6 +593,17 @@ struct MoeObs {
   uint64_t pp_hits = 0, pp_misses = 0, pp_miss_bytes = 0;
   uint64_t global_hits = 0, global_misses = 0;
   uint64_t cpu_experts = 0;
+  // Live counters from the T4X2_OBS_MOE contract (Slice C producer).
+  uint64_t sched_copy_misses = 0, sched_copy_miss_bytes = 0;
+  uint64_t sync_counter = 0, graph_recapture_count = 0;
+  uint64_t spilled_expert_cpu_fallback_count = 0, hot_eviction_on_miss_count = 0;
+  bool has_sched_copy_misses = false;
+  bool has_sync_counter = false, has_graph_recapture_count = false;
+  bool has_spilled_expert_cpu_fallback_count = false, has_hot_eviction_on_miss_count = false;
+  bool gguf_fd_closed = false;
+  bool has_gguf_fd_closed = false;
+  uint64_t gguf_post_boot_read_bytes = 0;
+  bool has_gguf_post_boot_read_bytes = false;
 };
 
 double moe_count_hit_pct(const MoeObs& moe) {
@@ -670,48 +629,61 @@ bool parse_moe_obs_line(const std::string& line, MoeObs* out) {
   if (pos == std::string::npos) return false;
   pos = line.find('{', pos + marker.size());
   if (pos == std::string::npos) return false;
-  std::string body = line.substr(pos);
+  JsonValue root;
+  size_t consumed = 0;
+  std::string jerr;
+  if (!parse_json_prefix(line, pos, &root, &consumed, &jerr)) return false;
+  if (root.type != JsonValue::Type::Object) return false;
+  uint64_t u = 0;
   double v = 0.0;
-  // C5 split counters (new format) + legacy global aliases.
-  if (extract_json_number(body, "tg_hits", &v)) out->tg_hits = static_cast<uint64_t>(std::llround(v));
-  if (extract_json_number(body, "tg_misses", &v)) out->tg_misses = static_cast<uint64_t>(std::llround(v));
-  if (extract_json_number(body, "tg_miss_bytes", &v)) out->tg_miss_bytes = static_cast<uint64_t>(std::llround(v));
-  if (extract_json_number(body, "pp_hits", &v)) out->pp_hits = static_cast<uint64_t>(std::llround(v));
-  if (extract_json_number(body, "pp_misses", &v)) out->pp_misses = static_cast<uint64_t>(std::llround(v));
-  if (extract_json_number(body, "pp_miss_bytes", &v)) out->pp_miss_bytes = static_cast<uint64_t>(std::llround(v));
-  if (extract_json_number(body, "global_hits", &v)) {
-    out->global_hits = static_cast<uint64_t>(std::llround(v));
+  auto get_u64 = [&](const std::string& key, uint64_t* dst) {
+    if (root.get_u64(key, &u)) { *dst = u; return true; }
+    return false;
+  };
+  // Split counters (current contract) + legacy global aliases.
+  get_u64("tg_hits", &out->tg_hits);
+  get_u64("tg_misses", &out->tg_misses);
+  get_u64("tg_miss_bytes", &out->tg_miss_bytes);
+  get_u64("pp_hits", &out->pp_hits);
+  get_u64("pp_misses", &out->pp_misses);
+  get_u64("pp_miss_bytes", &out->pp_miss_bytes);
+  if (get_u64("global_hits", &out->global_hits)) {
     out->hit_count = out->global_hits;
-  } else if (extract_json_number(body, "global_hit_count", &v)) {
-    out->global_hits = static_cast<uint64_t>(std::llround(v));
+  } else if (get_u64("global_hit_count", &out->global_hits)) {
     out->hit_count = out->global_hits;
   }
-  if (extract_json_number(body, "global_misses", &v)) {
-    out->global_misses = static_cast<uint64_t>(std::llround(v));
+  if (get_u64("global_misses", &out->global_misses)) {
     out->has_miss_count = true;
     out->miss_count = out->global_misses;
-  } else if (extract_json_number(body, "global_miss_count", &v) ||
-             extract_json_number(body, "misses", &v) ||
-             extract_json_number(body, "global_miss_count_est", &v)) {
-    out->global_misses = static_cast<uint64_t>(std::llround(v));
+  } else if (get_u64("global_miss_count", &out->global_misses) ||
+             get_u64("misses", &out->global_misses) ||
+             get_u64("global_miss_count_est", &out->global_misses)) {
     out->has_miss_count = true;
     out->miss_count = out->global_misses;
   }
-  if (extract_json_number(body, "global_hit_pct_count", &v)) {
+  if (root.get_double("global_hit_pct_count", &v)) {
     out->has_hit_pct_count = true;
     out->hit_pct_count = v;
   }
-  if (extract_json_number(body, "global_hit_pct_bytes", &v)) {
+  if (root.get_double("global_hit_pct_bytes", &v)) {
     out->has_hit_pct_bytes = true;
     out->hit_pct_bytes = v;
   }
-  if (extract_json_number(body, "global_hit_bytes", &v)) {
-    out->has_hit_bytes = true;
-    out->hit_bytes = static_cast<uint64_t>(std::llround(v));
-  }
-  if (extract_json_number(body, "h2d_miss_bytes", &v)) out->miss_bytes = static_cast<uint64_t>(std::llround(v));
-  if (extract_json_number(body, "exposed_h2d_ms", &v)) out->exposed_ms = v;
-  if (extract_json_number(body, "cpu_experts", &v)) out->cpu_experts = static_cast<uint64_t>(std::llround(v));
+  if (get_u64("global_hit_bytes", &out->hit_bytes)) out->has_hit_bytes = true;
+  get_u64("h2d_miss_bytes", &out->miss_bytes);
+  if (root.get_double("exposed_h2d_ms", &v)) out->exposed_ms = v;
+  get_u64("cpu_experts", &out->cpu_experts);
+  if (get_u64("sched_copy_misses", &out->sched_copy_misses)) out->has_sched_copy_misses = true;
+  get_u64("sched_copy_miss_bytes", &out->sched_copy_miss_bytes);
+  if (get_u64("sync_counter", &out->sync_counter)) out->has_sync_counter = true;
+  if (get_u64("graph_recapture_count", &out->graph_recapture_count)) out->has_graph_recapture_count = true;
+  if (get_u64("spilled_expert_cpu_fallback_count", &out->spilled_expert_cpu_fallback_count))
+    out->has_spilled_expert_cpu_fallback_count = true;
+  if (get_u64("hot_eviction_on_miss_count", &out->hot_eviction_on_miss_count))
+    out->has_hot_eviction_on_miss_count = true;
+  if (root.get_bool("gguf_fd_closed", &out->gguf_fd_closed)) out->has_gguf_fd_closed = true;
+  if (get_u64("gguf_post_boot_read_bytes", &out->gguf_post_boot_read_bytes))
+    out->has_gguf_post_boot_read_bytes = true;
   if (!out->has_hit_bytes && out->has_hit_pct_bytes) {
     const double pct = out->hit_pct_bytes;
     if (out->miss_bytes > 0 && pct > 0.0 && pct < 100.0) {
@@ -723,26 +695,14 @@ bool parse_moe_obs_line(const std::string& line, MoeObs* out) {
       out->hit_bytes = 0;
     }
   }
-  size_t p = body.find("\"per_gpu_hit_pct\"");
-  if (p != std::string::npos) {
-    p = body.find('[', p);
-    if (p != std::string::npos) {
-      const char* q = body.c_str() + p + 1;
-      for (int i = 0; i < 16; ++i) {
-        char* end = nullptr;
-        const double pct = std::strtod(q, &end);
-        if (end == q) break;
-        out->per_gpu[i] = pct;
-        out->per_gpu_count = i + 1;
-        q = end;
-        while (*q == ' ' || *q == '\t') ++q;
-        if (*q == ',') {
-          ++q;
-          continue;
-        }
-        break;
-      }
+  const JsonValue* per_gpu = root.find("per_gpu_hit_pct");
+  if (per_gpu && per_gpu->type == JsonValue::Type::Array) {
+    int n = 0;
+    for (const JsonValue& el : per_gpu->array_value) {
+      if (el.type != JsonValue::Type::Number || n >= 16) break;
+      out->per_gpu[n++] = el.number_value;
     }
+    out->per_gpu_count = n;
   }
   out->seen = true;
   out->lines++;
@@ -833,6 +793,14 @@ int run_backend(const ObsConfig& cfg, TelemetryLogger* logger, const EnginePlan&
     const double reported_count_pct = moe_count_hit_pct(moe);
     wf.set_moe_obs_snapshot(StepPhase::TG, moe.hit_count, moe.hit_bytes, reported_count_pct,
                             moe.hit_pct_bytes, moe.per_gpu[0], moe.per_gpu[1], moe.miss_bytes);
+    if (moe.has_sync_counter && moe.has_graph_recapture_count &&
+        moe.has_spilled_expert_cpu_fallback_count && moe.has_hot_eviction_on_miss_count) {
+      wf.set_live_counters(StepPhase::TG, moe.sync_counter, moe.graph_recapture_count,
+                           moe.spilled_expert_cpu_fallback_count,
+                           moe.hot_eviction_on_miss_count, moe.exposed_ms,
+                           moe.sched_copy_misses, moe.sched_copy_miss_bytes,
+                           moe.gguf_fd_closed, moe.gguf_post_boot_read_bytes);
+    }
     const double exposed = std::max(0.0, moe.exposed_ms);
     const double nominal_ms = static_cast<double>(moe.miss_bytes) / kH2dBandwidthBytesPerSec * 1000.0;
     const double hidden = std::max(0.0, nominal_ms - exposed);
@@ -857,6 +825,9 @@ int run_backend(const ObsConfig& cfg, TelemetryLogger* logger, const EnginePlan&
          .u64("global_hits", moe.hit_count)
          .u64("global_misses", moe.has_miss_count ? moe.miss_count : 0)
          .u64("cpu_experts", moe.cpu_experts)
+         .u64("sched_copy_misses", moe.sched_copy_misses)
+         .u64("sched_copy_miss_bytes", moe.sched_copy_miss_bytes)
+         .u64("gguf_post_boot_read_bytes", moe.gguf_post_boot_read_bytes)
          .u64("per_gpu_count", static_cast<uint64_t>(moe.per_gpu_count))
          .dbl("moe_exposed_h2d_ms", exposed);
     if (logger) logger->log_step_profile(stepj);
@@ -876,16 +847,10 @@ std::string executable_sha256() {
   ssize_t n = ::readlink("/proc/self/exe", exe, sizeof(exe) - 1);
   if (n <= 0) return "unknown";
   exe[n] = '\0';
-  std::ifstream f(exe, std::ios::binary);
-  if (!f.is_open()) return "unknown";
-  Sha256 sha;
-  std::vector<char> buf(1u << 16);
-  while (f) {
-    f.read(buf.data(), static_cast<std::streamsize>(buf.size()));
-    std::streamsize got = f.gcount();
-    if (got > 0) sha.update(reinterpret_cast<const uint8_t*>(buf.data()), static_cast<size_t>(got));
-  }
-  return sha.final_hex();
+  std::string hex;
+  std::string err;
+  if (!sha256_of_file(exe, &hex, &err)) return "unknown";
+  return hex;
 }
 
 std::string env_or(const char* key, const std::string& fallback) {

@@ -54,6 +54,7 @@ struct TpEpRules {
     bool mirror_router_latent_norms_hc = false;
     int  allreduce_per_block     = 2;
     int  gdp_allreduce_per_block = 0;
+    int  allreduce_total_per_token = 0; // fused ARs/tok derived from block schedule; 0 = not derived
     std::vector<std::string> mirrored_groups;
     std::vector<std::string> sharded_groups;
 };
