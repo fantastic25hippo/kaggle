@@ -1230,20 +1230,23 @@ def resolve_launch(args, oracle: dict, obs_dir: str, cap_mib: int | None = None,
     split = args.split_mode if args.split_mode != "auto" else (
         "layer" if spill_regime or not p2p else "tensor")
     mib = args.moe_cache_mib if allow_moe_override else 0
+    model_under_kaggle_input = model_ref.rfind("/kaggle/input/", 0) == 0
+    use_mmap_load = not model_under_kaggle_input
     if spill_regime:
         if mib <= 0:
             if getattr(args, "dry_run", False):
                 mib = 1024
             else:
                 fail("live spill run needs --t4x2-engine for computed --moe-cache-size or explicit --moe-cache-mib")
-        launch_args = ["-m", model_ref, "--split-mode", split, "-ngl", "99", "-cmoe",
-                       "--moe-cache-size", str(mib), "--moe-cache-cpu-share", "0", "-lm", "none"]
+        launch_args = ["-m", model_ref, "--split-mode", split, "-ngl", "99", "-ts", "1,1", "-cmoe",
+                       "--moe-cache-size", str(mib), "--moe-cache-cpu-share", "0",
+                       "-lm", "mmap" if use_mmap_load else "none"]
         env = {"T4X2_MOE_CACHE_ENABLE": "1",
                "T4X2_PIN_CAP_MIB": str(min(2048, max(0, 3072 - args.ring_mib))),
-               "LLAMA_MOE_CACHE_DIRECT_IO": "0"}
+               "LLAMA_MOE_CACHE_DIRECT_IO": "1" if use_mmap_load else "0"}
     else:
         mib = 0
-        launch_args = ["-m", model_ref, "--split-mode", split, "-ngl", "99"]
+        launch_args = ["-m", model_ref, "--split-mode", split, "-ngl", "99", "-ts", "1,1"]
         env = {}
     launch_args += _sm75_flags()
     return {

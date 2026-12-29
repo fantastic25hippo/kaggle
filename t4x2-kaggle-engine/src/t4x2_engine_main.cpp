@@ -512,8 +512,20 @@ int prepare_plan(const ObsConfig& cfg, TelemetryLogger* logger, EnginePlan* ep) 
   }
 
   ep->has_spill = ep->cell.spilled_routed_gib > 1e-9;
+  const double total_routed_gib = ep->cell.hot_routed_gib + ep->cell.spilled_routed_gib;
+  const double vram_headroom_mib = static_cast<double>(ep->cell.guard_mib_per_gpu) -
+                                   ep->cell.budget_vram_mib_per_gpu;
   ep->moe_cache_mib = std::max<int64_t>(1, static_cast<int64_t>(std::llround(ep->cell.hot_routed_gib * 1024.0)));
+  if (vram_headroom_mib < 512.0) {
+    // Keep a small per-GPU-plus-ubatch safety margin when the planner is at the guard.
+    ep->moe_cache_mib = std::max<int64_t>(0, ep->moe_cache_mib - 512);
+  }
   const std::string model_ref = cfg.model_path.empty() ? ep->oracle.model_filename : cfg.model_path;
+  const bool model_under_kaggle_input = model_ref.rfind("/kaggle/input/", 0) == 0;
+  // -cmoe -lm none allocates all routed experts in anonymous heap RAM; keep it below
+  // the 30 GiB cgroup ceiling only for <=22 GiB routed models on /kaggle/input (fuse.gcsfuse),
+  // otherwise use mmap + O_DIRECT/DONTNEED (local overlayfs or >22 GiB routed).
+  const bool use_mmap_load = (total_routed_gib > 22.0) || !model_under_kaggle_input;
   // Proven sm_75 runtime flags common to both regimes.
   const std::vector<std::string> sm75_flags = {"-t", "4", "-fa", "on", "-ctk", "f16", "-ctv", "f16",
                                                "-ub", "1024", "-b", "2048"};
@@ -521,13 +533,13 @@ int prepare_plan(const ObsConfig& cfg, TelemetryLogger* logger, EnginePlan* ep) 
     // Full-VRAM: upstream llama_moe_cache rejects split-mode tensor + moe-cache-size,
     // and only caches CPU-offloaded experts; keep cache disabled entirely.
     ep->split_mode = ep->effective_p2p ? "tensor" : "layer";
-    ep->launch_args = {"-m", model_ref, "--split-mode", ep->split_mode, "-ngl", "99"};
+    ep->launch_args = {"-m", model_ref, "--split-mode", ep->split_mode, "-ngl", "99", "-ts", "1,1"};
   } else {
     // Spilled experts: llama_moe_cache requires layer split + CPU-offloaded experts.
     ep->split_mode = "layer";
-    ep->launch_args = {"-m", model_ref, "--split-mode", "layer", "-ngl", "99", "-cmoe",
+    ep->launch_args = {"-m", model_ref, "--split-mode", "layer", "-ngl", "99", "-ts", "1,1", "-cmoe",
                        "--moe-cache-size", std::to_string(ep->moe_cache_mib),
-                       "--moe-cache-cpu-share", "0", "-lm", "none"};
+                       "--moe-cache-cpu-share", "0", "-lm", use_mmap_load ? "mmap" : "none"};
   }
   ep->launch_args.insert(ep->launch_args.end(), sm75_flags.begin(), sm75_flags.end());
 
@@ -542,7 +554,7 @@ int prepare_plan(const ObsConfig& cfg, TelemetryLogger* logger, EnginePlan* ep) 
     ep->pin_cap_mib = std::min<int64_t>(2048, std::max<int64_t>(0, 3072 - cfg.ring_mib));
     ep->env_vars.emplace_back("T4X2_MOE_CACHE_ENABLE", "1");
     ep->env_vars.emplace_back("T4X2_PIN_CAP_MIB", std::to_string(ep->pin_cap_mib));
-    ep->env_vars.emplace_back("LLAMA_MOE_CACHE_DIRECT_IO", "0");
+    ep->env_vars.emplace_back("LLAMA_MOE_CACHE_DIRECT_IO", use_mmap_load ? "1" : "0");
   } else {
     ep->pin_cap_mib = 0;
   }

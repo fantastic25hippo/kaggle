@@ -563,31 +563,40 @@ class LaunchResolutionTests(unittest.TestCase):
         self.assertNotIn("--moe-cache-size", launch["launch_args"])
         self.assertNotIn("T4X2_MOE_CACHE_ENABLE", launch["env"])
         self.assertEqual(launch["env"], {})
-        # Proven sm_75 flags are always present.
+        # Proven sm_75 flags and equal dual-GPU split are always present.
         args = launch["launch_args"]
         for pair in (("-t", "4"), ("-fa", "on"), ("-ctk", "f16"), ("-ctv", "f16"),
-                     ("-ub", "1024"), ("-b", "2048")):
+                     ("-ub", "1024"), ("-b", "2048"), ("-ts", "1,1")):
             self.assertIn(pair[0], args)
             self.assertEqual(args[args.index(pair[0]) + 1], pair[1])
         p2p_launch = V.resolve_launch(self._args(p2p="on"), self._oracle(), "/tmp", cap_mib=0)
         self.assertFalse(p2p_launch["has_spill"])
         self.assertEqual(p2p_launch["split_mode"], "tensor")
         self.assertNotIn("-cmoe", p2p_launch["launch_args"])
+        self.assertEqual(p2p_launch["launch_args"][p2p_launch["launch_args"].index("-ts") + 1], "1,1")
 
     def test_spill_regime_uses_layer_cmoe_and_pin_env(self):
+        # Local/non-/kaggle/input model path -> mmap + DIRECT_IO=1 (avoid cgroup heap bloat).
         launch = V.resolve_launch(self._args(mode="cap"), self._oracle(), "/tmp", cap_mib=20000)
         self.assertTrue(launch["has_spill"])
         self.assertEqual(launch["split_mode"], "layer")
         args = launch["launch_args"]
-        for pair in (("--split-mode", "layer"), ("-cmoe", None), ("-lm", "none"),
-                     ("--moe-cache-cpu-share", "0"), ("--moe-cache-size", "1024")):
+        for pair in (("--split-mode", "layer"), ("-cmoe", None), ("-lm", "mmap"),
+                     ("-ts", "1,1"), ("--moe-cache-cpu-share", "0"), ("--moe-cache-size", "1024")):
             self.assertIn(pair[0], args)
             if pair[1] is not None:
                 self.assertEqual(args[args.index(pair[0]) + 1], pair[1])
         self.assertEqual(launch["env"]["T4X2_MOE_CACHE_ENABLE"], "1")
         self.assertEqual(launch["env"]["T4X2_PIN_CAP_MIB"], "1792")
-        self.assertEqual(launch["env"]["LLAMA_MOE_CACHE_DIRECT_IO"], "0")
+        self.assertEqual(launch["env"]["LLAMA_MOE_CACHE_DIRECT_IO"], "1")
         self.assertEqual(launch["pin_cap_mib"], 1792)
+        # /kaggle/input model path -> -lm none + DIRECT_IO=0 (avoid fuse.gcsfuse O_DIRECT hang).
+        kaggle_args = self._args(mode="cap", model_path="/kaggle/input/models/Qwen.gguf")
+        kaggle_launch = V.resolve_launch(kaggle_args, self._oracle(), "/tmp", cap_mib=20000)
+        kargs = kaggle_launch["launch_args"]
+        self.assertEqual(kargs[kargs.index("-lm") + 1], "none")
+        self.assertEqual(kaggle_launch["env"]["LLAMA_MOE_CACHE_DIRECT_IO"], "0")
+        self.assertEqual(kargs[kargs.index("-ts") + 1], "1,1")
         override = V.resolve_launch(self._args(mode="cap", moe_cache_mib=512),
                                     self._oracle(), "/tmp", cap_mib=20000)
         self.assertEqual(override["moe_cache_mib"], 512)
