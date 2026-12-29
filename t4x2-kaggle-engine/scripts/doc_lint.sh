@@ -1,15 +1,19 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+ENG="$ROOT/t4x2-kaggle-engine"
+
+if [ "$#" -eq 0 ]; then
+    set -- "$ENG/DESIGN.md"
+fi
 if [ "$#" -ne 1 ]; then
     echo "usage: $0 <doc_path>" >&2
     exit 2
 fi
 
 DOC="$1"
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
-ENG="$ROOT/t4x2-kaggle-engine"
 
 if [ ! -f "$DOC" ]; then
     echo "doc_lint: missing doc: $DOC" >&2

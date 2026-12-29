@@ -699,31 +699,57 @@ def load_model_physics(args, oracle: dict) -> dict:
     }
 
 
+def _first_int(raw: dict, keys: tuple) -> int | None:
+    for key in keys:
+        val = raw.get(key)
+        if isinstance(val, bool):
+            continue
+        if isinstance(val, (int, float)):
+            return int(val)
+    return None
+
+
 def normalize_moe_record(raw: dict) -> dict:
-    hit_count = int(raw.get("global_hit_count", raw.get("hit_count", 0)) or 0)
-    hit_bytes = int(raw.get("global_hit_bytes", raw.get("hit_bytes", 0)) or 0)
-    miss_bytes = int(raw.get("h2d_miss_bytes", raw.get("miss_bytes", 0)) or 0)
+    hit_count = _first_int(raw, ("global_hits", "global_hit_count", "hit_count")) or 0
+    hit_bytes_raw = _first_int(raw, ("global_hit_bytes", "hit_bytes"))
+    miss_bytes = _first_int(raw, ("h2d_miss_bytes", "miss_bytes")) or 0
+    reported_pct_bytes = raw.get("global_hit_pct_bytes")
     per_gpu = raw.get("per_gpu_hit_pct", [0.0, 0.0])
     if not isinstance(per_gpu, list):
         per_gpu = [0.0, 0.0]
-    per_gpu = [float(x) for x in per_gpu[:2]] + [0.0] * max(0, 2 - len(per_gpu))
-    total_bytes = hit_bytes + miss_bytes
-    reported_pct_bytes = raw.get("global_hit_pct_bytes")
-    if total_bytes > 0:
-        hit_pct_bytes = 100.0 * float(hit_bytes) / float(total_bytes)
-        hit_pct_bytes_method = "computed_hit_over_total_bytes"
+    try:
+        per_gpu = [float(x) for x in per_gpu]
+    except (TypeError, ValueError):
+        per_gpu = [0.0, 0.0]
+    if len(per_gpu) < 2:
+        per_gpu = per_gpu + [0.0] * (2 - len(per_gpu))
+    if hit_bytes_raw is not None:
+        hit_bytes = int(hit_bytes_raw)
+        total_bytes = hit_bytes + miss_bytes
+        if total_bytes > 0:
+            hit_pct_bytes = 100.0 * float(hit_bytes) / float(total_bytes)
+            hit_pct_bytes_method = "computed_hit_over_total_bytes"
+        elif isinstance(reported_pct_bytes, (int, float)):
+            hit_pct_bytes = float(reported_pct_bytes)
+            hit_pct_bytes_method = "reported"
+        else:
+            hit_pct_bytes = 0.0
+            hit_pct_bytes_method = "zero_bytes"
     elif isinstance(reported_pct_bytes, (int, float)):
         hit_pct_bytes = float(reported_pct_bytes)
         hit_pct_bytes_method = "reported"
+        if miss_bytes > 0 and 0.0 < hit_pct_bytes < 100.0:
+            hit_bytes = int(round(float(miss_bytes) * hit_pct_bytes / (100.0 - hit_pct_bytes)))
+        elif hit_pct_bytes >= 100.0:
+            hit_bytes = miss_bytes
+        else:
+            hit_bytes = 0
     else:
+        hit_bytes = 0
         hit_pct_bytes = 0.0
         hit_pct_bytes_method = "zero_bytes"
-    miss_count_hint = None
-    for key in ("global_miss_count", "misses", "miss_count"):
-        if isinstance(raw.get(key), (int, float)):
-            miss_count_hint = int(raw[key])
-            break
-    if isinstance(raw.get("global_hit_pct_count"), (int, float)):
+    miss_count_hint = _first_int(raw, ("global_misses", "global_miss_count", "misses", "miss_count"))
+    if isinstance(raw.get("global_hit_pct_count"), (int, float)) and not isinstance(raw.get("global_hit_pct_count"), bool):
         hit_pct_count = float(raw["global_hit_pct_count"])
         count_method = "reported"
     elif isinstance(raw.get("global_access_count"), (int, float)) and raw["global_access_count"] > 0:
@@ -748,6 +774,9 @@ def normalize_moe_record(raw: dict) -> dict:
     else:
         hit_pct_count = 0.0
         count_method = "unavailable"
+    derived_misses = (int(round(float(miss_bytes) / (float(hit_bytes) / hit_count)))
+                      if hit_count > 0 and hit_bytes > 0 else None)
+    global_misses = miss_count_hint if miss_count_hint is not None else derived_misses
     exposed = float(raw.get("exposed_pcie_h2d_ms", raw.get("exposed_h2d_ms", 0.0)) or 0.0)
     nominal_ms = float(miss_bytes) / H2D_BW_BYTES_PER_SEC * 1000.0
     hidden_est = max(0.0, nominal_ms - exposed)
@@ -756,13 +785,22 @@ def normalize_moe_record(raw: dict) -> dict:
         "global_hit_pct_count_method": count_method,
         "global_hit_pct_bytes": hit_pct_bytes,
         "global_hit_pct_bytes_method": hit_pct_bytes_method,
+        "global_hits": hit_count,
+        "global_misses": global_misses,
         "global_hit_count": hit_count,
         "global_hit_bytes": hit_bytes,
-        "miss_count_est": miss_count_hint if miss_count_hint is not None else (
-            int(round(float(miss_bytes) / (float(hit_bytes) / hit_count))) if hit_count > 0 and hit_bytes > 0 else None),
+        "miss_count_est": global_misses,
+        "tg_hits": _first_int(raw, ("tg_hits",)) or 0,
+        "tg_misses": _first_int(raw, ("tg_misses",)) or 0,
+        "tg_miss_bytes": _first_int(raw, ("tg_miss_bytes",)) or 0,
+        "pp_hits": _first_int(raw, ("pp_hits",)) or 0,
+        "pp_misses": _first_int(raw, ("pp_misses",)) or 0,
+        "pp_miss_bytes": _first_int(raw, ("pp_miss_bytes",)) or 0,
+        "cpu_experts": _first_int(raw, ("cpu_experts",)) or 0,
         "per_gpu_hit_pct": per_gpu,
         "local_per_gpu_hit_pct": per_gpu,
         "h2d_miss_bytes": miss_bytes,
+        "exposed_h2d_ms": exposed,
         "exposed_pcie_h2d_ms": exposed,
         "nominal_h2d_ms_at_roof": nominal_ms,
         "hidden_h2d_estimate_ms": hidden_est,

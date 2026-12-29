@@ -630,17 +630,27 @@ int prepare_plan(const ObsConfig& cfg, TelemetryLogger* logger, EnginePlan* ep) 
 struct MoeObs {
   bool seen = false;
   int lines = 0;
-  uint64_t hit_count = 0;
-  uint64_t hit_bytes = 0;
-  uint64_t miss_bytes = 0;
-  double hit_pct_bytes = 0.0;
-  double per_gpu[2] = {0.0, 0.0};
+  uint64_t hit_count = 0;      // global_hits (legacy: global_hit_count)
+  uint64_t hit_bytes = 0;      // global_hit_bytes or derived from pct + miss bytes
+  uint64_t miss_bytes = 0;     // h2d_miss_bytes
+  double hit_pct_count = 0.0;  // reported global_hit_pct_count
+  double hit_pct_bytes = 0.0;  // reported global_hit_pct_bytes
+  double per_gpu[16] = {};
+  int per_gpu_count = 0;
   double exposed_ms = 0.0;
   bool has_miss_count = false;
-  uint64_t miss_count = 0;
+  uint64_t miss_count = 0;     // global_misses (legacy aliases)
+  bool has_hit_pct_count = false;
+  bool has_hit_pct_bytes = false;
+  bool has_hit_bytes = false;
+  uint64_t tg_hits = 0, tg_misses = 0, tg_miss_bytes = 0;
+  uint64_t pp_hits = 0, pp_misses = 0, pp_miss_bytes = 0;
+  uint64_t global_hits = 0, global_misses = 0;
+  uint64_t cpu_experts = 0;
 };
 
 double moe_count_hit_pct(const MoeObs& moe) {
+  if (moe.has_hit_pct_count) return moe.hit_pct_count;
   if (moe.has_miss_count) {
     const uint64_t total = moe.hit_count + moe.miss_count;
     return total > 0 ? 100.0 * static_cast<double>(moe.hit_count) / static_cast<double>(total) : 0.0;
@@ -664,27 +674,75 @@ bool parse_moe_obs_line(const std::string& line, MoeObs* out) {
   if (pos == std::string::npos) return false;
   std::string body = line.substr(pos);
   double v = 0.0;
-  if (extract_json_number(body, "global_hit_count", &v)) out->hit_count = static_cast<uint64_t>(std::llround(v));
-  if (extract_json_number(body, "global_hit_bytes", &v)) out->hit_bytes = static_cast<uint64_t>(std::llround(v));
-  if (extract_json_number(body, "global_hit_pct_bytes", &v)) out->hit_pct_bytes = v;
+  // C5 split counters (new format) + legacy global aliases.
+  if (extract_json_number(body, "tg_hits", &v)) out->tg_hits = static_cast<uint64_t>(std::llround(v));
+  if (extract_json_number(body, "tg_misses", &v)) out->tg_misses = static_cast<uint64_t>(std::llround(v));
+  if (extract_json_number(body, "tg_miss_bytes", &v)) out->tg_miss_bytes = static_cast<uint64_t>(std::llround(v));
+  if (extract_json_number(body, "pp_hits", &v)) out->pp_hits = static_cast<uint64_t>(std::llround(v));
+  if (extract_json_number(body, "pp_misses", &v)) out->pp_misses = static_cast<uint64_t>(std::llround(v));
+  if (extract_json_number(body, "pp_miss_bytes", &v)) out->pp_miss_bytes = static_cast<uint64_t>(std::llround(v));
+  if (extract_json_number(body, "global_hits", &v)) {
+    out->global_hits = static_cast<uint64_t>(std::llround(v));
+    out->hit_count = out->global_hits;
+  } else if (extract_json_number(body, "global_hit_count", &v)) {
+    out->global_hits = static_cast<uint64_t>(std::llround(v));
+    out->hit_count = out->global_hits;
+  }
+  if (extract_json_number(body, "global_misses", &v)) {
+    out->global_misses = static_cast<uint64_t>(std::llround(v));
+    out->has_miss_count = true;
+    out->miss_count = out->global_misses;
+  } else if (extract_json_number(body, "global_miss_count", &v) ||
+             extract_json_number(body, "misses", &v) ||
+             extract_json_number(body, "global_miss_count_est", &v)) {
+    out->global_misses = static_cast<uint64_t>(std::llround(v));
+    out->has_miss_count = true;
+    out->miss_count = out->global_misses;
+  }
+  if (extract_json_number(body, "global_hit_pct_count", &v)) {
+    out->has_hit_pct_count = true;
+    out->hit_pct_count = v;
+  }
+  if (extract_json_number(body, "global_hit_pct_bytes", &v)) {
+    out->has_hit_pct_bytes = true;
+    out->hit_pct_bytes = v;
+  }
+  if (extract_json_number(body, "global_hit_bytes", &v)) {
+    out->has_hit_bytes = true;
+    out->hit_bytes = static_cast<uint64_t>(std::llround(v));
+  }
   if (extract_json_number(body, "h2d_miss_bytes", &v)) out->miss_bytes = static_cast<uint64_t>(std::llround(v));
   if (extract_json_number(body, "exposed_h2d_ms", &v)) out->exposed_ms = v;
-  if (extract_json_number(body, "global_miss_count", &v) ||
-      extract_json_number(body, "misses", &v) ||
-      extract_json_number(body, "global_miss_count_est", &v)) {
-    out->has_miss_count = true;
-    out->miss_count = static_cast<uint64_t>(std::llround(v));
+  if (extract_json_number(body, "cpu_experts", &v)) out->cpu_experts = static_cast<uint64_t>(std::llround(v));
+  if (!out->has_hit_bytes && out->has_hit_pct_bytes) {
+    const double pct = out->hit_pct_bytes;
+    if (out->miss_bytes > 0 && pct > 0.0 && pct < 100.0) {
+      out->hit_bytes = static_cast<uint64_t>(std::llround(
+          static_cast<double>(out->miss_bytes) * pct / (100.0 - pct)));
+    } else if (pct >= 100.0) {
+      out->hit_bytes = out->miss_bytes;
+    } else {
+      out->hit_bytes = 0;
+    }
   }
   size_t p = body.find("\"per_gpu_hit_pct\"");
   if (p != std::string::npos) {
     p = body.find('[', p);
     if (p != std::string::npos) {
       const char* q = body.c_str() + p + 1;
-      char* end = nullptr;
-      out->per_gpu[0] = std::strtod(q, &end);
-      if (end != q) {
-        const char* comma = std::strchr(end, ',');
-        if (comma) out->per_gpu[1] = std::strtod(comma + 1, nullptr);
+      for (int i = 0; i < 16; ++i) {
+        char* end = nullptr;
+        const double pct = std::strtod(q, &end);
+        if (end == q) break;
+        out->per_gpu[i] = pct;
+        out->per_gpu_count = i + 1;
+        q = end;
+        while (*q == ' ' || *q == '\t') ++q;
+        if (*q == ',') {
+          ++q;
+          continue;
+        }
+        break;
       }
     }
   }
@@ -791,7 +849,18 @@ int run_backend(const ObsConfig& cfg, TelemetryLogger* logger, const EnginePlan&
     JsonObject stepj = wf.to_step_profile_json(StepPhase::TG);
     stepj.u64("backend_exit_code", static_cast<uint64_t>(exit_code))
          .u64("moe_obs_lines", static_cast<uint64_t>(moe.lines))
-         .u64("exposed_h2d_ms_scaled", static_cast<uint64_t>(std::llround(exposed * 1000.0)));
+         .u64("exposed_h2d_ms_scaled", static_cast<uint64_t>(std::llround(exposed * 1000.0)))
+         .u64("tg_hits", moe.tg_hits)
+         .u64("tg_misses", moe.tg_misses)
+         .u64("tg_miss_bytes", moe.tg_miss_bytes)
+         .u64("pp_hits", moe.pp_hits)
+         .u64("pp_misses", moe.pp_misses)
+         .u64("pp_miss_bytes", moe.pp_miss_bytes)
+         .u64("global_hits", moe.hit_count)
+         .u64("global_misses", moe.has_miss_count ? moe.miss_count : 0)
+         .u64("cpu_experts", moe.cpu_experts)
+         .u64("per_gpu_count", static_cast<uint64_t>(moe.per_gpu_count))
+         .dbl("moe_exposed_h2d_ms", exposed);
     if (logger) logger->log_step_profile(stepj);
   } else if (has_spill) {
     log_engine_error(logger, "exec_backend", cfg.exec_backend,
