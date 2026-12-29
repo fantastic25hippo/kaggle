@@ -1,0 +1,183 @@
+diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
+index 207f1b8..478668a 100644
+--- a/ggml/src/ggml-backend-meta.cpp
++++ b/ggml/src/ggml-backend-meta.cpp
+@@ -1202,10 +1202,19 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+             } break;
+             case GGML_OP_MAP_CUSTOM1:
+             case GGML_OP_MAP_CUSTOM2:
+-            case GGML_OP_MAP_CUSTOM3:
+-            case GGML_OP_CUSTOM: {
++            case GGML_OP_MAP_CUSTOM3: {
+                 split_state = handle_generic(src_ss, /*scalar_only =*/ true);
+             } break;
++            case GGML_OP_CUSTOM: {
++                // T4X2 Trap A1: cache_fill's fills list is MIRRORED, while its bank src[1] is SPLIT_AXIS_0/1.
++                // The CUDA internal op addresses each device's bank via ctx.device, so the node itself is MIRRORED.
++                const char * id = ggml_internal_op_id(tensor);
++                if (id != nullptr && strcmp(id, "ggml_internal_cache_fill") == 0) {
++                    split_state = {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
++                } else {
++                    split_state = handle_generic(src_ss, /*scalar_only =*/ true);
++                }
++            } break;
+             case GGML_OP_CROSS_ENTROPY_LOSS:
+             case GGML_OP_CROSS_ENTROPY_LOSS_BACK: {
+                 split_state = handle_per_row(src_ss);
+diff --git a/ggml/src/ggml-cuda/internal-ops.cu b/ggml/src/ggml-cuda/internal-ops.cu
+index 71ca337..3952a5a 100644
+--- a/ggml/src/ggml-cuda/internal-ops.cu
++++ b/ggml/src/ggml-cuda/internal-ops.cu
+@@ -8,6 +8,16 @@
+ #include <thread>
+ #include <unordered_set>
+ 
++#if defined(T4X2_NVTX)
++#include <nvToolsExt.h>
++struct t4x2_nvtx_scope { t4x2_nvtx_scope(const char * n) { nvtxRangePushA(n); } ~t4x2_nvtx_scope() { nvtxRangePop(); } };
++#define T4X2_NVTX_SCOPE(n) t4x2_nvtx_scope t4x2_nvtx_guard_(n)
++#else
++#define T4X2_NVTX_SCOPE(n) ((void) 0)
++#endif
++
++#define T4X2_HOST_ARGS_DIRECT 0x40000000 // T4X2 Trap B: bit 30 of host_stride selects direct-exec
++
+ #if defined(__x86_64__) || defined(_M_X64)
+ #include <emmintrin.h>
+ #elif defined(_M_ARM64)
+@@ -546,10 +556,12 @@ static __global__ void cache_fill(
+ //       rows  any type, the rows are the slices of dimension dim
+ // params: address of the host memory (int64), dim
+ // the result is fills, in place: a node that reads the copied rows takes their rows from the result, so that it follows the copy
+-static const char * ggml_cuda_internal_cache_fill_host(const ggml_tensor * op) {
++static const char * ggml_cuda_internal_cache_fill_host(const ggml_tensor * op, int device) {
+     int64_t addr;
+     memcpy(&addr, &op->op_params[GGML_INTERNAL_OP_PARAMS], sizeof(addr));
+-    return (const char *) (intptr_t) addr;
++    // T4X2 Trap A2: META copies op_params byte-for-byte, so index the bounce-ring half by ctx.device.
++    const int32_t half = op->op_params[GGML_INTERNAL_OP_PARAMS + 3];
++    return (const char *) (intptr_t) (addr + (int64_t) device * half);
+ }
+ 
+ // true if the device reads and writes the host memory at its host address
+@@ -573,8 +585,9 @@ static bool ggml_cuda_internal_cache_fill_supported(const ggml_tensor * op) {
+     }
+ 
+     // the device must be able to read the host memory at its host address, a graph that is only measured has none
+-    const char * host = ggml_cuda_internal_cache_fill_host(op);
+-    return host == nullptr || ggml_cuda_internal_host_mapped(host);
++    const char * host = ggml_cuda_internal_cache_fill_host(op, 0);
++    return host == nullptr || (ggml_cuda_internal_host_mapped(host) &&
++        (op->op_params[GGML_INTERNAL_OP_PARAMS + 3] == 0 || ggml_cuda_internal_host_mapped(ggml_cuda_internal_cache_fill_host(op, 1))));
+ }
+ 
+ static bool cache_overlap(const ggml_tensor * a, const ggml_tensor * b) {
+@@ -610,10 +623,11 @@ static void cache_join_fills(ggml_backend_cuda_context & ctx) {
+ // the copies run on side streams next to the nodes after them, until a node takes the result of one of them:
+ // the cached rows are read while the missing ones are copied, and the copies of a layer run next to each other
+ static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    T4X2_NVTX_SCOPE("t4x2_cache_fill");
+     ggml_cuda_internal_async & as = *ctx.internal_async;
+     const ggml_tensor * rows = dst->src[1];
+     const int32_t       dim  = dst->op_params[GGML_INTERNAL_OP_PARAMS + 2];
+-    const char        * host = ggml_cuda_internal_cache_fill_host(dst);
++    const char        * host = ggml_cuda_internal_cache_fill_host(dst, ctx.device);
+     GGML_ASSERT(host != nullptr);
+ 
+     // a copy to the rows of an open copy runs after it
+@@ -626,6 +640,10 @@ static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_
+ 
+     cudaStream_t side = cache_side_stream(as, as.fills.size() % CUDA_CACHE_FILL_STREAMS);
+     cache_stream_wait(as, side, ctx.stream());
++    // T4X2 Trap C: wait for the direct-exec host callback to populate the bounce ring before the copy.
++    if (!as.calls.empty() && as.event_post_host != nullptr) {
++        CUDA_CHECK(cudaStreamWaitEvent(side, as.event_post_host, 0));
++    }
+     as.fills.push_back(dst);
+ 
+     // the result is the list, in place
+@@ -804,6 +822,12 @@ static void CUDART_CB host_call_gate(void * data) {
+     }
+ }
+ 
++static void CUDART_CB host_call_direct(void * data) {
++    ggml_cuda_internal_async::host_request * req = (ggml_cuda_internal_async::host_request *) data;
++    T4X2_NVTX_SCOPE("t4x2_host_call_cb");
++    host_call_run(req);
++}
++
+ static void * ggml_cuda_internal_address(const ggml_tensor * op, const int i) {
+     int64_t addr;
+     memcpy(&addr, &op->op_params[GGML_INTERNAL_OP_PARAMS + 2*i], sizeof(addr));
+@@ -828,6 +852,7 @@ static bool ggml_cuda_internal_host_call_supported(const ggml_tensor * op) {
+ }
+ 
+ static void ggml_cuda_internal_host_call(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    T4X2_NVTX_SCOPE("t4x2_host_call");
+     ggml_cuda_internal_async & as = *ctx.internal_async;
+ 
+     host_call_args args = {};
+@@ -836,12 +861,16 @@ static void ggml_cuda_internal_host_call(ggml_backend_cuda_context & ctx, ggml_t
+         args.size[args.n] = ggml_nbytes(dst->src[args.n]);
+         args.n++;
+     }
+-    char * host = (char *) ggml_cuda_internal_address(dst, 0);
++    // T4X2 Trap A2/B: op_params are copied byte-for-byte to both GPUs; index args slot, user and direct flag by ctx.device.
++    const int32_t hraw = dst->op_params[GGML_INTERNAL_OP_PARAMS + 6];
++    const int32_t ustride = dst->op_params[GGML_INTERNAL_OP_PARAMS + 7];
++    const bool direct = (hraw & T4X2_HOST_ARGS_DIRECT) != 0;
++    char * host = (char *) ggml_cuda_internal_address(dst, 0) + (intptr_t) ctx.device * (hraw & ~T4X2_HOST_ARGS_DIRECT);
+     GGML_ASSERT(host != nullptr);
+ 
+     // the request of the call, also for the graphs that capture it
+     void (*fn)(void *) = (void (*)(void *)) ggml_cuda_internal_address(dst, 1);
+-    void * user        = ggml_cuda_internal_address(dst, 2);
++    void * user        = (char *) ggml_cuda_internal_address(dst, 2) + (intptr_t) ctx.device * ustride;
+     ggml_cuda_internal_async::host_request * req = nullptr;
+     for (const auto & r : as.requests) {
+         if (r->fn == fn && r->user == user) {
+@@ -884,13 +913,18 @@ static void ggml_cuda_internal_host_call(ggml_backend_cuda_context & ctx, ggml_t
+ 
+ #if CUDART_VERSION >= 13040
+     // cudaLaunchHostFunc_v2 needs a CUDA 13.1 driver (cuLaunchHostFunc_v13010), and the driver can be older than the toolkit
+-    if (ggml_cuda_info().driver_version >= 13010) {
++    if (!direct && ggml_cuda_info().driver_version >= 13010) {
+         // the runtime spins while it waits for the copy, the function starts a few us earlier than with cudaLaunchHostFunc
+         CUDA_CHECK(cudaLaunchHostFunc_v2(side, host_call_gate, req, cudaHostTaskSpinWait));
+-        return;
+-    }
++    } else
+ #endif // CUDART_VERSION >= 13040
+-    CUDA_CHECK(cudaLaunchHostFunc(side, host_call_gate, req));
++    CUDA_CHECK(cudaLaunchHostFunc(side, direct ? host_call_direct : host_call_gate, req));
++
++    // T4X2 Trap C: event_post_host follows the host function node, so fill streams waiting on it see the populated ring.
++    if (as.event_post_host == nullptr) {
++        CUDA_CHECK(cudaEventCreateWithFlags(&as.event_post_host, cudaEventDisableTiming));
++    }
++    CUDA_CHECK(cudaEventRecord(as.event_post_host, side));
+ }
+ 
+ // grid: [rows, chunks of a row]
+@@ -983,6 +1017,9 @@ ggml_cuda_internal_async::~ggml_cuda_internal_async() {
+     if (event_call != nullptr) {
+         CUDA_CHECK(cudaEventDestroy(event_call));
+     }
++    if (event_post_host != nullptr) {
++        CUDA_CHECK(cudaEventDestroy(event_post_host));
++    }
+     for (cudaStream_t stream : streams) {
+         if (stream != nullptr) {
+             CUDA_CHECK(cudaStreamDestroy(stream));
+diff --git a/ggml/src/ggml-cuda/internal-ops.cuh b/ggml/src/ggml-cuda/internal-ops.cuh
+index 43f6bff..99d8c8a 100644
+--- a/ggml/src/ggml-cuda/internal-ops.cuh
++++ b/ggml/src/ggml-cuda/internal-ops.cuh
+@@ -17,6 +17,7 @@ struct ggml_cuda_internal_async {
+     cudaStream_t streams[5] = {};
+     cudaEvent_t  event      = nullptr;
+     cudaEvent_t  event_call = nullptr; // the arguments of the last host call are in host memory
++    cudaEvent_t  event_post_host = nullptr; // T4X2 Trap C: the host function of the last call returned
+ 
+     std::vector<const ggml_tensor *> fills; // copies that did not join yet, in turn on the first streams
+     std::vector<const ggml_tensor *> books; // book ops that did not join yet, on the stream after them
