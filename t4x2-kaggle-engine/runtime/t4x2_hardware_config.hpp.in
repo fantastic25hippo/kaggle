@@ -1,0 +1,19 @@
+#pragma once
+
+// Generated at CMake configure time from configs/hardware/t4x2.json
+// (see runtime/CMakeLists.txt). Do not edit the generated header; edit the JSON.
+
+#include <cstdint>
+
+namespace t4x2::hw {
+
+constexpr int64_t kVramPerGpuMib = @T4X2_HW_VRAM_PER_GPU_MIB@;
+constexpr int64_t kVramSafetyHeadroomMib = @T4X2_HW_VRAM_SAFETY_HEADROOM_MIB@;
+constexpr int64_t kFullGuardMibPerGpu = kVramPerGpuMib - kVramSafetyHeadroomMib;
+constexpr int64_t kCap20000GuardMibPerGpu = @T4X2_HW_ENGINE_CAP20_GUARD_MIB@;
+constexpr int64_t kRingMinMib = @T4X2_HW_RING_MIN_MIB@;
+constexpr int64_t kPinnedHardCapMib = @T4X2_HW_PINNED_HARD_CAP_MIB@;
+constexpr int64_t kHostRamCeilingMib = @T4X2_HW_HOST_RAM_CEILING_MIB@;
+constexpr int64_t kHostRamHeadroomMib = @T4X2_HW_HOST_RAM_HEADROOM_MIB@;
+
+} // namespace t4x2::hw

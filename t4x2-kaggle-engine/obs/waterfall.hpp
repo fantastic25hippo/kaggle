@@ -34,6 +34,24 @@ struct CachePhaseStats {
   uint64_t spilled_expert_cpu_fallback_count = 0;
   uint64_t graph_recapture_count = 0;
   uint64_t sync_counter = 0;
+  // Live-counter wiring state. The four counters above plus the fields below
+  // are only meaningful when populated from a live T4X2_OBS_MOE producer;
+  // `has_*` flags / `counters_wired` keep unwired zeros from masquerading as
+  // measured zeros in emitted JSON (null + counters_wired:false instead).
+  bool counters_wired = false;
+  bool has_sync_counter = false;
+  bool has_graph_recapture_count = false;
+  bool has_spilled_expert_cpu_fallback_count = false;
+  bool has_hot_eviction_on_miss_count = false;
+  double exposed_h2d_ms = 0.0;
+  bool has_exposed_h2d_ms = false;
+  uint64_t sched_copy_misses = 0;
+  uint64_t sched_copy_miss_bytes = 0;
+  bool has_sched_copy_misses = false;
+  bool gguf_fd_closed = false;
+  bool has_gguf_fd_closed = false;
+  uint64_t gguf_post_boot_read_bytes = 0;
+  bool has_gguf_post_boot_read_bytes = false;
   // Optional externally reported percentages (e.g. T4X2_OBS_MOE lines); <0 = derive.
   double reported_hit_pct_count = -1.0;
   double reported_hit_pct_bytes = -1.0;
@@ -67,6 +85,17 @@ class WaterfallTracker {
   void set_moe_obs_snapshot(StepPhase phase, uint64_t hit_count, uint64_t hit_bytes,
                             double hit_pct_count, double hit_pct_bytes, double per_gpu0,
                             double per_gpu1, uint64_t h2d_miss_bytes);
+  // Populates the 4 live counters plus exposed/sched-copy/GGUF fields from a
+  // live producer snapshot (see apply_t4x2_obs_moe for the JSON contract).
+  void set_live_counters(StepPhase phase, uint64_t sync_counter, uint64_t graph_recapture_count,
+                         uint64_t spilled_expert_cpu_fallback_count,
+                         uint64_t hot_eviction_on_miss_count, double exposed_h2d_ms,
+                         uint64_t sched_copy_misses, uint64_t sched_copy_miss_bytes,
+                         bool gguf_fd_closed, uint64_t gguf_post_boot_read_bytes);
+  // Parses one T4X2_OBS_MOE JSON line/contract object and wires tg/pp hit and
+  // miss counters plus all live-counter fields. Returns false (no state
+  // change to counters) when the JSON object is absent or malformed.
+  bool apply_t4x2_obs_moe(const std::string& line);
   const CachePhaseStats& cache(StepPhase phase) const;
   CachePhaseStats& cache_mut(StepPhase phase);
 

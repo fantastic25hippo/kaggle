@@ -27,7 +27,20 @@ struct CgroupInfo {
   bool events_found = false;
   uint64_t oom_kill = 0;
   uint64_t oom = 0;
+  // cgroup v2 memory.stat fields (bytes). `anon` = anonymous (non-file) RSS,
+  // `file` = page-cache/file-backed RSS attributed to the cgroup.
+  bool has_memory_stat = false;
+  bool has_stat_anon = false;
+  bool has_stat_file = false;
+  uint64_t stat_anon_bytes = 0;
+  uint64_t stat_file_bytes = 0;
+  bool has_stat_memory_peak = false;
+  uint64_t stat_memory_peak_bytes = 0;
 };
+
+// Parses cgroup v2 memory.stat text ("<key> <bytes>" lines). Returns false
+// (and sets *err) on a malformed numeric value for a recognised key.
+bool parse_memory_stat_text(const std::string& text, CgroupInfo* out, std::string* err = nullptr);
 
 struct CudaProbeResult {
   bool ok = true;
@@ -69,6 +82,9 @@ struct PreflightOptions {
 
 struct PreflightReport {
   CgroupInfo cgroup;
+  ProcIoSnapshot proc_io;
+  bool gguf_fd_closed = false;
+  uint64_t gguf_post_boot_read_bytes = 0;
   uint64_t rlimit_memlock_soft_bytes = 0;
   uint64_t rlimit_memlock_hard_bytes = 0;
   CudaProbeResult cuda;

@@ -66,7 +66,7 @@ func writePR3TestConfigs(t *testing.T) (string, string) {
   "id": "hw-test",
   "arch": "sm_75",
   "gpu_count": 2,
-  "vram_per_gpu_mib": 15360,
+  "vram_per_gpu_mib": 14911,
   "vram_safety_headroom_mib": 1024,
   "tdp_w": 70,
   "idle_vram_tolerance_mib": 256,
@@ -119,7 +119,7 @@ func writePR3TestConfigs(t *testing.T) (string, string) {
   "tool_call_max_tokens": 512,
   "min_tool_parity": "30/30",
   "min_soak_turns": 105,
-  "experimental_vram_bar_mib": 14000
+  "experimental_vram_bar_mib": 13887
 }`
 	mkModel := func(id, sha, split string) string {
 		return `{

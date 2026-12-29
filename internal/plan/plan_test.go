@@ -50,7 +50,7 @@ func makeBundleDir(t *testing.T) string {
 		"id":                       "t4x2",
 		"arch":                     "sm_75",
 		"gpu_count":                2,
-		"vram_per_gpu_mib":         15360,
+		"vram_per_gpu_mib":         14911,
 		"vram_safety_headroom_mib": 1024,
 		"tdp_w":                    70,
 		"idle_vram_tolerance_mib":  256,
@@ -151,7 +151,7 @@ func makeBundleDir(t *testing.T) string {
 		"tool_call_max_tokens":      512,
 		"min_tool_parity":           "30/30",
 		"min_soak_turns":            105,
-		"experimental_vram_bar_mib": 14000,
+		"experimental_vram_bar_mib": 13887,
 	})
 	writeJSON(t, filepath.Join(dir, "models", "m1.json"), map[string]any{
 		"schema_version":     2,
@@ -403,7 +403,7 @@ func TestRepoConfigsIntegration(t *testing.T) {
 		if len(pFalse.Argv) == 0 || pFalse.StderrSink != "file" {
 			t.Fatalf("unexpected compiled plan for %q: argv=%v stderr_sink=%q", id, pFalse.Argv, pFalse.StderrSink)
 		}
-		if pFalse.VRAMSafetyCeilingMiB != 14336 || pFalse.ExperimentalVRAMBarMiB != 14000 {
+		if pFalse.VRAMSafetyCeilingMiB != 13887 || pFalse.ExperimentalVRAMBarMiB != 13887 {
 			t.Fatalf("unexpected VRAM limits for %q: safety=%d exp=%d", id, pFalse.VRAMSafetyCeilingMiB, pFalse.ExperimentalVRAMBarMiB)
 		}
 	}

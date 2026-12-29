@@ -72,7 +72,9 @@ CellPlan CapacityPlanner::plan(const ArchDescriptor & desc, const CapacityConfig
     desc.validate_or_throw();
 
     if (cfg.ring_mib < kRingMinMib || cfg.ring_mib > kRingHardMaxMib) {
-        throw std::invalid_argument("ring_mib out of range (must be in [1024, 3072] MiB)");
+        throw std::invalid_argument("ring_mib out of range (must be in [" +
+                                    std::to_string(kRingMinMib) + ", " +
+                                    std::to_string(kRingHardMaxMib) + "] MiB)");
     }
 
     CellPlan p;

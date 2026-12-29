@@ -100,8 +100,8 @@ func TestEvaluateToolCallFailureDetails(t *testing.T) {
 }
 
 func TestEvaluateWorkloadGates(t *testing.T) {
-	hw := &config.Hardware{VRAMPerGPUMiB: 15360, VRAMSafetyHeadroomMiB: 1024}
-	suite := &config.Suite{MinToolParity: "30/30", MinSoakTurns: 105, ExperimentalVRAMBarMiB: 14000}
+	hw := &config.Hardware{VRAMPerGPUMiB: 14911, VRAMSafetyHeadroomMiB: 1024}
+	suite := &config.Suite{MinToolParity: "30/30", MinSoakTurns: 105, ExperimentalVRAMBarMiB: 13887}
 
 	okW := &verify.WorkloadArtifact{
 		Metrics: verify.WorkloadMetrics{PeakVRAMPerGPUMiB: []int{12400, 12500}},
@@ -122,11 +122,11 @@ func TestEvaluateWorkloadGates(t *testing.T) {
 		t.Fatalf("expected FAIL when stderr_sink != file")
 	}
 
-	// Exceeds safety ceiling 14336 fails overall
+	// Exceeds safety ceiling 13887 fails overall
 	badVRAM := *okW
 	badVRAM.Metrics.PeakVRAMPerGPUMiB = []int{14337, 12000}
 	if verify.EvaluateWorkloadGates(&badVRAM, suite, hw) || badVRAM.Gates.VRAMHeadroom.SafetyOK {
-		t.Fatalf("expected FAIL when VRAM > 14336")
+		t.Fatalf("expected FAIL when VRAM > 13887")
 	}
 }
 
