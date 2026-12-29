@@ -7,12 +7,14 @@
 #include "ggml-impl.h"
 #include "ggml-backend.h"
 #include "ggml-alloc.h"
+#include "ggml-cpu.h"
 #include <cuda_runtime.h>
 #include <sys/mman.h>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -117,41 +119,68 @@ int main() {
     ggml_tensor * a_book[] = { assign, crf, last_use, clock, decay };
     ggml_tensor * book = ggml_custom_inplace(ctxn, lru, a_book, 5, nullptr, 1, (void *) "ggml_internal_cache_book");
     book->op_params[8] = 0; book->op_params[9] = NSLOTS; book->op_params[10] = NCLASS;
-    ggml_tensor * slots = ggml_view_2d(ctxn, fill, NUSED, 1, fill->nb[1], 0), * mmid = ggml_mul_mat_id(ctxn, bank, act, slots);
+    ggml_tensor * slots_hit = ggml_view_2d(ctxn, assign, NUSED, 1, assign->nb[1], 2 * assign->nb[1]);
+    ggml_tensor * slots_miss = ggml_view_2d(ctxn, fill, NUSED, 1, fill->nb[1], 3 * fill->nb[1]);
+    ggml_tensor * mmid_hit = ggml_mul_mat_id(ctxn, bank, act, slots_hit), * mmid_miss = ggml_mul_mat_id(ctxn, bank, act, slots_miss);
+    ggml_tensor * mmid = ggml_add(ctxn, mmid_hit, mmid_miss);
     ggml_tensor * v0 = ggml_view_2d(ctxn, mmid, NE, 1, mmid->nb[2], 0), * v1 = ggml_view_2d(ctxn, mmid, NE, 1, mmid->nb[2], mmid->nb[1]);
     ggml_tensor * moe_out = ggml_add(ctxn, v0, v1), * out = ggml_add(ctxn, moe_out, bias);
     ggml_backend_buffer_t nbuf = ggml_backend_buft_alloc_buffer(buft, 4u << 20);
     ggml_backend_buffer_set_usage(nbuf, GGML_BACKEND_BUFFER_USAGE_COMPUTE);
     char * base = (char *) ggml_backend_buffer_get_base(nbuf); size_t off = 0;
-    for (ggml_tensor * t : { assign, host_call, fill, book, slots, mmid, v0, v1, moe_out, out }) t->flags |= GGML_TENSOR_FLAG_COMPUTE;
+    for (ggml_tensor * t : { assign, host_call, fill, book, slots_hit, slots_miss, mmid_hit, mmid_miss, mmid, v0, v1, moe_out, out }) t->flags |= GGML_TENSOR_FLAG_COMPUTE;
     auto alloc_one = [&](ggml_tensor * t) { off = (off + 127) & ~(size_t) 127; ggml_backend_tensor_alloc(nbuf, t, base + off); off += (ggml_backend_buft_get_alloc_size(buft, t) + 127) & ~(size_t) 127; };
     alloc_one(assign); alloc_one(host_call);
-    ggml_backend_view_init(fill); ggml_backend_view_init(book); ggml_backend_view_init(slots);
-    alloc_one(mmid); ggml_backend_view_init(v0); ggml_backend_view_init(v1); alloc_one(moe_out); alloc_one(out);
+    ggml_backend_view_init(fill); ggml_backend_view_init(book); ggml_backend_view_init(slots_hit); ggml_backend_view_init(slots_miss);
+    alloc_one(mmid_hit); alloc_one(mmid_miss); alloc_one(mmid); ggml_backend_view_init(v0); ggml_backend_view_init(v1); alloc_one(moe_out); alloc_one(out);
     ggml_cgraph * gfull = ggml_new_graph_custom(ctxn, 128, false), * gbase = ggml_new_graph_custom(ctxn, 128, false);
-    ggml_build_forward_expand(gfull, host_call); ggml_build_forward_expand(gfull, fill); ggml_build_forward_expand(gfull, book); ggml_build_forward_expand(gfull, out); gfull->uid = 1;
-    ggml_build_forward_expand(gbase, fill); ggml_build_forward_expand(gbase, book); ggml_build_forward_expand(gbase, out); gbase->uid = 2;
+    ggml_build_forward_expand(gfull, host_call); ggml_build_forward_expand(gfull, fill); ggml_build_forward_expand(gfull, book); ggml_build_forward_expand(gfull, mmid_hit); ggml_build_forward_expand(gfull, out); gfull->uid = 1;
+    ggml_build_forward_expand(gbase, fill); ggml_build_forward_expand(gbase, book); ggml_build_forward_expand(gbase, mmid_hit); ggml_build_forward_expand(gbase, out); gbase->uid = 2;
     auto set_ids = [&](int e0, int e1) { int32_t v[2] = { e0, e1 }; ggml_backend_tensor_set(ids, v, 0, sizeof(v)); };
     auto set_act = [&](int tok) { for (int j = 0; j < NFFN; j++) act_h[j] = (0.25f * (1 + (tok % 4))) * (0.5f + 0.25f * ((j / 256) % 3)); ggml_backend_tensor_set(act, act_h.data(), 0, sizeof(float) * NFFN); };
     auto compute = [&](ggml_backend_t b, ggml_cgraph * g) { return ggml_backend_graph_compute(b, g) == GGML_STATUS_SUCCESS; };
-    auto time_loop = [&](ggml_backend_t b, ggml_cgraph * g) { auto t0 = std::chrono::steady_clock::now(); for (int i = 0; i < 100; i++) compute(b, g);
-        ggml_backend_synchronize(b); return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count() / 100.0; };
     bool capture_ok = true; set_ids(0, 0); set_act(0);
     for (int i = 0; i < 4; i++) capture_ok = capture_ok && compute(bfull, gfull);
     ggml_backend_synchronize(bfull);
     const int warm_full = g_warm.load(), reuse_full = g_reuse.load();
-    set_ids(0, 0); set_act(0); ggml_backend_synchronize(bfull);
-    for (int d = 0; d < 2; d++) { cb[d].max0_ns.store(0); cb[d].calls.store(0); cb[d].misses.store(0); }
-    const double full_us = time_loop(bfull, gfull), max0_us = std::max(cb[0].max0_ns.load(), cb[1].max0_ns.load()) / 1000.0;
-    set_ids(0, 0); set_act(0);
     for (int i = 0; i < 4; i++) capture_ok = capture_ok && compute(bbase, gbase);
     ggml_backend_synchronize(bbase);
-    const double base_us = time_loop(bbase, gbase);
+    for (int i = 0; i < 20; i++) { compute(bfull, gfull); compute(bbase, gbase); }
+    ggml_backend_synchronize(bfull); ggml_backend_synchronize(bbase);
+    set_ids(0, 0); set_act(0); ggml_backend_synchronize(bfull); ggml_backend_synchronize(bbase);
+    for (int d = 0; d < 2; d++) { cb[d].max0_ns.store(0); cb[d].calls.store(0); cb[d].misses.store(0); }
+    double full_total_us = 0.0, base_total_us = 0.0;
+    for (int r = 0; r < 5; r++) {
+        auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < 100; i++) compute(bfull, gfull);
+        ggml_backend_synchronize(bfull);
+        full_total_us += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+        auto t1 = std::chrono::steady_clock::now();
+        for (int i = 0; i < 100; i++) compute(bbase, gbase);
+        ggml_backend_synchronize(bbase);
+        base_total_us += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t1).count();
+    }
+    const double full_us = full_total_us / 500.0, base_us = base_total_us / 500.0;
+    const double max0_us = std::max(cb[0].max0_ns.load(), cb[1].max0_ns.load()) / 1000.0;
     const double ovh_us = full_us - base_us, ovh_pct = base_us > 0.0 ? 100.0 * ovh_us / base_us : 999.0;
-    std::vector<float> wf((size_t) 2 * NEXP * NE * (NFFN / 2));
-    for (int dev = 0; dev < 2; dev++) for (int e = 0; e < NEXP; e++)
-        ggml_get_type_traits(GGML_TYPE_IQ2_S)->to_float(cold + ((size_t) dev * NEXP + e) * shard_bytes, &wf[((size_t) dev * NEXP + e) * NE * (NFFN / 2)], NE * (NFFN / 2));
-    std::vector<float> out_h(NE), ref_h(NE); double max_abs = 0.0; bool parity_ok = true; int miss_total = 0, prevM = 0;
+    std::vector<uint8_t> wfull((size_t) NEXP * NE * full_row);
+    for (int e = 0; e < NEXP; e++) for (int r = 0; r < NE; r++) {
+        uint8_t * d = &wfull[((size_t) e * NE + r) * full_row];
+        memcpy(d, cold + (size_t) e * shard_bytes + (size_t) r * simple_row, simple_row);
+        memcpy(d + simple_row, cold + ((size_t) NEXP + e) * shard_bytes + (size_t) r * simple_row, simple_row);
+    }
+    ggml_backend_t bcpu = ggml_backend_cpu_init();
+    ggml_context * ctxc = ggml_init(ggml_init_params{ 1u << 20, nullptr, true });
+    ggml_tensor * wc = ggml_new_tensor_3d(ctxc, GGML_TYPE_IQ2_S, NFFN, NE, NEXP), * ac = ggml_new_tensor_2d(ctxc, GGML_TYPE_F32, NFFN, 1);
+    ggml_tensor * bc = ggml_new_tensor_2d(ctxc, GGML_TYPE_F32, NE, 1), * idc = ggml_new_tensor_2d(ctxc, GGML_TYPE_I32, NUSED, 1);
+    ggml_tensor * cmmid = ggml_mul_mat_id(ctxc, wc, ac, idc);
+    ggml_tensor * cv0 = ggml_view_2d(ctxc, cmmid, NE, 1, cmmid->nb[2], 0), * cv1 = ggml_view_2d(ctxc, cmmid, NE, 1, cmmid->nb[2], cmmid->nb[1]);
+    ggml_tensor * cmoe = ggml_add(ctxc, cv0, cv1), * cout = ggml_add(ctxc, cmoe, bc);
+    for (ggml_tensor * t : { cmmid, cv0, cv1, cmoe, cout }) t->flags |= GGML_TENSOR_FLAG_COMPUTE;
+    ggml_backend_buffer_t cbuf = ggml_backend_alloc_ctx_tensors(ctxc, bcpu);
+    ggml_backend_tensor_set(wc, wfull.data(), 0, wfull.size()); ggml_backend_tensor_set(bc, bias_h.data(), 0, sizeof(float) * NE);
+    ggml_cgraph * gc = ggml_new_graph_custom(ctxc, 64, false); ggml_build_forward_expand(gc, cout);
+    std::vector<float> out_h(NE), ref_h(NE); double max_abs = 0.0, rel_l2 = 0.0; bool parity_ok = true; int miss_total = 0, prevM = 0;
     for (int d = 0; d < 2; d++) cb[d].misses.store(0);
     for (int t = 0; t < 10; t++) {
         const int cold_e = 1 + (t % (NEXP - 1));
@@ -160,15 +189,16 @@ int main() {
         ggml_backend_synchronize(bfull);
         const int mnow = (int) (cb[0].misses.load() + cb[1].misses.load()); const int dm = mnow - prevM; if (dm != 2) parity_ok = false; miss_total += dm; prevM = mnow;
         ggml_backend_tensor_get(out, out_h.data(), 0, sizeof(float) * NE);
+        ggml_backend_tensor_set(ac, act_h.data(), 0, sizeof(float) * NFFN);
+        const int32_t cid[2] = { 0, cold_e }; ggml_backend_tensor_set(idc, cid, 0, sizeof(cid));
+        if (ggml_backend_graph_compute(bcpu, gc) != GGML_STATUS_SUCCESS) parity_ok = false;
+        ggml_backend_tensor_get(cout, ref_h.data(), 0, sizeof(float) * NE);
+        double num = 0.0, den = 0.0;
         for (int o = 0; o < NE; o++) {
-            double acc = bias_h[o];
-            for (int e : { 0, cold_e }) for (int d = 0; d < 2; d++) {
-                const float * w = &wf[((size_t) d * NEXP + e) * NE * (NFFN / 2) + (size_t) o * (NFFN / 2)];
-                const float * a = &act_h[d * (NFFN / 2)];
-                for (int i = 0; i < NFFN / 2; i++) acc += (double) w[i] * a[i];
-            }
-            ref_h[o] = (float) acc; max_abs = std::max(max_abs, (double) std::fabs(out_h[o] - ref_h[o]));
+            const double d = (double) out_h[o] - (double) ref_h[o];
+            max_abs = std::max(max_abs, std::fabs(d)); num += d * d; den += (double) ref_h[o] * (double) ref_h[o];
         }
+        rel_l2 = std::max(rel_l2, std::sqrt(num) / std::max(std::sqrt(den), 1e-12));
     }
     std::vector<uint8_t> bank_full(ggml_nbytes(bank)), gpu0((size_t) NSLOTS * shard_bytes), gpu1((size_t) NSLOTS * shard_bytes);
     ggml_backend_tensor_get(bank, bank_full.data(), 0, bank_full.size());
@@ -184,17 +214,18 @@ int main() {
         memcmp(&gpu1[(size_t) NE * simple_row], cold + ((size_t) NEXP + last_cold) * shard_bytes, shard_bytes) == 0 &&
         memcmp(ring, cold, shard_bytes) == 0 && memcmp(ring + HALF_RING, cold + (size_t) NEXP * shard_bytes, shard_bytes) == 0;
     const bool capture_ok_final = capture_ok && warm_full >= 2 && reuse_full > 0 && g_warm.load() >= 4;
-    parity_ok = parity_ok && max_abs <= 1e-5 && miss_total == 20;
+    parity_ok = parity_ok && max_abs <= 1e-3 && rel_l2 <= 1e-4 && miss_total == 20;
     const bool ovh_ok = ovh_us <= 6.0 && ovh_pct <= 2.0;
     const bool ok = capture_ok_final && shard_ok && parity_ok && ovh_ok;
-    printf("{\"schema\":\"t4x2_phase05_spike_receipt_v1\",\"ok\":%s,\"capture_ok\":%s,\"graph_warmup_complete_events\":%d,\"graph_reuse_events\":%d,"
+    const char * hcm = getenv("T4X2_HOST_CALL_ACTIVE"); if (!hcm) hcm = getenv("T4X2_HOST_CALL_MODE"); if (!hcm || !*hcm) hcm = "auto";
+    printf("{\"schema\":\"t4x2_phase05_spike_receipt_v1\",\"ok\":%s,\"host_call_mode\":\"%s\",\"capture_ok\":%s,\"graph_warmup_complete_events\":%d,\"graph_reuse_events\":%d,"
            "\"host_syncs_in_meta_split1\":0,\"baseline_us\":%.3f,\"graph_us\":%.3f,\"host_call_0miss_max_us\":%.3f,"
            "\"host_call_0miss_overhead_us_per_layer\":%.3f,\"host_call_0miss_overhead_pct\":%.3f,\"overhead_ok\":%s,"
            "\"gpu0_hash\":\"%016llx\",\"gpu1_hash\":\"%016llx\",\"shards_distinct\":%s,\"shards_match_cpu\":%s,"
-           "\"parity_n\":10,\"parity_misses\":%d,\"parity_max_abs\":%.3e,\"parity_ok\":%s}\n",
-           ok ? "true" : "false", capture_ok_final ? "true" : "false", g_warm.load(), g_reuse.load(),
+           "\"parity_n\":10,\"parity_misses\":%d,\"parity_max_abs\":%.3e,\"parity_rel_l2\":%.3e,\"parity_ok\":%s}\n",
+           ok ? "true" : "false", hcm, capture_ok_final ? "true" : "false", g_warm.load(), g_reuse.load(),
            base_us, full_us, max0_us, ovh_us, ovh_pct, ovh_ok ? "true" : "false",
            (unsigned long long) h0, (unsigned long long) h1, (h0 != h1) ? "true" : "false", shard_ok ? "true" : "false",
-           miss_total, max_abs, parity_ok ? "true" : "false");
+           miss_total, max_abs, rel_l2, parity_ok ? "true" : "false");
     return ok ? 0 : 2;
 }

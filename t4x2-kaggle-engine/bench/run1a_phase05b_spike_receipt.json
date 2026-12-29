@@ -1,0 +1,36 @@
+{
+  "schema": "t4x2_run1a_phase05b_twopass_receipt_v1",
+  "evidence_label": "MEASURED",
+  "vm": "2xTesla T4 sm_75; NO ggml rebuild (patches/libs from fastpath run unchanged: llama-src-v1 hooks+traps(fastpath c512529f) applied, llama-build-v1 static); spike updated only (md5 e0fa195f622d0efc77bec078f74b1bca, 231 lines, mmid_hit/mmid_miss two-pass), relinked static --start-group + -lcublasLt",
+  "mode": "memop_fused (spike-reported; T4X2_HOST_CALL_MODE unset)",
+  "runs": [
+    {"run": 1, "exit": 0, "ok": true, "host_call_mode": "memop_fused", "capture_ok": true, "graph_warmup_complete_events": 8, "graph_reuse_events": 4224, "host_syncs_in_meta_split1": 0, "baseline_us": 98.654, "graph_us": 100.578, "host_call_0miss_max_us": 0.000, "host_call_0miss_overhead_us_per_layer": 1.924, "host_call_0miss_overhead_pct": 1.950, "overhead_ok": true, "gpu0_hash": "0d004f9af904a283", "gpu1_hash": "19bb9436f7059022", "shards_distinct": true, "shards_match_cpu": true, "parity_n": 10, "parity_misses": 20, "parity_max_abs": 9.146e-04, "parity_rel_l2": 7.027e-05, "parity_ok": true},
+    {"run": 2, "exit": 2, "ok": false, "host_call_mode": "memop_fused", "capture_ok": true, "graph_warmup_complete_events": 8, "graph_reuse_events": 4224, "host_syncs_in_meta_split1": 0, "baseline_us": 99.336, "graph_us": 103.792, "host_call_0miss_max_us": 0.000, "host_call_0miss_overhead_us_per_layer": 4.456, "host_call_0miss_overhead_pct": 4.486, "overhead_ok": false, "gpu0_hash": "0d004f9af904a283", "gpu1_hash": "19bb9436f7059022", "shards_distinct": true, "shards_match_cpu": true, "parity_n": 10, "parity_misses": 20, "parity_max_abs": 9.146e-04, "parity_rel_l2": 7.027e-05, "parity_ok": true},
+    {"run": 3, "exit": 0, "ok": true, "host_call_mode": "memop_fused", "capture_ok": true, "graph_warmup_complete_events": 8, "graph_reuse_events": 4224, "host_syncs_in_meta_split1": 0, "baseline_us": 93.270, "graph_us": 94.430, "host_call_0miss_max_us": 0.000, "host_call_0miss_overhead_us_per_layer": 1.160, "host_call_0miss_overhead_pct": 1.244, "overhead_ok": true, "gpu0_hash": "0d004f9af904a283", "gpu1_hash": "19bb9436f7059022", "shards_distinct": true, "shards_match_cpu": true, "parity_n": 10, "parity_misses": 20, "parity_max_abs": 9.146e-04, "parity_rel_l2": 7.027e-05, "parity_ok": true}
+  ],
+  "median": {
+    "overhead_us_per_layer": 1.924,
+    "overhead_pct": 1.950,
+    "overhead_ok": true,
+    "evidence_label": "DERIVED"
+  },
+  "gate": {
+    "ok_true_runs": "2/3 (r1 PASS 1.924us/1.950%, r3 PASS 1.160us/1.244%; r2 FAIL pct 4.486% only)",
+    "overhead_us_le_6": "PASS x3 (1.924 / 4.456 / 1.160)",
+    "overhead_pct_le_2": "r1 PASS 1.950 / r2 FAIL 4.486 / r3 PASS 1.244",
+    "all_other_criteria": "PASS x3 (capture, syncs=0, shards, misses=20, abs<=1e-3, rel_l2<=1e-4)"
+  },
+  "nsys": {
+    "rep": "spike_p05b_twopass.nsys-rep",
+    "spike_exit": 2,
+    "spike_overhead_under_nsys": "7.456us / 5.872% (baseline 126.984us, graph 134.440us)",
+    "cudaLaunchHostFunc_calls": 0,
+    "prep_memop_kernels": 0,
+    "spin_poll_kernels": [],
+    "ordering_assign_fill": "adjacent 4/4 (idx 82->83, 90->91, 118->119, 126->127)",
+    "mmid_hit_miss": "mul_mat_vec_q 8 instances (hit+miss per capture compute x4); overlapping_pairs=0 (sequential per-device streams in trace; replay kernels not individually traced except NCCL)",
+    "kernels_top": "ncclDevKernel_AllReduce 2116x avg 40.0us (99.7%); mul_mat_vec_q 8x avg 10.0us; cache_fill 4x avg 15.8us; cache_assign 4x avg 10.0us"
+  },
+  "teardown_vram_mib": [0, 0],
+  "vs_fastpath": "us 6.106/5.366/4.386 -> 1.924/4.456/1.160; pct 6.813/6.216/5.262 -> 1.950/4.486/1.244; ok 0/3 -> 2/3"
+}
