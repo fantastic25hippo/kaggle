@@ -35,6 +35,8 @@ set(T4X2_HW_RING_MIN_MIB "${T4X2_HW_ring_min_mib_RAW}")
 set(T4X2_HW_PINNED_HARD_CAP_MIB "${T4X2_HW_pinned_hard_cap_mib_RAW}")
 set(T4X2_HW_HOST_RAM_CEILING_MIB "${T4X2_HW_host_ram_ceiling_mib_RAW}")
 set(T4X2_HW_HOST_RAM_HEADROOM_MIB "${T4X2_HW_host_ram_headroom_mib_RAW}")
+math(EXPR T4X2_HW_SAFETY_CEILING_MIB
+     "${T4X2_HW_VRAM_PER_GPU_MIB} - ${T4X2_HW_VRAM_SAFETY_HEADROOM_MIB}")
 set(T4X2_GENERATED_HW_HEADER "${CMAKE_CURRENT_BINARY_DIR}/t4x2_hardware_config.hpp")
 configure_file("${CMAKE_CURRENT_SOURCE_DIR}/t4x2_hardware_config.hpp.in"
                "${T4X2_GENERATED_HW_HEADER}" @ONLY)

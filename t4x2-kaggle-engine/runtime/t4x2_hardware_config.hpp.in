@@ -16,4 +16,13 @@ constexpr int64_t kPinnedHardCapMib = @T4X2_HW_PINNED_HARD_CAP_MIB@;
 constexpr int64_t kHostRamCeilingMib = @T4X2_HW_HOST_RAM_CEILING_MIB@;
 constexpr int64_t kHostRamHeadroomMib = @T4X2_HW_HOST_RAM_HEADROOM_MIB@;
 
+// Literal aliases named after the t4x2.json keys, for doc_lint.sh parity
+// checks against configs/hardware/t4x2.json (scripts/doc_lint.sh section 4d).
+constexpr int64_t T4X2_VRAM_PER_GPU_MIB = @T4X2_HW_VRAM_PER_GPU_MIB@;
+constexpr int64_t T4X2_VRAM_SAFETY_HEADROOM_MIB = @T4X2_HW_VRAM_SAFETY_HEADROOM_MIB@;
+constexpr int64_t T4X2_SAFETY_CEILING_MIB = @T4X2_HW_SAFETY_CEILING_MIB@;
+constexpr int64_t T4X2_ENGINE_CAP20_GUARD_MIB = @T4X2_HW_ENGINE_CAP20_GUARD_MIB@;
+constexpr int64_t T4X2_RING_MIN_MIB = @T4X2_HW_RING_MIN_MIB@;
+constexpr int64_t T4X2_PINNED_HARD_CAP_MIB = @T4X2_HW_PINNED_HARD_CAP_MIB@;
+
 } // namespace t4x2::hw

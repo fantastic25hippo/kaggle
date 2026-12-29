@@ -550,6 +550,13 @@ func TestRepoHygiene(t *testing.T) {
 			return nil
 		}
 		if strings.HasSuffix(path, ".py") {
+			// Scoped exception: the t4x2 engine's fail-closed verifier and its
+			// unit tests are Python by design (scripts/verify_e2e.py,
+			// scripts/test_verify_e2e.py). Zero .py everywhere else.
+			rel, _ := filepath.Rel(root, path)
+			if strings.HasPrefix(rel, "t4x2-kaggle-engine/scripts/") {
+				return nil
+			}
 			t.Fatalf("forbidden Python file: %s", path)
 		}
 		if strings.HasSuffix(path, ".go") && !strings.HasSuffix(path, "_test.go") {

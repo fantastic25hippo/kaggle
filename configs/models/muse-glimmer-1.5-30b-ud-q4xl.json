@@ -27,7 +27,7 @@
     "max_n_ctx": 32768,
     "recommended_n_ctx": 32768,
     "default_max_tokens": 16384,
-    "max_vram_per_gpu_mib": 14000
+    "max_vram_per_gpu_mib": 13887
   },
   "capabilities": {
     "reasoning": true,
