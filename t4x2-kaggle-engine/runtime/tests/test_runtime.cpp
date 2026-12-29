@@ -75,7 +75,7 @@ void test_capacity_plans() {
     // 4-cell capacity math assertions against DESIGN.md (model names are never
     // referenced from runtime/; descriptors are located by topology/order only).
     const ArchDescriptor & chunked = model_by_expert_count(512);  // model A
-    const ArchDescriptor & delta   = model_by_expert_count(128);  // model B
+    const ArchDescriptor & delta   = model_by_expert_count(256);  // model B
 
     CapacityConfig full;
     full.cap_vram_mib = 0;
@@ -148,7 +148,7 @@ void test_spill_set_rejection() {
                  "validate_spill_set rejects non-routed cold pool entry");
 
     // Ring bounds: >3072 MiB hard reject, default in 1024-1536.
-    ArchDescriptor d3 = model_by_expert_count(128);
+    ArchDescriptor d3 = model_by_expert_count(256);
     CapacityConfig bad_ring = cfg;
     bad_ring.ring_mib = 3073;
     expect_throw([&] { CapacityPlanner::plan(d3, bad_ring); }, "capacity planner rejects ring >3072");
