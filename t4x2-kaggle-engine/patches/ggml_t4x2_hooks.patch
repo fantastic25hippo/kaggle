@@ -1,3 +1,16 @@
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 1c5cdf0..10df3bc 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -2877,7 +2877,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+         }
+     ).set_env("LLAMA_ARG_N_CPU_MOE"));
+     add_opt(common_arg(
+-        {"--moe-cache-mib"}, "N",
++        {"--moe-cache-mib", "--moe-cache-size"}, "N",
+         "GPU cache size in MiB for the MoE experts kept in the CPU. with multiple GPUs, it is split among them like the layers (--tensor-split) (default: 0, disabled)",
+         [](common_params & params, int value) {
+             if (value < 0) {
 diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
 index bfd0b65..f3fb8d7 100644
 --- a/src/llama-arch.cpp
@@ -19,17 +32,6 @@ index bfd0b65..f3fb8d7 100644
          case LLM_ARCH_MELLUM: // [TAG_MOE_AMAX_SCALE]
          case LLM_ARCH_FLINT:  // [TAG_MOE_AMAX_SCALE]
          case LLM_ARCH_LAGUNA: // [TAG_MOE_AMAX_SCALE]
-diff --git a/common/arg.cpp b/common/arg.cpp
---- a/common/arg.cpp
-+++ b/common/arg.cpp
-@@ -2878,6 +2878,6 @@ static void common_params_parser_init(common_params & params, llama_example ex,
-     ).set_env("LLAMA_ARG_N_CPU_MOE"));
-     add_opt(common_arg(
--        {"--moe-cache-mib"}, "N",
-+        {"--moe-cache-mib", "--moe-cache-size"}, "N",
-         "GPU cache size in MiB for the MoE experts kept in the CPU. with multiple GPUs, it is split among them like the layers (--tensor-split) (default: 0, disabled)",
-         [](common_params & params, int value) {
-             if (value < 0) {
 diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
 index 43d001b..60efb5e 100644
 --- a/src/llama-model-loader.cpp
@@ -102,7 +104,7 @@ index 43d001b..60efb5e 100644
                      const uint8_t * data = read_dst + pad;
                      ggml_backend_tensor_set(cur, data, 0, n_size);
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index 8a6bc72..d21b719 100644
+index 8a6bc72..0a43212 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
 @@ -454,6 +454,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
@@ -113,7 +115,7 @@ index 8a6bc72..d21b719 100644
  
      // a per-output-channel scale indexes the weight's ne[1], so it splits on ne[0] to match
      if (tensor_name.size() >= 6 && tensor_name.compare(tensor_name.size() - 6, 6, ".scale") == 0) {
-@@ -601,6 +602,79 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
+@@ -601,6 +602,80 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
              // aliased cache slots cannot satisfy the meta-split invariants, so replicate all tensors
              return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, tensor, 0, 0};
          }
@@ -185,7 +187,8 @@ index 8a6bc72..d21b719 100644
 +                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0);
 +            }
 +            if (tensor_name == "output.weight") {
-+                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1);
++                // T4X2 H1: mirror the LM head so t_logits never depends on split-vocab gathering parity
++                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
 +            }
 +            // token_embd row-lookup table and all remaining small tensors: mirrored
 +            return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
@@ -193,7 +196,7 @@ index 8a6bc72..d21b719 100644
          if (is_dsv4) {
              if (std::regex_match(tensor_name, pattern_kv_cache) ||
                      std::regex_match(tensor_name, pattern_dsv4_state)) {
-@@ -889,6 +963,31 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
+@@ -889,6 +964,31 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
  
      auto get_split_granularity = [&](int64_t blck_size, uint32_t il, const std::vector<std::pair<int64_t, uint32_t>> & segments) -> std::vector<int64_t> {
          // for better performance it may make sense to round up blck_size to a higher power of 2 so that more efficient kernels can be used
@@ -226,7 +229,7 @@ index 8a6bc72..d21b719 100644
              // KDA, each device holds whole heads
              const int64_t head_dim        = hparams.n_embd_head_kda;
 diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
-index 20d6ce0..d753d01 100644
+index 20d6ce0..175a7e8 100644
 --- a/src/llama-moe-cache.cpp
 +++ b/src/llama-moe-cache.cpp
 @@ -30,6 +30,7 @@
@@ -237,7 +240,19 @@ index 20d6ce0..d753d01 100644
  #include <unistd.h>
  #elif defined(__APPLE__)
  #include <fcntl.h>
-@@ -633,6 +634,25 @@ struct moe_cache_reader {
+@@ -600,6 +601,11 @@ struct moe_cache_reader {
+     bool   stop    = false;
+ 
+     moe_cache_reader(const llama_model & model, const std::vector<ggml_backend_t> & backends) {
++        const char * env_t4x2_disable_direct = std::getenv("T4X2_DISABLE_DIRECT_IO");
++        if (env_t4x2_disable_direct != nullptr && *env_t4x2_disable_direct != '\0' && std::atoi(env_t4x2_disable_direct) == 1) {
++            LLAMA_LOG_WARN("%s: direct I/O disabled by T4X2_DISABLE_DIRECT_IO=1, the experts are read through mmap\n", __func__);
++            return;
++        }
+ #if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
+         size_t align_max = 1;
+         for (const auto & m : model.get_mappings()) {
+@@ -633,6 +639,25 @@ struct moe_cache_reader {
              LLAMA_LOG_WARN("%s: the experts are not mmap'd from the model files, direct I/O is not used\n", __func__);
              return;
          }
@@ -263,7 +278,7 @@ index 20d6ce0..d753d01 100644
          for (ggml_backend_t backend : backends) {
              ggml_backend_dev_t dev = ggml_backend_get_device(backend);
              ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(dev);
-@@ -644,7 +664,7 @@ struct moe_cache_reader {
+@@ -644,7 +669,7 @@ struct moe_cache_reader {
                  pad  = align_max;
              }
  #endif
@@ -272,7 +287,7 @@ index 20d6ce0..d753d01 100644
              uint8_t * base = buf ? (uint8_t *) ggml_backend_buffer_get_base(buf.get()) : nullptr;
              if (base != nullptr && pad > 0) {
                  base = (uint8_t *) GGML_PAD((uintptr_t) base, align_max);
-@@ -655,14 +675,14 @@ struct moe_cache_reader {
+@@ -655,14 +680,14 @@ struct moe_cache_reader {
              }
              stage & st = stages[backend];
              st.buf = std::move(buf);
@@ -289,7 +304,7 @@ index 20d6ce0..d753d01 100644
  #else
          GGML_UNUSED(model);
          GGML_UNUSED(backends);
-@@ -764,6 +784,14 @@ struct moe_cache_reader {
+@@ -764,6 +789,14 @@ struct moe_cache_reader {
              const piece p = pieces[i];
              lock.unlock();
              const bool res = read_piece(p);
@@ -304,7 +319,55 @@ index 20d6ce0..d753d01 100644
              lock.lock();
              state[i] = res ? 1 : 2;
              cv_done.notify_all();
-@@ -1096,6 +1124,9 @@ struct llama_moe_cache::impl {
+@@ -962,6 +995,39 @@ struct moe_cache_pins {
+         ggml_backend_dev_memory(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), &ram_free, &ram_total);
+         const size_t margin = 4ull*1024*1024*1024;
+         size_t budget       = ram_total/2 > margin ? ram_total/2 - margin : 0;
++        // T4X2 C4a: Kaggle's CUDA pinned ceiling is 4096 MiB. Default pin cap is 2048 MiB when
++        // T4X2_MOE_CACHE_ENABLE=1, overridable via T4X2_PIN_CAP_MIB, and always clamped so that
++        // pin_cap_mib + T4X2_RING_MIB <= 3072 MiB (hard safety margin below 4096 MiB).
++        {
++            const char * env_cache = std::getenv("T4X2_MOE_CACHE_ENABLE");
++            const bool t4x2_cache_enabled = env_cache != nullptr && *env_cache != '\0' && std::atoi(env_cache) != 0;
++            const char * env_pin_cap = std::getenv("T4X2_PIN_CAP_MIB");
++            const bool has_pin_cap = env_pin_cap != nullptr && *env_pin_cap != '\0';
++            if (t4x2_cache_enabled || has_pin_cap) {
++                size_t ring_mib = 0;
++                const char * env_ring = std::getenv("T4X2_RING_MIB");
++                if (env_ring != nullptr && *env_ring != '\0') {
++                    const long r = std::atol(env_ring);
++                    if (r > 0) {
++                        ring_mib = (size_t) r;
++                    }
++                }
++                size_t pin_cap_mib = t4x2_cache_enabled ? 2048 : 0;
++                if (has_pin_cap) {
++                    const long p = std::atol(env_pin_cap);
++                    pin_cap_mib = p > 0 ? (size_t) p : 0;
++                }
++                const size_t hard_total_mib = 3072;
++                const size_t max_pin_mib = hard_total_mib > ring_mib ? hard_total_mib - ring_mib : 0;
++                if (pin_cap_mib > max_pin_mib) {
++                    pin_cap_mib = max_pin_mib;
++                }
++                const size_t pin_cap = pin_cap_mib*1024ull*1024ull;
++                budget = std::min(budget, pin_cap);
++                LLAMA_LOG_INFO("%s: T4X2 pin cap = %zu MiB (ring %zu MiB, pin+ring <= %zu MiB)\n",
++                    __func__, pin_cap_mib, ring_mib, hard_total_mib);
++            }
++        }
+ #ifdef _WIN32
+         size_t n_dev = 0;
+         for (const auto & d : model.devices) {
+@@ -1024,6 +1090,7 @@ struct llama_moe_cache::impl {
+     struct device {
+         ggml_backend_t backend;
+         ggml_backend_buffer_type_t buft;
++        int32_t phys = 0; // physical GPU backend ordinal (not group id)
+         size_t host_bytes = 0; // host experts of the layers it caches
+         double split = 0.0;    // share of the budget
+ 
+@@ -1096,6 +1163,9 @@ struct llama_moe_cache::impl {
          size_t misses = 0;
          size_t cpu    = 0; // misses computed on the CPU
          size_t bytes  = 0;
@@ -314,20 +377,20 @@ index 20d6ce0..d753d01 100644
      };
  
      static constexpr int64_t max_batch = 32;
-@@ -1105,6 +1136,12 @@ struct llama_moe_cache::impl {
+@@ -1105,6 +1175,12 @@ struct llama_moe_cache::impl {
  
      int32_t n_expert_used;
  
 +    // T4X2: dual-GPU tiered cache telemetry and env controls.
 +    bool t4x2_enable = true;
 +    bool t4x2_obs    = false;
-+    uint64_t t4x2_gpu_hits[4]     = {};
-+    uint64_t t4x2_gpu_accesses[4] = {};
++    uint64_t t4x2_gpu_hits[16]     = {};
++    uint64_t t4x2_gpu_accesses[16] = {};
 +
      stats stats_small; // up to 8 tokens per ubatch
      stats stats_large;
      stats stats_copy;  // experts copied from the cache for large batches
-@@ -1220,6 +1257,20 @@ struct llama_moe_cache::impl {
+@@ -1220,12 +1296,27 @@ struct llama_moe_cache::impl {
      impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
              n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)),
              n_layer_main((int32_t) model.hparams.n_layer()) {
@@ -348,16 +411,57 @@ index 20d6ce0..d753d01 100644
          for (size_t i = 0; i < backends.size(); ++i) {
              const auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(backends[i]));
              if (dev_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
-@@ -1619,7 +1670,7 @@ struct llama_moe_cache::impl {
-                 LLAMA_LOG_INFO("%s: %.2f GiB of %smmap'd host experts, %.2f GiB of memory available, direct I/O %s%s\n", __func__,
+                 auto & d = devices.emplace_back();
+                 d.backend = backends[i];
+                 d.buft    = bufts[i];
++                d.phys    = (int32_t) devices.size() - 1;
+             }
+         }
+         if (devices.empty()) {
+@@ -1604,6 +1695,8 @@ struct llama_moe_cache::impl {
+             }
+             if (mapped > 0) {
+                 const char * env_direct_io = getenv("LLAMA_MOE_CACHE_DIRECT_IO");
++                const char * env_t4x2_disable_direct = getenv("T4X2_DISABLE_DIRECT_IO");
++                const bool t4x2_disable_direct = env_t4x2_disable_direct != nullptr && *env_t4x2_disable_direct != '\0' && atoi(env_t4x2_disable_direct) == 1;
+                 const size_t mem_after     = llama_moe_cache_mem_available();
+                 size_t mem_avail = mem_after;
+                 if (mem_after > 0) {
+@@ -1612,14 +1705,18 @@ struct llama_moe_cache::impl {
+                     const size_t deferred = newly_pinned > dropped ? newly_pinned - dropped : 0;
+                     mem_avail = mem_after > deferred ? mem_after - deferred : 0;
+                 }
+-                bool direct_io = mem_after > 0 && (double) mapped > 1.2*(double) mem_avail;
++                bool direct_io = !t4x2_disable_direct && mem_after > 0 && (double) mapped > 1.2*(double) mem_avail;
+                 if (env_direct_io != nullptr && *env_direct_io != '\0') {
+-                    direct_io = atoi(env_direct_io) != 0;
++                    direct_io = !t4x2_disable_direct && atoi(env_direct_io) != 0;
+                 }
+-                LLAMA_LOG_INFO("%s: %.2f GiB of %smmap'd host experts, %.2f GiB of memory available, direct I/O %s%s\n", __func__,
++                if (t4x2_disable_direct) {
++                    direct_io = false;
++                }
++                LLAMA_LOG_INFO("%s: %.2f GiB of %smmap'd host experts, %.2f GiB of memory available, direct I/O %s%s%s\n", __func__,
                      mapped/1024.0/1024.0/1024.0, pins.empty() ? "" : "unpinned ", mem_avail/1024.0/1024.0/1024.0, direct_io ? "on" : "off",
-                     env_direct_io != nullptr && *env_direct_io != '\0' ? " (LLAMA_MOE_CACHE_DIRECT_IO)" : "");
+-                    env_direct_io != nullptr && *env_direct_io != '\0' ? " (LLAMA_MOE_CACHE_DIRECT_IO)" : "");
 -                if (direct_io) {
++                    env_direct_io != nullptr && *env_direct_io != '\0' ? " (LLAMA_MOE_CACHE_DIRECT_IO)" : "",
++                    t4x2_disable_direct ? " (T4X2_DISABLE_DIRECT_IO=1)" : "");
 +                if (direct_io && t4x2_enable) {
                      std::vector<ggml_backend_t> cache_backends;
                      for (const device & d : devices) {
                          if (d.host_bytes > 0) {
-@@ -2235,14 +2286,26 @@ struct llama_moe_cache::impl {
+@@ -2127,6 +2224,9 @@ struct llama_moe_cache::impl {
+         if (g.dev.carry != nullptr && !ggml_backend_supports_op(backend, build_assign(ctx.get(), g, g.layers.front(), ids, true))) {
+             return false;
+         }
++        // T4X2 C4a: if the pin cap leaves only a subset of experts pinned (or --no-mmap leaves them
++        // pageable), pins.has(w) is false for the unpinned weights and this returns false, so the
++        // cache cleanly falls back to the host-sync copy() path instead of in-graph fill.
+         for (int32_t il : g.layers) {
+             for (ggml_tensor * w : layers[il].experts) {
+                 // experts either sit in a pinned host buffer, or in mmap'd memory pinned here at load
+@@ -2235,14 +2335,27 @@ struct llama_moe_cache::impl {
          for (const ggml_tensor * t : g.ref) {
              expert_bytes += t->nb[2];
          }
@@ -371,9 +475,10 @@ index 20d6ce0..d753d01 100644
 +        stats_small.bytes  += d_miss*expert_bytes;
 +        stats_small.hit_bytes      += d_hits*expert_bytes;
 +        stats_small.h2d_miss_bytes += d_miss*expert_bytes;
-+        if (g.id >= 0 && g.id < 4) {
-+            t4x2_gpu_hits[g.id]     += d_hits;
-+            t4x2_gpu_accesses[g.id] += d_hits + d_miss;
++        const int32_t t4x2_ord = g.id >= 0 && g.id < (int32_t) devices.size() ? devices[g.id].phys : -1;
++        if (t4x2_ord >= 0 && t4x2_ord < 16) {
++            t4x2_gpu_hits[t4x2_ord]     += d_hits;
++            t4x2_gpu_accesses[t4x2_ord] += d_hits + d_miss;
 +        }
  
          // the device counts the misses that it copied, the host part the others
@@ -381,13 +486,13 @@ index 20d6ce0..d753d01 100644
          stats_small.misses += n_cpu;
          stats_small.cpu    += n_cpu;
 +        stats_small.h2d_miss_bytes += n_cpu*expert_bytes;
-+        if (g.id >= 0 && g.id < 4) {
-+            t4x2_gpu_accesses[g.id] += n_cpu;
++        if (t4x2_ord >= 0 && t4x2_ord < 16) {
++            t4x2_gpu_accesses[t4x2_ord] += n_cpu;
 +        }
  
          g.dev.counts[0] = counts[0];
          g.dev.counts[1] = counts[1];
-@@ -2441,8 +2504,9 @@ struct llama_moe_cache::impl {
+@@ -2441,8 +2554,9 @@ struct llama_moe_cache::impl {
          ggml_backend_view_init(dst_view);
          ggml_backend_tensor_copy_async(backend, backend, src_view, dst_view);
  
@@ -399,7 +504,7 @@ index 20d6ce0..d753d01 100644
  
          return n;
      }
-@@ -2525,11 +2589,14 @@ struct llama_moe_cache::impl {
+@@ -2525,11 +2639,14 @@ struct llama_moe_cache::impl {
          }
  
          // upload the missing experts, consecutive experts going to consecutive slots are uploaded together
@@ -414,7 +519,7 @@ index 20d6ce0..d753d01 100644
              const bool use_reader    = reader && !pins.has(w);
              for (size_t i = 0; i < fills.size();) {
                  size_t n = 1;
-@@ -2563,12 +2630,20 @@ struct llama_moe_cache::impl {
+@@ -2563,12 +2680,21 @@ struct llama_moe_cache::impl {
              reader->upload(backend, uploads);
              uploads.clear();
          }
@@ -428,30 +533,43 @@ index 20d6ce0..d753d01 100644
 +        st.hit_bytes      += hit_bytes;
 +        st.h2d_miss_bytes += bytes;
 +        st.exposed_h2d_ms += t4x2_upload_ms;
-+        if (g.id >= 0 && g.id < 4) {
-+            t4x2_gpu_hits[g.id]     += n_hit;
-+            t4x2_gpu_accesses[g.id] += n_hit + fills.size() + cpu.size();
++        const int32_t t4x2_ord = g.id >= 0 && g.id < (int32_t) devices.size() ? devices[g.id].phys : -1;
++        if (t4x2_ord >= 0 && t4x2_ord < 16) {
++            t4x2_gpu_hits[t4x2_ord]     += n_hit;
++            t4x2_gpu_accesses[t4x2_ord] += n_hit + fills.size() + cpu.size();
 +        }
  
          // the next copy synchronizes the backend before it changes the slot map again
          ggml_backend_tensor_set_async(backend, dst, l.slot_map->data, 0, ggml_nbytes(l.slot_map));
-@@ -2990,6 +3065,31 @@ struct llama_moe_cache::impl {
+@@ -2990,6 +3116,51 @@ struct llama_moe_cache::impl {
                      groups[d.borrow.ig].layers.size(), groups[d.borrow.ig].n_slots, (long long) d.n_fill);
              }
          }
 +        if (t4x2_obs) {
-+            const size_t hits      = stats_small.hits + stats_large.hits + stats_copy.hits;
-+            const size_t misses    = stats_small.misses + stats_large.misses;
-+            const size_t hit_bytes = stats_small.hit_bytes + stats_large.hit_bytes + stats_copy.hit_bytes;
-+            const size_t miss_bytes = stats_small.h2d_miss_bytes + stats_large.h2d_miss_bytes + stats_copy.bytes;
-+            const size_t total_bytes = hit_bytes + miss_bytes;
-+            const double hit_pct_bytes = total_bytes > 0 ? 100.0 * (double) hit_bytes / (double) total_bytes : 0.0;
-+            const double exposed_ms = stats_small.exposed_h2d_ms + stats_large.exposed_h2d_ms;
++            // T4X2 C5: separate tg (ubatch <= 8 tokens) and pp (ubatch > 8 tokens) counters.
++            // stats_copy tracks GPU-to-GPU cache hits and is NEVER an H2D miss.
++            const size_t tg_hits       = stats_small.hits;
++            const size_t tg_misses     = stats_small.misses;
++            const size_t tg_miss_bytes = stats_small.h2d_miss_bytes;
++            const size_t pp_hits       = stats_large.hits;
++            const size_t pp_misses     = stats_large.misses;
++            const size_t pp_miss_bytes = stats_large.h2d_miss_bytes;
++            const size_t global_hits   = stats_small.hits + stats_large.hits + stats_copy.hits;
++            const size_t global_misses = stats_small.misses + stats_large.misses;
++            const size_t h2d_miss_bytes = stats_small.h2d_miss_bytes + stats_large.h2d_miss_bytes;
++            const size_t hit_bytes     = stats_small.hit_bytes + stats_large.hit_bytes + stats_copy.hit_bytes;
++            const size_t total_count   = global_hits + global_misses;
++            const size_t total_bytes   = hit_bytes + h2d_miss_bytes;
++            const double global_hit_pct_count = total_count > 0 ? 100.0 * (double) global_hits / (double) total_count : 0.0;
++            const double global_hit_pct_bytes = total_bytes > 0 ? 100.0 * (double) hit_bytes / (double) total_bytes : 0.0;
++            const size_t cpu_experts   = stats_small.cpu + stats_large.cpu;
++            const double exposed_ms    = stats_small.exposed_h2d_ms + stats_large.exposed_h2d_ms;
 +            char per_gpu[256] = {};
 +            size_t off = 0;
-+            for (size_t i = 0; i < devices.size() && i < 4; ++i) {
-+                const double pct = t4x2_gpu_accesses[i] > 0
-+                    ? 100.0 * (double) t4x2_gpu_hits[i] / (double) t4x2_gpu_accesses[i]
++            for (size_t i = 0; i < devices.size() && i < 16 && off < sizeof(per_gpu); ++i) {
++                const size_t ord = (size_t) devices[i].phys;
++                const double pct = ord < 16 && t4x2_gpu_accesses[ord] > 0
++                    ? 100.0 * (double) t4x2_gpu_hits[ord] / (double) t4x2_gpu_accesses[ord]
 +                    : 0.0;
 +                const int n = snprintf(per_gpu + off, sizeof(per_gpu) - off, "%s%.2f", i == 0 ? "" : ",", pct);
 +                if (n < 0 || (size_t) n >= sizeof(per_gpu) - off) {
@@ -459,10 +577,18 @@ index 20d6ce0..d753d01 100644
 +                }
 +                off += (size_t) n;
 +            }
-+            LLAMA_LOG_INFO("T4X2_OBS_MOE {\"global_hit_count\":%zu,\"global_hit_bytes\":%zu,"
-+                "\"global_hit_pct_bytes\":%.2f,\"per_gpu_hit_pct\":[%s],\"h2d_miss_bytes\":%zu,"
-+                "\"exposed_h2d_ms\":%.3f}\n",
-+                hits, hit_bytes, hit_pct_bytes, per_gpu, miss_bytes, exposed_ms);
++            LLAMA_LOG_INFO("T4X2_OBS_MOE {\"tg_hits\":%zu,\"tg_misses\":%zu,\"tg_miss_bytes\":%zu,"
++                "\"pp_hits\":%zu,\"pp_misses\":%zu,\"pp_miss_bytes\":%zu,"
++                "\"global_hits\":%zu,\"global_misses\":%zu,"
++                "\"global_hit_pct_count\":%.2f,\"global_hit_pct_bytes\":%.2f,"
++                "\"per_gpu_hit_pct\":[%s],\"h2d_miss_bytes\":%zu,"
++                "\"cpu_experts\":%zu,\"exposed_h2d_ms\":%.3f}\n",
++                tg_hits, tg_misses, tg_miss_bytes,
++                pp_hits, pp_misses, pp_miss_bytes,
++                global_hits, global_misses,
++                global_hit_pct_count, global_hit_pct_bytes,
++                per_gpu, h2d_miss_bytes, cpu_experts, exposed_ms);
++            std::fflush(stderr);
 +        }
      }
  };

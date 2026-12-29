@@ -36,7 +36,7 @@ ArchDescriptor make_nemochonk_descriptor() {
     d.experts.n_moe_layer = 28;
     d.experts.n_dense_layer = 4; // blocks 0,1,38,39
     d.experts.n_expert = 512;
-    d.experts.n_expert_used = 8;
+    d.experts.n_expert_used = 10; // measured GGUF: 40 blocks, 512 experts, top-10
     d.experts.n_shared_expert = 1;
 
     d.tp_ep.tp_degree = 2;

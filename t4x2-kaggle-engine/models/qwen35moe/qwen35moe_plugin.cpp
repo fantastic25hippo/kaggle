@@ -30,7 +30,7 @@ ArchDescriptor make_qwen35moe_descriptor() {
     d.experts.n_sparse_attn_layer = 0;
     d.experts.n_moe_layer = 40;
     d.experts.n_dense_layer = 0;
-    d.experts.n_expert = 128;
+    d.experts.n_expert = 256; // measured GGUF: 40 blocks, 256 experts, top-8
     d.experts.n_expert_used = 8;
     d.experts.n_shared_expert = 1;
 
@@ -118,11 +118,11 @@ ArchDescriptor make_qwen35moe_descriptor() {
     add("blk.3.attn_k_norm.weight", {256}, "F32", ResidencyClass::TrunkResident, TpRule::Mirror);
 
     add("blk.0.ffn_norm.weight", {2048}, "F32", ResidencyClass::TrunkResident, TpRule::Mirror);
-    add("blk.0.ffn_gate_inp.weight", {2048, 128}, "F32", ResidencyClass::TrunkResident, TpRule::Mirror);
-    add("blk.0.ffn_exp_probs_b.bias", {128}, "F32", ResidencyClass::TrunkResident, TpRule::Mirror);
-    add("blk.0.ffn_gate_up_exps.weight", {2048, 1024, 128}, "Q4_K",
+    add("blk.0.ffn_gate_inp.weight", {2048, 256}, "F32", ResidencyClass::TrunkResident, TpRule::Mirror);
+    add("blk.0.ffn_exp_probs_b.bias", {256}, "F32", ResidencyClass::TrunkResident, TpRule::Mirror);
+    add("blk.0.ffn_gate_up_exps.weight", {2048, 1024, 256}, "Q4_K",
         ResidencyClass::ColdExpertStreamable, TpRule::EpWholeExpert, true, true);
-    add("blk.0.ffn_down_exps.weight", {512, 2048, 128}, "Q4_K",
+    add("blk.0.ffn_down_exps.weight", {512, 2048, 256}, "Q4_K",
         ResidencyClass::ColdExpertStreamable, TpRule::EpWholeExpert, true, true);
     add("blk.0.ffn_gate_shexp.weight", {2048, 512}, "Q4_K", ResidencyClass::TrunkResident, TpRule::SplitAxis1);
     add("blk.0.ffn_up_shexp.weight", {2048, 512}, "Q4_K", ResidencyClass::TrunkResident, TpRule::SplitAxis1);

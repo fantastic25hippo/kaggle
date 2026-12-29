@@ -51,6 +51,8 @@ void test_qwen_descriptor() {
     check(d.tp_ep.allreduce_per_block <= 2 && d.tp_ep.gdp_allreduce_per_block == 0,
           "qwen35moe AllReduce budget");
     check(d.experts.n_layer == 40, "qwen35moe 40 blocks");
+    check(d.experts.n_expert == 256 && d.experts.n_expert_used == 8,
+          "qwen35moe measured 256 experts top-8");
 
     const TensorSpec * qkv = find_tensor(d, "blk.0.attn_qkv.weight");
     check(qkv != nullptr && qkv->residency == ResidencyClass::TrunkResident &&
@@ -85,8 +87,9 @@ void test_nemochonk_descriptor() {
     check(d.tp_ep.allreduce_per_block <= 2 && d.tp_ep.gdp_allreduce_per_block == 0,
           "nemochonk <=2 AllReduce/block and 0 GDP AllReduce");
     check(d.experts.n_layer == 40 && d.experts.n_recurrent_layer == 32 &&
-              d.experts.n_sparse_attn_layer == 8 && d.experts.n_expert == 512,
-          "nemochonk topology 40/32/8/512");
+              d.experts.n_sparse_attn_layer == 8 && d.experts.n_expert == 512 &&
+              d.experts.n_expert_used == 10,
+          "nemochonk topology 40/32/8/512 top-10");
     check(d.state.dsa_top_k == 2048 && d.state.hc_streams == 3,
           "nemochonk DSA top-2048 and 3-way hyper-connections");
     check(d.state.conv_width == 4, "nemochonk GDP conv kernel 4");
