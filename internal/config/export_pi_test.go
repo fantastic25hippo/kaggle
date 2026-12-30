@@ -25,7 +25,7 @@ func TestExportPiProviderSynthetic(t *testing.T) {
 		"id":                       "hw-a",
 		"arch":                     "sm_75",
 		"gpu_count":                2,
-		"vram_per_gpu_mib":         15360,
+		"vram_per_gpu_mib":         14911,
 		"vram_safety_headroom_mib": 1024,
 		"tdp_w":                    70,
 		"idle_vram_tolerance_mib":  256,
@@ -72,7 +72,7 @@ func TestExportPiProviderSynthetic(t *testing.T) {
 		"tool_call_max_tokens":     512,
 		"min_tool_parity":          "10/10",
 		"min_soak_turns":           20,
-		"experimental_vram_bar_mib": 14000,
+		"experimental_vram_bar_mib": 13887,
 	})
 	mkModel := func(id, name, status string, ctx, maxTok int) map[string]any {
 		return map[string]any{
@@ -95,7 +95,7 @@ func TestExportPiProviderSynthetic(t *testing.T) {
 				"max_n_ctx":            ctx,
 				"recommended_n_ctx":    ctx,
 				"default_max_tokens":   maxTok,
-				"max_vram_per_gpu_mib": 14000,
+				"max_vram_per_gpu_mib": 13887,
 			},
 			"capabilities": map[string]any{
 				"reasoning":    true,

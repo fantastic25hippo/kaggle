@@ -163,6 +163,127 @@ void WaterfallTracker::set_moe_obs_snapshot(StepPhase phase, uint64_t hit_count,
   s.per_gpu_hit_count[1] = static_cast<uint64_t>(std::llround(std::max(0.0, per_gpu1) * 100.0));
 }
 
+namespace {
+
+void emit_live_counters(JsonObject& j, const CachePhaseStats& s) {
+  j.boolean("counters_wired", s.counters_wired);
+  if (s.has_sync_counter) j.u64("sync_counter", s.sync_counter); else j.null("sync_counter");
+  if (s.has_graph_recapture_count) j.u64("graph_recapture_count", s.graph_recapture_count);
+  else j.null("graph_recapture_count");
+  if (s.has_spilled_expert_cpu_fallback_count)
+    j.u64("spilled_expert_cpu_fallback_count", s.spilled_expert_cpu_fallback_count);
+  else j.null("spilled_expert_cpu_fallback_count");
+  if (s.has_hot_eviction_on_miss_count)
+    j.u64("hot_eviction_on_miss_count", s.hot_eviction_on_miss_count);
+  else j.null("hot_eviction_on_miss_count");
+  if (s.has_exposed_h2d_ms) j.dbl("exposed_h2d_ms", s.exposed_h2d_ms);
+  else j.null("exposed_h2d_ms");
+  if (s.has_sched_copy_misses) {
+    j.u64("sched_copy_misses", s.sched_copy_misses)
+        .u64("sched_copy_miss_bytes", s.sched_copy_miss_bytes);
+  } else {
+    j.null("sched_copy_misses").null("sched_copy_miss_bytes");
+  }
+  if (s.has_gguf_fd_closed) j.boolean("gguf_fd_closed", s.gguf_fd_closed);
+  else j.null("gguf_fd_closed");
+  if (s.has_gguf_post_boot_read_bytes)
+    j.u64("gguf_post_boot_read_bytes", s.gguf_post_boot_read_bytes);
+  else j.null("gguf_post_boot_read_bytes");
+}
+
+}  // namespace
+
+void WaterfallTracker::set_live_counters(StepPhase phase, uint64_t sync_counter,
+                                         uint64_t graph_recapture_count,
+                                         uint64_t spilled_expert_cpu_fallback_count,
+                                         uint64_t hot_eviction_on_miss_count,
+                                         double exposed_h2d_ms, uint64_t sched_copy_misses,
+                                         uint64_t sched_copy_miss_bytes, bool gguf_fd_closed,
+                                         uint64_t gguf_post_boot_read_bytes) {
+  CachePhaseStats& s = cache_[static_cast<int>(phase)];
+  s.sync_counter = sync_counter;
+  s.has_sync_counter = true;
+  s.graph_recapture_count = graph_recapture_count;
+  s.has_graph_recapture_count = true;
+  s.spilled_expert_cpu_fallback_count = spilled_expert_cpu_fallback_count;
+  s.has_spilled_expert_cpu_fallback_count = true;
+  s.hot_eviction_on_miss_count = hot_eviction_on_miss_count;
+  s.has_hot_eviction_on_miss_count = true;
+  s.exposed_h2d_ms = exposed_h2d_ms;
+  s.has_exposed_h2d_ms = true;
+  s.sched_copy_misses = sched_copy_misses;
+  s.sched_copy_miss_bytes = sched_copy_miss_bytes;
+  s.has_sched_copy_misses = true;
+  s.gguf_fd_closed = gguf_fd_closed;
+  s.has_gguf_fd_closed = true;
+  s.gguf_post_boot_read_bytes = gguf_post_boot_read_bytes;
+  s.has_gguf_post_boot_read_bytes = true;
+  s.counters_wired = true;
+}
+
+bool WaterfallTracker::apply_t4x2_obs_moe(const std::string& line) {
+  size_t pos = line.find('{');
+  if (pos == std::string::npos) return false;
+  JsonValue root;
+  size_t consumed = 0;
+  std::string err;
+  if (!parse_json_prefix(line, pos, &root, &consumed, &err)) return false;
+  if (root.type != JsonValue::Type::Object) return false;
+
+  auto apply_phase = [&](StepPhase phase, const char* hits_key, const char* misses_key,
+                         const char* miss_bytes_key) {
+    CachePhaseStats& s = cache_[static_cast<int>(phase)];
+    uint64_t hits = 0, misses = 0, miss_bytes = 0;
+    const bool has_hits = root.get_u64(hits_key, &hits);
+    const bool has_misses = root.get_u64(misses_key, &misses);
+    if (has_hits) s.expert_hit_count = hits;
+    if (has_hits && has_misses) s.expert_access_count = hits + misses;
+    if (root.get_u64(miss_bytes_key, &miss_bytes)) s.h2d_miss_bytes = miss_bytes;
+  };
+  apply_phase(StepPhase::TG, "tg_hits", "tg_misses", "tg_miss_bytes");
+  apply_phase(StepPhase::PP, "pp_hits", "pp_misses", "pp_miss_bytes");
+
+  uint64_t sync_counter = 0, graph_recapture = 0, spilled = 0, hot_eviction = 0;
+  const bool has_sync = root.get_u64("sync_counter", &sync_counter);
+  const bool has_graph = root.get_u64("graph_recapture_count", &graph_recapture);
+  const bool has_spilled = root.get_u64("spilled_expert_cpu_fallback_count", &spilled);
+  const bool has_hot = root.get_u64("hot_eviction_on_miss_count", &hot_eviction);
+  double exposed_ms = 0.0;
+  const bool has_exposed = root.get_double("exposed_h2d_ms", &exposed_ms);
+  uint64_t sched_misses = 0, sched_miss_bytes = 0;
+  const bool has_sched = root.get_u64("sched_copy_misses", &sched_misses);
+  root.get_u64("sched_copy_miss_bytes", &sched_miss_bytes);
+  bool gguf_closed = false;
+  const bool has_closed = root.get_bool("gguf_fd_closed", &gguf_closed);
+  uint64_t gguf_post = 0;
+  const bool has_gguf_post = root.get_u64("gguf_post_boot_read_bytes", &gguf_post);
+
+  for (int pi = 0; pi < 2; ++pi) {
+    CachePhaseStats& s = cache_[pi];
+    if (has_sync) { s.sync_counter = sync_counter; s.has_sync_counter = true; }
+    if (has_graph) { s.graph_recapture_count = graph_recapture; s.has_graph_recapture_count = true; }
+    if (has_spilled) {
+      s.spilled_expert_cpu_fallback_count = spilled;
+      s.has_spilled_expert_cpu_fallback_count = true;
+    }
+    if (has_hot) { s.hot_eviction_on_miss_count = hot_eviction; s.has_hot_eviction_on_miss_count = true; }
+    if (has_exposed) { s.exposed_h2d_ms = exposed_ms; s.has_exposed_h2d_ms = true; }
+    if (has_sched) {
+      s.sched_copy_misses = sched_misses;
+      s.sched_copy_miss_bytes = sched_miss_bytes;
+      s.has_sched_copy_misses = true;
+    }
+    if (has_closed) { s.gguf_fd_closed = gguf_closed; s.has_gguf_fd_closed = true; }
+    if (has_gguf_post) {
+      s.gguf_post_boot_read_bytes = gguf_post;
+      s.has_gguf_post_boot_read_bytes = true;
+    }
+    s.counters_wired = s.has_sync_counter && s.has_graph_recapture_count &&
+                       s.has_spilled_expert_cpu_fallback_count && s.has_hot_eviction_on_miss_count;
+  }
+  return true;
+}
+
 const CachePhaseStats& WaterfallTracker::cache(StepPhase phase) const {
   return cache_[static_cast<int>(phase)];
 }
@@ -220,11 +341,8 @@ JsonObject WaterfallTracker::cache_json(StepPhase phase) const {
       .dbl("global_hit_pct_bytes", hit_pct_bytes(s))
       .dbl_array("per_gpu_hit_pct",
                  {per_gpu_hit_pct(s, 0), per_gpu_hit_pct(s, 1)})
-      .u64("h2d_miss_bytes", s.h2d_miss_bytes)
-      .u64("hot_eviction_on_miss_count", s.hot_eviction_on_miss_count)
-      .u64("spilled_expert_cpu_fallback_count", s.spilled_expert_cpu_fallback_count)
-      .u64("graph_recapture_count", s.graph_recapture_count)
-      .u64("sync_counter", s.sync_counter);
+      .u64("h2d_miss_bytes", s.h2d_miss_bytes);
+  emit_live_counters(j, s);
   return j;
 }
 
@@ -250,11 +368,8 @@ JsonObject WaterfallTracker::to_step_profile_json(StepPhase phase) const {
       .dbl("global_hit_pct_bytes", hit_pct_bytes(s))
       .dbl_array("per_gpu_hit_pct",
                  {per_gpu_hit_pct(s, 0), per_gpu_hit_pct(s, 1)})
-      .u64("h2d_miss_bytes", s.h2d_miss_bytes)
-      .u64("hot_eviction_on_miss_count", s.hot_eviction_on_miss_count)
-      .u64("spilled_expert_cpu_fallback_count", s.spilled_expert_cpu_fallback_count)
-      .u64("graph_recapture_count", s.graph_recapture_count)
-      .u64("sync_counter", s.sync_counter);
+      .u64("h2d_miss_bytes", s.h2d_miss_bytes);
+  emit_live_counters(j, s);
   return j;
 }
 

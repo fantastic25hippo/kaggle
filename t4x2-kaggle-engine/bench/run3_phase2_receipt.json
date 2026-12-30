@@ -1,0 +1,334 @@
+{
+  "schema": "t4x2_run3_phase2_3_receipt_v1",
+  "patch_md5_tp": "c4b2107ce8c12352503fcb5c9dfaa532",
+  "full_cell": {
+    "guard_mib": 13887,
+    "ready": true,
+    "boot_seconds_health_loop": 161,
+    "boot_progress_elapsed_s": {
+      "pct25": 8.7,
+      "pct50": 12.1,
+      "pct75": 15.2,
+      "pct100": 18.5,
+      "read_gb100": 27.86
+    },
+    "boot_split": {
+      "n_slots": 387,
+      "n_hot": 330,
+      "n_stage": 48,
+      "n_cold": 182,
+      "cold_pool_mib": 10139.39,
+      "hot_bank_mib": 10529.37,
+      "used_gpu_mib": 1892.88,
+      "guard_mib": 13887
+    },
+    "pinned_mib": 258.0,
+    "fd_gguf_count": 0,
+    "gguf_fd_closed": 1,
+    "rchar0": 102138211089,
+    "rchar_delta_post_workload": 0,
+    "gguf_post_boot_read_bytes": 0,
+    "peak_vram_mib": {
+      "gpu0": 13511,
+      "gpu1": 13511,
+      "gate_13887": "PASS"
+    },
+    "cgroup": {
+      "anon_bytes": 13105176576,
+      "file_bytes": 2189209600,
+      "oom_kill_delta": 0
+    },
+    "parity": {
+      "prompts": [
+        {
+          "id": "p1_short",
+          "match_prefix64": 64,
+          "first_diff": -1,
+          "margin_at_first_diff_top1_top2": null,
+          "max_abs_lp_diff_prefix64": 0.049597621694641214,
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 6,
+            "prompt_ms": 604.44,
+            "prompt_per_token_ms": 100.74000000000001,
+            "prompt_per_second": 9.926543577526305,
+            "predicted_n": 256,
+            "predicted_ms": 8342.935,
+            "predicted_per_token_ms": 32.71739215686274,
+            "predicted_per_second": 30.564783256731598
+          }
+        },
+        {
+          "id": "p2_math",
+          "match_prefix64": 64,
+          "first_diff": -1,
+          "margin_at_first_diff_top1_top2": null,
+          "max_abs_lp_diff_prefix64": 0.14493453559005742,
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 17,
+            "prompt_ms": 1319.553,
+            "prompt_per_token_ms": 77.62076470588237,
+            "prompt_per_second": 12.883150582053164,
+            "predicted_n": 81,
+            "predicted_ms": 2922.689,
+            "predicted_per_token_ms": 36.5336125,
+            "predicted_per_second": 27.372053612272808
+          }
+        },
+        {
+          "id": "p3_code",
+          "match_prefix64": 64,
+          "first_diff": -1,
+          "margin_at_first_diff_top1_top2": null,
+          "max_abs_lp_diff_prefix64": 0.0259317764920044,
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 25,
+            "prompt_ms": 879.731,
+            "prompt_per_token_ms": 35.18924,
+            "prompt_per_second": 28.417777707049087,
+            "predicted_n": 256,
+            "predicted_ms": 9418.064,
+            "predicted_per_token_ms": 36.93358431372549,
+            "predicted_per_second": 27.075628281990863
+          }
+        }
+      ]
+    },
+    "throughput": {
+      "pp256": {
+        "prompt_n": 302,
+        "prompt_ms": 1769.606,
+        "tok_s": 170.7,
+        "target_350": "FAIL"
+      },
+      "pp1024": {
+        "prompt_n": 1102,
+        "prompt_ms": 4064.516,
+        "tok_s": 271.1,
+        "target_650": "FAIL"
+      },
+      "decode256_pred_ms_per_tok": [
+        31.306,
+        31.168,
+        31.472
+      ],
+      "decode256_tok_s": [
+        31.94,
+        32.08,
+        31.77
+      ],
+      "target_80": "FAIL"
+    },
+    "obs_final": {
+      "hits": 145744,
+      "misses": 43246,
+      "h2d_miss_bytes": 43767889920,
+      "sync_counter": 0,
+      "graph_recapture_count": 0,
+      "spilled_expert_cpu_fallback_count": 0,
+      "hot_eviction_on_miss_count": 0,
+      "exposed_h2d_ms": 0.0,
+      "gguf_fd_closed": 1,
+      "gguf_post_boot_read_bytes": 0
+    },
+    "teardown_vram_mib": [
+      0,
+      0
+    ]
+  },
+  "cap20_cell": {
+    "guard_mib": 9600,
+    "ready": true,
+    "boot_seconds_health_loop": 156,
+    "boot_split": {
+      "n_slots": 224,
+      "n_hot": 176,
+      "n_stage": 48,
+      "n_cold": 336,
+      "cold_pool_mib": 18718.88,
+      "hot_bank_mib": 6239.62,
+      "used_gpu_mib": 1892.88,
+      "guard_mib": 9600
+    },
+    "pinned_mib": 258.0,
+    "fd_gguf_count": 0,
+    "rchar0": 102138210944,
+    "rchar_delta_post_workload": 0,
+    "peak_vram_mib": {
+      "gpu0": 9357,
+      "gpu1": 9357,
+      "gate_9600": "PASS"
+    },
+    "cgroup": {
+      "anon_bytes": 22154018816,
+      "file_bytes": 2181554176,
+      "oom_kill_delta": 0
+    },
+    "parity": {
+      "prompts": [
+        {
+          "id": "p1_short",
+          "match_prefix64": 64,
+          "first_diff": -1,
+          "margin_at_first_diff_top1_top2": null,
+          "max_abs_lp_diff_prefix64": 0.049597621694641214,
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 6,
+            "prompt_ms": 920.36,
+            "prompt_per_token_ms": 153.39333333333335,
+            "prompt_per_second": 6.51918814376983,
+            "predicted_n": 256,
+            "predicted_ms": 9452.523,
+            "predicted_per_token_ms": 37.06871764705882,
+            "predicted_per_second": 26.97692457347102
+          }
+        },
+        {
+          "id": "p2_math",
+          "match_prefix64": 64,
+          "first_diff": -1,
+          "margin_at_first_diff_top1_top2": null,
+          "max_abs_lp_diff_prefix64": 0.14493453559005742,
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 17,
+            "prompt_ms": 1698.39,
+            "prompt_per_token_ms": 99.90529411764706,
+            "prompt_per_second": 10.009479565941861,
+            "predicted_n": 81,
+            "predicted_ms": 3924.695,
+            "predicted_per_token_ms": 49.058687500000005,
+            "predicted_per_second": 20.38374956525284
+          }
+        },
+        {
+          "id": "p3_code",
+          "match_prefix64": 64,
+          "first_diff": -1,
+          "margin_at_first_diff_top1_top2": null,
+          "max_abs_lp_diff_prefix64": 0.0259317764920044,
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 25,
+            "prompt_ms": 1574.45,
+            "prompt_per_token_ms": 62.978,
+            "prompt_per_second": 15.878560767252056,
+            "predicted_n": 256,
+            "predicted_ms": 12960.725,
+            "predicted_per_token_ms": 50.82637254901961,
+            "predicted_per_second": 19.674825289480335
+          }
+        }
+      ]
+    },
+    "throughput": {
+      "pp256_tok_s": 120.7,
+      "pp1024_tok_s": 197.8,
+      "decode256_pred_ms_per_tok": [
+        34.81,
+        34.005,
+        33.876
+      ],
+      "decode256_tok_s": [
+        28.72,
+        29.41,
+        29.52
+      ],
+      "target_60": "FAIL"
+    },
+    "obs_final": {
+      "hits": 243660,
+      "misses": 102078,
+      "h2d_miss_bytes": 103051198464,
+      "sync_counter": 0,
+      "graph_recapture_count": 0,
+      "gguf_fd_closed": 1,
+      "gguf_post_boot_read_bytes": 0
+    },
+    "teardown_vram_mib": [
+      0,
+      0
+    ]
+  },
+  "nsys_full": {
+    "rep": "run3_nsys.nsys-rep",
+    "workload": "pp1024 (prompt_ms=4720.118) + decode128 x2 (predicted_ms 4247.262/4225.724) under nsys, SIGTERM child flush OK",
+    "buckets_full_trace": {
+      "h2d_cachefill_ms": 12378.361,
+      "h2d_cachefill_pct": 62.37,
+      "comm_ms": 3427.833,
+      "comm_pct": 17.27,
+      "compute_ms": 2628.247,
+      "compute_pct": 13.24,
+      "gdn_fa_norm_ms": 508.89,
+      "gdn_fa_norm_pct": 2.56,
+      "residual_other_ms": 903.637,
+      "residual_other_pct": 4.55,
+      "total_gpu_ms": 19846.969
+    },
+    "residual_le_5pct": true,
+    "nccl_allreduce_instances": {
+      "f32": 50928,
+      "bf16": 720,
+      "total": 51648
+    },
+    "ar_per_token_note": "51648 NCCL kernel instances over pp1024+decode256 workload; decode-only AR/token not window-isolated (GAP) — META TP=2 allreduce per split tensor per layer",
+    "cudaGraphLaunch_calls": 48888,
+    "cudaStreamSynchronize_calls_total_api": 15848,
+    "cudaMemcpy2DAsync_calls": 2990,
+    "cudaLaunchHostFunc_calls": 0,
+    "top_kernels": "ncclDevKernel_AllReduce_Sum_f32_RING_LL 50928x avg38.6us (22.6%); bf16 720x avg2.03ms; cache_fill 3808x avg350us (15.3%); gated_delta_net 640x avg571us; mul_mat_q variants ~2.9%",
+    "obs_nsys_boot": {
+      "hits": 25880,
+      "misses": 12058,
+      "h2d_miss_bytes": 12318523392
+    },
+    "teardown_vram_mib": [
+      0,
+      0
+    ]
+  },
+  "gates": {
+    "full_decode>=80": "FAIL (~32 tok/s)",
+    "full_pp1024>=650": "FAIL (271.1)",
+    "full_pp256>=350": "FAIL (170.7)",
+    "cap20_decode>=60": "FAIL (~29.5)",
+    "peak_vram": "PASS both (13511<=13887, 9357<=9600)",
+    "parity": "PASS prefix64 64/64 x3 both cells (p2 EOS at 81 tok)",
+    "fd_closed_rchar0": "PASS both"
+  },
+  "teardown_vram_mib": [
+    0,
+    0
+  ],
+  "evidence_label": "MEASURED",
+  "machine_predicate_evaluation": {
+    "ok": false,
+    "profile": "phase2",
+    "clauses_passed": 3,
+    "clause_results": {
+      "clause1_parity": false,
+      "clause2_zero_post_boot_io": true,
+      "clause3_cgroup_safety": false,
+      "clause4_vram_ledger": false,
+      "clause5_pinned_ceiling": true,
+      "clause6_teardown": true,
+      "clause7_graph_sync": false,
+      "clause8_counters": false,
+      "clause9_throughput": false
+    },
+    "failed_clauses": [
+      "clause1_parity",
+      "clause3_cgroup_safety",
+      "clause4_vram_ledger",
+      "clause7_graph_sync",
+      "clause8_counters",
+      "clause9_throughput"
+    ]
+  },
+  "raw_measured_sub_invariants": "MEASURED live sub-invariants (not clause PASSes): prefix-64 64/64 exact greedy match x3 (len<256 honesty gap vs clause 1), peak VRAM within guard, oom_kill_delta=0, cudaLaunchHostFunc=0 with Phase 0.5b spike 1.924 us/layer measured separately (run1a receipt), f32 AllReduces -57.2% vs Run 3 (run4).",
+  "exposed_h2d_ms_note": "GAP (Run 3/4 binary emitted constant 0/0.000 for exposed_h2d_ms and spilled/hot counters; real counter wiring landed post-Run-4 in t4x2_tp_moe_cache.patch, live re-measure GAP at quota cap)"
+}

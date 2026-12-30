@@ -33,6 +33,9 @@ type Hardware struct {
 	IdleVRAMToleranceMiB  int               `json:"idle_vram_tolerance_mib"`
 	HostRAMCeilingMiB     *int              `json:"host_ram_ceiling_mib"`
 	HostRAMHeadroomMiB    int               `json:"host_ram_headroom_mib"`
+	EngineCap20GuardMiB   int               `json:"engine_cap20_guard_mib,omitempty"`
+	RingMinMiB            int               `json:"ring_min_mib,omitempty"`
+	PinnedHardCapMiB      int               `json:"pinned_hard_cap_mib,omitempty"`
 	PureReadBWGBSPerGPU   float64           `json:"pure_read_bw_gb_s_per_gpu,omitempty"`
 	PureReadBWGBSDual     float64           `json:"pure_read_bw_gb_s_dual,omitempty"`
 	FP16C16FTFLOPSDual    float64           `json:"fp16_c16f_tflops_dual,omitempty"`

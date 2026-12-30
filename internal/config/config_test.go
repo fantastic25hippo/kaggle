@@ -43,7 +43,7 @@ func makeValidConfigsDir(t *testing.T) string {
 		"id":                       "hw-a",
 		"arch":                     "sm_75",
 		"gpu_count":                2,
-		"vram_per_gpu_mib":         15360,
+		"vram_per_gpu_mib":         14911,
 		"vram_safety_headroom_mib": 1024,
 		"tdp_w":                    70,
 		"idle_vram_tolerance_mib":  256,
@@ -109,7 +109,7 @@ func makeValidConfigsDir(t *testing.T) string {
 		"tool_call_max_tokens":      512,
 		"min_tool_parity":           "30/30",
 		"min_soak_turns":            105,
-		"experimental_vram_bar_mib": 14000,
+		"experimental_vram_bar_mib": 13887,
 	})
 	writeJSON(t, filepath.Join(dir, "models", "model-a.json"), map[string]any{
 		"schema_version":     2,
@@ -136,7 +136,7 @@ func makeValidConfigsDir(t *testing.T) string {
 			"max_n_ctx":            65536,
 			"recommended_n_ctx":    16384,
 			"default_max_tokens":   4096,
-			"max_vram_per_gpu_mib": 14000,
+			"max_vram_per_gpu_mib": 13887,
 		},
 		"capabilities": map[string]any{
 			"reasoning":    true,
@@ -206,12 +206,12 @@ func TestLoadValidAndArchiveOption(t *testing.T) {
 	if _, ok := b.Models["model-old"]; ok {
 		t.Fatalf("expected archived model excluded by default")
 	}
-	if got := b.Hardware["hw-a"].SafetyCeilingMiB(); got != 14336 {
-		t.Fatalf("SafetyCeilingMiB=%d, want 14336", got)
+	if got := b.Hardware["hw-a"].SafetyCeilingMiB(); got != 13887 {
+		t.Fatalf("SafetyCeilingMiB=%d, want 13887", got)
 	}
 	safety, bar, err := b.VRAMLimits("hw-a", "suite-a")
-	if err != nil || safety != 14336 || bar != 14000 {
-		t.Fatalf("VRAMLimits=(%d,%d,%v), want (14336,14000,nil)", safety, bar, err)
+	if err != nil || safety != 13887 || bar != 13887 {
+		t.Fatalf("VRAMLimits=(%d,%d,%v), want (13887,13887,nil)", safety, bar, err)
 	}
 
 	bArch, err := config.Load(dir, config.LoadOptions{IncludeArchived: true})
@@ -248,7 +248,7 @@ func TestLoadRejectsUnknownFieldAndBadSchemaVersion(t *testing.T) {
 		"tool_call_max_tokens":      512,
 		"min_tool_parity":           "30/30",
 		"min_soak_turns":            105,
-		"experimental_vram_bar_mib": 14000,
+		"experimental_vram_bar_mib": 13887,
 	})
 	if _, err := config.Load(dir2, config.LoadOptions{}); err == nil {
 		t.Fatalf("expected schema_version error")
@@ -287,7 +287,7 @@ func TestLoadRejectsForeignKeysAndInactiveDefaultModel(t *testing.T) {
 }
 
 func TestLoadRejectsVRAMSafetyCeilingAndBF16AndStderrPipe(t *testing.T) {
-	// Exceeds hardware safety ceiling 14336 MiB
+	// Exceeds hardware safety ceiling 13887 MiB
 	dir := makeValidConfigsDir(t)
 	p := filepath.Join(dir, "models", "model-a.json")
 	raw, _ := os.ReadFile(p)
@@ -295,7 +295,7 @@ func TestLoadRejectsVRAMSafetyCeilingAndBF16AndStderrPipe(t *testing.T) {
 	_ = json.Unmarshal(raw, &m)
 	m["memory_budget"].(map[string]any)["max_vram_per_gpu_mib"] = 14337
 	writeJSON(t, p, m)
-	if _, err := config.Load(dir, config.LoadOptions{}); err == nil || !strings.Contains(err.Error(), "14336") {
+	if _, err := config.Load(dir, config.LoadOptions{}); err == nil || !strings.Contains(err.Error(), "13887") {
 		t.Fatalf("expected VRAM ceiling error, got: %v", err)
 	}
 

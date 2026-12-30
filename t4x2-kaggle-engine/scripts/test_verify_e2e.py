@@ -2,6 +2,7 @@
 """Fast local unit tests for verify_e2e.py (no GPU / no llama-server needed)."""
 from __future__ import annotations
 
+import copy
 import json
 import math
 import os
@@ -9,6 +10,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import unittest.mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -140,7 +142,7 @@ class HttpCompletionTests(unittest.TestCase):
             self.assertEqual(sent["body"]["temperature"], 0)
             self.assertEqual(sent["body"]["top_k"], 1)
             self.assertEqual(sent["body"]["seed"], 42)
-            self.assertEqual(sent["body"]["n_probs"], 1)
+            self.assertEqual(sent["body"]["n_probs"], 2)
             self.assertIs(sent["body"]["cache_prompt"], False)
         self.assertEqual(res["tokens"], [11, 22, 33])
         self.assertEqual(res["chosen_logprobs"], [-0.1, -0.2, -0.3])
@@ -456,7 +458,8 @@ class MoeAndRooflineTests(unittest.TestCase):
         self.assertTrue(phys_q["source"].startswith("configs.models."))
         args_n = SimpleNamespace(active_bytes_gb_per_token=0.0, flops_per_token=0.0, model="nemochonk")
         phys_n = V.load_model_physics(args_n, {"path": "n.json", "data": nemo})
-        self.assertAlmostEqual(phys_n["active_bytes_gb_per_token"], 3.0964)
+        # Hardcoded 3.0964 GB/tok fallback deleted: no configs/models nemochonk entry yet => None (fail-closed).
+        self.assertIsNone(phys_n["active_bytes_gb_per_token"])
         self.assertIsNone(phys_n["flops_per_token"])
 
     def test_step_profiles_jsonl_pp_tg(self):
@@ -645,66 +648,369 @@ class DumpLayerTests(unittest.TestCase):
 
 class LaunchResolutionTests(unittest.TestCase):
     def _args(self, **kw):
-        base = dict(t4x2_engine="", model_path="", moe_cache_mib=0, split_mode="auto",
-                    p2p="auto", mode="full", ring_mib=1280, cap_vram_mib=0,
-                    dry_run=True, timeout=10.0)
+        base = dict(t4x2_engine="", model="nemochonk", model_path="", moe_cache_mib=0,
+                    split_mode="auto", p2p="auto", mode="full", ring_mib=256,
+                    t4x2_tp_cache=1, p2p_matrix=True,
+                    cap_vram_mib=0, dry_run=True, timeout=10.0)
         base.update(kw)
         return SimpleNamespace(**base)
 
     def _oracle(self):
         return {"path": "oracle.json", "data": {"model_filename": "model.gguf",
-                                                "architecture": "qwen35moe"}}
+                                                "architecture": "nemochonk"}}
 
-    def test_full_vram_has_no_moe_cache_flags_or_env(self):
-        launch = V.resolve_launch(self._args(), self._oracle(), "/tmp", cap_mib=0)
-        self.assertFalse(launch["has_spill"])
-        self.assertEqual(launch["split_mode"], "layer")
-        self.assertIn("-ngl", launch["launch_args"])
-        self.assertNotIn("-cmoe", launch["launch_args"])
-        self.assertNotIn("--moe-cache-size", launch["launch_args"])
-        self.assertNotIn("T4X2_MOE_CACHE_ENABLE", launch["env"])
-        self.assertEqual(launch["env"], {})
-        # Proven sm_75 flags and equal dual-GPU split are always present.
-        args = launch["launch_args"]
-        for pair in (("-t", "4"), ("-fa", "on"), ("-ctk", "f16"), ("-ctv", "f16"),
-                     ("-ub", "1024"), ("-b", "2048"), ("-ts", "1,1")):
-            self.assertIn(pair[0], args)
-            self.assertEqual(args[args.index(pair[0]) + 1], pair[1])
-        p2p_launch = V.resolve_launch(self._args(p2p="on"), self._oracle(), "/tmp", cap_mib=0)
-        self.assertFalse(p2p_launch["has_spill"])
-        self.assertEqual(p2p_launch["split_mode"], "tensor")
-        self.assertNotIn("-cmoe", p2p_launch["launch_args"])
-        self.assertEqual(p2p_launch["launch_args"][p2p_launch["launch_args"].index("-ts") + 1], "1,1")
+    def _fake_engine(self, td, split="tensor", p2p=True):
+        script = Path(td) / "t4x2-engine"
+        script.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "from pathlib import Path\n"
+            "argv = sys.argv[1:]\n"
+            "obs = Path(argv[argv.index('--obs-dir') + 1])\n"
+            "obs.mkdir(parents=True, exist_ok=True)\n"
+            f"mem = {{'event': 'memory_plan', 'launch_args': ['-m', 'model.gguf', '-sm', '{split}', "
+            "'-ngl', '99', '-ts', '1,1', '--t4x2-tp-cache', '1'], "
+            f"'env': ['T4X2_TP_CACHE=1', 'T4X2_TP_CACHE_GUARD_MIB=13887', 'T4X2_RING_MIB=256', 'T4X2_OBS_MOE=1'], "
+            f"'split_mode': '{split}', "
+            f"'moe_cache_mib': 0, 'p2p_matrix': {p2p!r}, 'has_spill': False, 'spilled_routed_gib': 0.0, "
+            "'t4x2_tp_cache': 1, 'vram_guard_mib': 13887, "
+            "'pin_cap_mib': 0, 'capacity': {'ar_count': 40}}\n"
+            "(obs / 'obs.jsonl').write_text(json.dumps(mem) + '\\n')\n")
+        script.chmod(0o755)
+        return str(script)
 
-    def test_spill_regime_uses_layer_cmoe_and_pin_env(self):
-        # Local/non-/kaggle/input model path -> mmap + DIRECT_IO=1 (avoid cgroup heap bloat).
-        launch = V.resolve_launch(self._args(mode="cap"), self._oracle(), "/tmp", cap_mib=20000)
-        self.assertTrue(launch["has_spill"])
-        self.assertEqual(launch["split_mode"], "layer")
-        args = launch["launch_args"]
-        for pair in (("--split-mode", "layer"), ("-cmoe", None), ("-lm", "mmap"),
-                     ("-ts", "1,1"), ("--moe-cache-cpu-share", "0"), ("--moe-cache-size", "1024")):
-            self.assertIn(pair[0], args)
-            if pair[1] is not None:
-                self.assertEqual(args[args.index(pair[0]) + 1], pair[1])
-        self.assertEqual(launch["env"]["T4X2_MOE_CACHE_ENABLE"], "1")
-        self.assertEqual(launch["env"]["T4X2_PIN_CAP_MIB"], "1792")
-        self.assertEqual(launch["env"]["LLAMA_MOE_CACHE_DIRECT_IO"], "1")
-        self.assertEqual(launch["pin_cap_mib"], 1792)
-        # /kaggle/input model path -> -lm none + DIRECT_IO=0 (avoid fuse.gcsfuse O_DIRECT hang).
-        kaggle_args = self._args(mode="cap", model_path="/kaggle/input/models/Qwen.gguf")
-        kaggle_launch = V.resolve_launch(kaggle_args, self._oracle(), "/tmp", cap_mib=20000)
-        kargs = kaggle_launch["launch_args"]
-        self.assertEqual(kargs[kargs.index("-lm") + 1], "none")
-        self.assertEqual(kaggle_launch["env"]["LLAMA_MOE_CACHE_DIRECT_IO"], "0")
-        self.assertEqual(kargs[kargs.index("-ts") + 1], "1,1")
-        override = V.resolve_launch(self._args(mode="cap", moe_cache_mib=512),
-                                    self._oracle(), "/tmp", cap_mib=20000)
-        self.assertEqual(override["moe_cache_mib"], 512)
-        self.assertEqual(override["launch_args"][override["launch_args"].index("--moe-cache-size") + 1], "512")
-        high_ring = V.resolve_launch(self._args(mode="cap", ring_mib=1536),
-                                     self._oracle(), "/tmp", cap_mib=20000)
-        self.assertEqual(high_ring["env"]["T4X2_PIN_CAP_MIB"], "1536")
+    def test_resolve_launch_requires_plan_only_engine(self):
+        # Fallback launch deleted: no --t4x2-engine => fail-closed.
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(SystemExit):
+                V.resolve_launch(self._args(), self._oracle(), td, cap_mib=0)
+        self.assertFalse(hasattr(V, "_sm75_flags"))
+
+    def test_resolve_launch_uses_plan_only_verbatim(self):
+        with tempfile.TemporaryDirectory() as td:
+            eng = self._fake_engine(td)
+            launch = V.resolve_launch(self._args(t4x2_engine=eng, model_path="/tmp/m.gguf"),
+                                      self._oracle(), td, cap_mib=0)
+            self.assertEqual(launch["source"], "t4x2-engine")
+            self.assertEqual(launch["env"]["T4X2_TP_CACHE"], "1")
+            self.assertEqual(launch["env"]["T4X2_RING_MIB"], "256")
+            self.assertEqual(launch["launch_args"][0], "-m")
+            self.assertEqual(launch["launch_args"][1], "/tmp/m.gguf")
+            self.assertTrue(launch["p2p"])
+            self.assertEqual(launch["split_mode"], "tensor")
+
+    def test_resolve_launch_regime_c_stays_tensor(self):
+        # Regime C (p2p=false, SHM NCCL): still -sm tensor, never -sm layer.
+        with tempfile.TemporaryDirectory() as td:
+            eng = self._fake_engine(td, split="tensor", p2p=False)
+            launch = V.resolve_launch(self._args(t4x2_engine=eng, p2p="off"),
+                                      self._oracle(), td, cap_mib=0)
+            self.assertFalse(launch["p2p"])
+            self.assertEqual(launch["split_mode"], "tensor")
+            la = launch["launch_args"]
+            self.assertEqual(la[la.index("-sm") + 1], "tensor")
+
+    def test_resolve_launch_tp1_layer_plan_fails_closed(self):
+        with tempfile.TemporaryDirectory() as td:
+            eng = self._fake_engine(td, split="layer")
+            with self.assertRaises(SystemExit):
+                V.resolve_launch(self._args(t4x2_engine=eng), self._oracle(), td, cap_mib=0)
+
+    def test_backend_env_tp1_unsets_graph_disable(self):
+        args = SimpleNamespace(t4x2_tp_cache=1)
+        launch = {"env": {"T4X2_TP_CACHE": "1"}}
+        with unittest.mock.patch.dict("os.environ", {"GGML_CUDA_DISABLE_GRAPHS": "0"}):
+            env = V.backend_env(args, launch, 0, "/tmp/obs")
+        self.assertNotIn("GGML_CUDA_DISABLE_GRAPHS", env)
+        self.assertEqual(env["T4X2_TP_CACHE"], "1")
+
+    def test_parse_args_tp_cache_defaults_and_phase_gate(self):
+        a = V.parse_args([])
+        self.assertEqual(a.t4x2_tp_cache, 1)
+        self.assertEqual(a.phase_profile, "phase3")
+        b = V.parse_args(["--t4x2-tp-cache=1", "--phase-profile", "phase2"])
+        self.assertEqual((b.t4x2_tp_cache, b.phase_profile), (1, "phase2"))
+        with self.assertRaises(SystemExit):
+            V.parse_args(["--t4x2-tp-cache", "0", "--phase-profile", "phase3"])
+            self.assertFalse(launch["has_spill"])
+
+
+HW_FIXTURE = {
+    "vram_per_gpu_mib": 14911,
+    "vram_safety_headroom_mib": 1024,
+    "safety_ceiling_mib": 13887,
+    "engine_cap20_guard_mib": 9600,
+    "ring_min_mib": 128,
+    "pinned_hard_cap_mib": 3072,
+    "host_ram_ceiling_mib": 30720,
+    "host_ram_headroom_mib": 5120,
+    "gpu_count": 2,
+}
+
+
+def _passing_receipt(mode="full", phase="phase3", p2p=True, ar_count=40):
+    bars = V.throughput_bars(phase, p2p, ar_count, mode)
+    peak = 13887.0 if mode == "full" else 9600.0
+    ids = list(range(256))
+    prompts = [{
+        "id": f"p{i}",
+        "expected_token_ids": list(ids),
+        "actual_token_ids": list(ids),
+        "margins": [1.0] * 256,
+        "expected_token_count": 256,
+        "actual_token_count": 256,
+        "exact_token_match": True,
+        "logprob_ok": True,
+        "max_abs_chosen_logprob_diff": 0.0,
+        "ok": True,
+        "failures": [],
+    } for i in range(3)]
+    return {
+        "schema": "t4x2_verify_e2e_receipt_v1",
+        "model": "nemochonk",
+        "mode": mode,
+        "phase_profile": phase,
+        "p2p_matrix": p2p,
+        "ar_count": ar_count,
+        "parity": {"mode": mode, "pass": True, "prompts": prompts, "failures": []},
+        "dump_layer": {"checked": 1, "pass": True,
+                       "records": [{"layer": 0, "relative_L2": 0.001, "max_abs": 0.001}]},
+        "gguf_fd_closed": True,
+        "gguf_post_boot_read_bytes": 0,
+        "rchar_delta": 0,
+        "cgroup": {"oom_kill": 0, "anon_mib": 4096.0, "file_mib": 4096.0,
+                   "memory_peak_mib": 10240.0},
+        "vram_peak_mib": [peak, peak],
+        "ledger_mib": [peak, peak],
+        "pinned_mib": 256.0,
+        "teardown_vram_mib": [0, 0],
+        "meta_split1_syncs": 0,
+        "host_call_overhead_pct": 1.0,
+        "host_call_us_per_layer": 3.0,
+        "counters_wired": True,
+        "moe_telemetry": {
+            "sync_counter": 12,
+            "graph_recapture_count": 0,
+            "spilled_expert_cpu_fallback_count": 0,
+            "hot_eviction_on_miss_count": 0,
+            "exposed_h2d_ms": 1.5,
+            "counters_wired": True,
+        },
+        "throughput": {
+            "full_decode_tok_s": bars["decode_tok_s"] if mode == "full" else None,
+            "cap20_decode_tok_s": bars["decode_tok_s"] if mode == "cap" else None,
+            "decode_tok_s": bars["decode_tok_s"],
+            "pp256_tok_s": (bars["pp256_tok_s"] or 400.0),
+            "pp1024_tok_s": bars["pp1024_tok_s"],
+        },
+        "receipt_path": "receipt.json",
+    }
+
+
+class ReceiptPredicateTests(unittest.TestCase):
+    def _eval(self, receipt, phase=None):
+        return V.evaluate_receipt_ok(receipt, dict(HW_FIXTURE),
+                                     phase or receipt.get("phase_profile", "phase3"))
+
+    def _assert_clause_fail(self, receipt, clause_key, needle, phase=None):
+        ok = self._eval(receipt, phase=phase)
+        self.assertFalse(ok)
+        self.assertIs(receipt["ok"], False)
+        self.assertFalse(receipt["clause_results"][clause_key], receipt["clause_results"])
+        self.assertTrue(any(needle in r for r in receipt["failure_reasons"]),
+                        receipt["failure_reasons"])
+
+    def test_positive_phase3_full_regime_ab(self):
+        r = _passing_receipt(mode="full", phase="phase3", p2p=True)
+        self.assertTrue(self._eval(r), r["failure_reasons"])
+        self.assertIs(r["ok"], True)
+        self.assertEqual(r["failure_reasons"], [])
+
+    def test_positive_phase3_cap_regime_ab(self):
+        r = _passing_receipt(mode="cap", phase="phase3", p2p=True)
+        self.assertTrue(self._eval(r), r["failure_reasons"])
+
+    def test_positive_phase2_full_and_cap(self):
+        for mode in ("full", "cap"):
+            r = _passing_receipt(mode=mode, phase="phase2", p2p=True)
+            self.assertEqual(r["throughput"]["pp1024_tok_s"], 650.0)
+            self.assertTrue(self._eval(r), (mode, r["failure_reasons"]))
+
+    def test_positive_regime_c_bar_formula(self):
+        expected = {40: 73.0, 48: 72.0, 68: 70.0, 84: 68.0}
+        for ar, bar in expected.items():
+            bars = V.throughput_bars("phase3", False, ar, "full")
+            self.assertEqual(bars["decode_tok_s"], bar)
+            self.assertEqual(bar, float(math.floor(80 * 12.5 / (12.5 + ar * 0.02618))))
+            r = _passing_receipt(mode="full", phase="phase3", p2p=False, ar_count=ar)
+            self.assertTrue(self._eval(r), (ar, r["failure_reasons"]))
+        r = _passing_receipt(mode="cap", phase="phase3", p2p=False, ar_count=48)
+        self.assertTrue(self._eval(r), r["failure_reasons"])
+
+    def test_clause1_mismatch_margin_ge_005_fails(self):
+        r = _passing_receipt()
+        r["parity"]["prompts"][0]["actual_token_ids"][10] = 99999
+        r["parity"]["prompts"][0]["margins"][10] = 0.5
+        self._assert_clause_fail(r, "clause1_parity", "clause1")
+
+    def test_clause1_tie_mismatch_needs_dump_proof(self):
+        # 1b: tie mismatch without layer tap
+        r = _passing_receipt()
+        r["parity"]["prompts"][1]["actual_token_ids"][12] = 99999
+        r["parity"]["prompts"][1]["margins"][12] = 0.01
+        r["dump_layer"] = {"checked": 0, "records": [], "pass": False}
+        self._assert_clause_fail(r, "clause1_parity", "tie")
+        # 1b: tie with tap exceeding rel_L2
+        r2 = _passing_receipt()
+        r2["parity"]["prompts"][1]["actual_token_ids"][12] = 99999
+        r2["parity"]["prompts"][1]["margins"][12] = 0.01
+        r2["dump_layer"]["records"][0]["relative_L2"] = 0.02
+        self._assert_clause_fail(r2, "clause1_parity", "tie")
+        # 1b: tie with tap exceeding max_abs_lp (Full limit 0.02)
+        r3 = _passing_receipt()
+        r3["parity"]["prompts"][1]["actual_token_ids"][12] = 99999
+        r3["parity"]["prompts"][1]["margins"][12] = 0.01
+        r3["dump_layer"]["records"][0]["max_abs"] = 0.03
+        self._assert_clause_fail(r3, "clause1_parity", "tie")
+        # tie WITH valid dump proof passes clause1 (and whole receipt)
+        r4 = _passing_receipt()
+        r4["parity"]["prompts"][1]["actual_token_ids"][12] = 99999
+        r4["parity"]["prompts"][1]["margins"][12] = 0.01
+        self.assertTrue(self._eval(r4), r4["failure_reasons"])
+
+    def test_clause1_logprob_bound_fail_closed(self):
+        # mx > limit must fail even when logprob_ok=True or omitted (both modes)
+        for mode, limit in (("full", 0.02), ("cap", 0.10)):
+            r = _passing_receipt(mode=mode)
+            r["parity"]["prompts"][0]["max_abs_chosen_logprob_diff"] = limit + 0.01
+            r["parity"]["prompts"][0]["logprob_ok"] = True
+            self._assert_clause_fail(r, "clause1_parity", "clause1")
+            r2 = _passing_receipt(mode=mode)
+            r2["parity"]["prompts"][0]["max_abs_chosen_logprob_diff"] = limit + 0.01
+            del r2["parity"]["prompts"][0]["logprob_ok"]
+            self._assert_clause_fail(r2, "clause1_parity", "clause1")
+            # logprob_ok=False alone also fails closed even with small mx
+            r3 = _passing_receipt(mode=mode)
+            r3["parity"]["prompts"][0]["max_abs_chosen_logprob_diff"] = 0.0
+            r3["parity"]["prompts"][0]["logprob_ok"] = False
+            self._assert_clause_fail(r3, "clause1_parity", "clause1")
+
+    def test_clause2_post_boot_io(self):
+        r = _passing_receipt(); r["gguf_fd_closed"] = False
+        self._assert_clause_fail(r, "clause2_zero_post_boot_io", "clause2")
+        r2 = _passing_receipt(); r2["gguf_post_boot_read_bytes"] = 4096
+        self._assert_clause_fail(r2, "clause2_zero_post_boot_io", "clause2")
+        r3 = _passing_receipt(); r3["rchar_delta"] = 123
+        self._assert_clause_fail(r3, "clause2_zero_post_boot_io", "clause2")
+
+    def test_clause3_cgroup(self):
+        r = _passing_receipt(); r["cgroup"]["oom_kill"] = 1
+        self._assert_clause_fail(r, "clause3_cgroup_safety", "clause3")
+        r2 = _passing_receipt(); r2["cgroup"]["memory_peak_mib"] = 27000.0  # < ceiling, violates headroom
+        self._assert_clause_fail(r2, "clause3_cgroup_safety", "clause3")
+
+    def test_clause4_vram_and_ledger(self):
+        r = _passing_receipt(); r["vram_peak_mib"] = [13888.0, 13887.0]
+        self._assert_clause_fail(r, "clause4_vram_ledger", "clause4")
+        r2 = _passing_receipt(mode="cap"); r2["vram_peak_mib"] = [9601.0, 9600.0]
+        self._assert_clause_fail(r2, "clause4_vram_ledger", "clause4")
+        r3 = _passing_receipt(); r3["ledger_mib"] = [13887.0 - 300.0, 13887.0]
+        self._assert_clause_fail(r3, "clause4_vram_ledger", "clause4")
+
+    def test_clause5_pinned(self):
+        r = _passing_receipt(); r["pinned_mib"] = 513.0
+        self._assert_clause_fail(r, "clause5_pinned_ceiling", "clause5")
+
+    def test_clause6_teardown(self):
+        r = _passing_receipt(); r["teardown_vram_mib"] = [0, 256]
+        self._assert_clause_fail(r, "clause6_teardown", "clause6")
+
+    def test_clause7_graph_sync(self):
+        r = _passing_receipt(); r["meta_split1_syncs"] = 1
+        self._assert_clause_fail(r, "clause7_graph_sync", "clause7")
+        r2 = _passing_receipt(); r2["host_call_overhead_pct"] = 2.5
+        self._assert_clause_fail(r2, "clause7_graph_sync", "clause7")
+        r3 = _passing_receipt(); r3["host_call_us_per_layer"] = 6.5
+        self._assert_clause_fail(r3, "clause7_graph_sync", "clause7")
+
+    def test_clause8_counters(self):
+        r = _passing_receipt(); r["moe_telemetry"]["sync_counter"] = None
+        self._assert_clause_fail(r, "clause8_counters", "clause8")
+        r2 = _passing_receipt(); r2["counters_wired"] = False; r2["moe_telemetry"]["counters_wired"] = False
+        self._assert_clause_fail(r2, "clause8_counters", "clause8")
+        r3 = _passing_receipt(); r3["moe_telemetry"]["spilled_expert_cpu_fallback_count"] = 1
+        self._assert_clause_fail(r3, "clause8_counters", "clause8")
+        r4 = _passing_receipt(); r4["moe_telemetry"]["hot_eviction_on_miss_count"] = 1
+        self._assert_clause_fail(r4, "clause8_counters", "clause8")
+
+    def test_clause9_throughput_bars(self):
+        r = _passing_receipt(); r["throughput"]["full_decode_tok_s"] = 79.0; r["throughput"]["decode_tok_s"] = 79.0
+        self._assert_clause_fail(r, "clause9_throughput", "clause9")
+        r2 = _passing_receipt(phase="phase2"); r2["throughput"]["pp1024_tok_s"] = 649.0
+        self._assert_clause_fail(r2, "clause9_throughput", "clause9", phase="phase2")
+        r3 = _passing_receipt(phase="phase3", p2p=False, ar_count=68)
+        r3["throughput"]["full_decode_tok_s"] = 69.0; r3["throughput"]["decode_tok_s"] = 69.0
+        self._assert_clause_fail(r3, "clause9_throughput", "clause9", phase="phase3")
+        r4 = _passing_receipt(); r4["throughput"]["pp1024_tok_s"] = 749.0
+        self._assert_clause_fail(r4, "clause9_throughput", "clause9", phase="phase3")
+
+    def test_impossible_formatter_and_append(self):
+        r = _passing_receipt()
+        r["throughput"]["pp1024_tok_s"] = 100.0
+        self.assertFalse(self._eval(r))
+        entry = V.format_impossible_entry(r, diagnosis="model-ceiling")
+        for needle in ("Status:", "Diagnosis: model-ceiling", "Model/Harness:",
+                       "Goal:", "Exact Failing Check + Receipt Path:", "nsys <= 5% residual",
+                       "Next Time Try:"):
+            self.assertIn(needle, entry)
+        self.assertIn("clause9", entry)
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "IMPOSSIBLE.md"
+            written = V.append_impossible_entry(path, r, diagnosis="model-ceiling")
+            self.assertTrue(written)
+            self.assertIn("Diagnosis: model-ceiling", path.read_text())
+            # Passing receipt: no-op, file untouched
+            ok_r = _passing_receipt()
+            self.assertTrue(self._eval(ok_r))
+            before = path.read_text()
+            self.assertEqual(V.append_impossible_entry(path, ok_r), "")
+            self.assertEqual(path.read_text(), before)
+        with self.assertRaises(ValueError):
+            V.format_impossible_entry(r, diagnosis="bogus")
+
+
+class ProcAndTpMoeTests(unittest.TestCase):
+    def test_parse_proc_io_rchar(self):
+        text = "rchar: 12345\nwchar: 999\nsyscr: 7\n"
+        self.assertEqual(V.parse_proc_io_rchar(text), 12345)
+        self.assertIsNone(V.parse_proc_io_rchar("wchar: 1\n"))
+        self.assertIsNone(V.parse_proc_io_rchar("rchar: nope\n"))
+
+    def test_open_gguf_fds_from_targets(self):
+        targets = ["/tmp/model.gguf", "socket:[123]", "/dev/null", "/kaggle/input/m.gguf"]
+        self.assertEqual(V.open_gguf_fds_from_targets(targets),
+                         ["/tmp/model.gguf", "/kaggle/input/m.gguf"])
+        self.assertEqual(V.open_gguf_fds_from_targets([]), [])
+        self.assertTrue(V.gguf_fd_is_closed(__import__("os").getpid()) in (True, False))
+
+    def test_normalize_moe_tp_cache_fields(self):
+        raw = {
+            "hits": 10, "misses": 2, "h2d_miss_bytes": 2048,
+            "pinned_mib": 256, "cold_pool_mib": 6407, "hot_bank_mib": 11061,
+            "gguf_fd_closed": True, "gguf_post_boot_read_bytes": 0,
+            "sync_counter": 3, "graph_recapture_count": 0,
+            "spilled_expert_cpu_fallback_count": 0, "hot_eviction_on_miss_count": 0,
+            "exposed_h2d_ms": 2.5,
+        }
+        out = V.normalize_moe_record(raw)
+        self.assertEqual(out["pinned_mib"], 256.0)
+        self.assertEqual(out["cold_pool_mib"], 6407.0)
+        self.assertEqual(out["hot_bank_mib"], 11061.0)
+        self.assertEqual(out["tg_hits"], 10)
+        self.assertEqual(out["tg_misses"], 2)
+        self.assertEqual(out["h2d_miss_bytes"], 2048)
+        self.assertIs(out["gguf_fd_closed"], True)
+        self.assertEqual(out["gguf_post_boot_read_bytes"], 0)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,132 @@
+{
+  "schema": "t4x2_run1b_phase1_receipt_v1",
+  "build": "llama-server incremental static build OK: llama-server 106M, version 1.2.0-dev build 13743 commit 7635c1fd4 (hooks+traps patches applied in src)",
+  "prewarm": {
+    "method": "N=32 ThreadPoolExecutor, each worker own os.open fd, contiguous 1/32 slices, 4MiB os.pread, NO fadvise calls",
+    "bytes": 34051706464,
+    "wall_s": 32.8,
+    "GBps": 1.039,
+    "GiBps": 0.967,
+    "complete": true
+  },
+  "grievance4_copy": {
+    "note": "pread prewarm alone did NOT fix boot: diag showed 4 threads in __fuse_simple_request (mmap faults bypass warmed cache), server never ready in 351s. Copied GGUF to models/ with same 32-fd parallel pread/pwrite: 149.2s @0.228GB/s, complete. Boots from /tmp copy ready in 80-100s.",
+    "dst": "local-scratch/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_S.gguf"
+  },
+  "pass_b_ub1024": {
+    "peak_vram_mib": {
+      "gpu0": 14157,
+      "gpu1": 13067
+    },
+    "load_seconds_ready": 85,
+    "pp302_prompt_ms": 10511.706,
+    "pp302_ms_per_tok": 34.807,
+    "pp1102_prompt_ms": 4903.29,
+    "pp1102_ms_per_tok": 4.449,
+    "decode128_predicted_ms_per_tok": [
+      56.491,
+      28.7,
+      28.542
+    ],
+    "obs_moe": {
+      "tg_hits": 111097,
+      "tg_misses": 1165,
+      "tg_miss_bytes": 2341601280,
+      "pp_hits": 0,
+      "pp_misses": 0,
+      "pp_miss_bytes": 0,
+      "sched_copy_misses": 12778,
+      "sched_copy_miss_bytes": 13291315200,
+      "cpu_experts": 0,
+      "exposed_h2d_ms": 15045.416,
+      "sync_counter": 11004,
+      "graph_recapture_count": 15,
+      "spilled_expert_cpu_fallback_count": 0,
+      "hot_eviction_on_miss_count": 0,
+      "gguf_fd_closed": false,
+      "gguf_post_boot_read_bytes": 0
+    },
+    "cgroup": {
+      "anon_bytes": 1429688320,
+      "file_bytes": 29010272256,
+      "memory_peak_bytes": 30956949504,
+      "oom_kill": 0
+    },
+    "rchar_postload_delta": 0
+  },
+  "pass_b_ub2048": {
+    "peak_vram_mib": {
+      "gpu0": 14493,
+      "gpu1": 13387
+    },
+    "load_seconds_ready": 80,
+    "pp302_prompt_ms": 9488.519,
+    "pp302_ms_per_tok": 31.419,
+    "pp1102_prompt_ms": 4432.57,
+    "pp1102_ms_per_tok": 4.022,
+    "decode128_predicted_ms_per_tok": [
+      61.831,
+      29.326,
+      29.246
+    ],
+    "obs_moe": {
+      "tg_hits": 111097,
+      "tg_misses": 1165,
+      "tg_miss_bytes": 2341601280,
+      "sched_copy_misses": 10156,
+      "sched_copy_miss_bytes": 10562617344,
+      "exposed_h2d_ms": 14101.313,
+      "sync_counter": 10976,
+      "graph_recapture_count": 14
+    },
+    "cgroup": {
+      "anon_bytes": 1362403328,
+      "file_bytes": 28814671872,
+      "memory_peak_bytes": 31088603136,
+      "oom_kill": 0
+    },
+    "rchar_postload_delta": 0
+  },
+  "ub_lock": "ub1024 (ub2048 peak GPU0 14493 > 13887 gate and > ub1024 14157; both exceed 13887 on GPU0 by nvidia-smi incl. context)",
+  "pass_a_nsys_ub1024": {
+    "rep": "phase1_nsys.nsys-rep",
+    "workload": "pp302 + pp1102 + decode128 x2 under nsys profile --trace=cuda,nvtx; clean SIGTERM-child flush",
+    "buckets_full_trace_gpu_time": {
+      "h2d_cachefill_ms": 11780.519,
+      "h2d_cachefill_pct": 76.17,
+      "compute_ms": 2732.696,
+      "compute_pct": 17.67,
+      "gdn_fa_norm_ms": 507.994,
+      "gdn_fa_norm_pct": 3.28,
+      "comm_ms": 0,
+      "residual_other_ms": 445.253,
+      "residual_other_pct": 2.88,
+      "total_gpu_ms": 15466.463
+    },
+    "residual_le_5pct": true,
+    "bucket_caveat": "full-trace buckets include boot moe-cache pinning H2D (dominates h2d bucket); decode-only waterfall not window-isolated (no NVTX markers in server) — GAP",
+    "nccl_kernel_instances": 0,
+    "ar_per_token_sm_layer": "0 (no NCCL/comm kernels in trace under --split-mode layer)",
+    "api_top": "cudaStreamSynchronize 21881 calls 49.0% CPU time; cudaMemcpyAsync 55458 calls 39.8%; cudaGraphLaunch 7656",
+    "obs_moe": {
+      "tg_hits": 74310,
+      "tg_misses": 1165,
+      "tg_miss_bytes": 2341601280,
+      "pp_hits": 0,
+      "pp_misses": 0,
+      "sched_copy_misses": 12778,
+      "sched_copy_miss_bytes": 13291315200,
+      "exposed_h2d_ms": 13947.862,
+      "sync_counter": 7392,
+      "graph_recapture_count": 12
+    },
+    "per_layer_miss_histogram": "GAP: server emits aggregate T4X2_OBS_MOE only (no per-layer miss lines in log); load-time per-layer slot allocation lines exist but are not misses",
+    "token_embd_split0_us_per_tok": "GAP not isolated (no get_rows timing in server; predicted_per_token_ms steady decode = 29.9ms total/token)"
+  },
+  "teardown_vram_mib": [
+    0,
+    0
+  ],
+  "env_baseline": "T4X2_OBS_MOE=1 T4X2_MOE_CACHE_ENABLE=1 T4X2_PIN_CAP_MIB=1792 T4X2_PINNED_STAGE=1 LLAMA_MOE_CACHE_DIRECT_IO=0 T4X2_DONTNEED=0 T4X2_RING_MIB=1280; T4X2_POST_WARMUP_DONTNEED unset; GGML_CUDA_DISABLE_GRAPHS unset; --no-warmup (server flag, load phase only)",
+  "evidence_label": "MEASURED"
+}

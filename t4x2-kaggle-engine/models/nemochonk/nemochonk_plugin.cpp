@@ -31,8 +31,14 @@ ArchDescriptor make_nemochonk_descriptor() {
     };
 
     d.experts.n_layer = 40;
-    d.experts.n_recurrent_layer = 32; // GDP recurrent blocks
-    d.experts.n_sparse_attn_layer = 8; // DSA MQA blocks: 3,7,12,17,22,27,32,36
+    d.experts.n_recurrent_layer = 32; // GDP blocks (head_count_kv == 0)
+    d.experts.n_sparse_attn_layer = 8; // DSA blocks: 3,7,12,17,22,27,32,36 (all latent-MoE)
+    // Reconciled against the measured GGUF header (1,048 tensors; oracle
+    // header_tensor_count) and llama.cpp load_arch_tensors templates in
+    // src/models/nemochonk.cpp: 4 globals + 4 dense-GDP x21 + 8 attn-only-GDP
+    // x15 + 28 MoE x30 = 1,048. MoE = 20 GDP + 8 DSA; the 8 attn-only GDP
+    // blocks (2,6,11,16,21,26,31,35) carry no FFN (expert_feed_forward_length
+    // and feed_forward_length are both 0 there in the measured header KV).
     d.experts.n_moe_layer = 28;
     d.experts.n_dense_layer = 4; // blocks 0,1,38,39
     d.experts.n_expert = 512;
@@ -44,7 +50,9 @@ ArchDescriptor make_nemochonk_descriptor() {
     d.tp_ep.mirror_gdp_recurrent = true;
     d.tp_ep.mirror_dsa_mqa_kv_indexer = true;
     d.tp_ep.mirror_router_latent_norms_hc = true;
-    d.tp_ep.allreduce_per_block = 2;
+    // allreduce_per_block / allreduce_total_per_token are derived from the
+    // block schedule below (not a legacy stub): GDP attn 0 AR, DSA attn 1 AR,
+    // each FFN block (4 dense + 28 MoE) 1 fused AR. Max is 2 on DSA+MoE blocks.
     d.tp_ep.gdp_allreduce_per_block = 0;
     d.tp_ep.mirrored_groups = {
         "gdp_recurrent (wq/wk/wv/wo/wg/ssm_conv1d/ssm_alpha/ssm_beta/ssm_a/ssm_dt/ssm_norm + recurrent states)",
@@ -66,7 +74,9 @@ ArchDescriptor make_nemochonk_descriptor() {
     d.state.conv_width = 4;
     d.state.hc_streams = 3;
     d.state.n_gdp_state_bytes = 32LL * 24 * 128 * 128 * 4;
-    d.state.n_kv_bytes_per_token = 1 * 256 * 2 * 2;
+    // 8 DSA layers x (K+V: 1 head x 256 dims x 2 B x 2) = 8192 B, plus DSA
+    // indexer K cache 8 x (128 dims x 2 B) = 2048 B => 10240 B/token.
+    d.state.n_kv_bytes_per_token = 10240;
 
     // Sizing ledger from DESIGN.md:
     // Mirrored trunk 1.15 GiB x 2 + sharded trunk 1.19 GiB = 3.49 GiB; runtime fixed 1.50 GiB
@@ -88,11 +98,37 @@ ArchDescriptor make_nemochonk_descriptor() {
     for (int il : { 0, 1, 38, 39 }) {
         d.block_schedule[il] += "_dense_ffn";
     }
+    // Attn-only GDP blocks carry no FFN at all (measured header: both
+    // feed_forward_length and expert_feed_forward_length are 0 there).
+    const std::vector<int> attn_only_gdp = { 2, 6, 11, 16, 21, 26, 31, 35 };
+    auto is_attn_only_gdp = [&](int il) {
+        for (int x : attn_only_gdp) if (x == il) return true;
+        return false;
+    };
     for (int il = 0; il < 40; ++il) {
-        if (il == 0 || il == 1 || il == 38 || il == 39) {
+        if (il == 0 || il == 1 || il == 38 || il == 39 || is_attn_only_gdp(il)) {
             continue;
         }
         d.block_schedule[il] += "_latent_moe";
+    }
+
+    // Derive AllReduce counts from the schedule: DSA attn contributes 1 AR,
+    // every FFN block (dense or latent-MoE, routed+shared fused) contributes
+    // 1 AR, GDP recurrent attn contributes 0. Total fused ARs/token:
+    // 8 DSA + 32 FFN (4 dense + 28 MoE) = 40; max per block = 2 (DSA+MoE).
+    {
+        int total_ar = 0;
+        int max_per_block = 0;
+        for (const std::string & blk : d.block_schedule) {
+            int ar = 0;
+            if (blk.rfind("dsa_sparse_attn", 0) == 0) ar += 1;
+            if (blk.find("_dense_ffn") != std::string::npos ||
+                blk.find("_latent_moe") != std::string::npos) ar += 1;
+            total_ar += ar;
+            if (ar > max_per_block) max_per_block = ar;
+        }
+        d.tp_ep.allreduce_per_block = max_per_block;
+        d.tp_ep.allreduce_total_per_token = total_ar;
     }
 
     auto add = [&](const std::string & name, std::vector<int64_t> ne, const std::string & quant,
@@ -167,9 +203,9 @@ ArchDescriptor make_nemochonk_descriptor() {
     add("blk.2.ffn_latent_down.weight", {3072, 768}, "IQ2_S", ResidencyClass::TrunkResident, TpRule::Mirror);
     add("blk.2.ffn_latent_up.weight", {768, 3072}, "IQ2_S", ResidencyClass::TrunkResident, TpRule::Mirror);
     add("blk.2.ffn_up_exps.weight", {768, 4096, 512}, "IQ2_S",
-        ResidencyClass::ColdExpertStreamable, TpRule::EpWholeExpert, true, true);
+        ResidencyClass::ColdExpertStreamable, TpRule::SplitAxis1, true, true);
     add("blk.2.ffn_down_exps.weight", {4096, 768, 512}, "IQ2_S",
-        ResidencyClass::ColdExpertStreamable, TpRule::EpWholeExpert, true, true);
+        ResidencyClass::ColdExpertStreamable, TpRule::SplitAxis0, true, true);
     add("blk.2.ffn_up_shexp.weight", {3072, 4096}, "IQ2_S", ResidencyClass::TrunkResident, TpRule::SplitAxis1);
     add("blk.2.ffn_down_shexp.weight", {4096, 3072}, "IQ2_S", ResidencyClass::TrunkResident, TpRule::SplitAxis0);
     add("blk.2.hc_ffn_read.weight", {3}, "F32", ResidencyClass::TrunkResident, TpRule::Mirror);

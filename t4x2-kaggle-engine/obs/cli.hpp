@@ -21,6 +21,7 @@ struct ObsConfig {
   std::string profile = "off";  // off | step | full
   std::string model;
   int cap_vram_mib = 0;  // 0 = unset, otherwise 1..30720
+  int t4x2_tp_cache = 1;  // 1 = v1 TP=2 cache (-sm tensor), 0 = clean v0 -sm layer rollback
   int ring_mib = kObsRingDefaultMib;
   std::string p2p_mode = "auto";  // auto | on | off
   std::string parity_oracle;
