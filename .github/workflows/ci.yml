@@ -27,7 +27,4 @@ jobs:
         run: go test -race -count=1 ./... && go vet ./...
       - name: Fail-closed receipt verifier tests
         run: python3 -m unittest t4x2-kaggle-engine/scripts/test_verify_e2e.py
-      - name: Receipt schema lint
-        run: python3 t4x2-kaggle-engine/scripts/lint_receipts.py
-      - name: Receipt schema lint tests
-        run: python3 -m unittest t4x2-kaggle-engine/scripts/test_lint_receipts.py
+

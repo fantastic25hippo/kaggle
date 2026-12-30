@@ -7,11 +7,15 @@ import (
 	"strings"
 )
 
-// inlineProbePython is kept strictly <= 40 lines for TestRepoHygiene.
-const inlineProbePython = `import ctypes, ctypes.util, json, os, resource, time
-res = {"p2p_matrix": [], "rlimit_memlock_bytes": resource.getrlimit(resource.RLIMIT_MEMLOCK)[0], "cuda_pinned_max_mib": 0}
+// inlineProbePython is the lean CUDA-only inline probe (kept strictly
+// <= 40 lines for TestRepoHygiene): P2P matrix + pinned allocation probe,
+// fail-open. RLIMIT_MEMLOCK and the /kaggle/input disk bench moved to
+// `kgrun-vm probe-sys` (see CollectGPU); when no staged kgrun-vm is
+// present those Host fields stay zero rather than failing collection.
+const inlineProbePython = `import ctypes, ctypes.util, json
+res = {"p2p_matrix": [], "cuda_pinned_max_mib": 0}
 rt = None
-for lib in (ctypes.util.find_library("cudart"), "libcudart.so", "libcudart.so.12", "libcudart.so.11.0"):
+for lib in (ctypes.util.find_library("cudart"), "libcudart.so", "libcudart.so.13", "libcudart.so.12", "libcudart.so.11.0"):
     try:
         if lib: rt = ctypes.CDLL(lib); break
     except OSError: pass
@@ -28,17 +32,6 @@ if rt is not None:
             if rt.cudaHostAlloc(ctypes.byref(ptr), ctypes.c_size_t(mib << 20), 0) == 0 and ptr.value:
                 rt.cudaFreeHost(ptr); res["cuda_pinned_max_mib"] = mib; break
     except Exception: pass
-if os.path.isdir("/kaggle/input"):
-    target = next((os.path.join(r, f) for r, _, fs in os.walk("/kaggle/input") for f in fs if os.path.getsize(os.path.join(r, f)) >= 16 << 20), None)
-    if target:
-        with open(target, "rb") as fh:
-            t0 = time.monotonic(); data = fh.read(16 << 20)
-            res["input_seq_read_mib_s"] = round((len(data) / 1048576.0) / max(time.monotonic() - t0, 1e-6), 2)
-            for label, sz, cnt in [("input_rand_4k_mib_s", 4096, 64), ("input_rand_256k_mib_s", 262144, 16)]:
-                t0 = time.monotonic()
-                for i in range(cnt):
-                    fh.seek((i * 1048576) % ((16 << 20) - sz)); fh.read(sz)
-                res[label] = round((sz * cnt / 1048576.0) / max(time.monotonic() - t0, 1e-6), 2)
 print(json.dumps(res))`
 
 type probeOutput struct {
@@ -60,6 +53,31 @@ func ParseProbeOutput(raw string) (*probeOutput, error) {
 		}
 	}
 	return &probeOutput{}, nil
+}
+
+// mergeProbeSysValues merges the probe-sys / disk-bench fields of a parsed
+// probe JSON into Host fail-open: only positive values overwrite, so a
+// missing or partial kgrun-vm probe-sys never clobbers inline results.
+func mergeProbeSysValues(h *HostInfo, po *probeOutput) {
+	if po == nil {
+		return
+	}
+	if po.RLimitMemlockBytes > 0 {
+		h.RLimitMemlockBytes = po.RLimitMemlockBytes
+	}
+	if po.InputSeqReadMiBS > 0 {
+		h.InputSeqReadMiBS = po.InputSeqReadMiBS
+	}
+	if po.InputRand4KMiBS > 0 {
+		h.InputRand4KMiBS = po.InputRand4KMiBS
+	}
+	if po.InputRand256KMiBS > 0 {
+		h.InputRand256KMiBS = po.InputRand256KMiBS
+	}
+}
+
+func shellQuoteCollect(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 // ParseCgroupMemory parses cgroup v2/v1, meminfo, vmstat, cpu, df, and proc_stat snapshots into HostInfo.

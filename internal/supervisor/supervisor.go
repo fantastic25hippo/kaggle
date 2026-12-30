@@ -89,6 +89,15 @@ type StageConfig struct {
 	HealthTimeoutSec int
 	EnginePort       int
 	Force            bool
+	// VMBinPath is the local kgrun-vm binary to stage before starting. Empty
+	// means auto-locate ($KGRUN_VM_BIN or sibling of os.Executable()); when
+	// no binary is available staging is skipped and supervisor.sh falls
+	// back to prewarm.py / curl.
+	VMBinPath string
+	// VMBinChunkBytes overrides ChunkBytes for the kgrun-vm upload only
+	// (live-gate benchmarking of chunk sizes / transports).
+	VMBinChunkBytes int
+	vmBinRemote     string
 }
 
 func (c StageConfig) withDefaults() StageConfig {
@@ -154,6 +163,25 @@ func StageAndStart(ctx context.Context, client *jws.Client, kernelID string, p *
 	if !ok {
 		return nil, fmt.Errorf("unknown model %q in bundle", p.ModelID)
 	}
+	// Stage kgrun-vm first (when available/configured) so the reuse check in
+	// the preamble can require the staged binary, and plan.env can export
+	// KGRUN_VM_BIN=<remote path> for supervisor.sh. Missing binary during
+	// the transition is not an error: supervisor.sh falls back cleanly.
+	vmLocal := cfg.VMBinPath
+	if vmLocal == "" {
+		if located, lokErr := LocateVMBin(); lokErr == nil {
+			vmLocal = located
+		}
+	}
+	if vmLocal != "" {
+		staged, serr := StageVMBin(ctx, client, kernelID, vmLocal, VMBinStageOptions{
+			RemoteDir: cfg.RemoteDir, ChunkBytes: cmp.Or(cfg.VMBinChunkBytes, cfg.ChunkBytes),
+		})
+		if serr != nil {
+			return nil, fmt.Errorf("stage kgrun-vm: %w", serr)
+		}
+		cfg.vmBinRemote = staged
+	}
 	planJSON, err := json.MarshalIndent(p, "", "  ")
 	if err != nil {
 		return nil, fmt.Errorf("marshal plan.json: %w", err)
@@ -213,15 +241,22 @@ func StageAndStart(ctx context.Context, client *jws.Client, kernelID string, p *
 }
 
 func preambleScript(cfg StageConfig, p *plan.RunPlan, eng config.Engine) string {
-	s := fmt.Sprintf("RD=%s\nBOOT=\"$RD/state/boot.json\"\n", shellQuote(cfg.RemoteDir))
+	var b strings.Builder
+	fmt.Fprintf(&b, "RD=%s\nBOOT=\"$RD/state/boot.json\"\n", shellQuote(cfg.RemoteDir))
 	if !cfg.Force {
-		s += fmt.Sprintf(
-			"if [[ -f \"$BOOT\" ]] && grep -Fq '\"state\":\"READY\"' \"$BOOT\" && grep -Fq %s \"$BOOT\" && curl -fsS --max-time 2 %s >/dev/null 2>&1; then printf '%s\\n'; cat \"$BOOT\"; exit 0; fi\n",
-			shellQuote(fmt.Sprintf(`"plan_sha256":"%s"`, p.PlanSHA256)),
-			shellQuote(fmt.Sprintf("http://127.0.0.1:%d%s", cfg.EnginePort, cmp.Or(eng.Runtime.HealthPath, "/health"))), reusedMarker,
-		)
+		healthURL := fmt.Sprintf("http://127.0.0.1:%d%s", cfg.EnginePort, cmp.Or(eng.Runtime.HealthPath, "/health"))
+		b.WriteString("hurl=" + shellQuote(healthURL) + "\n")
+		// Hardened reuse health check: require HTTP 200 AND a valid JSON
+		// object/array body (curl -fsS alone would accept any 2xx body).
+		b.WriteString(`hbody="$(mktemp)"; hcode="$(curl -sS --max-time 2 -o "$hbody" -w '%{http_code}' "$hurl" 2>/dev/null || printf '000')"; hok=0; if [ "$hcode" = "200" ] && python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if isinstance(d,(dict,list)) else 1)' "$hbody" 2>/dev/null; then hok=1; fi; rm -f "$hbody"` + "\n")
+		cond := fmt.Sprintf(`[[ -f "$BOOT" ]] && grep -Fq '"state":"READY"' "$BOOT" && grep -Fq %s "$BOOT" && [ "$hok" = "1" ]`,
+			shellQuote(fmt.Sprintf(`"plan_sha256":"%s"`, p.PlanSHA256)))
+		if cfg.vmBinRemote != "" {
+			cond += fmt.Sprintf(" && [ -x %s ]", shellQuote(cfg.vmBinRemote))
+		}
+		fmt.Fprintf(&b, "if %s; then printf '%s\\n'; cat \"$BOOT\"; exit 0; fi\n", cond, reusedMarker)
 	}
-	return s + "mkdir -p \"$RD/state\"\n"
+	return b.String() + "mkdir -p \"$RD/state\"\n"
 }
 
 func parseBootResponse(res *jws.ExecResult, stageMS, startMS int64) (*BootState, error) {
@@ -316,6 +351,9 @@ func buildPlanEnv(p *plan.RunPlan, eng config.Engine, model config.Model, cfg St
 	if len(model.Artifact.Files) > 0 {
 		f := model.Artifact.Files[0]
 		mf, ms, mz, mm = path.Base(f.Path), f.SHA256, f.SizeBytes, f.MagicHex
+	}
+	if cfg.vmBinRemote != "" {
+		fmt.Fprintf(&buf, "KGRUN_VM_BIN=%s\n", shellQuote(cfg.vmBinRemote))
 	}
 	for _, kv := range [][2]string{
 		{"PLAN_SHA256", p.PlanSHA256}, {"HARDWARE_ID", p.HardwareID}, {"ENGINE_ID", p.EngineID}, {"ENGINE_VERSION", p.EngineVersion}, {"MODEL_ID", p.ModelID},
