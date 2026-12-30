@@ -25,6 +25,7 @@ import (
 //     the 50ms GPU monitor, reads cgroup + /proc/<pid>/{io,fd},
 //     shuts it down, and verifies [0, 0] MiB teardown VRAM.
 type qualifyConfig struct {
+	qualifyFragmentConfig
 	BaseURL           string           `json:"base_url,omitempty"`
 	Prompt            string           `json:"prompt,omitempty"`
 	NPredict          int              `json:"n_predict,omitempty"`
@@ -414,7 +415,7 @@ func runQualifyVMWith(ctx context.Context, cfg qualifyConfig, deps qualifyDeps) 
 	return out, nil
 }
 
-const qualifyVMUsage = "usage: kgrun-vm qualify-vm [--config path] [--base-url url]  (config JSON on stdin when --config omitted)\n"
+const qualifyVMUsage = "usage: kgrun-vm qualify-vm [--config path] [--base-url url]  (config JSON on stdin when --config omitted; QualifyVMRequest JSON with launch_a/launch_b+prompts selects fragment mode, --base-url selects single-shot)\n"
 
 func runQualifyVM(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	var configPath, baseURL string
@@ -456,6 +457,15 @@ func runQualifyVM(args []string, stdin io.Reader, stdout, stderr io.Writer) int 
 	}
 	if baseURL != "" {
 		cfg.BaseURL = baseURL
+	}
+	if cfg.isFragmentMode() {
+		frag, ferr := runQualifyFragment(context.Background(), cfg, defaultQualifyDeps())
+		if ferr != nil {
+			fmt.Fprintf(stderr, "kgrun-vm qualify-vm: %v\n", ferr)
+			return 1
+		}
+		_ = json.NewEncoder(stdout).Encode(frag)
+		return 0
 	}
 	out, err := runQualifyVMWith(context.Background(), cfg, defaultQualifyDeps())
 	if err != nil {

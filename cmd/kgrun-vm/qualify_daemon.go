@@ -96,6 +96,7 @@ type backendDaemon struct {
 	obsDir     string
 	backendArg []string
 
+	envFull        bool // env already includes os.Environ (fragment mode may unset vars)
 	startBackend   backendStarter
 	startupTimeout time.Duration
 	requestTimeout time.Duration
@@ -152,6 +153,9 @@ func (d *backendDaemon) start() error {
 		starter = defaultBackendStarter
 	}
 	env := append(os.Environ(), d.env...)
+	if d.envFull {
+		env = d.env
+	}
 	proc, err := starter(d.name, d.binary, argv, env, d.logPath)
 	if err != nil {
 		return fmt.Errorf("backend %s start: %w", d.name, err)

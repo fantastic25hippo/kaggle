@@ -27,11 +27,20 @@ import (
 // gguf_post_boot_read_bytes}, gguf_fd_closed,
 // gguf_post_boot_read_bytes, rchar_delta, nvidia_smi, ps,
 // nsys_residual_pct?}. The laptop side evaluates the 9-clause gate.
+// Backend/BackendA carry the llama-server binary paths (A per
+// --backend-a/default, B per --backend): plan-only launch maps have
+// no binary field, so the VM resolves each daemon's executable from
+// launch_<x>.binary if set, else backend_a (A) / backend (B). The VM
+// also accepts a direct single-shot config ({base_url,prompt,...})
+// and a backends[] lifecycle config on the same stdin channel; the
+// presence of launch_a/launch_b or prompts selects fragment mode.
 type QualifyVMRequest struct {
 	Model        string         `json:"model"`
 	Mode         string         `json:"mode"`
 	PhaseProfile string         `json:"phase_profile"`
 	BaselineKey  string         `json:"baseline_key"`
+	Backend      string         `json:"backend,omitempty"`
+	BackendA     string         `json:"backend_a,omitempty"`
 	Prompts      []any          `json:"prompts"`
 	PPLengths    []int          `json:"pp_lengths"`
 	TGTokens     []int          `json:"tg_tokens"`
@@ -223,7 +232,8 @@ func RunE2E(ctx context.Context, o E2EOptions, vm QualifyVMRunner) (map[string]a
 	}
 	req := QualifyVMRequest{
 		Model: o.Model, Mode: o.Mode, PhaseProfile: o.PhaseProfile,
-		BaselineKey: baselineKey, Prompts: asList(baseline["prompts"]),
+		BaselineKey: baselineKey, Backend: o.Backend, BackendA: o.BackendA,
+		Prompts:   asList(baseline["prompts"]),
 		PPLengths: o.PPLengths, TGTokens: o.TGTokens, Repeats: o.Repeats,
 		RingMiB: o.RingMiB, T4X2TPCache: o.T4X2TPCache, P2P: o.P2P,
 		CapVRAMMiB: candCap, LaunchA: launchToMap(launchA), LaunchB: launchToMap(launchB),
