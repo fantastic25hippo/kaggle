@@ -370,7 +370,24 @@ func rejectVerifyArgs(args []string) error {
 	return secreturl.RejectArgs(filtered)
 }
 
+// hasProfileFlag pre-scans raw args for --profile (both forms) so
+// qualify-only flags can delegate before verify's FlagSet rejects them.
+func hasProfileFlag(args []string) bool {
+	for i, a := range args {
+		if a == "--profile" && i+1 < len(args) {
+			return true
+		}
+		if strings.HasPrefix(a, "--profile=") {
+			return true
+		}
+	}
+	return false
+}
+
 func runVerify(fullArgs, args []string) int {
+	if hasProfileFlag(args) {
+		return runQualifyProfile(args)
+	}
 	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
 	suiteID := fs.String("suite", "", "verification suite id (defaults to configs/defaults.json)")
 	modelID := fs.String("model", "", "model cartridge id")
@@ -382,15 +399,22 @@ func runVerify(fullArgs, args []string) int {
 	outDir := fs.String("out", "", "directory to write boot.json, gpu.json, workload.json")
 	proxyURL := fs.String("proxy-url", "http://127.0.0.1:18080", "loopback proxy base URL for Pi E2E")
 	vmBin := fs.String("vm-bin", "", "remote staged kgrun-vm path for bench-suite (empty discovers /tmp/kgrun/bin/kgrun-vm-*)")
+	profile := fs.String("profile", "", "9-clause qualification profile (phase2|phase3); delegates to cmd_qualify laptop orchestrator")
 	_ = fs.Bool("json", true, "output JSON")
 	if err := fs.Parse(args); err != nil || fs.NArg() > 0 {
-		return die(2, "usage: kgrun verify [--suite id] [--model id] [--engine id] [--hardware id] [--configs-dir configs] [--nsys auto|on|off] [--dry-run] [--out dir] [--proxy-url http://127.0.0.1:18080] [--json]")
+		return die(2, "usage: kgrun verify [--suite id] [--model id] [--engine id] [--hardware id] [--configs-dir configs] [--nsys auto|on|off] [--dry-run] [--out dir] [--proxy-url http://127.0.0.1:18080] [--profile phase2|phase3] [--json]")
 	}
 	if err := validateLoopbackURL(*proxyURL); err != nil {
 		return die(2, err)
 	}
 	if *nsysMode != "auto" && *nsysMode != "on" && *nsysMode != "off" {
 		return die(2, "invalid --nsys mode (expected auto|on|off)")
+	}
+	if *profile != "" {
+		if *profile != "phase2" && *profile != "phase3" {
+			return die(2, "invalid --profile (expected phase2|phase3)")
+		}
+		return runQualifyProfile(args)
 	}
 	opts := qualify.RunOptions{
 		SuiteID: *suiteID, HardwareID: *hwID, EngineID: *engineID, ModelID: *modelID,
