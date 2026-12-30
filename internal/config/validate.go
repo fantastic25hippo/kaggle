@@ -18,6 +18,8 @@ import (
 )
 
 var (
+	kaggleOwnerSlugRe  = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
+	buildArchiveNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 	sha256Re           = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
 	parityRe           = regexp.MustCompile(`^[0-9]+/[0-9]+$`)
 	tosBanRe           = compileToSPatterns()
@@ -56,6 +58,37 @@ func validateHardware(h Hardware) error {
 	return nil
 }
 
+// ValidateBuildCache checks an optional engine build_cache block: a
+// "<owner>/<slug>" Kaggle dataset, a bare safe archive file name, and —
+// when set — a 64-hex archive SHA-256 (empty means pending verification).
+func ValidateBuildCache(bc BuildCacheConfig) error {
+	owner, slug, ok := strings.Cut(bc.KaggleDataset, "/")
+	if !ok || strings.Contains(slug, "/") || !kaggleOwnerSlugRe.MatchString(owner) || !kaggleOwnerSlugRe.MatchString(slug) {
+		return fmt.Errorf("build_cache.kaggle_dataset must be <owner>/<slug>, got %q", bc.KaggleDataset)
+	}
+	name := bc.ArchiveName
+	if name == "" || name != filepath.Base(name) || strings.ContainsAny(name, `/\`) || strings.Contains(name, "..") || !buildArchiveNameRe.MatchString(name) {
+		return fmt.Errorf("build_cache.archive_name must be a bare safe file name, got %q", name)
+	}
+	if !slices.Contains([]string{".tar.gz", ".tgz", ".tar.zst", ".tar"}, archiveSuffix(name)) {
+		return fmt.Errorf("build_cache.archive_name must end in .tar.gz/.tgz/.tar.zst/.tar, got %q", name)
+	}
+	if bc.ArchiveSHA256 != "" && !sha256Re.MatchString(bc.ArchiveSHA256) {
+		return fmt.Errorf("build_cache.archive_sha256 must be 64-hex when set, got %q", bc.ArchiveSHA256)
+	}
+	return nil
+}
+
+func archiveSuffix(name string) string {
+	lower := strings.ToLower(name)
+	for _, suf := range []string{".tar.gz", ".tar.zst", ".tgz", ".tar"} {
+		if strings.HasSuffix(lower, suf) {
+			return suf
+		}
+	}
+	return ""
+}
+
 func validateEngine(e Engine) error {
 	if e.SchemaVersion != SchemaVersion || e.ID == "" || e.Kind == "" {
 		return fmt.Errorf("invalid engine schema_version/id/kind")
@@ -73,6 +106,11 @@ func validateEngine(e Engine) error {
 	}
 	if (e.Artifacts.ArchiveSHA256 != "" && !sha256Re.MatchString(e.Artifacts.ArchiveSHA256)) || (e.Artifacts.BinarySHA256 != "" && !sha256Re.MatchString(e.Artifacts.BinarySHA256)) {
 		return fmt.Errorf("invalid engine artifact sha256")
+	}
+	if e.BuildCache != nil {
+		if err := ValidateBuildCache(*e.BuildCache); err != nil {
+			return err
+		}
 	}
 	if err := ValidateToS(e.Runtime.DefaultArgs, e.Runtime.DefaultEnv); err != nil {
 		return err
