@@ -1,0 +1,240 @@
+package build
+
+import (
+	"context"
+	"fmt"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/fantastic25hippo/kaggle/internal/config"
+)
+
+// DefaultRemoteTimeout bounds a cold remote compile when none is configured.
+const DefaultRemoteTimeout = 30 * time.Minute
+
+const (
+	defaultRepoURL   = "https://github.com/ggml-org/llama.cpp"
+	defaultSourceDir = "/tmp/llama.cpp"
+)
+
+// Options controls a build run. EngineID/Commit/BuildCache normally come
+// from the selected engine config (see cmd/kgrun); SourceDir, BuildDir,
+// PatchPath and InputRoot describe the remote VM layout.
+type Options struct {
+	EngineID     string
+	BuildCache   *config.BuildCacheConfig
+	Commit       string
+	RequireCache bool
+	CompileOnly  bool // accepted for CLI parity; this command only ever compiles/restores
+	// AllowUnpatched permits a cold compile with no TP MoE cache patch.
+	// Without it (and with empty PatchPath) a cold compile fails closed
+	// instead of silently building stock llama.cpp.
+	AllowUnpatched bool
+	RemoteTimeout  time.Duration
+	InputRoot      string
+	SourceDir      string
+	BuildDir       string
+	PatchPath      string
+	RepoURL        string
+}
+
+func (o Options) normalized() Options {
+	if o.InputRoot == "" {
+		o.InputRoot = DefaultInputRoot
+	}
+	if o.SourceDir == "" {
+		o.SourceDir = defaultSourceDir
+	}
+	if o.BuildDir == "" {
+		o.BuildDir = o.SourceDir + "/build"
+	}
+	if o.RepoURL == "" {
+		o.RepoURL = defaultRepoURL
+	}
+	if o.RemoteTimeout <= 0 {
+		o.RemoteTimeout = DefaultRemoteTimeout
+	}
+	return o
+}
+
+// Result summarizes a build run parsed from the remote script markers.
+type Result struct {
+	EngineID    string `json:"engine_id"`
+	Action      string `json:"action"` // "cache-hit", "cold-compile", or "unknown"
+	CachePath   string `json:"cache_path,omitempty"`
+	CacheSHA256 string `json:"cache_sha256,omitempty"`
+	Verified    bool   `json:"verified"`
+	BinaryPath  string `json:"binary_path,omitempty"`
+	CompileOnly bool   `json:"compile_only"`
+	Stdout      string `json:"-"`
+}
+
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func bool01(b bool) string {
+	if b {
+		return "1"
+	}
+	return "0"
+}
+
+// BuildScript renders the remote bash script for a build run. It mirrors
+// VerifyCache's rules on the VM: resolve the datasets mount then the slug
+// fallback, verify SHA-256, fail closed (exit 3) under require-cache on
+// missing archive/unset SHA/mismatch, otherwise restore a verified cache
+// or fall back to a cold compile of llama.cpp at Options.Commit with the
+// TP MoE cache patch applied idempotently.
+//
+// CUDA include wiring: neither the patch nor the engine CMakeLists adds a
+// /usr/local/cuda/include fallback (both rely on find_package(CUDAToolkit)),
+// so when that directory exists the script exports CUDA_PATH/
+// CUDAToolkit_ROOT/CPATH and passes -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc.
+func BuildScript(opts Options) string {
+	o := opts.normalized()
+	var b strings.Builder
+	b.WriteString("set -euo pipefail\n")
+	fmt.Fprintf(&b, "SRC_DIR=%s\nBUILD_DIR=%s\nCOMMIT=%s\nREPO_URL=%s\nPATCH_PATH=%s\nINPUT_ROOT=%s\nREQUIRE_CACHE=%s\nALLOW_UNPATCHED=%s\n",
+		shellQuote(o.SourceDir), shellQuote(o.BuildDir), shellQuote(o.Commit), shellQuote(o.RepoURL),
+		shellQuote(o.PatchPath), shellQuote(o.InputRoot), bool01(o.RequireCache), bool01(o.AllowUnpatched))
+	if o.BuildCache != nil {
+		owner, slug, _ := strings.Cut(o.BuildCache.KaggleDataset, "/")
+		fmt.Fprintf(&b, "BC_OWNER=%s\nBC_SLUG=%s\nBC_ARCHIVE=%s\nBC_EXPECTED_SHA=%s\n",
+			shellQuote(owner), shellQuote(slug), shellQuote(o.BuildCache.ArchiveName), shellQuote(strings.ToLower(o.BuildCache.ArchiveSHA256)))
+		b.WriteString(`
+CACHE_PATH=""
+for cand in "$INPUT_ROOT/datasets/$BC_OWNER/$BC_SLUG/$BC_ARCHIVE" "$INPUT_ROOT/$BC_SLUG/$BC_ARCHIVE"; do
+  if [ -f "$cand" ]; then CACHE_PATH="$cand"; break; fi
+done
+CACHE_OK=0
+ACTUAL_SHA=""
+if [ -n "$CACHE_PATH" ]; then
+  ACTUAL_SHA="$(sha256sum "$CACHE_PATH" | awk '{print $1}')"
+  if [ -z "$BC_EXPECTED_SHA" ]; then
+    if [ "$REQUIRE_CACHE" = "1" ]; then echo "kgrun build: --require-cache but no archive_sha256 configured for $CACHE_PATH" >&2; exit 3; fi
+    echo "kgrun build: cache present but unverified (no archive_sha256): $CACHE_PATH sha256=$ACTUAL_SHA; falling back to cold compile"
+  elif [ "$ACTUAL_SHA" != "$BC_EXPECTED_SHA" ]; then
+    if [ "$REQUIRE_CACHE" = "1" ]; then echo "kgrun build: --require-cache cache SHA-256 mismatch for $CACHE_PATH: got $ACTUAL_SHA want $BC_EXPECTED_SHA" >&2; exit 3; fi
+    echo "kgrun build: cache SHA-256 mismatch for $CACHE_PATH: got $ACTUAL_SHA want $BC_EXPECTED_SHA; falling back to cold compile"
+  else
+    CACHE_OK=1
+  fi
+else
+  if [ "$REQUIRE_CACHE" = "1" ]; then echo "kgrun build: --require-cache but build cache archive not found under $INPUT_ROOT/datasets/$BC_OWNER/$BC_SLUG/ or $INPUT_ROOT/$BC_SLUG/" >&2; exit 3; fi
+  echo "kgrun build: build cache archive not found; falling back to cold compile"
+fi
+if [ "$CACHE_OK" = "1" ]; then
+  echo "KGRUN_BUILD_CACHE_HIT path=$CACHE_PATH sha256=$ACTUAL_SHA"
+  mkdir -p "$BUILD_DIR"
+  case "$CACHE_PATH" in
+    *.tar.zst) tar --zstd -xf "$CACHE_PATH" -C "$BUILD_DIR" ;;
+    *.tar.gz|*.tgz) tar -xzf "$CACHE_PATH" -C "$BUILD_DIR" ;;
+    *) tar -xf "$CACHE_PATH" -C "$BUILD_DIR" ;;
+  esac
+  test -x "$BUILD_DIR/bin/llama-server"
+  echo "KGRUN_BUILD_OK bin=$BUILD_DIR/bin/llama-server"
+  exit 0
+fi
+`)
+	} else if o.RequireCache {
+		// Run() rejects this case before invoking the runner; keep the
+		// script fail-closed too so a hand-rendered script is safe.
+		b.WriteString(`echo "kgrun build: --require-cache but engine has no build_cache configured" >&2; exit 3` + "\n")
+	}
+	b.WriteString(`
+echo "KGRUN_BUILD_COLD_COMPILE src=$SRC_DIR commit=$COMMIT"
+if [ -z "$PATCH_PATH" ] && [ "$ALLOW_UNPATCHED" != "1" ]; then echo "kgrun build: cold compile without a patch is refused (pass --patch-path or --allow-unpatched)" >&2; exit 5; fi
+if [ -z "$COMMIT" ]; then echo "kgrun build: empty engine commit for cold compile" >&2; exit 4; fi
+if [ ! -d "$SRC_DIR/.git" ]; then
+  rm -rf "$SRC_DIR"
+  git clone "$REPO_URL" "$SRC_DIR"
+fi
+git -C "$SRC_DIR" checkout "$COMMIT"
+if [ -n "$PATCH_PATH" ]; then
+  if [ ! -f "$PATCH_PATH" ]; then echo "kgrun build: patch path set but missing on VM: $PATCH_PATH" >&2; exit 5; fi
+  if git -C "$SRC_DIR" apply --reverse --check "$PATCH_PATH" 2>/dev/null; then
+    echo "kgrun build: patch already applied: $PATCH_PATH"
+  elif git -C "$SRC_DIR" apply --check "$PATCH_PATH" 2>/dev/null; then
+    git -C "$SRC_DIR" apply "$PATCH_PATH"
+    echo "kgrun build: patch applied: $PATCH_PATH"
+  else
+    echo "kgrun build: patch does not apply cleanly: $PATCH_PATH" >&2; exit 5
+  fi
+fi
+CMAKE_CUDA_ARGS=()
+if [ -d /usr/local/cuda/include ]; then
+  export CUDA_PATH="${CUDA_PATH:-/usr/local/cuda}"
+  export CUDAToolkit_ROOT="${CUDAToolkit_ROOT:-/usr/local/cuda}"
+  export CPATH="/usr/local/cuda/include${CPATH:+:$CPATH}"
+  if [ -x /usr/local/cuda/bin/nvcc ]; then CMAKE_CUDA_ARGS+=(-DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc); fi
+fi
+mkdir -p "$BUILD_DIR"
+cmake -S "$SRC_DIR" -B "$BUILD_DIR" -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=75 -DGGML_NATIVE=OFF ${CMAKE_CUDA_ARGS[@]+"${CMAKE_CUDA_ARGS[@]}"}
+cmake --build "$BUILD_DIR" -j"$(nproc)" --target llama-server
+test -x "$BUILD_DIR/bin/llama-server"
+echo "KGRUN_BUILD_OK bin=$BUILD_DIR/bin/llama-server"
+`)
+	return b.String()
+}
+
+var (
+	cacheHitRe  = regexp.MustCompile(`KGRUN_BUILD_CACHE_HIT path=(\S+) sha256=(\S+)`)
+	buildOKRe   = regexp.MustCompile(`KGRUN_BUILD_OK bin=(\S+)`)
+	coldCompile = "KGRUN_BUILD_COLD_COMPILE"
+	outputTailN = 2000
+)
+
+func tail(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return "..." + s[len(s)-n:]
+}
+
+// Run executes the build script via runner and parses its markers into a
+// Result. --require-cache without a build_cache config fails closed before
+// the runner is invoked; all other require-cache enforcement happens in
+// the remote script (see BuildScript), whose exit-3 path surfaces here as
+// an error carrying the output tail.
+func Run(ctx context.Context, runner DetachedRunner, opts Options) (Result, error) {
+	o := opts.normalized()
+	res := Result{EngineID: o.EngineID, Action: "unknown", CompileOnly: o.CompileOnly}
+	if runner == nil {
+		return res, fmt.Errorf("build: nil DetachedRunner")
+	}
+	if o.RequireCache && o.BuildCache == nil {
+		return res, fmt.Errorf("build: --require-cache but engine has no build_cache configured")
+	}
+	// Guaranteed cold compile (no cache config to hit): refuse to build
+	// stock unpatched llama.cpp unless explicitly allowed. With a cache
+	// config the remote script gates at the actual cold-compile point.
+	if o.BuildCache == nil && !o.RequireCache && o.PatchPath == "" && !o.AllowUnpatched {
+		return res, fmt.Errorf("build: cold compile without a patch is refused (set --patch-path or pass --allow-unpatched)")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	out, err := runner.RunDetached(ctx, BuildScript(o), o.RemoteTimeout)
+	res.Stdout = out
+	if m := cacheHitRe.FindStringSubmatch(out); m != nil {
+		res.Action = "cache-hit"
+		res.CachePath, res.CacheSHA256 = m[1], m[2]
+		if o.BuildCache != nil && o.BuildCache.ArchiveSHA256 != "" && strings.EqualFold(res.CacheSHA256, o.BuildCache.ArchiveSHA256) {
+			res.Verified = true
+		}
+	} else if strings.Contains(out, coldCompile) {
+		res.Action = "cold-compile"
+	}
+	if m := buildOKRe.FindStringSubmatch(out); m != nil {
+		res.BinaryPath = m[1]
+	}
+	if err != nil {
+		return res, fmt.Errorf("build: remote build failed: %w: %s", err, tail(out, outputTailN))
+	}
+	if res.BinaryPath == "" {
+		return res, fmt.Errorf("build: remote build did not report KGRUN_BUILD_OK: %s", tail(out, outputTailN))
+	}
+	return res, nil
+}

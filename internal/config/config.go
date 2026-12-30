@@ -62,6 +62,17 @@ type EngineArtifacts struct {
 	BinarySHA256     string `json:"binary_sha256"`
 }
 
+// BuildCacheConfig optionally describes a persisted compiled-engine cache
+// archive mounted on the VM as a Kaggle dataset (e.g. bin/ + incremental
+// build tree), so `kgrun build` can skip a cold compile when the archive is
+// present and its SHA-256 verifies. ArchiveSHA256 may be empty (pending
+// live verification); a non-empty value must be 64-hex.
+type BuildCacheConfig struct {
+	KaggleDataset string `json:"kaggle_dataset"`
+	ArchiveName   string `json:"archive_name"`
+	ArchiveSHA256 string `json:"archive_sha256"`
+}
+
 type EngineRuntime struct {
 	HealthPath  string              `json:"health_path"`
 	MetricsPath string              `json:"metrics_path"`
@@ -89,6 +100,7 @@ type Engine struct {
 	AllowedKVTypesByArch   map[string][]string      `json:"allowed_kv_types_by_arch"`
 	DisallowedDtypesByArch map[string][]string      `json:"disallowed_dtypes_by_arch"`
 	Artifacts              EngineArtifacts          `json:"artifacts"`
+	BuildCache             *BuildCacheConfig        `json:"build_cache,omitempty"`
 	Runtime                EngineRuntime            `json:"runtime"`
 	P2POverrides           map[string]OverrideBlock `json:"p2p_overrides"`
 	MetricMap              map[string]string        `json:"metric_map"`

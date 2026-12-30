@@ -1,0 +1,185 @@
+package build_test
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/fantastic25hippo/kaggle/internal/build"
+	"github.com/fantastic25hippo/kaggle/internal/config"
+)
+
+type fakeRunner struct {
+	out     string
+	err     error
+	calls   int
+	script  string
+	timeout time.Duration
+}
+
+func (f *fakeRunner) RunDetached(_ context.Context, script string, timeout time.Duration) (string, error) {
+	f.calls++
+	f.script = script
+	f.timeout = timeout
+	return f.out, f.err
+}
+
+func compileOpts() build.Options {
+	return build.Options{
+		EngineID: "eng-a",
+		Commit:   "abc1234",
+		BuildCache: &config.BuildCacheConfig{
+			KaggleDataset: "owner1/cache-slug",
+			ArchiveName:   "cache.tar.gz",
+			ArchiveSHA256: strings.Repeat("a", 64),
+		},
+		PatchPath: "/tmp/t4x2_tp_moe_cache.patch",
+	}
+}
+
+func TestBuildScriptCacheAndCompile(t *testing.T) {
+	opts := compileOpts()
+	opts.RequireCache = true
+	script := build.BuildScript(opts)
+	for _, want := range []string{
+		`"$INPUT_ROOT/datasets/$BC_OWNER/$BC_SLUG/$BC_ARCHIVE"`,
+		`"$INPUT_ROOT/$BC_SLUG/$BC_ARCHIVE"`,
+		"sha256sum",
+		"exit 3",
+		"REQUIRE_CACHE=1",
+		"KGRUN_BUILD_CACHE_HIT",
+		"/usr/local/cuda/include",
+		"CUDAToolkit_ROOT",
+		"CMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc",
+		"-DGGML_CUDA=ON",
+		"-DCMAKE_CUDA_ARCHITECTURES=75",
+		"--target llama-server",
+		"git -C \"$SRC_DIR\" apply --reverse --check",
+		"'abc1234'",
+	} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("script missing %q\n--- script ---\n%s", want, script)
+		}
+	}
+
+	opts.RequireCache = false
+	if script := build.BuildScript(opts); !strings.Contains(script, "REQUIRE_CACHE=0") {
+		t.Fatal("expected REQUIRE_CACHE=0 when not required")
+	}
+
+	// Shell quoting of hostile-ish values.
+	opts.Commit = "a'b"
+	if script := build.BuildScript(opts); !strings.Contains(script, `'a'\''b'`) {
+		t.Fatalf("commit not shell-quoted:\n%s", script)
+	}
+}
+
+func TestBuildScriptRequireCacheNoConfig(t *testing.T) {
+	opts := compileOpts()
+	opts.BuildCache = nil
+	opts.RequireCache = true
+	script := build.BuildScript(opts)
+	if !strings.Contains(script, "no build_cache configured") || !strings.Contains(script, "exit 3") {
+		t.Fatalf("expected fail-closed script, got:\n%s", script)
+	}
+}
+
+func TestRunCacheHit(t *testing.T) {
+	opts := compileOpts()
+	sha := opts.BuildCache.ArchiveSHA256
+	fr := &fakeRunner{out: "KGRUN_BUILD_CACHE_HIT path=/kaggle/input/datasets/owner1/cache-slug/cache.tar.gz sha256=" + sha +
+		"\nKGRUN_BUILD_OK bin=/tmp/llama.cpp/build/bin/llama-server\n"}
+	res, err := build.Run(context.Background(), fr, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fr.calls != 1 || res.Action != "cache-hit" || !res.Verified || res.CacheSHA256 != sha ||
+		res.BinaryPath != "/tmp/llama.cpp/build/bin/llama-server" || fr.timeout != build.DefaultRemoteTimeout {
+		t.Fatalf("unexpected result: %+v calls=%d timeout=%v", res, fr.calls, fr.timeout)
+	}
+	if !strings.Contains(fr.script, "owner1") {
+		t.Fatal("runner did not receive the build script")
+	}
+}
+
+func TestRunColdCompile(t *testing.T) {
+	opts := compileOpts()
+	opts.RemoteTimeout = time.Minute
+	fr := &fakeRunner{out: "KGRUN_BUILD_COLD_COMPILE src=/tmp/llama.cpp commit=abc1234\nKGRUN_BUILD_OK bin=/tmp/llama.cpp/build/bin/llama-server\n"}
+	res, err := build.Run(context.Background(), fr, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Action != "cold-compile" || res.Verified || fr.timeout != time.Minute {
+		t.Fatalf("unexpected result: %+v timeout=%v", res, fr.timeout)
+	}
+}
+
+func TestRunRequireCacheFailsClosedBeforeRunner(t *testing.T) {
+	opts := compileOpts()
+	opts.BuildCache = nil
+	opts.RequireCache = true
+	fr := &fakeRunner{}
+	if _, err := build.Run(context.Background(), fr, opts); err == nil {
+		t.Fatal("expected fail-closed error")
+	}
+	if fr.calls != 0 {
+		t.Fatalf("runner called %d times, want 0", fr.calls)
+	}
+}
+
+func TestRunErrors(t *testing.T) {
+	opts := compileOpts()
+	if _, err := build.Run(context.Background(), nil, opts); err == nil {
+		t.Fatal("nil runner: expected error")
+	}
+	fr := &fakeRunner{out: "boom tail", err: errors.New("exit 3")}
+	if _, err := build.Run(context.Background(), fr, opts); err == nil || !strings.Contains(err.Error(), "boom tail") {
+		t.Fatalf("runner error: %v", err)
+	}
+	fr = &fakeRunner{out: "no markers here"}
+	if _, err := build.Run(context.Background(), fr, opts); err == nil {
+		t.Fatal("missing KGRUN_BUILD_OK marker: expected error")
+	}
+}
+
+func TestBuildScriptPatchFailClosed(t *testing.T) {
+	opts := compileOpts()
+	script := build.BuildScript(opts)
+	if !strings.Contains(script, `[ ! -f "$PATCH_PATH" ]`) || !strings.Contains(script, "patch path set but missing on VM") {
+		t.Fatalf("set-but-missing patch must fail closed with exit 5:\n%s", script)
+	}
+	opts.PatchPath = ""
+	script = build.BuildScript(opts)
+	if !strings.Contains(script, "ALLOW_UNPATCHED=0") || !strings.Contains(script, `[ -z "$PATCH_PATH" ]`) ||
+		!strings.Contains(script, "cold compile without a patch is refused") {
+		t.Fatalf("empty patch without allow must be refused at cold compile:\n%s", script)
+	}
+	opts.AllowUnpatched = true
+	if script := build.BuildScript(opts); !strings.Contains(script, "ALLOW_UNPATCHED=1") {
+		t.Fatalf("allow-unpatched must render ALLOW_UNPATCHED=1:\n%s", script)
+	}
+}
+
+func TestRunColdCompileUnpatchedGuard(t *testing.T) {
+	opts := compileOpts()
+	opts.BuildCache = nil
+	opts.PatchPath = ""
+	fr := &fakeRunner{out: "KGRUN_BUILD_COLD_COMPILE src=/tmp/llama.cpp commit=abc1234\nKGRUN_BUILD_OK bin=/tmp/llama.cpp/build/bin/llama-server\n"}
+	if _, err := build.Run(context.Background(), fr, opts); err == nil {
+		t.Fatal("expected guaranteed-cold unpatched compile to fail closed")
+	}
+	if fr.calls != 0 {
+		t.Fatalf("runner called %d times, want 0", fr.calls)
+	}
+	opts.AllowUnpatched = true
+	res, err := build.Run(context.Background(), fr, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fr.calls != 1 || res.Action != "cold-compile" {
+		t.Fatalf("allowed unpatched cold compile: %+v calls=%d", res, fr.calls)
+	}
+}
