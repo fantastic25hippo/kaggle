@@ -11,7 +11,7 @@ import (
 
 var version = "dev"
 
-const usage = `usage: kgrun-vm <prewarm|probe-sys|bench-suite|health-check|version> [args]
+const usage = `usage: kgrun-vm <prewarm|probe-sys|bench-suite|qualify-vm|health-check|version> [args]
 
 subcommands:
   prewarm <path>          pre-read a /kaggle/input file into page cache (fail-open)
@@ -19,6 +19,8 @@ subcommands:
                           RLIMIT_MEMLOCK + input read benchmarks as JSON (fail-open)
   bench-suite [--config path] [--base-url url]
                           cold/warm/tool/soak chat bench as JSON (config JSON on stdin by default)
+  qualify-vm [--config path] [--base-url url]
+                          /completion parity probe or dual-backend lifecycle as JSON
   health-check <url> <pid>
                           exit 0 iff HTTP 200 + JSON content-type/body and pid alive
   version                 print version
@@ -38,6 +40,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runProbeSys(args[1:], stdout, stderr)
 	case "bench-suite":
 		return runBenchSuite(args[1:], os.Stdin, stdout, stderr)
+	case "qualify-vm":
+		return runQualifyVM(args[1:], os.Stdin, stdout, stderr)
 	case "health-check":
 		return runHealthCheck(args[1:], stdout, stderr)
 	case "version":
