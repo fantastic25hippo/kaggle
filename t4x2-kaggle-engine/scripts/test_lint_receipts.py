@@ -49,6 +49,32 @@ class ReceiptLintTests(unittest.TestCase):
             shutil.copyfile(BASE, fixture)
             self.assertEqual(run_lint(tmp).returncode, 0)
 
+    def test_tampered_machine_predicate_fails(self):
+        run4 = BENCH / "run4_phase3_receipt.json"
+        good = json.loads(run4.read_text(encoding="utf-8"))
+        self.assertEqual(good["machine_predicate_evaluation"]["clauses_passed"], 3)
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            fixture = tmp / "run_tamper_receipt.json"
+            # Overstated clause_results must fail the lint machine gate.
+            tampered = json.loads(json.dumps(good))
+            tampered["machine_predicate_evaluation"]["clause_results"]["clause8_counters"] = True
+            tampered["machine_predicate_evaluation"]["failed_clauses"] = [
+                c for c in tampered["machine_predicate_evaluation"]["failed_clauses"]
+                if c != "clause8_counters"]
+            fixture.write_text(json.dumps(tampered), encoding="utf-8")
+            proc = run_lint(tmp)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("machine_predicate_evaluation", proc.stderr)
+            # Missing machine block also fails.
+            stripped = json.loads(json.dumps(good))
+            del stripped["machine_predicate_evaluation"]
+            fixture.write_text(json.dumps(stripped), encoding="utf-8")
+            self.assertNotEqual(run_lint(tmp).returncode, 0)
+            # Untouched committed receipt passes.
+            fixture.write_text(json.dumps(good), encoding="utf-8")
+            self.assertEqual(run_lint(tmp).returncode, 0, run_lint(tmp).stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

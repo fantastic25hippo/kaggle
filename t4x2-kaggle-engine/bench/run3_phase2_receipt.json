@@ -304,5 +304,31 @@
     0,
     0
   ],
-  "evidence_label": "MEASURED"
+  "evidence_label": "MEASURED",
+  "machine_predicate_evaluation": {
+    "ok": false,
+    "profile": "phase2",
+    "clauses_passed": 3,
+    "clause_results": {
+      "clause1_parity": false,
+      "clause2_zero_post_boot_io": true,
+      "clause3_cgroup_safety": false,
+      "clause4_vram_ledger": false,
+      "clause5_pinned_ceiling": true,
+      "clause6_teardown": true,
+      "clause7_graph_sync": false,
+      "clause8_counters": false,
+      "clause9_throughput": false
+    },
+    "failed_clauses": [
+      "clause1_parity",
+      "clause3_cgroup_safety",
+      "clause4_vram_ledger",
+      "clause7_graph_sync",
+      "clause8_counters",
+      "clause9_throughput"
+    ]
+  },
+  "raw_measured_sub_invariants": "MEASURED live sub-invariants (not clause PASSes): prefix-64 64/64 exact greedy match x3 (len<256 honesty gap vs clause 1), peak VRAM within guard, oom_kill_delta=0, cudaLaunchHostFunc=0 with Phase 0.5b spike 1.924 us/layer measured separately (run1a receipt), f32 AllReduces -57.2% vs Run 3 (run4).",
+  "exposed_h2d_ms_note": "GAP (Run 3/4 binary emitted constant 0/0.000 for exposed_h2d_ms and spilled/hot counters; real counter wiring landed post-Run-4 in t4x2_tp_moe_cache.patch, live re-measure GAP at quota cap)"
 }

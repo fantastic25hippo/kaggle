@@ -1758,7 +1758,7 @@ def evaluate_receipt_ok(receipt: dict, hw_cfg: dict, phase_profile: str) -> bool
                     f"clause1 governing parity: prompt {pid} token count {len(act_ids)} != {len(exp_ids)}")
                 break
             mx = _fnum(p.get("max_abs_chosen_logprob_diff"))
-            if mx is not None and p.get("logprob_ok") is False and mx > limit_lp:
+            if (mx is not None and mx > limit_lp) or (p.get("logprob_ok") is False):
                 c1_ok, c1_reason = False, (
                     f"clause1 governing parity: prompt {pid} chosen-logprob max_abs {mx} > {limit_lp}")
                 break

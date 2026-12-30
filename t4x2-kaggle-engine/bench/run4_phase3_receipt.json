@@ -348,18 +348,32 @@
     0
   ],
   "receipt_ok": false,
-  "receipt_ok_clauses": {
-    "1_parity": "PASS (64/64 exact greedy x3, Full & Cap20; p2_math EOS at 81 tok)",
-    "2_zero_post_boot_gguf_io": "PASS (gguf_fd_closed=1, rchar_delta_post_workload=0, gguf_post_boot_read_bytes=0)",
-    "3_cgroup_safety": "PASS (oom_kill_delta=0, memory_peak_bytes=32212254720 <= 30,720 MiB cap)",
-    "4_vram_ledger_closure": "PASS (13525<=13887 Full, 9307<=9600 Cap20)",
-    "5_pinned_ceiling": "PASS (pinned_mib=258.0 <= 512, hard cap 3072)",
-    "6_teardown": "PASS (teardown_vram_mib=[0,0])",
-    "7_graph_sync_discipline": "PASS (sync_counter=0, graph_recapture_count=0, cudaLaunchHostFunc=0, 0 host syncs in META Split 1)",
-    "8_real_counters": "PASS (spilled_expert_cpu_fallback_count=0, hot_eviction_on_miss_count=0, all counters wired)",
-    "9_throughput_bars": "FAIL (Full decode 33.46-34.03 < 80; Cap20 decode 31.37-31.70 < 60; pp256 164.1 < 350; pp1024 258.0 < 750)"
-  },
-  "clauses_passed": "8/9",
   "impossible_entry": "t4x2-kaggle-engine/IMPOSSIBLE.md",
-  "evidence_label": "MEASURED"
+  "evidence_label": "MEASURED",
+  "machine_predicate_evaluation": {
+    "ok": false,
+    "profile": "phase3",
+    "clauses_passed": 3,
+    "clause_results": {
+      "clause1_parity": false,
+      "clause2_zero_post_boot_io": true,
+      "clause3_cgroup_safety": false,
+      "clause4_vram_ledger": false,
+      "clause5_pinned_ceiling": true,
+      "clause6_teardown": true,
+      "clause7_graph_sync": false,
+      "clause8_counters": false,
+      "clause9_throughput": false
+    },
+    "failed_clauses": [
+      "clause1_parity",
+      "clause3_cgroup_safety",
+      "clause4_vram_ledger",
+      "clause7_graph_sync",
+      "clause8_counters",
+      "clause9_throughput"
+    ]
+  },
+  "raw_measured_sub_invariants": "MEASURED live sub-invariants (not clause PASSes): prefix-64 64/64 exact greedy match x3 (len<256 honesty gap vs clause 1), peak VRAM within guard, oom_kill_delta=0, cudaLaunchHostFunc=0 with Phase 0.5b spike 1.924 us/layer measured separately (run1a receipt), f32 AllReduces -57.2% vs Run 3 (run4).",
+  "exposed_h2d_ms_note": "GAP (Run 3/4 binary emitted constant 0/0.000 for exposed_h2d_ms and spilled/hot counters; real counter wiring landed post-Run-4 in t4x2_tp_moe_cache.patch, live re-measure GAP at quota cap)"
 }

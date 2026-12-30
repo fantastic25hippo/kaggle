@@ -116,11 +116,6 @@ CliResult parse_impl(const std::vector<std::string>& args,
   }
 
   ObsConfig cfg;
-  bool tp_cache_explicit = false;
-  bool ring_explicit = false;
-  bool cap_explicit = false;
-  bool obs_jsonl_explicit = false;
-  bool obs_dir_explicit = false;
 
   auto set_tp_cache = [&](const std::string& val, const std::string& src, CliResult* r) -> bool {
     long long v = 0;
@@ -129,7 +124,6 @@ CliResult parse_impl(const std::vector<std::string>& args,
       return false;
     }
     cfg.t4x2_tp_cache = static_cast<int>(v);
-    tp_cache_explicit = true;
     return true;
   };
   auto set_ring = [&](const std::string& val, const std::string& src, CliResult* r) -> bool {
@@ -144,7 +138,6 @@ CliResult parse_impl(const std::vector<std::string>& args,
       return false;
     }
     cfg.ring_mib = static_cast<int>(v);
-    ring_explicit = true;
     return true;
   };
   auto set_cap = [&](const std::string& val, const std::string& src, CliResult* r) -> bool {
@@ -159,7 +152,6 @@ CliResult parse_impl(const std::vector<std::string>& args,
       return false;
     }
     cfg.cap_vram_mib = static_cast<int>(v);
-    cap_explicit = true;
     return true;
   };
 
@@ -175,12 +167,10 @@ CliResult parse_impl(const std::vector<std::string>& args,
     if (key == "T4X2_OBS_DIR") {
       if (val.empty()) return fail("T4X2_OBS_DIR is empty");
       cfg.obs_dir = val;
-      obs_dir_explicit = true;
-    } else if (key == "T4X2_OBS_JSONL") {
+      } else if (key == "T4X2_OBS_JSONL") {
       if (val.empty()) return fail("T4X2_OBS_JSONL is empty");
       cfg.obs_jsonl = val;
-      obs_jsonl_explicit = true;
-    } else if (key == "T4X2_DUMP_LAYER") {
+      } else if (key == "T4X2_DUMP_LAYER") {
       cfg.dump_layer = val;
     } else if (key == "T4X2_OBS_LEVEL") {
       cfg.profile = val;
@@ -241,14 +231,12 @@ CliResult parse_impl(const std::vector<std::string>& args,
       if (!need_value(&v)) return fail("missing value for --obs-dir");
       if (v.empty()) return fail("--obs-dir is empty");
       cfg.obs_dir = v;
-      obs_dir_explicit = true;
-    } else if (name == "--obs-jsonl") {
+      } else if (name == "--obs-jsonl") {
       std::string v;
       if (!need_value(&v)) return fail("missing value for --obs-jsonl");
       if (v.empty()) return fail("--obs-jsonl is empty");
       cfg.obs_jsonl = v;
-      obs_jsonl_explicit = true;
-    } else if (name == "--dump-layer") {
+      } else if (name == "--dump-layer") {
       std::string v;
       if (!need_value(&v)) return fail("missing value for --dump-layer");
       cfg.dump_layer = v;
@@ -312,11 +300,6 @@ CliResult parse_impl(const std::vector<std::string>& args,
     }
   }
 
-  (void)tp_cache_explicit;
-  (void)ring_explicit;
-  (void)cap_explicit;
-  (void)obs_jsonl_explicit;
-  (void)obs_dir_explicit;
 
   CliResult r;
   if (!validate_and_finalize(&cfg, &r)) return r;

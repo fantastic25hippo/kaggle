@@ -878,6 +878,23 @@ class ReceiptPredicateTests(unittest.TestCase):
         r4["parity"]["prompts"][1]["margins"][12] = 0.01
         self.assertTrue(self._eval(r4), r4["failure_reasons"])
 
+    def test_clause1_logprob_bound_fail_closed(self):
+        # mx > limit must fail even when logprob_ok=True or omitted (both modes)
+        for mode, limit in (("full", 0.02), ("cap", 0.10)):
+            r = _passing_receipt(mode=mode)
+            r["parity"]["prompts"][0]["max_abs_chosen_logprob_diff"] = limit + 0.01
+            r["parity"]["prompts"][0]["logprob_ok"] = True
+            self._assert_clause_fail(r, "clause1_parity", "clause1")
+            r2 = _passing_receipt(mode=mode)
+            r2["parity"]["prompts"][0]["max_abs_chosen_logprob_diff"] = limit + 0.01
+            del r2["parity"]["prompts"][0]["logprob_ok"]
+            self._assert_clause_fail(r2, "clause1_parity", "clause1")
+            # logprob_ok=False alone also fails closed even with small mx
+            r3 = _passing_receipt(mode=mode)
+            r3["parity"]["prompts"][0]["max_abs_chosen_logprob_diff"] = 0.0
+            r3["parity"]["prompts"][0]["logprob_ok"] = False
+            self._assert_clause_fail(r3, "clause1_parity", "clause1")
+
     def test_clause2_post_boot_io(self):
         r = _passing_receipt(); r["gguf_fd_closed"] = False
         self._assert_clause_fail(r, "clause2_zero_post_boot_io", "clause2")

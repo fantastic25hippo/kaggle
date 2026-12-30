@@ -491,9 +491,7 @@ int prepare_plan(const ObsConfig& cfg, TelemetryLogger* logger, EnginePlan* ep) 
     ep->split_mode = ep->effective_p2p ? "tensor" : "layer";
     ep->launch_args = {"-m", model_ref, "--split-mode", ep->split_mode, "-ngl", "99", "-ts", "1,1"};
   } else {
-    // Spilled experts: llama_moe_cache requires layer split + CPU-offloaded experts;
-    // mmap keeps cold experts in kernel-reclaimable DDR4 page cache (no O_DIRECT disk stalls),
-    // and our pinned staging ring streams them H2D at 11-12 GB/s.
+    // Spilled experts: llama_moe_cache requires layer split + CPU-offloaded experts.
     ep->split_mode = "layer";
     ep->launch_args = {"-m", model_ref, "--split-mode", "layer", "-ngl", "99", "-ts", "1,1", "-cmoe",
                        "--moe-cache-size", std::to_string(ep->moe_cache_mib),

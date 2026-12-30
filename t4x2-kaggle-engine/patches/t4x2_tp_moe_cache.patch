@@ -1021,10 +1021,10 @@ index c10666a..62676e9 100644
  
 diff --git a/src/t4x2-tp-moe-cache.cpp b/src/t4x2-tp-moe-cache.cpp
 new file mode 100644
-index 0000000..c419a4b
+index 0000000..536c46f
 --- /dev/null
 +++ b/src/t4x2-tp-moe-cache.cpp
-@@ -0,0 +1,1462 @@
+@@ -0,0 +1,1481 @@
 +#include "t4x2-tp-moe-cache.h"
 +
 +#include "llama-impl.h"
@@ -1522,6 +1522,10 @@ index 0000000..c419a4b
 +    std::atomic<uint64_t> hits{0};
 +    std::atomic<uint64_t> misses{0};
 +    std::atomic<uint64_t> miss_bytes{0};
++    // Real v1 counters (structurally 0 on the active GPU TP path; read live in emit_obs).
++    std::atomic<uint64_t> spilled_expert_cpu_fallback_count{0};
++    std::atomic<uint64_t> hot_eviction_on_miss_count{0};
++    std::atomic<uint64_t> exposed_h2d_ns{0};
 +    uint64_t sync_counter = 0;
 +    uint64_t graph_recapture_count = 0;
 +    std::vector<float> decay_tables;
@@ -2283,6 +2287,7 @@ index 0000000..c419a4b
 +}
 +
 +void t4x2_tp_moe_cache::impl::host_cb(host_cb_ctx * c) {
++    const auto t4x2_pump_t0 = std::chrono::steady_clock::now();
 +    const int il = c->il;
 +    if (il < 0 || il >= n_layers) return;
 +    const auto & L = state->layers[il];
@@ -2307,7 +2312,13 @@ index 0000000..c419a4b
 +            int32_t * rm_this = (int32_t *) (rowmap_base + t4x2_rowmap_offset(il, r, c->dev, n_exp));
 +            for (int k = 0; k < cnt; ++k) {
 +                const int32_t e = raw[cnt + k];
-+                if (e < bl.n_hot || e >= n_expert) continue; // hot experts live in VRAM banks, never in cold pool
++                if (e < bl.n_hot) {
++                    // A staging copy must never target a pinned hot slot.
++                    hot_eviction_on_miss_count.fetch_add(1, std::memory_order_relaxed);
++                    GGML_ASSERT(e >= bl.n_hot);
++                    continue;
++                }
++                if (e >= n_expert) continue;
 +                rm_this[e] = (int32_t) k;
 +                std::memcpy(ring_dev_role + (size_t) k * shard, ti.cold_shard[c->dev] + (size_t) (e - bl.n_hot) * shard, shard);
 +                n_bytes += shard;
@@ -2322,6 +2333,8 @@ index 0000000..c419a4b
 +        miss_bytes.fetch_add(c->miss_bytes.load(std::memory_order_relaxed), std::memory_order_relaxed);
 +        c->miss_count.store(0, std::memory_order_relaxed);
 +        c->miss_bytes.store(0, std::memory_order_relaxed);
++        exposed_h2d_ns.fetch_add((uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
++            std::chrono::steady_clock::now() - t4x2_pump_t0).count(), std::memory_order_relaxed);
 +        return;
 +    }
 +    const int32_t n_ids = nid;
@@ -2344,6 +2357,7 @@ index 0000000..c419a4b
 +        uint8_t * ring_dev_role = c->ring_half + ti.role_off;
 +        const size_t shard = ti.shard_bytes[0];
 +        if (uniq.size() > (size_t) ti.ring_rows) {
++            spilled_expert_cpu_fallback_count.fetch_add(uniq.size(), std::memory_order_relaxed);
 +            continue;
 +        }
 +        int32_t * rm_this = (int32_t *) (rowmap_base + t4x2_rowmap_offset(il, r, c->dev, n_exp));
@@ -2361,6 +2375,8 @@ index 0000000..c419a4b
 +    c->miss_count.store(0, std::memory_order_relaxed);
 +    c->hit_count.store(0, std::memory_order_relaxed);
 +    c->miss_bytes.store(0, std::memory_order_relaxed);
++    exposed_h2d_ns.fetch_add((uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
++        std::chrono::steady_clock::now() - t4x2_pump_t0).count(), std::memory_order_relaxed);
 +}
 +
 +llama_moe_cache_lookup t4x2_tp_moe_cache::build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts) const {
@@ -2475,7 +2491,7 @@ index 0000000..c419a4b
 +            if (bl.n_hot > 0) { hot = bl.n_hot; slots = bl.n_slots; break; }
 +        }
 +    }
-+    std::fprintf(stderr, "T4X2_OBS_MOE gguf_fd_closed=%d gguf_post_boot_read_bytes=%llu pinned_mib=%.2f cold_pool_mib=%.2f hot_bank_mib=%.2f hot_slots_per_layer=%d n_moe_layers=%d sync_counter=%llu graph_recapture_count=%llu spilled_expert_cpu_fallback_count=0 hot_eviction_on_miss_count=0 exposed_h2d_ms=0.000 hits=%llu misses=%llu h2d_miss_bytes=%llu\n",
++    std::fprintf(stderr, "T4X2_OBS_MOE gguf_fd_closed=%d gguf_post_boot_read_bytes=%llu pinned_mib=%.2f cold_pool_mib=%.2f hot_bank_mib=%.2f hot_slots_per_layer=%d n_moe_layers=%d sync_counter=%llu graph_recapture_count=%llu spilled_expert_cpu_fallback_count=%llu hot_eviction_on_miss_count=%llu exposed_h2d_ms=%.3f hits=%llu misses=%llu h2d_miss_bytes=%llu\n",
 +        (st && st->gguf_fd_closed) ? 1 : 0,
 +        (unsigned long long) (st ? st->post_boot_read_bytes : 0),
 +        pimpl ? pimpl->pinned_bytes / (1024.0 * 1024.0) : 0.0,
@@ -2483,6 +2499,9 @@ index 0000000..c419a4b
 +        pimpl ? pimpl->hot_bank_bytes / (1024.0 * 1024.0) : 0.0,
 +        hot, st ? st->n_moe_layers : 0,
 +        (unsigned long long) syncc, (unsigned long long) rec,
++        (unsigned long long) (pimpl ? pimpl->spilled_expert_cpu_fallback_count.load(std::memory_order_relaxed) : 0),
++        (unsigned long long) (pimpl ? pimpl->hot_eviction_on_miss_count.load(std::memory_order_relaxed) : 0),
++        pimpl ? (double) pimpl->exposed_h2d_ns.load(std::memory_order_relaxed) / 1e6 : 0.0,
 +        (unsigned long long) hits, (unsigned long long) misses, (unsigned long long) bytes);
 +    std::fflush(stderr);
 +    GGML_UNUSED(slots);
