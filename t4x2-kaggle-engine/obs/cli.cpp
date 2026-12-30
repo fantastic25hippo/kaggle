@@ -19,6 +19,7 @@ const char* kUsage =
     "  --profile off|step|full   profiling level (default: off; T4X2_OBS_LEVEL)\n"
     "  --model <name>            model config name (T4X2_MODEL)\n"
     "  --cap-vram-mib <n>        total VRAM cap in MiB, 1..30720 (T4X2_VRAM_CAP_MIB)\n"
+    "  --t4x2-tp-cache 0|1       v1 TP=2 cache on/off, default 1 (T4X2_TP_CACHE)\n"
     "  --ring-mib <n>            pinned staging ring MiB, 1..3072 hard cap (T4X2_RING_MIB)\n"
     "  --p2p auto|on|off         P2P transport mode (default: auto; T4X2_P2P_MODE)\n"
     "  --parity-oracle <path>    parity oracle JSON path (T4X2_PARITY_ORACLE)\n"
@@ -34,7 +35,7 @@ const char* kUsage =
 const std::set<std::string>& known_env_keys() {
   static const std::set<std::string> keys = {
       "T4X2_OBS_DIR",    "T4X2_OBS_JSONL", "T4X2_DUMP_LAYER", "T4X2_OBS_LEVEL",
-      "T4X2_MODEL",      "T4X2_VRAM_CAP_MIB", "T4X2_RING_MIB", "T4X2_P2P_MODE",
+      "T4X2_MODEL",      "T4X2_VRAM_CAP_MIB", "T4X2_TP_CACHE", "T4X2_RING_MIB", "T4X2_P2P_MODE",
       "T4X2_PARITY_ORACLE", "T4X2_MODEL_PATH", "T4X2_ORACLE_DIR",
       "T4X2_VERIFY_SHA256", "T4X2_PLAN_ONLY", "T4X2_EXEC_BACKEND",
       "T4X2_BACKEND_ARG"};
@@ -82,6 +83,11 @@ bool validate_and_finalize(ObsConfig* cfg, CliResult* r) {
     *r = fail("invalid --cap-vram-mib: must be in 1.." + std::to_string(kObsMaxTotalVramMib));
     return false;
   }
+  if (cfg->t4x2_tp_cache != 0 && cfg->t4x2_tp_cache != 1) {
+    *r = fail("invalid --t4x2-tp-cache " + std::to_string(cfg->t4x2_tp_cache) +
+              ": expected 0|1");
+    return false;
+  }
   if (cfg->profile != "off" && cfg->profile != "step" && cfg->profile != "full") {
     *r = fail("invalid --profile '" + cfg->profile + "': expected off|step|full");
     return false;
@@ -110,11 +116,22 @@ CliResult parse_impl(const std::vector<std::string>& args,
   }
 
   ObsConfig cfg;
+  bool tp_cache_explicit = false;
   bool ring_explicit = false;
   bool cap_explicit = false;
   bool obs_jsonl_explicit = false;
   bool obs_dir_explicit = false;
 
+  auto set_tp_cache = [&](const std::string& val, const std::string& src, CliResult* r) -> bool {
+    long long v = 0;
+    if (!parse_int_strict(val, &v) || (v != 0 && v != 1)) {
+      *r = fail("invalid " + src + " '" + val + "': --t4x2-tp-cache must be 0|1");
+      return false;
+    }
+    cfg.t4x2_tp_cache = static_cast<int>(v);
+    tp_cache_explicit = true;
+    return true;
+  };
   auto set_ring = [&](const std::string& val, const std::string& src, CliResult* r) -> bool {
     long long v = 0;
     if (!parse_int_strict(val, &v)) {
@@ -171,6 +188,8 @@ CliResult parse_impl(const std::vector<std::string>& args,
       cfg.model = val;
     } else if (key == "T4X2_VRAM_CAP_MIB") {
       if (!set_cap(val, key, &tmp)) return tmp;
+    } else if (key == "T4X2_TP_CACHE") {
+      if (!set_tp_cache(val, key, &tmp)) return tmp;
     } else if (key == "T4X2_RING_MIB") {
       if (!set_ring(val, key, &tmp)) return tmp;
     } else if (key == "T4X2_P2P_MODE") {
@@ -245,6 +264,10 @@ CliResult parse_impl(const std::vector<std::string>& args,
       std::string v;
       if (!need_value(&v)) return fail("missing value for --cap-vram-mib");
       if (!set_cap(v, "--cap-vram-mib", &tmp)) return tmp;
+    } else if (name == "--t4x2-tp-cache") {
+      std::string v;
+      if (!need_value(&v)) return fail("missing value for --t4x2-tp-cache");
+      if (!set_tp_cache(v, "--t4x2-tp-cache", &tmp)) return tmp;
     } else if (name == "--ring-mib") {
       std::string v;
       if (!need_value(&v)) return fail("missing value for --ring-mib");
@@ -289,6 +312,7 @@ CliResult parse_impl(const std::vector<std::string>& args,
     }
   }
 
+  (void)tp_cache_explicit;
   (void)ring_explicit;
   (void)cap_explicit;
   (void)obs_jsonl_explicit;

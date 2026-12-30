@@ -10,6 +10,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import unittest.mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -648,7 +649,8 @@ class DumpLayerTests(unittest.TestCase):
 class LaunchResolutionTests(unittest.TestCase):
     def _args(self, **kw):
         base = dict(t4x2_engine="", model="nemochonk", model_path="", moe_cache_mib=0,
-                    split_mode="auto", p2p="auto", mode="full", ring_mib=128,
+                    split_mode="auto", p2p="auto", mode="full", ring_mib=256,
+                    t4x2_tp_cache=1, p2p_matrix=True,
                     cap_vram_mib=0, dry_run=True, timeout=10.0)
         base.update(kw)
         return SimpleNamespace(**base)
@@ -657,7 +659,7 @@ class LaunchResolutionTests(unittest.TestCase):
         return {"path": "oracle.json", "data": {"model_filename": "model.gguf",
                                                 "architecture": "nemochonk"}}
 
-    def _fake_engine(self, td):
+    def _fake_engine(self, td, split="tensor", p2p=True):
         script = Path(td) / "t4x2-engine"
         script.write_text(
             "#!/usr/bin/env python3\n"
@@ -666,9 +668,12 @@ class LaunchResolutionTests(unittest.TestCase):
             "argv = sys.argv[1:]\n"
             "obs = Path(argv[argv.index('--obs-dir') + 1])\n"
             "obs.mkdir(parents=True, exist_ok=True)\n"
-            "mem = {'event': 'memory_plan', 'launch_args': ['-m', 'model.gguf', '--split-mode', 'layer', "
-            "'-ngl', '99', '-ts', '1,1'], 'env': ['T4X2_PLAN_ONLY=1'], 'split_mode': 'layer', "
-            "'moe_cache_mib': 0, 'p2p_matrix': True, 'has_spill': False, 'spilled_routed_gib': 0.0, "
+            f"mem = {{'event': 'memory_plan', 'launch_args': ['-m', 'model.gguf', '-sm', '{split}', "
+            "'-ngl', '99', '-ts', '1,1', '--t4x2-tp-cache', '1'], "
+            f"'env': ['T4X2_TP_CACHE=1', 'T4X2_TP_CACHE_GUARD_MIB=13887', 'T4X2_RING_MIB=256', 'T4X2_OBS_MOE=1'], "
+            f"'split_mode': '{split}', "
+            f"'moe_cache_mib': 0, 'p2p_matrix': {p2p!r}, 'has_spill': False, 'spilled_routed_gib': 0.0, "
+            "'t4x2_tp_cache': 1, 'vram_guard_mib': 13887, "
             "'pin_cap_mib': 0, 'capacity': {'ar_count': 40}}\n"
             "(obs / 'obs.jsonl').write_text(json.dumps(mem) + '\\n')\n")
         script.chmod(0o755)
@@ -687,10 +692,46 @@ class LaunchResolutionTests(unittest.TestCase):
             launch = V.resolve_launch(self._args(t4x2_engine=eng, model_path="/tmp/m.gguf"),
                                       self._oracle(), td, cap_mib=0)
             self.assertEqual(launch["source"], "t4x2-engine")
-            self.assertEqual(launch["env"], {"T4X2_PLAN_ONLY": "1"})
+            self.assertEqual(launch["env"]["T4X2_TP_CACHE"], "1")
+            self.assertEqual(launch["env"]["T4X2_RING_MIB"], "256")
             self.assertEqual(launch["launch_args"][0], "-m")
             self.assertEqual(launch["launch_args"][1], "/tmp/m.gguf")
             self.assertTrue(launch["p2p"])
+            self.assertEqual(launch["split_mode"], "tensor")
+
+    def test_resolve_launch_regime_c_stays_tensor(self):
+        # Regime C (p2p=false, SHM NCCL): still -sm tensor, never -sm layer.
+        with tempfile.TemporaryDirectory() as td:
+            eng = self._fake_engine(td, split="tensor", p2p=False)
+            launch = V.resolve_launch(self._args(t4x2_engine=eng, p2p="off"),
+                                      self._oracle(), td, cap_mib=0)
+            self.assertFalse(launch["p2p"])
+            self.assertEqual(launch["split_mode"], "tensor")
+            la = launch["launch_args"]
+            self.assertEqual(la[la.index("-sm") + 1], "tensor")
+
+    def test_resolve_launch_tp1_layer_plan_fails_closed(self):
+        with tempfile.TemporaryDirectory() as td:
+            eng = self._fake_engine(td, split="layer")
+            with self.assertRaises(SystemExit):
+                V.resolve_launch(self._args(t4x2_engine=eng), self._oracle(), td, cap_mib=0)
+
+    def test_backend_env_tp1_unsets_graph_disable(self):
+        args = SimpleNamespace(t4x2_tp_cache=1)
+        launch = {"env": {"T4X2_TP_CACHE": "1"}}
+        with unittest.mock.patch.dict("os.environ", {"GGML_CUDA_DISABLE_GRAPHS": "0"}):
+            env = V.backend_env(args, launch, 0, "/tmp/obs")
+        self.assertNotIn("GGML_CUDA_DISABLE_GRAPHS", env)
+        self.assertEqual(env["T4X2_TP_CACHE"], "1")
+
+    def test_parse_args_tp_cache_defaults_and_phase_gate(self):
+        a = V.parse_args([])
+        self.assertEqual(a.t4x2_tp_cache, 1)
+        self.assertEqual(a.phase_profile, "phase3")
+        b = V.parse_args(["--t4x2-tp-cache=1", "--phase-profile", "phase2"])
+        self.assertEqual((b.t4x2_tp_cache, b.phase_profile), (1, "phase2"))
+        with self.assertRaises(SystemExit):
+            V.parse_args(["--t4x2-tp-cache", "0", "--phase-profile", "phase3"])
             self.assertFalse(launch["has_spill"])
 
 
@@ -919,6 +960,40 @@ class ReceiptPredicateTests(unittest.TestCase):
             self.assertEqual(path.read_text(), before)
         with self.assertRaises(ValueError):
             V.format_impossible_entry(r, diagnosis="bogus")
+
+
+class ProcAndTpMoeTests(unittest.TestCase):
+    def test_parse_proc_io_rchar(self):
+        text = "rchar: 12345\nwchar: 999\nsyscr: 7\n"
+        self.assertEqual(V.parse_proc_io_rchar(text), 12345)
+        self.assertIsNone(V.parse_proc_io_rchar("wchar: 1\n"))
+        self.assertIsNone(V.parse_proc_io_rchar("rchar: nope\n"))
+
+    def test_open_gguf_fds_from_targets(self):
+        targets = ["/tmp/model.gguf", "socket:[123]", "/dev/null", "/kaggle/input/m.gguf"]
+        self.assertEqual(V.open_gguf_fds_from_targets(targets),
+                         ["/tmp/model.gguf", "/kaggle/input/m.gguf"])
+        self.assertEqual(V.open_gguf_fds_from_targets([]), [])
+        self.assertTrue(V.gguf_fd_is_closed(__import__("os").getpid()) in (True, False))
+
+    def test_normalize_moe_tp_cache_fields(self):
+        raw = {
+            "hits": 10, "misses": 2, "h2d_miss_bytes": 2048,
+            "pinned_mib": 256, "cold_pool_mib": 6407, "hot_bank_mib": 11061,
+            "gguf_fd_closed": True, "gguf_post_boot_read_bytes": 0,
+            "sync_counter": 3, "graph_recapture_count": 0,
+            "spilled_expert_cpu_fallback_count": 0, "hot_eviction_on_miss_count": 0,
+            "exposed_h2d_ms": 2.5,
+        }
+        out = V.normalize_moe_record(raw)
+        self.assertEqual(out["pinned_mib"], 256.0)
+        self.assertEqual(out["cold_pool_mib"], 6407.0)
+        self.assertEqual(out["hot_bank_mib"], 11061.0)
+        self.assertEqual(out["tg_hits"], 10)
+        self.assertEqual(out["tg_misses"], 2)
+        self.assertEqual(out["h2d_miss_bytes"], 2048)
+        self.assertIs(out["gguf_fd_closed"], True)
+        self.assertEqual(out["gguf_post_boot_read_bytes"], 0)
 
 
 if __name__ == "__main__":

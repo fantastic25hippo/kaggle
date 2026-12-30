@@ -80,6 +80,8 @@ def parse_args(argv=None):
     p.add_argument("--ring-mib", type=int, default=1280, help="pinned staging ring MiB (<=3072)")
     p.add_argument("--phase-profile", choices=list(PHASE_PROFILES), default="phase3",
                    help="qualification profile for the 9-clause receipt predicate")
+    p.add_argument("--t4x2-tp-cache", type=int, choices=[0, 1], default=1,
+                   help="v1 TP=2 cache (default 1 for phase2/phase3; 0 = v0 -sm layer rollback)")
     p.add_argument("--hardware-config", default="",
                    help="path to configs/hardware/t4x2.json (default: repo configs/hardware/t4x2.json)")
     p.add_argument("--p2p", choices=["auto", "on", "off"], default="auto", help="P2P transport mode")
@@ -108,6 +110,9 @@ def parse_args(argv=None):
         fail(f"--ring-mib must be in 1..3072 (got {args.ring_mib})")
     if args.cap_vram_mib < 0 or args.cap_vram_mib > 30720:
         fail(f"--cap-vram-mib invalid: {args.cap_vram_mib}")
+    if args.phase_profile in PHASE_PROFILES and args.t4x2_tp_cache != 1:
+        fail("--phase-profile phase2|phase3 requires --t4x2-tp-cache 1 "
+             "(never -sm layer for phase2/phase3)")
     if args.dry_run:
         args.allow_no_gpu = True
     if not args.backend_a:
@@ -470,6 +475,10 @@ def backend_env(args, launch: dict, cap_mib: int, obs_subdir: str) -> dict:
     env.update({k: str(v) for k, v in launch.get("env", {}).items()})
     env["T4X2_OBS_DIR"] = obs_subdir
     env["T4X2_OBS_LEVEL"] = "step"
+    if int(getattr(args, "t4x2_tp_cache", 1) or 0) == 1:
+        # CUDA graphs must stay enabled on the tp-cache path: unset, never =0.
+        env.pop("GGML_CUDA_DISABLE_GRAPHS", None)
+        env["T4X2_TP_CACHE"] = "1"
     return env
 
 
@@ -748,7 +757,8 @@ def _first_int(raw: dict, keys: tuple) -> int | None:
 def normalize_moe_record(raw: dict) -> dict:
     hit_count = _first_int(raw, ("global_hits", "global_hit_count", "hit_count"))
     if hit_count is None:
-        hit_count = (_first_int(raw, ("tg_hits",)) or 0) + (_first_int(raw, ("pp_hits",)) or 0)
+        hit_count = ((_first_int(raw, ("tg_hits", "hits")) or 0)
+                     + (_first_int(raw, ("pp_hits",)) or 0))
     hit_bytes_raw = _first_int(raw, ("global_hit_bytes", "hit_bytes"))
     miss_bytes = _first_int(raw, ("h2d_miss_bytes", "miss_bytes"))
     if miss_bytes is None:
@@ -832,8 +842,10 @@ def normalize_moe_record(raw: dict) -> dict:
         "global_hit_count": hit_count,
         "global_hit_bytes": hit_bytes,
         "miss_count_est": global_misses,
-        "tg_hits": _first_int(raw, ("tg_hits",)) or 0,
-        "tg_misses": _first_int(raw, ("tg_misses",)) or 0,
+        "tg_hits": _first_int(raw, ("tg_hits", "hits")) or 0,
+        "hits": _first_int(raw, ("hits", "tg_hits")) or 0,
+        "tg_misses": _first_int(raw, ("tg_misses", "misses")) or 0,
+        "misses": _first_int(raw, ("misses", "tg_misses")) or 0,
         "tg_miss_bytes": _first_int(raw, ("tg_miss_bytes",)) or 0,
         "pp_hits": _first_int(raw, ("pp_hits",)) or 0,
         "pp_misses": _first_int(raw, ("pp_misses",)) or 0,
@@ -849,6 +861,8 @@ def normalize_moe_record(raw: dict) -> dict:
         "gguf_fd_closed": raw.get("gguf_fd_closed") if isinstance(raw.get("gguf_fd_closed"), bool) else None,
         "gguf_post_boot_read_bytes": _first_int(raw, ("gguf_post_boot_read_bytes",)),
         "pinned_mib": float(raw["pinned_mib"]) if isinstance(raw.get("pinned_mib"), (int, float)) else None,
+        "cold_pool_mib": float(raw["cold_pool_mib"]) if isinstance(raw.get("cold_pool_mib"), (int, float)) else None,
+        "hot_bank_mib": float(raw["hot_bank_mib"]) if isinstance(raw.get("hot_bank_mib"), (int, float)) else None,
         "meta_split1_syncs": _first_int(raw, ("meta_split1_syncs",)),
         "host_call_overhead_pct": (float(raw["host_call_overhead_pct"])
                                   if isinstance(raw.get("host_call_overhead_pct"), (int, float)) else None),
@@ -1251,6 +1265,7 @@ def engine_plan_launch(args, oracle: dict, obs_dir: str, cap_mib: int | None = N
     plan_obs.mkdir(parents=True, exist_ok=True)
     cmd = [str(eng), "--plan-only", "--model", str(oracle["data"].get("architecture", args.model)),
            "--obs-dir", str(plan_obs), "--ring-mib", str(args.ring_mib),
+           "--t4x2-tp-cache", str(int(getattr(args, "t4x2_tp_cache", 1) or 0)),
            "--p2p", args.p2p, "--profile", "step",
            "--parity-oracle", str(oracle["path"])]
     if args.model_path:
@@ -1290,6 +1305,8 @@ def engine_plan_launch(args, oracle: dict, obs_dir: str, cap_mib: int | None = N
         "has_spill": has_spill,
         "spilled_routed_gib": spilled,
         "pin_cap_mib": int(mem.get("pin_cap_mib", 0) or 0),
+        "t4x2_tp_cache": int(mem.get("t4x2_tp_cache", 0) or 0),
+        "vram_guard_mib": int(mem.get("vram_guard_mib", 0) or 0),
         "capacity": mem.get("capacity", {}),
         "source": "t4x2-engine",
     }
@@ -1309,6 +1326,22 @@ def resolve_launch(args, oracle: dict, obs_dir: str, cap_mib: int | None = None)
         plan["launch_args"] = ["-m", model_ref] + plan["launch_args"]
     else:
         plan["launch_args"][1] = model_ref
+    if int(getattr(args, "t4x2_tp_cache", 1) or 0) == 1:
+        la = plan["launch_args"]
+        env = plan.get("env", {})
+        has_tensor = any(la[i] in ("-sm", "--split-mode") and i + 1 < len(la) and la[i + 1] == "tensor"
+                         for i in range(len(la)))
+        if not has_tensor or plan.get("split_mode") != "tensor":
+            fail(f"--t4x2-tp-cache 1 requires -sm tensor (never -sm layer), got split_mode="
+                 f"{plan.get('split_mode')!r} launch_args={la!r}")
+        for key, want in (("T4X2_TP_CACHE", "1"), ("T4X2_RING_MIB", "256"), ("T4X2_OBS_MOE", "1")):
+            if str(env.get(key, "")) != want:
+                fail(f"--t4x2-tp-cache 1 requires plan env {key}={want}, got {env.get(key)!r}")
+        if not str(env.get("T4X2_TP_CACHE_GUARD_MIB", "")).isdigit():
+            fail("--t4x2-tp-cache 1 requires plan env T4X2_TP_CACHE_GUARD_MIB=<9600|13887>, "
+                 f"got {env.get('T4X2_TP_CACHE_GUARD_MIB')!r}")
+        if "GGML_CUDA_DISABLE_GRAPHS" in env:
+            fail("--t4x2-tp-cache 1 requires GGML_CUDA_DISABLE_GRAPHS unset in plan env")
     return plan
 
 
@@ -1973,16 +2006,49 @@ def _roofline_constants() -> dict:
     }
 
 
+def parse_proc_io_rchar(text: str) -> int | None:
+    for line in (text or "").splitlines():
+        if line.startswith("rchar:"):
+            try:
+                return int(line.split(":", 1)[1].strip())
+            except Exception:
+                return None
+    return None
+
+
 def _read_proc_rchar(pid) -> int | None:
     if not pid:
         return None
     try:
-        for line in Path(f"/proc/{int(pid)}/io").read_text().splitlines():
-            if line.startswith("rchar:"):
-                return int(line.split(":", 1)[1].strip())
+        return parse_proc_io_rchar(Path(f"/proc/{int(pid)}/io").read_text(errors="replace"))
     except Exception:
         return None
-    return None
+
+
+def open_gguf_fds_from_targets(targets) -> list:
+    out = []
+    for t in targets or []:
+        s = str(t)
+        if ".gguf" in s:
+            out.append(s)
+    return out
+
+
+def read_proc_fd_targets(pid) -> list | None:
+    if not pid:
+        return None
+    fd_dir = Path(f"/proc/{int(pid)}/fd")
+    try:
+        return [os.readlink(fd_dir / name) for name in os.listdir(fd_dir)]
+    except Exception:
+        return None
+
+
+def gguf_fd_is_closed(pid) -> bool:
+    targets = read_proc_fd_targets(pid)
+    if targets is None:
+        return False
+    return len(open_gguf_fds_from_targets(targets)) == 0
 
 
 def main(argv=None):
@@ -2031,6 +2097,7 @@ def main(argv=None):
             "backend_a": args.backend_a,
             "model_path": args.model_path,
             "ring_mib": args.ring_mib,
+            "t4x2_tp_cache": int(getattr(args, "t4x2_tp_cache", 1) or 0),
             "cap_vram_mib_a": 0,
             "cap_vram_mib_b": cand_cap,
             "p2p": args.p2p,
@@ -2093,6 +2160,8 @@ def main(argv=None):
     failures = []
     rchar_boot = None
     rchar_end = None
+    gguf_fd_closed_live = False
+    gguf_open_targets = None
     parity = {"mode": args.mode, "max_abs_limit": FULL_MAX_ABS_LOGP if args.mode == "full" else CAP_MAX_ABS_LOGP,
               "prompts": [], "pass": False, "failures": ["not run"]}
     bench = {"order": interleaved_order(args.repeats), "repeats": args.repeats, "cases": {},
@@ -2103,6 +2172,9 @@ def main(argv=None):
         daemons["B"].start()
         daemons["A"].start()
         rchar_boot = _read_proc_rchar(daemons["B"].proc.pid if daemons["B"].proc else None)
+        _bpid = daemons["B"].proc.pid if daemons["B"].proc else None
+        gguf_open_targets = open_gguf_fds_from_targets(read_proc_fd_targets(_bpid) or [])
+        gguf_fd_closed_live = bool(_bpid) and len(gguf_open_targets) == 0
         parity = run_parity(args, daemons["B"], baseline)
         failures.extend(parity["failures"])
         bench = run_bench(args, daemons, baseline, args.obs_dir)
@@ -2227,7 +2299,8 @@ def main(argv=None):
             "oom_kill": cg_end.get("oom_kill"),
             "oom_kill_zero": bool(oom_ok),
         },
-        "gguf_fd_closed": moe_summary.get("gguf_fd_closed"),
+        "gguf_fd_closed": bool(gguf_fd_closed_live and moe_summary.get("gguf_fd_closed") is not False),
+        "gguf_fd_scan": {"open_gguf_targets": gguf_open_targets},
         "gguf_post_boot_read_bytes": moe_summary.get("gguf_post_boot_read_bytes"),
         "rchar_delta": (rchar_end - rchar_boot) if (rchar_boot is not None and rchar_end is not None) else None,
         "vram_peak_mib": _gpu_list(gpu_check.get("peak_mib")),

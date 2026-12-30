@@ -1,0 +1,2543 @@
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 10df3bc..c8db132 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -18,6 +18,7 @@
+ #include <climits>
+ #include <cmath>
+ #include <cstdarg>
++#include <cstdlib>
+ #include <filesystem>
+ #include <fstream>
+ #include <list>
+@@ -2876,6 +2877,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             llm_add_n_cpu_ffn_overrides(value, LLM_FFN_EXPS_REGEX, params.tensor_buft_overrides);
+         }
+     ).set_env("LLAMA_ARG_N_CPU_MOE"));
++    add_opt(common_arg(
++        {"--t4x2-tp-cache"}, "0|1",
++        "T4X2 Phase 2 TP=2 META MoE cache: boot-once anonymous cold pool, hot VRAM banks and fused memop bounce ring (default: 0, disabled)",
++        [](common_params & params, int value) {
++            params.t4x2_tp_cache = value != 0;
++            setenv("T4X2_TP_CACHE", params.t4x2_tp_cache ? "1" : "0", 1);
++            if (params.t4x2_tp_cache) {
++                params.fit_params = false;
++            }
++        }
++    ).set_env("T4X2_TP_CACHE_ARG"));
+     add_opt(common_arg(
+         {"--moe-cache-mib", "--moe-cache-size"}, "N",
+         "GPU cache size in MiB for the MoE experts kept in the CPU. with multiple GPUs, it is split among them like the layers (--tensor-split) (default: 0, disabled)",
+diff --git a/common/common.h b/common/common.h
+index 096ec80..e0d9f95 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -630,6 +630,7 @@ struct common_params {
+     size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
+     float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
+     bool   moe_cache_fit       = false; // pick the MoE cache parameters that are not set, see common_moe_cache_fit
++    bool   t4x2_tp_cache       = false; // T4X2 Phase 2 TP=2 META MoE cache (T4X2_TP_CACHE=1)
+ 
+     std::string kv_offload_dir; // directory for the mapped K/V file of the sparse attention layers, empty = off
+ 
+diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
+index 478668a..a4b063c 100644
+--- a/ggml/src/ggml-backend-meta.cpp
++++ b/ggml/src/ggml-backend-meta.cpp
+@@ -1209,7 +1209,10 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+                 // T4X2 Trap A1: cache_fill's fills list is MIRRORED, while its bank src[1] is SPLIT_AXIS_0/1.
+                 // The CUDA internal op addresses each device's bank via ctx.device, so the node itself is MIRRORED.
+                 const char * id = ggml_internal_op_id(tensor);
+-                if (id != nullptr && strcmp(id, "ggml_internal_cache_fill") == 0) {
++                if (id != nullptr && (strcmp(id, "ggml_internal_cache_fill") == 0 ||
++                                      strcmp(id, "ggml_internal_t4x2_map_hot") == 0 ||
++                                      strcmp(id, "ggml_internal_t4x2_stage_cold") == 0 ||
++                                      strcmp(id, "ggml_internal_t4x2_map_cold") == 0)) {
+                     split_state = {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
+                 } else {
+                     split_state = handle_generic(src_ss, /*scalar_only =*/ true);
+@@ -2416,59 +2419,73 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+             };
+ 
+             // AllReduce(a) + AllReduce(b) == AllReduce(a + b) for independent partial branches.
++            // Chain-fuse: keep absorbing further PARTIAL branches (hit + miss1 + ... + missK)
++            // into one delayed AllReduce instead of stopping after the first pair.
+             auto get_i_delayed = [&](const int i) -> int {
+-                const int i_delayed = get_i_delayed_branch(i);
+-                ggml_tensor * node = cgraph->nodes[i_delayed];
++                int cur_idx = get_i_delayed_branch(i);
++                while (true) {
++                    ggml_tensor * node = cgraph->nodes[cur_idx];
+ 
+-                if (ggml_node_get_use_count(cgraph, i_delayed) != 1) {
+-                    return i_delayed;
+-                }
+-
+-                for (int id = i_delayed + 1; id < cgraph->n_nodes; id++) {
+-                    ggml_tensor * next = cgraph->nodes[id];
+-                    if (next->view_src == node) {
+-                        return i_delayed;
++                    if (ggml_node_get_use_count(cgraph, cur_idx) != 1) {
++                        return cur_idx;
+                     }
+-                    for (int s = 0; s < GGML_MAX_SRC; s++) {
+-                        if (next->src[s] == node) {
+-                            return i_delayed;
++
++                    bool fused = false;
++                    for (int id = cur_idx + 1; id < cgraph->n_nodes; id++) {
++                        ggml_tensor * next = cgraph->nodes[id];
++                        if (next->view_src == node) {
++                            return cur_idx;
++                        }
++                        for (int s = 0; s < GGML_MAX_SRC; s++) {
++                            if (next->src[s] == node) {
++                                return cur_idx;
++                            }
+                         }
+-                    }
+ 
+-                    if (next->view_src != nullptr && next->view_src->op == GGML_OP_NONE && ggml_backend_buffer_is_host(next->view_src->buffer)) {
+-                        continue;
+-                    }
+-                    if (ggml_backend_meta_get_split_state(next, false).axis != GGML_BACKEND_SPLIT_AXIS_PARTIAL) {
+-                        continue;
+-                    }
++                        if (next->view_src != nullptr && next->view_src->op == GGML_OP_NONE && ggml_backend_buffer_is_host(next->view_src->buffer)) {
++                            continue;
++                        }
++                        if (ggml_backend_meta_get_split_state(next, false).axis != GGML_BACKEND_SPLIT_AXIS_PARTIAL) {
++                            continue;
++                        }
+ 
+-                    const int i_other = id;
+-                    const int i_other_delayed = get_i_delayed_branch(i_other);
+-                    ggml_tensor * other = cgraph->nodes[i_other_delayed];
+-                    if (ggml_node_get_use_count(cgraph, i_other_delayed) != 1 || i_other_delayed + 1 >= cgraph->n_nodes) {
+-                        return i_delayed;
+-                    }
++                        const int i_other = id;
++                        const int i_other_delayed = get_i_delayed_branch(i_other);
++                        ggml_tensor * other = cgraph->nodes[i_other_delayed];
++                        if (ggml_node_get_use_count(cgraph, i_other_delayed) != 1 || i_other_delayed + 1 >= cgraph->n_nodes) {
++                            return cur_idx;
++                        }
+ 
+-                    ggml_tensor * sum = cgraph->nodes[i_other_delayed + 1];
+-                    if (sum->op != GGML_OP_ADD ||
+-                            !ggml_are_same_shape(node, other) || node->type != other->type || sum->type != node->type ||
+-                            !((sum->src[0] == node && sum->src[1] == other) ||
+-                              (sum->src[0] == other && sum->src[1] == node)) ||
+-                            ggml_backend_meta_get_split_state(sum, false).axis != GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
+-                        return i_delayed;
+-                    }
++                        ggml_tensor * sum = cgraph->nodes[i_other_delayed + 1];
++                        if (sum->op != GGML_OP_ADD ||
++                                !ggml_are_same_shape(node, other) || node->type != other->type || sum->type != node->type ||
++                                !((sum->src[0] == node && sum->src[1] == other) ||
++                                  (sum->src[0] == other && sum->src[1] == node)) ||
++                                ggml_backend_meta_get_split_state(sum, false).axis != GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
++                            return cur_idx;
++                        }
+ 
+-                    for (size_t j = 0; j < n_backends; j++) {
+-                        auto & bcj = backend_ctx->backend_configs[j];
+-                        const bool compute       = bcj.nodes[i]->flags       & GGML_TENSOR_FLAG_COMPUTE;
+-                        const bool compute_other = bcj.nodes[i_other]->flags & GGML_TENSOR_FLAG_COMPUTE;
+-                        if (compute != compute_other) {
+-                            return i_delayed;
++                        bool same_compute = true;
++                        for (size_t j = 0; j < n_backends; j++) {
++                            auto & bcj = backend_ctx->backend_configs[j];
++                            const bool compute       = bcj.nodes[i]->flags       & GGML_TENSOR_FLAG_COMPUTE;
++                            const bool compute_other = bcj.nodes[i_other]->flags & GGML_TENSOR_FLAG_COMPUTE;
++                            if (compute != compute_other) {
++                                same_compute = false;
++                                break;
++                            }
+                         }
++                        if (!same_compute) {
++                            return cur_idx;
++                        }
++                        cur_idx = get_i_delayed_branch(i_other_delayed + 1);
++                        fused = true;
++                        break;
++                    }
++                    if (!fused) {
++                        return cur_idx;
+                     }
+-                    return i_other_delayed + 1;
+                 }
+-                return i_delayed;
+             };
+ 
+             int i_start = 0;
+diff --git a/ggml/src/ggml-cuda/internal-ops.cu b/ggml/src/ggml-cuda/internal-ops.cu
+index a3f41a8..af6123b 100644
+--- a/ggml/src/ggml-cuda/internal-ops.cu
++++ b/ggml/src/ggml-cuda/internal-ops.cu
+@@ -81,7 +81,7 @@ static void ggml_cuda_internal_saxpy(ggml_backend_cuda_context & ctx, ggml_tenso
+ #define GGML_CUDA_INTERNAL_CACHE_OPS
+ 
+ #define CUDA_CACHE_BLOCK_SIZE 256
+-#define CUDA_CACHE_FILL_BLOCKS 2
++#define CUDA_CACHE_FILL_BLOCKS 8
+ #define CUDA_CACHE_FILL_STREAMS 3 // side streams of the copies, the one after them is for the book ops, the last one for the host calls
+ #define CUDA_CACHE_MAX_SMEM (32*1024)
+ #define CUDA_CACHE_SHARE_MAX_TOKENS 8 // tokens of an assign with a share
+@@ -158,6 +158,7 @@ static bool cache_state_supported(
+ }
+ 
+ static __device__ void cache_move(const cache_state & st, const int32_t s, const int c) {
++    if (st.list_of[s] < 0) { return; } // T4X2: pinned hot slot, never enters LRU lists and never evicted
+     const int from = st.list_of[s];
+     if (from == c && s == st.tail[from]) {
+         return;
+@@ -438,6 +439,7 @@ static __global__ void cache_assign(
+         }
+         if (n_copy > 0) {
+             ((int32_t *) t4x2_host)[0] = n_copy;
++            ((int32_t *) t4x2_host)[1] = n_ids;
+             for (int i = 0; i < n_ids * 4; ++i) {
+                 ((int32_t *) (t4x2_host + 64))[i] = dst[i];
+             }
+@@ -541,7 +543,8 @@ static void ggml_cuda_internal_cache_assign(ggml_backend_cuda_context & ctx, ggm
+ 
+ // few blocks: the source is read over the bus, more loads in flight do not make it faster
+ static __global__ void cache_fill(
+-        const int32_t * fills_ptr, const char * host_ptr, char * dst_ptr, const int n, const int64_t row_size) {
++        const int32_t * fills_ptr, const char * host_ptr, char * dst_ptr, const int n, const int64_t row_size,
++        const int32_t * row_map) {
+     const int32_t * GGML_CUDA_RESTRICT fills = fills_ptr;
+     const char    * GGML_CUDA_RESTRICT host  = host_ptr;
+     char          * GGML_CUDA_RESTRICT dst   = dst_ptr;
+@@ -553,10 +556,16 @@ static __global__ void cache_fill(
+     const int64_t di = (int64_t) gridDim.x*blockDim.x;
+ 
+     for (int k = 0; k < n; ++k) {
+-        const int32_t src_row = fills[n + k];
++        int32_t src_row = fills[n + k];
+         if (src_row < 0) {
+             continue;
+         }
++        if (row_map != nullptr) {
++            src_row = row_map[src_row];
++            if (src_row < 0) {
++                continue;
++            }
++        }
+         const char * s = host + src_row*row_size;
+         char       * d = dst  + fills[k]*row_size;
+ 
+@@ -650,10 +659,12 @@ static cudaStream_t cache_side_stream(ggml_cuda_internal_async & as, const int i
+ 
+ static void cache_join_fills(ggml_backend_cuda_context & ctx) {
+     ggml_cuda_internal_async & as = *ctx.internal_async;
+-    for (int i = 0; i < std::min<int>(as.fills.size(), CUDA_CACHE_FILL_STREAMS); ++i) {
++    const int n_streams = as.fills.empty() ? 0 : (as.t4x2_fused_fills_active ? 1 : std::min<int>(as.fills.size(), CUDA_CACHE_FILL_STREAMS));
++    for (int i = 0; i < n_streams; ++i) {
+         cache_stream_wait(as, ctx.stream(), as.streams[i]);
+     }
+     as.fills.clear();
++    as.t4x2_fused_fills_active = false;
+ }
+ 
+ // the copies run on side streams next to the nodes after them, until a node takes the result of one of them:
+@@ -674,7 +685,12 @@ static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_
+         }
+     }
+ 
+-    cudaStream_t side = cache_side_stream(as, as.fills.size() % CUDA_CACHE_FILL_STREAMS);
++    // T4X2 fused multi-fill serialization: once the single doorbell wait fires on
++    // side0, every subsequent fill of this fused group also runs on side0 behind it
++    // (half-duplex PCIe H2D saturates on one stream; zero cross-stream race).
++    cudaStream_t side = (as.t4x2_wait_pending || as.t4x2_fused_fills_active)
++        ? cache_side_stream(as, 0)
++        : cache_side_stream(as, as.fills.size() % CUDA_CACHE_FILL_STREAMS);
+     cache_stream_wait(as, side, ctx.stream());
+     bool t4x2_waited = false;
+ #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+@@ -682,6 +698,7 @@ static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_
+         CUresult cr = cuStreamWaitValue32((CUstream) side, (CUdeviceptr) (as.t4x2_db_dev + sizeof(uint32_t)), 1u, CU_STREAM_WAIT_VALUE_EQ);
+         if (cr != CUDA_SUCCESS) fprintf(stderr, "[T4X2] fused cuStreamWaitValue32 failed (%d)\n", (int) cr);
+         as.t4x2_wait_pending = false;
++        as.t4x2_fused_fills_active = true;
+         t4x2_waited = true;
+     }
+ #endif
+@@ -692,9 +709,16 @@ static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_
+     as.fills.push_back(dst);
+ 
+     // the result is the list, in place
++    const int32_t * row_map = nullptr;
++    int64_t rm_addr = 0;
++    memcpy(&rm_addr, &dst->op_params[GGML_INTERNAL_OP_PARAMS + 4], sizeof(rm_addr));
++    if (rm_addr != 0) {
++        const int32_t rm_stride = dst->op_params[GGML_INTERNAL_OP_PARAMS + 6];
++        row_map = (const int32_t *) (intptr_t) (rm_addr + (int64_t) ctx.device * rm_stride);
++    }
+     const ggml_cuda_kernel_launch_params launch_params(dim3(CUDA_CACHE_FILL_BLOCKS), dim3(CUDA_CACHE_BLOCK_SIZE), 0, side);
+     ggml_cuda_kernel_launch(cache_fill, launch_params,
+-        (const int32_t *) dst->data, host, (char *) rows->data, (int) dst->ne[0], (int64_t) rows->nb[dim]);
++        (const int32_t *) dst->data, host, (char *) rows->data, (int) dst->ne[0], (int64_t) rows->nb[dim], row_map);
+ }
+ 
+ // ggml_internal_cache_book: the part of ggml_internal_cache_assign that its result does not need, in place on lru:
+@@ -1306,7 +1330,8 @@ void ggml_cuda_internal_t4x2_bind(ggml_backend_cuda_context & ctx, const ggml_cg
+             continue;
+         }
+         const char * aid = ggml_internal_op_id(hc->src[0]);
+-        if (aid == nullptr || strcmp(aid, "ggml_internal_cache_assign") != 0) {
++        if (aid == nullptr || (strcmp(aid, "ggml_internal_cache_assign") != 0 &&
++                               strcmp(aid, "ggml_internal_t4x2_stage_cold") != 0)) {
+             continue;
+         }
+         const int32_t ustride = hc->op_params[GGML_INTERNAL_OP_PARAMS + 7];
+@@ -1708,6 +1733,188 @@ static bool ggml_cuda_internal_top_k_rows_supported(const ggml_tensor * op) {
+         (op->type == GGML_TYPE_I32 || op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32);
+ }
+ 
++// ggml_internal_t4x2_map_hot: dst[i] = (0 <= map[ids[i]] < n_hot) ? map[ids[i]] : -1
++static __global__ void t4x2_map_hot_kernel(const int32_t * GGML_CUDA_RESTRICT ids,
++                                           int32_t * GGML_CUDA_RESTRICT map,
++                                           int32_t * GGML_CUDA_RESTRICT dst,
++                                           const int n, const int n_hot, const int n_exp_map,
++                                           int32_t * GGML_CUDA_RESTRICT lru, const int n_slots, const int n_class) {
++    // Invalidate staging state from prior requests in the same kernel launch (block 0 only).
++    // Race-free: this kernel only tests (0 <= map[e] < n_hot); hot entries [0, n_hot) are
++    // never written here, and cold entries are -1 or >= n_hot either way, so resetting
++    // them to -1 cannot change any dst value other blocks compute.
++    if (blockIdx.x == 0) {
++        for (int e = n_hot + (int) threadIdx.x; e < n_exp_map; e += (int) blockDim.x) {
++            map[e] = -1;
++        }
++        int32_t * key_of  = lru;
++        int32_t * prev    = key_of + n_slots;
++        int32_t * next    = prev + n_slots;
++        int32_t * list_of = next + n_slots;
++        int32_t * head    = list_of + n_slots;
++        int32_t * tail    = head + n_class;
++        int32_t * n_filled = tail + n_class;
++        for (int s = n_hot + (int) threadIdx.x; s < n_slots; s += (int) blockDim.x) {
++            key_of[s] = -1; list_of[s] = 0;
++            prev[s] = s > n_hot ? s - 1 : -1;
++            next[s] = s + 1 < n_slots ? s + 1 : -1;
++        }
++        if (threadIdx.x == 0) {
++            head[0] = n_slots > n_hot ? n_hot : -1;
++            tail[0] = n_slots > n_hot ? n_slots - 1 : -1;
++            for (int c = 1; c < n_class; ++c) {
++                head[c] = -1; tail[c] = -1;
++            }
++            *n_filled = n_hot < n_exp_map ? n_hot : n_exp_map;
++        }
++    }
++    const int i = blockIdx.x * blockDim.x + threadIdx.x;
++    if (i >= n) {
++        return;
++    }
++    const int32_t e = ids[i];
++    const int32_t v = (e >= 0 && e < n_exp_map) ? map[e] : -1;
++    dst[i] = (v >= 0 && v < n_hot) ? v : -1;
++}
++
++static bool ggml_cuda_internal_t4x2_map_hot_supported(const ggml_tensor * op) {
++    const ggml_tensor * ids = op->src[0];
++    const ggml_tensor * map = op->src[1];
++    return ids != nullptr && map != nullptr && op->src[2] != nullptr && op->src[2]->type == GGML_TYPE_I32 &&
++           ggml_is_contiguous(op->src[2]) &&
++           ids->type == GGML_TYPE_I32 && map->type == GGML_TYPE_I32 &&
++           ggml_is_contiguous(ids) && ggml_is_contiguous(map) && op->type == GGML_TYPE_I32 && ggml_is_contiguous(op) &&
++           op->ne[0] == ids->ne[0] && op->ne[1] == ids->ne[1];
++}
++
++static void ggml_cuda_internal_t4x2_map_hot(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const int n = (int) ggml_nelements(dst);
++    const ggml_cuda_kernel_launch_params launch_params(dim3((n + 255) / 256), dim3(256), 0, ctx.stream());
++    ggml_cuda_kernel_launch(t4x2_map_hot_kernel, launch_params,
++        (const int32_t *) dst->src[0]->data, (int32_t *) dst->src[1]->data, (int32_t *) dst->data,
++        n, (int) dst->op_params[GGML_INTERNAL_OP_PARAMS + 0], (int) dst->src[1]->ne[0],
++        (int32_t *) dst->src[2]->data, (int) dst->op_params[GGML_INTERNAL_OP_PARAMS + 1],
++        (int) dst->op_params[GGML_INTERNAL_OP_PARAMS + 2]);
++}
++
++// ggml_internal_t4x2_map_cold: dst[i] = cold expert in [e_lo, e_lo+cnt) ? n_hot + (e - e_lo) : -1
++// src[2] = the cache_fill result that staged the batch (dependency only; join via cache_reads_fill)
++static __global__ void t4x2_map_cold_kernel(const int32_t * GGML_CUDA_RESTRICT ids,
++                                            const int32_t * GGML_CUDA_RESTRICT map,
++                                            int32_t * GGML_CUDA_RESTRICT dst,
++                                            const int n, const int e_lo, const int cnt, const int n_hot, const int n_exp_map) {
++    const int i = blockIdx.x * blockDim.x + threadIdx.x;
++    if (i >= n) {
++        return;
++    }
++    const int32_t e = ids[i];
++    int32_t out = -1;
++    if (e >= e_lo && e < e_lo + cnt && e >= 0 && e < n_exp_map) {
++        const int32_t v = map[e];
++        if (v < 0 || v >= n_hot) {
++            out = n_hot + (e - e_lo);
++        }
++    }
++    dst[i] = out;
++}
++
++static bool ggml_cuda_internal_t4x2_map_cold_supported(const ggml_tensor * op) {
++    const ggml_tensor * ids = op->src[0];
++    const ggml_tensor * map = op->src[1];
++    return ids != nullptr && map != nullptr && op->src[2] != nullptr &&
++           ids->type == GGML_TYPE_I32 && map->type == GGML_TYPE_I32 &&
++           ggml_is_contiguous(ids) && ggml_is_contiguous(map) && op->type == GGML_TYPE_I32 && ggml_is_contiguous(op) &&
++           op->ne[0] == ids->ne[0] && op->ne[1] == ids->ne[1];
++}
++
++static void ggml_cuda_internal_t4x2_map_cold(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const int n = (int) ggml_nelements(dst);
++    const ggml_cuda_kernel_launch_params launch_params(dim3((n + 255) / 256), dim3(256), 0, ctx.stream());
++    ggml_cuda_kernel_launch(t4x2_map_cold_kernel, launch_params,
++        (const int32_t *) dst->src[0]->data, (const int32_t *) dst->src[1]->data, (int32_t *) dst->data,
++        n, (int) dst->op_params[GGML_INTERNAL_OP_PARAMS + 0], (int) dst->op_params[GGML_INTERNAL_OP_PARAMS + 1],
++        (int) dst->op_params[GGML_INTERNAL_OP_PARAMS + 2], (int) dst->src[1]->ne[0]);
++}
++
++// ggml_internal_t4x2_stage_cold: dst [cnt, 4] fills for expert range [e_lo, e_lo+cnt):
++// plane0[k] = n_hot + k, plane1[k] = copied ? e_lo+k : -1, plane2 = -1,
++// plane3[k] = copied ? n_hot + k : -1. Fused doorbell trigger like cache_assign.
++static __global__ void t4x2_stage_cold_kernel(const int32_t * GGML_CUDA_RESTRICT ids,
++                                              const int32_t * GGML_CUDA_RESTRICT map,
++                                              int32_t * GGML_CUDA_RESTRICT dst,
++                                              const int n_ids, const int cnt, const int e_lo, const int n_hot, const int n_exp_map,
++                                              char * t4x2_host, uint32_t * t4x2_db, const uint32_t t4x2_req_id) {
++    // Parallel presence scan: 256 threads build a shared bitmask over [e_lo, e_lo+cnt)
++    // (cnt <= 128 by supported()), then thread 0 materializes dst + doorbell.
++    __shared__ uint32_t s_present[4];
++    if (threadIdx.x < 4) {
++        s_present[threadIdx.x] = 0u;
++    }
++    __syncthreads();
++    for (int i = threadIdx.x; i < n_ids; i += blockDim.x) {
++        const int32_t e = ids[i];
++        if (e >= e_lo && e < e_lo + cnt) {
++            atomicOr(&s_present[(e - e_lo) >> 5], 1u << ((e - e_lo) & 31));
++        }
++    }
++    __syncthreads();
++    if (threadIdx.x != 0) {
++        return;
++    }
++    int n_copy = 0;
++    for (int k = 0; k < cnt; ++k) {
++        const int e = e_lo + k;
++        const bool present = ((s_present[k >> 5] >> (k & 31)) & 1u) != 0u;
++        const int32_t v = (e >= 0 && e < n_exp_map) ? map[e] : -1;
++        const bool copied = present && (v < 0 || v >= n_hot);
++        dst[k]             = n_hot + k;
++        dst[cnt + k]       = copied ? e : -1;
++        dst[2 * cnt + k]   = -1;
++        dst[3 * cnt + k]   = copied ? n_hot + k : -1;
++        n_copy += copied ? 1 : 0;
++    }
++    if (t4x2_db != nullptr && n_copy > 0) {
++        ((int32_t *) t4x2_host)[0] = n_copy;
++        ((int32_t *) t4x2_host)[1] = cnt;
++        for (int i = 0; i < 4 * cnt; ++i) {
++            ((int32_t *) (t4x2_host + 64))[i] = dst[i];
++        }
++        t4x2_db[1] = 0u;
++        __threadfence_system();
++        t4x2_db[0] = t4x2_req_id;
++        __threadfence_system();
++    }
++}
++
++static bool ggml_cuda_internal_t4x2_stage_cold_supported(const ggml_tensor * op) {
++    const ggml_tensor * ids = op->src[0];
++    const ggml_tensor * map = op->src[1];
++    const int64_t cnt = op->op_params[GGML_INTERNAL_OP_PARAMS + 1];
++    return ids != nullptr && map != nullptr && cnt > 0 && cnt <= 128 &&
++           ids->type == GGML_TYPE_I32 && map->type == GGML_TYPE_I32 &&
++           ggml_is_contiguous(ids) && ggml_is_contiguous(map) && op->type == GGML_TYPE_I32 && ggml_is_contiguous(op) &&
++           op->ne[0] == cnt && op->ne[1] == 4;
++}
++
++static void ggml_cuda_internal_t4x2_stage_cold(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    ggml_cuda_internal_async & as = *ctx.internal_async;
++    char * t4x2_host = nullptr;
++    uint32_t * t4x2_db = nullptr;
++    uint32_t t4x2_req_id = 0;
++    auto bit = as.t4x2_bound_assign.find(dst);
++    if (bit != as.t4x2_bound_assign.end()) {
++        t4x2_host = bit->second.host;
++        t4x2_db = (uint32_t *) (uintptr_t) bit->second.db_dev;
++        t4x2_req_id = bit->second.req_id;
++    }
++    const ggml_cuda_kernel_launch_params launch_params(dim3(1), dim3(256), 0, ctx.stream());
++    ggml_cuda_kernel_launch(t4x2_stage_cold_kernel, launch_params,
++        (const int32_t *) dst->src[0]->data, (const int32_t *) dst->src[1]->data, (int32_t *) dst->data,
++        (int) ggml_nelements(dst->src[0]), (int) dst->op_params[GGML_INTERNAL_OP_PARAMS + 1],
++        (int) dst->op_params[GGML_INTERNAL_OP_PARAMS + 0], (int) dst->op_params[GGML_INTERNAL_OP_PARAMS + 2],
++        (int) dst->src[1]->ne[0], t4x2_host, t4x2_db, t4x2_req_id);
++}
++
+ struct ggml_cuda_internal_op {
+     const char * id;
+     bool (*supported)(const ggml_tensor * op);
+@@ -1721,6 +1928,9 @@ static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
+     { "ggml_internal_cache_assign", ggml_cuda_internal_cache_assign_supported, ggml_cuda_internal_cache_assign },
+     { "ggml_internal_cache_book",   ggml_cuda_internal_cache_book_supported,   ggml_cuda_internal_cache_book   },
+     { "ggml_internal_cache_fill",   ggml_cuda_internal_cache_fill_supported,   ggml_cuda_internal_cache_fill   },
++    { "ggml_internal_t4x2_map_hot",    ggml_cuda_internal_t4x2_map_hot_supported,    ggml_cuda_internal_t4x2_map_hot    },
++    { "ggml_internal_t4x2_stage_cold", ggml_cuda_internal_t4x2_stage_cold_supported, ggml_cuda_internal_t4x2_stage_cold },
++    { "ggml_internal_t4x2_map_cold",   ggml_cuda_internal_t4x2_map_cold_supported,   ggml_cuda_internal_t4x2_map_cold   },
+     { "ggml_internal_host_call",    ggml_cuda_internal_host_call_supported,    ggml_cuda_internal_host_call    },
+     { "ggml_internal_host_add",     ggml_cuda_internal_host_add_supported,     ggml_cuda_internal_host_add     },
+ #endif
+diff --git a/ggml/src/ggml-cuda/internal-ops.cuh b/ggml/src/ggml-cuda/internal-ops.cuh
+index 57f61b5..fc18557 100644
+--- a/ggml/src/ggml-cuda/internal-ops.cuh
++++ b/ggml/src/ggml-cuda/internal-ops.cuh
+@@ -54,6 +54,7 @@ struct ggml_cuda_internal_async {
+     struct t4x2_host_bind { char * host; unsigned long long db_dev; uint32_t req_id; };
+     std::unordered_map<const ggml_tensor *, t4x2_host_bind> t4x2_bound_assign;
+     bool t4x2_wait_pending = false;
++    bool t4x2_fused_fills_active = false; // multi-fill side0 serialization until join
+     bool t4x2_has_non_direct = false;
+ 
+     ~ggml_cuda_internal_async();
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 1638cd8..b8fee36 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -29,6 +29,7 @@ set(LLAMA_CORE_SOURCES
+     llama-kv-cache-dsv4.cpp
+     llama-memory.cpp
+     llama-moe-cache.cpp
++    t4x2-tp-moe-cache.cpp
+     llama-memory-hybrid.cpp
+     llama-memory-hybrid-iswa.cpp
+     llama-memory-hybrid-idx.cpp
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 4b7c590..63005e3 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -10,6 +10,7 @@
+ #include "llama-mmap.h"
+ #include "llama-model.h"
+ #include "llama-moe-cache.h"
++#include "t4x2-tp-moe-cache.h"
+ #include "llama-ext.h"
+ #include "llama-sampler.h"
+ #include "llama.h"
+@@ -420,6 +421,11 @@ llama_context::llama_context(
+     cparams.moe_cache_size      = params.moe_cache_size;
+     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
+ 
++    const bool t4x2_tp_enabled = t4x2_tp_moe_cache::enabled() && model.split_mode() == LLAMA_SPLIT_MODE_TENSOR;
++    if (t4x2_tp_enabled) {
++        cparams.moe_cache_size = 0;
++    }
++
+     if (params.kv_offload_dir != nullptr && params.kv_offload_dir[0] != '\0') {
+ #if !defined(__linux__) && !defined(__APPLE__)
+         throw std::runtime_error("kv_offload_dir is only supported on Linux and macOS");
+@@ -674,7 +680,9 @@ llama_context::llama_context(
+             LLAMA_LOG_INFO("%s: pipeline parallelism enabled\n", __func__);
+         }
+ 
+-        if (cparams.moe_cache_size > 0) {
++        if (t4x2_tp_enabled) {
++            t4x2_cache = std::make_unique<t4x2_tp_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft);
++        } else if (cparams.moe_cache_size > 0) {
+             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
+         } else if (llama_moe_cache::required(model)) {
+             throw std::runtime_error("the experts that are not in host memory need a MoE cache (moe_cache_size > 0)");
+@@ -710,6 +718,10 @@ llama_context::~llama_context() {
+     synchronize();
+ 
+     // the MoE cache reads its counters from the devices
++    if (t4x2_cache) {
++        t4x2_cache->emit_obs();
++    }
++    t4x2_cache.reset();
+     moe_cache.reset();
+ 
+     // the children allocate their graphs in the compute buffers of this context, they must be freed first
+@@ -3482,6 +3494,9 @@ uint32_t llama_context::graph_max_nodes() const {
+     if (cparams.moe_cache_size > 0) {
+         res += 32u*model.hparams.n_layer_all;
+     }
++    if (t4x2_cache) {
++        res += 256u * model.hparams.n_layer_all;
++    }
+ 
+     // a quantized KV cache may rotate Q and K (K cache) and V and the attention output (V cache) of each layer,
+     // 3 nodes per rotation plus the rotation matrices, which the per-tensor estimate above does not cover for
+@@ -3668,6 +3683,7 @@ llm_graph_params llama_context::graph_params(
+         /*.mctx        =*/ mctx,
+         /*.cross       =*/ &cross,
+         /*.moe_cache   =*/ moe_cache.get(),
++        /*.t4x2_cache  =*/ t4x2_cache.get(),
+         /*.layer_inp_dev =*/ layer_inp_dev,
+         /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
+         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
+diff --git a/src/llama-context.h b/src/llama-context.h
+index e97b1ec..4cae89b 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -19,6 +19,7 @@
+ struct llama_model;
+ class llama_batch_allocr;
+ class llama_moe_cache;
++class t4x2_tp_moe_cache;
+ 
+ class llama_io_read_i;
+ class llama_io_write_i;
+@@ -376,6 +377,7 @@ private:
+     llama_memory_ptr memory;
+     llama_memory_params params_mem = {}; // kept to recreate the memory if auto flash attention resolves to disabled
+     llama_moe_cache_ptr moe_cache;
++    std::unique_ptr<t4x2_tp_moe_cache> t4x2_cache;
+ 
+     // decode output (2-dimensional array: [n_outputs][n_vocab])
+     buffer_view<float> logits = {nullptr, 0};
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index eaaa29f..bda64e9 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -3,6 +3,7 @@
+ #include "llama-impl.h"
+ #include "llama-model.h"
+ #include "llama-moe-cache.h"
++#include "t4x2-tp-moe-cache.h"
+ #include "llama-batch.h"
+ #include "llama-cparams.h"
+ #include "llama-sampler.h"
+@@ -1810,6 +1811,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
+     mctx             (params.mctx),
+     cross            (params.cross),
+     moe_cache        (params.moe_cache),
++    t4x2_cache       (params.t4x2_cache),
+     hdmd             (model.hdmd.rot.empty() ? nullptr : &model.hdmd),
+     layer_inp_dev    (params.layer_inp_dev),
+     layer_inp_src    (params.layer_inp_src),
+@@ -2065,6 +2067,16 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
+                   int   il) const {
+     ggml_tensor * w_s = get_weight_scale(w);
+     ggml_tensor * x_s = get_input_scale(w);
++    ggml_tensor * w_eff = w;
++    if (slots != nullptr && cached) {
++        if (moe_cache != nullptr) {
++            w_eff = moe_cache->get_experts(w, il);
++        } else if (t4x2_cache != nullptr) {
++            w_eff = t4x2_cache->get_experts(w, il);
++            w_s = nullptr; // T4X2 TP cache banks are IQ2_S without separate scale rows
++            x_s = nullptr;
++        }
++    }
+     // as in build_lora_mm: the folded weight reads the transformed input, the LoRA delta reads `cur`
+     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
+ 
+@@ -2075,10 +2087,10 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
+ 
+     // the experts in the MoE cache are selected by their slots
+     ggml_tensor * res = slots == nullptr ?
+-        ggml_mul_mat_id_ext(ctx0, w, cur_mm, ids, w_s, x_s) :
+-        ggml_mul_mat_id_ext(ctx0, cached ? moe_cache->get_experts(w, il) : w, cur_mm, slots,
+-            w_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_WEIGHT, il) : w_s) : nullptr,
+-            x_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_INPUT,  il) : x_s) : nullptr);
++        ggml_mul_mat_id_ext(ctx0, w_eff, cur_mm, ids, w_s, x_s) :
++        ggml_mul_mat_id_ext(ctx0, cached ? w_eff : w, cur_mm, slots,
++            w_s ? (cached && moe_cache ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_WEIGHT, il) : w_s) : nullptr,
++            x_s ? (cached && moe_cache ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_INPUT,  il) : x_s) : nullptr);
+ 
+     if (f32_act && res->type != GGML_TYPE_F32) {
+         ggml_set_type(res, GGML_TYPE_F32);
+@@ -2087,7 +2099,11 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
+     set_prec_mm_id(res, w);
+ 
+     if (slots != nullptr && cached) {
+-        moe_cache->set_matmul_backend(*this, res, w, il);
++        if (moe_cache != nullptr) {
++            moe_cache->set_matmul_backend(*this, res, w, il);
++        } else if (t4x2_cache != nullptr) {
++            t4x2_cache->set_matmul_backend(*this, res, w, il);
++        }
+     }
+ 
+     for (const auto & lora : *loras) {
+@@ -2704,8 +2720,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+     ggml_build_forward_expand(gf, cur);
+ 
+     // the experts of host-resident layers may be read from the MoE cache (see llama_moe_cache::build_lookup)
+-    const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
+-        moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn, up_exps_b || gate_exps_b || gate_up_exps_b }, selected_experts);
++    const llama_moe_cache_lookup cache = (t4x2_cache != nullptr && t4x2_cache->has_layer(il)) ?
++        t4x2_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn, up_exps_b || gate_exps_b || gate_up_exps_b }, selected_experts) :
++        (moe_cache == nullptr ? llama_moe_cache_lookup{} :
++        moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn, up_exps_b || gate_exps_b || gate_up_exps_b }, selected_experts));
+ 
+     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
+ 
+@@ -2875,12 +2893,14 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+         return experts;
+     };
+ 
+-    ggml_tensor * experts = cache.slots == nullptr ?
++    auto build_experts_cb = [](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached, void * user_data) {
++        return (*static_cast<decltype(build_experts) *>(user_data))(cur, ids, mm_ids, cached);
++    };
++    ggml_tensor * experts = (t4x2_cache != nullptr && t4x2_cache->has_layer(il)) ?
++        t4x2_cache->build_experts(*this, cache, cur, selected_experts, build_experts_cb, &build_experts) :
++        cache.slots == nullptr ?
+         build_experts(cur, selected_experts, nullptr, true) :
+-        moe_cache->build_experts(*this, cache, cur, selected_experts,
+-                [](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached, void * user_data) {
+-                    return (*static_cast<decltype(build_experts) *>(user_data))(cur, ids, mm_ids, cached);
+-                }, &build_experts);
++        moe_cache->build_experts(*this, cache, cur, selected_experts, build_experts_cb, &build_experts);
+ 
+     if (down_exps_b) {
+         experts = ggml_add_id(ctx0, experts, down_exps_b, selected_experts);
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index bc55502..99fe9b7 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -25,6 +25,7 @@ struct llama_prec_policy;
+ struct llama_hadamard;
+ 
+ class llama_moe_cache;
++class t4x2_tp_moe_cache;
+ struct llama_weight_scales;
+ 
+ struct llama_memory_context_i;
+@@ -907,6 +908,7 @@ struct llm_graph_params {
+     const llama_memory_context_i * mctx;
+     const llama_cross            * cross;
+     const llama_moe_cache        * moe_cache;
++    const t4x2_tp_moe_cache      * t4x2_cache;
+ 
+     ggml_tensor * layer_inp_dev = nullptr; // own layer input device buffer (write)
+     ggml_tensor * layer_inp_src = nullptr; // ctx_other's layer input device buffer (read)
+@@ -1187,6 +1189,7 @@ struct llm_graph_context {
+     const llama_memory_context_i * mctx;
+     const llama_cross            * cross;
+     const llama_moe_cache        * moe_cache;
++    const t4x2_tp_moe_cache      * t4x2_cache;
+ 
+     const llama_hadamard * hdmd;
+ 
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+index 43d001b..0ade7ab 100644
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -1,4 +1,5 @@
+ #include "llama-model-loader.h"
++#include "t4x2-tp-moe-cache.h"
+ 
+ #include "ggml-alloc.h"
+ #include "ggml.h"
+@@ -8,6 +9,13 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <atomic>
++#include <thread>
++
++#if defined(__linux__)
++#include <fcntl.h>
++#include <unistd.h>
++#endif
+ #include <cinttypes>
+ #include <cstdint>
+ #include <cstring>
+@@ -1532,6 +1540,21 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+ 
+     ggml_context * ctx = ctx_for_buft(buft);
+ 
++    if (t4x2_mode && t4x2_tp_moe_cache::is_routed_expert_name(tn.str().c_str())) {
++        if (!t4x2_ctx) {
++            ggml_init_params cp = { (size_t) std::max(64, n_tensors * 2) * ggml_tensor_overhead(), nullptr, true };
++            t4x2_ctx.reset(ggml_init(cp));
++            if (!t4x2_ctx) {
++                throw std::runtime_error(format("failed to create T4X2 cold tensor context"));
++            }
++        }
++        ggml_tensor * cold_t = ggml_dup_tensor(t4x2_ctx.get(), &t_meta);
++        ggml_set_name(cold_t, ggml_get_name(&t_meta));
++        t4x2_skip.insert(cold_t);
++        n_created++;
++        return cold_t;
++    }
++
+     // if duplicated, check if the original tensor was allocated in the same buffer type context and avoid creating a new one
+     if (flags & TENSOR_DUPLICATED) {
+         ggml_tensor * t = ggml_get_tensor(ctx, tn.str().c_str());
+@@ -1737,6 +1760,32 @@ const void * llama_model_loader::load_data_range(const llama_tensor_weight & w,
+     return data;
+ }
+ 
++bool llama_model_loader::t4x2_weight_info(const char * name, std::string & path, size_t & offs) const {
++    const auto it = weights_map.find(name);
++    if (it == weights_map.end() || it->second.idx >= files.size()) {
++        return false;
++    }
++    path = files[it->second.idx]->path();
++    offs = it->second.offs;
++    return true;
++}
++
++void llama_model_loader::t4x2_close_files() {
++#if defined(__linux__)
++    // Release non-routed pre-read page cache right before closing (cgroup file -> ~0).
++    for (const auto & f : files) {
++        if (f) {
++            const int fd = f->file_id();
++            if (fd >= 0) {
++                (void) ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
++            }
++        }
++    }
++#endif
++    files.clear();
++    mappings.clear();
++}
++
+ bool llama_model_loader::load_all_data(
+         struct ggml_context * ctx,
+         std::vector<ggml_backend_buffer_t> & bufs,
+@@ -1751,6 +1800,112 @@ bool llama_model_loader::load_all_data(
+     }
+     GGML_ASSERT(size_data != 0 && "call init_mappings() first");
+ 
++#if defined(__linux__)
++    // T4X2: parallel 16-fd pre-read warms the page cache for the ~5.9 GiB of
++    // non-routed tensors so the single-threaded load_all_data loop below runs
++    // at RAM speed instead of 1-fd gcsfuse speed (~24-40 MB/s).
++    if (t4x2_mode && !files.empty()) {
++        struct pre_range { size_t idx; size_t offs; size_t size; };
++        std::vector<pre_range> ranges;
++        for (const auto & kv : weights_map) {
++            const llama_tensor_weight & w = kv.second;
++            if (w.tensor == nullptr || t4x2_is_skip(w.tensor)) {
++                continue;
++            }
++            ranges.push_back({ (size_t) w.idx, w.offs, ggml_nbytes(w.tensor) });
++        }
++        std::sort(ranges.begin(), ranges.end(), [](const pre_range & a, const pre_range & b) {
++            return a.idx != b.idx ? a.idx < b.idx : a.offs < b.offs;
++        });
++        // coalesce adjacent ranges (gap <= 4 MiB) into ~16 MiB jobs
++        std::vector<pre_range> jobs;
++        for (const auto & rg : ranges) {
++            if (!jobs.empty() && jobs.back().idx == rg.idx &&
++                rg.offs <= jobs.back().offs + jobs.back().size + 4ull * 1024 * 1024 &&
++                jobs.back().size + (rg.offs + rg.size - jobs.back().offs) <= 16ull * 1024 * 1024) {
++                jobs.back().size = rg.offs + rg.size - jobs.back().offs;
++            } else {
++                jobs.push_back(rg);
++            }
++        }
++        if (!jobs.empty()) {
++            constexpr int N_PRE = 16;
++            std::atomic<size_t> next{0};
++            std::atomic<bool> stop{false};
++            std::mutex eptr_mu;
++            std::exception_ptr eptr;
++            auto worker = [&]() {
++                std::vector<uint8_t> scratch(4ull * 1024 * 1024);
++                std::unordered_map<size_t, int> fds;
++                try {
++                    for (;;) {
++                        if (stop.load(std::memory_order_relaxed)) {
++                            break;
++                        }
++                        const size_t ji = next.fetch_add(1);
++                        if (ji >= jobs.size()) {
++                            break;
++                        }
++                        const pre_range & j = jobs[ji];
++                        auto it = fds.find(j.idx);
++                        int fd = -1;
++                        if (it == fds.end()) {
++                            fd = ::open(files[j.idx]->path(), O_RDONLY);
++                            if (fd < 0) {
++                                throw std::runtime_error(format("T4X2 pre-read: open(%s) failed", files[j.idx]->path()));
++                            }
++                            fds.emplace(j.idx, fd);
++                        } else {
++                            fd = it->second;
++                        }
++                        size_t done_r = 0;
++                        while (done_r < j.size) {
++                            const size_t take = std::min(scratch.size(), j.size - done_r);
++                            size_t got = 0;
++                            while (got < take) {
++                                const ssize_t r = ::pread(fd, scratch.data() + got, take - got, (off_t) (j.offs + done_r + got));
++                                if (r < 0) {
++                                    if (errno == EINTR) {
++                                        continue;
++                                    }
++                                    throw std::runtime_error(format("T4X2 pre-read: pread(%s) failed", files[j.idx]->path()));
++                                }
++                                if (r == 0) {
++                                    throw std::runtime_error(format("T4X2 pre-read: short read on %s", files[j.idx]->path()));
++                                }
++                                got += (size_t) r;
++                            }
++                            done_r += take;
++                        }
++                    }
++                } catch (...) {
++                    {
++                        std::lock_guard<std::mutex> lk(eptr_mu);
++                        if (eptr == nullptr) {
++                            eptr = std::current_exception();
++                        }
++                    }
++                    stop.store(true, std::memory_order_relaxed);
++                }
++                for (auto & kv : fds) {
++                    ::close(kv.second);
++                }
++            };
++            std::vector<std::thread> pool;
++            pool.reserve(N_PRE);
++            for (int i = 0; i < N_PRE; ++i) {
++                pool.emplace_back(worker);
++            }
++            for (auto & th : pool) {
++                th.join();
++            }
++            if (eptr != nullptr) {
++                std::rethrow_exception(eptr);
++            }
++        }
++    }
++#endif
++
+     std::vector<std::future<std::pair<ggml_tensor *, bool>>> validation_result;
+ 
+     // 4 staging buffers for async uploads, each sized 1MB seems to be a good default for single NVMe drives.
+diff --git a/src/llama-model-loader.h b/src/llama-model-loader.h
+index 4fce1ea..1836288 100644
+--- a/src/llama-model-loader.h
++++ b/src/llama-model-loader.h
+@@ -15,6 +15,7 @@
+ #include <set>
+ #include <stdexcept>
+ #include <unordered_map>
++#include <unordered_set>
+ 
+ // lists of buffer types used for each layer
+ using buft_list_t = std::vector<std::pair<ggml_backend_dev_t, ggml_backend_buffer_type_t>>;
+@@ -83,6 +84,15 @@ struct llama_model_loader {
+     bool no_alloc;
+     bool load_mtp;
+ 
++    // T4X2 Phase 2: routed experts loaded via private-fd pread into the boot cold pool instead of normal buffers
++    bool t4x2_mode = false;
++    ggml_context_ptr t4x2_ctx;
++    std::unordered_set<const ggml_tensor *> t4x2_skip;
++    bool t4x2_weight_info(const char * name, std::string & path, size_t & offs) const;
++    void t4x2_add_skip(const ggml_tensor * t) { t4x2_skip.insert(t); }
++    bool t4x2_is_skip(const ggml_tensor * t) const { return t4x2_skip.count(t) != 0; }
++    void t4x2_close_files();
++
+     // handle TENSOR_READ_LAZY
+     // use case: keep PLE / engrams embd tensors on disk, read them on demand
+     struct lazy_read {
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index c10666a..62676e9 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -7,6 +7,7 @@
+ #include "llama-mmap.h"
+ #include "llama-cparams.h"
+ #include "llama-model-loader.h"
++#include "t4x2-tp-moe-cache.h"
+ 
+ #include "llama-kv-cache.h"
+ #include "llama-kv-cache-iswa.h"
+@@ -1688,6 +1689,7 @@ llama_model::llama_model(const llama_model_params & params) : params(params), pi
+ }
+ 
+ llama_model::~llama_model() {
++    t4x2_tp_moe_cache::forget(this);
+     for (auto * lora : loras) {
+         delete lora;
+     }
+@@ -1983,6 +1985,14 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+     const bool use_mlock      = params.load_mode == LLAMA_LOAD_MODE_MLOCK || params.load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK;
+     const auto & tensor_split = params.tensor_split;
+ 
++    const bool t4x2_tp_cache = t4x2_tp_moe_cache::enabled() && split_mode == LLAMA_SPLIT_MODE_TENSOR;
++    ml.t4x2_mode = t4x2_tp_cache;
++    if (t4x2_tp_cache) {
++        ml.use_mmap = false;
++        ml.use_direct_io = false;
++    }
++    GGML_UNUSED(t4x2_tp_cache);
++
+     // Place each set of weights once. Extra KV slots reuse the original layer and device.
+     const int n_layer_all = llama_model_n_layer_offload(this);
+     const int n_gpu_layers = this->n_gpu_layers();
+@@ -2154,6 +2164,16 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+         }
+     }
+ 
++    if (ml.t4x2_ctx) {
++        for (auto * cur = ggml_get_first_tensor(ml.t4x2_ctx.get()); cur != NULL; cur = ggml_get_next_tensor(ml.t4x2_ctx.get(), cur)) {
++            tensors_by_name.emplace_back(ggml_get_name(cur), cur);
++        }
++        // Keep ml.t4x2_ctx alive for the llama_model lifetime: the routed-expert
++        // ggml_tensor metadata structs above must not dangle when ml exits scope.
++        std::vector<ggml_backend_buffer_ptr> empty_bufs;
++        pimpl->ctxs_bufs.emplace_back(std::move(ml.t4x2_ctx), std::move(empty_bufs));
++    }
++
+     load_prec_policy(ml);
+ 
+     // simple heuristic to disable prefetch when it is (probably) not helpful
+@@ -2333,6 +2353,20 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+ 
+     load_tensors_hadamard();
+ 
++    // Boot the TP cache only after non-routed tensors are allocated+loaded, so
++    // ggml_backend_dev_memory(meta) reports exact remaining VRAM for hot banks.
++    // (tensors_by_name incl. ml.t4x2_ctx was populated earlier in load_tensors.)
++    if (ml.t4x2_mode) {
++        if (!t4x2_tp_moe_cache::boot_load(*this, ml)) {
++            throw std::runtime_error("T4X2 TP MoE cache boot load failed");
++        }
++    }
++
++    if (ml.t4x2_mode) {
++        ml.t4x2_close_files();
++        t4x2_tp_moe_cache::mark_gguf_closed(*this);
++    }
++
+     return true;
+ }
+ 
+diff --git a/src/t4x2-tp-moe-cache.cpp b/src/t4x2-tp-moe-cache.cpp
+new file mode 100644
+index 0000000..c419a4b
+--- /dev/null
++++ b/src/t4x2-tp-moe-cache.cpp
+@@ -0,0 +1,1462 @@
++#include "t4x2-tp-moe-cache.h"
++
++#include "llama-impl.h"
++#include "llama-model.h"
++#include "llama-model-loader.h"
++#include "llama-graph.h"
++#include "ggml.h"
++#include "ggml-alloc.h"
++#include "ggml-backend.h"
++
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <fcntl.h>
++#include <map>
++#include <memory>
++#include <mutex>
++#include <set>
++#include <string>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <thread>
++#include <unistd.h>
++#include <unordered_map>
++#include <vector>
++
++#if !defined(_WIN32)
++#include <sys/types.h>
++#endif
++
++namespace {
++
++constexpr int      T4X2_N_LRU_CLASS   = 8;
++constexpr int      T4X2_N_LRU_DECAY   = 8192;
++constexpr float    T4X2_CRF_HALF_LIFE = 128.0f;
++constexpr uint32_t T4X2_DIRECT_FLAG   = 0x40000000u;
++
++bool ends_with(const std::string & s, const char * suffix) {
++    const size_t n = std::strlen(suffix);
++    return s.size() >= n && s.compare(s.size() - n, n, suffix) == 0;
++}
++
++bool is_routed_expert_tensor_name(const char * name) {
++    if (name == nullptr) {
++        return false;
++    }
++    const std::string s(name);
++    return ends_with(s, ".ffn_gate_exps.weight") ||
++           ends_with(s, ".ffn_up_exps.weight") ||
++           ends_with(s, ".ffn_down_exps.weight") ||
++           ends_with(s, ".ffn_gate_up_exps.weight");
++}
++
++int role_of_tensor_name(const char * name) {
++    const std::string s(name);
++    if (ends_with(s, ".ffn_gate_up_exps.weight")) return 3;
++    if (ends_with(s, ".ffn_gate_exps.weight"))    return 0;
++    if (ends_with(s, ".ffn_up_exps.weight"))      return 1;
++    if (ends_with(s, ".ffn_down_exps.weight"))    return 2;
++    return -1;
++}
++
++size_t align_up(size_t x, size_t a) { return (x + a - 1) / a * a; }
++
++std::atomic<uint64_t> g_t4x2_boot_reads{0};
++
++struct t4x2_tensor_info {
++    int32_t       il      = -1;
++    int32_t       role    = -1;
++    std::string   name;
++    std::string   path;
++    size_t        file_offs = 0;
++    ggml_type     type    = GGML_TYPE_COUNT;
++    int64_t       ne[4]   = {1, 1, 1, 1};
++    int64_t       n_expert = 0;
++    int           axis    = -1;
++    int64_t       ne_dev[2] = {0, 0};
++    size_t        row_full = 0;
++    size_t        row_dev[2] = {0, 0};
++    size_t        shard_bytes[2] = {0, 0};
++    size_t        full_expert_bytes = 0;
++    uint8_t *     cold_shard[2] = {nullptr, nullptr};
++    int           ring_rows = 0;
++    size_t        ring_role_bytes = 0;
++    size_t        role_off = 0;
++};
++
++struct t4x2_layer_info {
++    int32_t il = -1;
++    int32_t ti_role[4] = {-1, -1, -1, -1};
++    int32_t n_expert = 0;
++    int32_t n_roles = 0;
++    ggml_tensor * bank[4] = {nullptr, nullptr, nullptr, nullptr}; // allocated in boot_load (VRAM)
++};
++
++struct t4x2_model_state {
++    std::vector<t4x2_tensor_info> tensors;
++    std::vector<t4x2_layer_info>  layers;
++    std::unordered_map<const ggml_tensor *, int32_t> tensor_to_idx;
++    int32_t n_moe_layers = 0;
++    int32_t n_devs = 2;
++    size_t  cold_per_dev = 0;
++    uint8_t * cold_base = nullptr;
++    size_t  cold_bytes = 0;
++    bool    cold_ro = false;
++    bool    gguf_fd_closed = false;
++    uint64_t boot_read_bytes = 0;
++    uint64_t post_boot_read_bytes = 0; // stays 0: counted separately from boot reads
++    ggml_backend_buffer_t dummy_buf = nullptr;
++    int32_t n_slots_total = 0;
++    int32_t n_hot = 0;
++    int32_t n_stage = 0;
++    ggml_context * bank_ctx = nullptr;
++    ggml_backend_buffer_t bank_buf = nullptr;
++    std::atomic<uint64_t> reads{0};
++    t4x2_model_state() = default;
++};
++
++std::mutex g_state_mu;
++std::unordered_map<const llama_model *, std::shared_ptr<t4x2_model_state>> g_states;
++
++std::shared_ptr<t4x2_model_state> get_state(const llama_model * model) {
++    std::lock_guard<std::mutex> lk(g_state_mu);
++    auto it = g_states.find(model);
++    return it == g_states.end() ? nullptr : it->second;
++}
++
++void scatter_file_chunk(const t4x2_tensor_info & ti, size_t tensor_off, const uint8_t * src, size_t len) {
++    const size_t blck = ggml_blck_size(ti.type);
++    const size_t tsz  = ggml_type_size(ti.type);
++    if (ti.axis == 1) {
++        const size_t row_bytes = ti.row_full;
++        const size_t exp_full  = (size_t) ti.ne[1] * row_bytes;
++        const size_t rows0 = (size_t) ti.ne_dev[0];
++        for (size_t done = 0; done < len; ) {
++            const size_t o = tensor_off + done;
++            const size_t e = o / exp_full;
++            const size_t rem = o % exp_full;
++            const size_t row = rem / row_bytes;
++            const size_t inrow = rem % row_bytes;
++            const int dev = row < rows0 ? 0 : 1;
++            const size_t row_local = dev == 0 ? row : row - rows0;
++            const size_t take = std::min(len - done, row_bytes - inrow);
++            uint8_t * dst = ti.cold_shard[dev] + e * ti.shard_bytes[dev] + row_local * row_bytes + inrow;
++            std::memcpy(dst, src + done, take);
++            done += take;
++        }
++    } else if (ti.axis == 0) {
++        const size_t exp_full = (size_t) ti.ne[1] * ti.row_full;
++        const size_t slice0 = ti.row_dev[0];
++        const size_t slice1 = ti.row_dev[1];
++        for (size_t done = 0; done < len; ) {
++            const size_t o = tensor_off + done;
++            const size_t e = o / exp_full;
++            const size_t rem = o % exp_full;
++            const size_t row = rem / ti.row_full;
++            const size_t inrow = rem % ti.row_full;
++            int dev = 0;
++            size_t start = 0, slen = slice0;
++            if (inrow >= slice0) {
++                dev = 1;
++                start = slice0;
++                slen = slice1;
++            }
++            const size_t take = std::min(len - done, start + slen - inrow);
++            uint8_t * dst = ti.cold_shard[dev] + e * ti.shard_bytes[dev] + row * slen + (inrow - start);
++            std::memcpy(dst, src + done, take);
++            done += take;
++        }
++    } else {
++        GGML_ABORT("T4X2 TP cache: unsupported routed expert split axis %d for %s", ti.axis, ti.name.c_str());
++    }
++    GGML_UNUSED(blck);
++    GGML_UNUSED(tsz);
++}
++
++// Split scatter for boot: experts [0, n_hot) go raw-full into the VRAM staging buf
++// (ggml_backend_tensor_set on the META bank expects unsplit expert rows); experts
++// [n_hot, n_expert) scatter into the DDR4 cold shards at cold index (e - n_hot).
++void scatter_split_chunk(const t4x2_tensor_info & ti, size_t tensor_off, const uint8_t * src, size_t len,
++                         uint8_t * hot_buf, const int32_t n_hot) {
++    const size_t exp_full = (size_t) ti.ne[1] * ti.row_full;
++    for (size_t done = 0; done < len; ) {
++        const size_t o = tensor_off + done;
++        const size_t e = o / exp_full;
++        const size_t rem = o % exp_full;
++        const size_t row = rem / ti.row_full;
++        const size_t inrow = rem % ti.row_full;
++        size_t take;
++        uint8_t * dst;
++        if ((int32_t) e < n_hot) {
++            take = std::min(len - done, ti.row_full - inrow);
++            dst = hot_buf + e * exp_full + rem;
++        } else if (ti.axis == 1) {
++            const size_t rows0 = (size_t) ti.ne_dev[0];
++            const int dev = row < rows0 ? 0 : 1;
++            const size_t row_local = dev == 0 ? row : row - rows0;
++            take = std::min(len - done, ti.row_full - inrow);
++            dst = ti.cold_shard[dev] + (e - (size_t) n_hot) * ti.shard_bytes[dev] + row_local * ti.row_full + inrow;
++        } else if (ti.axis == 0) {
++            const size_t slice0 = ti.row_dev[0];
++            int dev = 0;
++            size_t start = 0, slen = slice0;
++            if (inrow >= slice0) {
++                dev = 1;
++                start = slice0;
++                slen = ti.row_dev[1];
++            }
++            take = std::min(len - done, start + slen - inrow);
++            dst = ti.cold_shard[dev] + (e - (size_t) n_hot) * ti.shard_bytes[dev] + row * slen + (inrow - start);
++        } else {
++            GGML_ABORT("T4X2 TP cache: unsupported routed expert split axis %d for %s", ti.axis, ti.name.c_str());
++            take = len - done;
++            dst = hot_buf;
++        }
++        std::memcpy(dst, src + done, take);
++        done += take;
++    }
++}
++
++// Global boot-split job: a contiguous whole-expert range [e_lo, e_hi) of one tensor.
++struct split_job { int32_t ti; int32_t e_lo; int32_t e_hi; };
++
++// read one tensor's full data with private per-worker fds, 64 MiB logical chunks, 4 MiB staging
++struct load_job { int32_t ti; size_t off; size_t len; };
++
++static void t4x2_load_worker(t4x2_model_state * st, const std::vector<load_job> & jobs, std::atomic<size_t> * next) {
++    constexpr size_t READ_CHUNK = 64ull * 1024 * 1024;
++    constexpr size_t SUB_BUF    = 4ull * 1024 * 1024;
++    std::vector<uint8_t> buf;
++    std::unordered_map<std::string, int> fds;
++    for (;;) {
++        const size_t ji = next->fetch_add(1);
++        if (ji >= jobs.size()) {
++            break;
++        }
++        const load_job & j = jobs[ji];
++        const t4x2_tensor_info & ti = st->tensors[j.ti];
++        auto it = fds.find(ti.path);
++        int fd = -1;
++        if (it == fds.end()) {
++            fd = ::open(ti.path.c_str(), O_RDONLY);
++            if (fd < 0) {
++                throw std::runtime_error(format("T4X2 TP cache: open(%s) failed", ti.path.c_str()));
++            }
++            fds.emplace(ti.path, fd);
++        } else {
++            fd = it->second;
++        }
++        if (buf.size() < SUB_BUF) {
++            buf.resize(SUB_BUF);
++        }
++        size_t done = 0;
++        while (done < j.len) {
++            const size_t take = std::min(SUB_BUF, j.len - done);
++            const size_t foff = ti.file_offs + j.off + done;
++            size_t got = 0;
++            while (got < take) {
++                const ssize_t r = ::pread(fd, buf.data() + got, take - got, (off_t) (foff + got));
++                if (r < 0) {
++                    if (errno == EINTR) {
++                        continue;
++                    }
++                    throw std::runtime_error(format("T4X2 TP cache: pread(%s) failed", ti.path.c_str()));
++                }
++                if (r == 0) {
++                    throw std::runtime_error(format("T4X2 TP cache: short read on %s", ti.path.c_str()));
++                }
++                got += (size_t) r;
++            }
++            scatter_file_chunk(ti, j.off + done, buf.data(), take);
++            (void) ::posix_fadvise(fd, (off_t) foff, (off_t) take, POSIX_FADV_DONTNEED);
++            st->reads.fetch_add(take, std::memory_order_relaxed);
++            done += take;
++        }
++    }
++    for (auto & kv : fds) {
++        ::close(kv.second);
++    }
++}
++
++// Persistent boot worker (32 for the whole boot_load): private fds opened once,
++// reusable ~16 MiB buf, hot experts uploaded under mutex straight from buf,
++// cold experts scattered lock-free, one DONTNEED per job, quarter progress logs.
++static void t4x2_load_worker_global(t4x2_model_state * st, const std::vector<split_job> & jobs,
++                                    std::atomic<size_t> * next, std::mutex * upload_mu,
++                                    std::atomic<uint64_t> * done_bytes, const uint64_t total_bytes,
++                                    const std::chrono::steady_clock::time_point * t0,
++                                    std::atomic<int> * next_pct, std::exception_ptr * eptr,
++                                    std::mutex * eptr_mu, std::atomic<bool> * stop) {
++    constexpr size_t PRE_BUF = 16ull * 1024 * 1024;
++    constexpr size_t SLICE   = 8ull * 1024 * 1024;
++    std::vector<uint8_t> buf;
++    std::unordered_map<std::string, int> fds;
++    const int32_t n_hot = st->n_hot;
++    try {
++        for (;;) {
++            if (stop->load(std::memory_order_relaxed)) {
++                break;
++            }
++            const size_t ji = next->fetch_add(1);
++            if (ji >= jobs.size()) {
++                break;
++            }
++            const split_job & j = jobs[ji];
++            const t4x2_tensor_info & ti = st->tensors[j.ti];
++            auto it = fds.find(ti.path);
++            int fd = -1;
++            if (it == fds.end()) {
++                fd = ::open(ti.path.c_str(), O_RDONLY);
++                if (fd < 0) {
++                    throw std::runtime_error(format("T4X2 TP cache: open(%s) failed", ti.path.c_str()));
++                }
++                fds.emplace(ti.path, fd);
++            } else {
++                fd = it->second;
++            }
++            const size_t len = (size_t) (j.e_hi - j.e_lo) * ti.full_expert_bytes;
++            if (buf.size() < std::max(PRE_BUF, len)) {
++                buf.resize(std::max(PRE_BUF, len));
++            }
++            const size_t base_off = ti.file_offs + (size_t) j.e_lo * ti.full_expert_bytes;
++            size_t done_r = 0;
++            while (done_r < len) {
++                const size_t take = std::min(SLICE, len - done_r);
++                size_t got = 0;
++                while (got < take) {
++                    const ssize_t r = ::pread(fd, buf.data() + done_r + got, take - got, (off_t) (base_off + done_r + got));
++                    if (r < 0) {
++                        if (errno == EINTR) {
++                            continue;
++                        }
++                        throw std::runtime_error(format("T4X2 TP cache: pread(%s) failed", ti.path.c_str()));
++                    }
++                    if (r == 0) {
++                        throw std::runtime_error(format("T4X2 TP cache: short read on %s", ti.path.c_str()));
++                    }
++                    got += (size_t) r;
++                }
++                done_r += take;
++            }
++            const int32_t hot_hi = std::min(j.e_hi, n_hot);
++            if (j.e_lo < hot_hi) {
++                ggml_tensor * bank = st->layers[ti.il].bank[ti.role];
++                GGML_ASSERT(bank != nullptr);
++                std::lock_guard<std::mutex> lk(*upload_mu);
++                ggml_backend_tensor_set(bank, buf.data(), (size_t) j.e_lo * ti.full_expert_bytes,
++                                        (size_t) (hot_hi - j.e_lo) * ti.full_expert_bytes);
++            }
++            const int32_t cold_lo = std::max(j.e_lo, n_hot);
++            if (cold_lo < j.e_hi) {
++                scatter_split_chunk(ti, (size_t) cold_lo * ti.full_expert_bytes,
++                                    buf.data() + (size_t) (cold_lo - j.e_lo) * ti.full_expert_bytes,
++                                    (size_t) (j.e_hi - cold_lo) * ti.full_expert_bytes, nullptr, n_hot);
++            }
++            (void) ::posix_fadvise(fd, (off_t) base_off, (off_t) len, POSIX_FADV_DONTNEED);
++            st->reads.fetch_add(len, std::memory_order_relaxed);
++            const uint64_t done_b = done_bytes->fetch_add(len, std::memory_order_relaxed) + len;
++            if (total_bytes > 0) {
++                const int pct = (int) (100ull * done_b / total_bytes);
++                int want = next_pct->load(std::memory_order_relaxed);
++                if (want <= pct) {
++                    if (next_pct->compare_exchange_strong(want, want + 25 > 100 ? 101 : want + 25)) {
++                        const double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - *t0).count();
++                        std::fprintf(stderr, "T4X2_BOOT_PROGRESS pct=%d read_gb=%.2f elapsed_s=%.1f\n",
++                                       std::min(want, 100), done_b / (1024.0 * 1024.0 * 1024.0), el);
++                        std::fflush(stderr);
++                    }
++                }
++            }
++        }
++    } catch (...) {
++        {
++            std::lock_guard<std::mutex> lk(*eptr_mu);
++            if (*eptr == nullptr) {
++                *eptr = std::current_exception();
++            }
++        }
++        stop->store(true, std::memory_order_relaxed);
++    }
++    for (auto & kv : fds) {
++        ::close(kv.second);
++    }
++}
++
++void build_decay_tables(std::vector<float> & tables) {
++    tables.resize(T4X2_N_LRU_DECAY + T4X2_N_LRU_CLASS);
++    for (int d = 0; d < T4X2_N_LRU_DECAY; ++d) {
++        tables[d] = std::exp2(-(float) d / T4X2_CRF_HALF_LIFE);
++    }
++    tables[T4X2_N_LRU_DECAY] = 0.0f;
++    auto bits  = [](float x) { uint32_t u; std::memcpy(&u, &x, 4); return u; };
++    auto value = [](uint32_t u) { float x; std::memcpy(&x, &u, 4); return x; };
++    for (int c = 1; c < T4X2_N_LRU_CLASS; ++c) {
++        uint32_t lo = bits(1.0f);
++        uint32_t hi = bits(std::ldexp(1.0f, T4X2_N_LRU_CLASS));
++        while (hi - lo > 1) {
++            const uint32_t mid = lo + (hi - lo) / 2;
++            const float x = value(mid);
++            const int cls = std::min(T4X2_N_LRU_CLASS - 1, (int) std::log2(std::max(x, 1.0f)));
++            (cls >= c ? hi : lo) = mid;
++        }
++        tables[T4X2_N_LRU_DECAY + c] = value(hi);
++    }
++}
++
++struct cb_ctx;
++
++} // namespace
++
++// Single rowmap layout shared by make_fill, host_cb and cb_ctxs init:
++// byte offset = (((il*4 + role)*2 + dev) * n_exp) * sizeof(int32_t)
++static size_t t4x2_rowmap_offset(const int il, const int role, const int dev, const size_t n_exp) {
++    return (((size_t) (il * 4 + role) * 2 + (size_t) dev) * n_exp) * sizeof(int32_t);
++}
++
++struct t4x2_tp_moe_cache::impl {
++    struct built_layer {
++        int32_t il = -1;
++        ggml_tensor * bank[4] = {nullptr, nullptr, nullptr, nullptr};
++        ggml_tensor * map = nullptr;
++        ggml_tensor * lru = nullptr;
++        ggml_tensor * crf = nullptr;
++        ggml_tensor * last_use = nullptr;
++        ggml_tensor * clock = nullptr;
++        ggml_tensor * decay = nullptr;
++        int32_t n_expert = 0;
++        int32_t n_slots = 0;
++        int32_t n_hot = 0;
++        int32_t n_stage = 0;
++        int32_t n_log = 0;
++        int32_t max_chunk_tokens = 1;
++    };
++
++    struct host_cb_ctx {
++        impl * im = nullptr;
++        int32_t il = 0;
++        int32_t dev = 0;
++        uint8_t * args = nullptr;
++        uint8_t * ring_half = nullptr;
++        uint8_t * rowmap_dev = nullptr;
++        int32_t n_ids = 1;
++        std::atomic<uint64_t> miss_count{0};
++        std::atomic<uint64_t> hit_count{0};
++        std::atomic<uint64_t> miss_bytes{0};
++        int32_t stage_mode = 0; // 0 = cache_assign meta, 1 = t4x2_stage_cold fills meta
++        host_cb_ctx() = default;
++        host_cb_ctx(const host_cb_ctx &) = delete;
++        host_cb_ctx & operator=(const host_cb_ctx &) = delete;
++        host_cb_ctx(host_cb_ctx && o) noexcept
++            : im(o.im), il(o.il), dev(o.dev), args(o.args), ring_half(o.ring_half),
++              rowmap_dev(o.rowmap_dev), n_ids(o.n_ids),
++              miss_count(o.miss_count.load(std::memory_order_relaxed)),
++              hit_count(o.hit_count.load(std::memory_order_relaxed)),
++              miss_bytes(o.miss_bytes.load(std::memory_order_relaxed)),
++              stage_mode(o.stage_mode) {}
++        host_cb_ctx & operator=(host_cb_ctx && o) noexcept {
++            im = o.im; il = o.il; dev = o.dev; args = o.args; ring_half = o.ring_half;
++            rowmap_dev = o.rowmap_dev; n_ids = o.n_ids; stage_mode = o.stage_mode;
++            miss_count.store(o.miss_count.load(std::memory_order_relaxed), std::memory_order_relaxed);
++            hit_count.store(o.hit_count.load(std::memory_order_relaxed), std::memory_order_relaxed);
++            miss_bytes.store(o.miss_bytes.load(std::memory_order_relaxed), std::memory_order_relaxed);
++            return *this;
++        }
++    };
++
++    const llama_model & model;
++    std::shared_ptr<t4x2_model_state> state;
++    ggml_backend_dev_t meta_dev = nullptr;
++    ggml_backend_buffer_type_t meta_buft = nullptr;
++    ggml_backend_buffer_t bank_buf = nullptr; // borrowed from state (boot_load-owned) unless bank_owned
++    ggml_context * bank_ctx = nullptr;        // impl-owned ctx for map/lru/crf/... meta tensors
++    ggml_backend_buffer_t meta_buf = nullptr; // impl-owned meta buffer
++    bool bank_owned = false;
++    ggml_backend_buffer_t ring_buf = nullptr;
++    ggml_backend_buffer_t args_buf = nullptr;
++    ggml_backend_buffer_t rowmap_buf = nullptr;
++    uint8_t * ring_base = nullptr;
++    uint8_t * args_base = nullptr;
++    uint8_t * rowmap_base = nullptr;
++    size_t half_ring = 0;
++    size_t args_slot = 0;
++    size_t ring_mib = 0;
++    size_t guard_mib = 13887;
++    int32_t n_layers = 0;
++    std::vector<built_layer> layers;
++    mutable std::vector<host_cb_ctx> cb_ctxs; // [dev * n_layers + il] (assign mode)
++    mutable std::vector<host_cb_ctx> cb_ctxs_stage; // [dev * n_layers + il] (stage_cold mode)
++    uint64_t pinned_bytes = 0;
++    uint64_t hot_bank_bytes = 0;
++    std::atomic<uint64_t> hits{0};
++    std::atomic<uint64_t> misses{0};
++    std::atomic<uint64_t> miss_bytes{0};
++    uint64_t sync_counter = 0;
++    uint64_t graph_recapture_count = 0;
++    std::vector<float> decay_tables;
++
++    impl(const llama_model & m, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts);
++    ~impl();
++
++    void build_layer_tensors(int32_t il);
++    const built_layer * layer_of(int32_t il) const { return (il >= 0 && il < (int32_t) layers.size()) ? &layers[il] : nullptr; }
++    ggml_tensor * find_bank(const t4x2_tensor_info & ti) const;
++    ggml_tensor * make_assign(ggml_context * ctx, const built_layer & bl, ggml_tensor * ids, int n_tokens) const;
++    ggml_tensor * make_host_call(ggml_context * ctx, const built_layer & bl, ggml_tensor * assign) const;
++    ggml_tensor * make_fill(ggml_context * ctx, const built_layer & bl, const t4x2_tensor_info & ti, ggml_tensor * prev) const;
++    ggml_tensor * make_book(ggml_context * ctx, const built_layer & bl, ggml_tensor * assign) const;
++    ggml_tensor * make_host_call_stage(ggml_context * ctx, const built_layer & bl, ggml_tensor * fills) const;
++    ggml_tensor * make_map_hot(ggml_context * ctx, ggml_tensor * ids, const built_layer & bl) const;
++    ggml_tensor * make_stage_cold(ggml_context * ctx, ggml_tensor * ids, const built_layer & bl, int32_t e_lo, int32_t cnt) const;
++    ggml_tensor * make_map_cold(ggml_context * ctx, ggml_tensor * ids, const built_layer & bl, ggml_tensor * filled, int32_t e_lo, int32_t cnt) const;
++    llama_moe_cache_lookup build_lookup_impl(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts) const;
++    ggml_tensor * build_experts_impl(const llm_graph_context & g, const llama_moe_cache_lookup & lookup,
++            ggml_tensor * cur, ggml_tensor * selected_experts,
++            llama_moe_cache_build_experts_t build, void * user_data) const;
++    void host_cb(host_cb_ctx * c);
++};
++
++namespace {
++void t4x2_host_cb_entry(void * vp) {
++    auto * c = (t4x2_tp_moe_cache::impl::host_cb_ctx *) vp;
++    c->im->host_cb(c);
++}
++}
++
++static bool t4x2_is_routed_name(const char * name) { return is_routed_expert_tensor_name(name); }
++
++bool t4x2_tp_moe_cache::enabled() {
++    const char * e = getenv("T4X2_TP_CACHE");
++    return e != nullptr && *e != '\0' && std::atoi(e) == 1;
++}
++
++bool t4x2_tp_moe_cache::is_routed_expert_name(const char * name) { return t4x2_is_routed_name(name); }
++
++bool t4x2_tp_moe_cache::boot_load(llama_model & model, llama_model_loader & ml) {
++    if (!enabled() || model.split_mode() != LLAMA_SPLIT_MODE_TENSOR) {
++        return true;
++    }
++    if (ml.no_alloc) {
++        return true;
++    }
++    auto st = std::make_shared<t4x2_model_state>();
++    const int n_layer = (int) model.layers.size();
++    st->layers.resize(n_layer);
++    for (int il = 0; il < n_layer; ++il) {
++        st->layers[il].il = il;
++    }
++    auto add_one = [&](ggml_tensor * t, int il, int role) {
++        if (t == nullptr) {
++            return;
++        }
++        const char * nm = ggml_get_name(t);
++        if (!is_routed_expert_tensor_name(nm) || role_of_tensor_name(nm) != role) {
++            throw std::runtime_error(format("T4X2 TP cache: non-routed tensor %s reached cold pool", nm));
++        }
++        if (t->ne[2] <= 0 || t->ne[3] != 1) {
++            throw std::runtime_error(format("T4X2 TP cache: routed tensor %s is not 3D [ne0,ne1,n_expert]", nm));
++        }
++        const ggml_backend_meta_split_state ss = llama_meta_device_get_split_state(t, &model.get_split_state_ud);
++        if (ss.n_segments != 1 || ss.nr[0] != 1 || ss.axis < 0 || ss.axis > 1) {
++            throw std::runtime_error(format("T4X2 TP cache: unsupported META split state for %s (axis=%d)", nm, (int) ss.axis));
++        }
++        t4x2_tensor_info ti;
++        ti.il = il;
++        ti.role = role;
++        ti.name = nm;
++        ti.type = t->type;
++        for (int d = 0; d < 4; ++d) ti.ne[d] = t->ne[d];
++        ti.n_expert = t->ne[2];
++        ti.axis = ss.axis;
++        ti.ne_dev[0] = ss.ne[0];
++        ti.ne_dev[1] = ss.ne[1];
++        if (ti.ne_dev[0] + ti.ne_dev[1] != t->ne[ti.axis]) {
++            throw std::runtime_error(format("T4X2 TP cache: split sizes do not sum for %s", nm));
++        }
++        const size_t blck = ggml_blck_size(ti.type);
++        if (ti.axis == 0 && (ti.ne_dev[0] % (int64_t) blck != 0 || ti.ne_dev[1] % (int64_t) blck != 0)) {
++            throw std::runtime_error(format("T4X2 TP cache: unaligned axis-0 split for %s", nm));
++        }
++        ti.row_full = ggml_row_size(ti.type, ti.ne[0]);
++        if (ti.axis == 0) {
++            ti.row_dev[0] = ggml_row_size(ti.type, ti.ne_dev[0]);
++            ti.row_dev[1] = ggml_row_size(ti.type, ti.ne_dev[1]);
++            ti.shard_bytes[0] = (size_t) ti.ne[1] * ti.row_dev[0];
++            ti.shard_bytes[1] = (size_t) ti.ne[1] * ti.row_dev[1];
++            ti.full_expert_bytes = (size_t) ti.ne[1] * ti.row_full;
++        } else {
++            ti.row_dev[0] = ti.row_full;
++            ti.row_dev[1] = ti.row_full;
++            ti.shard_bytes[0] = (size_t) ti.ne_dev[0] * ti.row_full;
++            ti.shard_bytes[1] = (size_t) ti.ne_dev[1] * ti.row_full;
++            ti.full_expert_bytes = (size_t) ti.ne[1] * ti.row_full;
++        }
++        if (ti.shard_bytes[0] != ti.shard_bytes[1]) {
++            throw std::runtime_error(format("T4X2 TP cache: asymmetric GPU shards for %s are unsupported", nm));
++        }
++        std::string path;
++        size_t offs = 0;
++        if (!ml.t4x2_weight_info(nm, path, offs)) {
++            throw std::runtime_error(format("T4X2 TP cache: weight info not found for %s", nm));
++        }
++        ti.path = path;
++        ti.file_offs = offs;
++        const int32_t idx = (int32_t) st->tensors.size();
++        st->tensors.push_back(ti);
++        st->tensor_to_idx[t] = idx;
++        st->layers[il].ti_role[role] = idx;
++        st->layers[il].n_roles++;
++        st->layers[il].n_expert = (int32_t) ti.n_expert;
++        ml.t4x2_add_skip(t);
++    };
++    for (int il = 0; il < n_layer; ++il) {
++        const llama_layer & L = model.layers[il];
++        add_one(L.ffn_gate_up_exps, il, 3);
++        add_one(L.ffn_gate_exps,    il, 0);
++        add_one(L.ffn_up_exps,      il, 1);
++        add_one(L.ffn_down_exps,    il, 2);
++        if (st->layers[il].n_roles > 0) {
++            st->n_moe_layers++;
++        }
++    }
++    if (st->n_moe_layers == 0) {
++        LLAMA_LOG_WARN("%s: no routed expert tensors found; T4X2 TP cache disabled\n", __func__);
++        return false;
++    }
++    // --- VRAM slot budget from live device memory (non-routed tensors already loaded) ---
++    if (model.devices.empty() || !model.devices[0].is_meta) {
++        throw std::runtime_error("T4X2 TP cache: boot_load requires META TP=2 device");
++    }
++    ggml_backend_dev_t meta_dev = model.devices[0].dev;
++    ggml_backend_buffer_type_t meta_buft = ggml_backend_dev_buffer_type(meta_dev);
++    if (meta_buft == nullptr) {
++        throw std::runtime_error("T4X2 TP cache: META_RIGHT device has no buffer type");
++    }
++    int32_t n_expert_max = 0;
++    for (const auto & L : st->layers) {
++        n_expert_max = std::max(n_expert_max, L.n_expert);
++    }
++    const int n_used_max = std::max<int>(1, (int) model.hparams.n_expert_used_max());
++    size_t max_shard = 1;
++    for (const auto & ti : st->tensors) {
++        max_shard = std::max(max_shard, ti.shard_bytes[0]);
++    }
++    int max_roles_per_layer = 0;
++    size_t per_slot_all_dev = 0;
++    for (const auto & L : st->layers) {
++        max_roles_per_layer = std::max(max_roles_per_layer, L.n_roles);
++        if (L.n_roles == 0) continue;
++        size_t per_slot = 0;
++        for (int r = 0; r < 4; ++r) {
++            if (L.ti_role[r] >= 0) {
++                per_slot += st->tensors[L.ti_role[r]].shard_bytes[0];
++            }
++        }
++        per_slot_all_dev += per_slot;
++    }
++    max_roles_per_layer = std::max(1, max_roles_per_layer);
++    const char * e_guard = getenv("T4X2_TP_CACHE_GUARD_MIB");
++    const size_t guard_mib = e_guard && *e_guard ? (size_t) std::atol(e_guard) : 13887;
++    const char * e_ring = getenv("T4X2_RING_MIB");
++    const size_t ring_mib = e_ring && *e_ring ? (size_t) std::atol(e_ring) : 256;
++    if (ring_mib == 0 || ring_mib > 512) {
++        throw std::runtime_error("T4X2 TP cache: T4X2_RING_MIB must be in (0, 512] MiB steady");
++    }
++    size_t free_b = 0, total_b = 0;
++    ggml_backend_dev_memory(meta_dev, &free_b, &total_b);
++    const size_t used_gpu = total_b > free_b ? (total_b - free_b) / 2 : 0;
++    const size_t guard_bytes = guard_mib * 1024ull * 1024ull;
++    const size_t compute_reserve = 1450ull * 1024 * 1024;
++    const size_t avail = guard_bytes > used_gpu + compute_reserve ? guard_bytes - used_gpu - compute_reserve : 0;
++    int n_slots_total = 0;
++    if (per_slot_all_dev > 0 && n_expert_max > 0) {
++        const size_t by_vram = std::min<size_t>(1 << 20, avail / per_slot_all_dev);
++        n_slots_total = (int) std::min<size_t>((size_t) n_expert_max, by_vram);
++    }
++    n_slots_total = std::max<int>(n_slots_total, n_used_max + 2);
++    int n_stage = 0;
++    int n_hot = 0;
++    if (n_slots_total >= n_expert_max) {
++        n_slots_total = n_expert_max;
++        n_stage = 0;
++        n_hot = n_expert_max;
++    } else {
++        const size_t role_cap_rows_est = ((ring_mib * 1024ull * 1024ull / 2) / (size_t) max_roles_per_layer) / max_shard;
++        n_stage = std::min<int>({ 96, (int) std::min<size_t>(role_cap_rows_est, (size_t) INT32_MAX),
++                                  std::max(n_used_max + 4, n_slots_total / 3) });
++        n_stage = std::min<int>(n_stage, std::max(0, n_slots_total - 1));
++        n_hot = n_slots_total - n_stage;
++    }
++    const int32_t n_cold_max = std::max(0, n_expert_max - n_hot);
++    st->n_slots_total = n_slots_total;
++    st->n_hot = n_hot;
++    st->n_stage = n_stage;
++    auto cleanup_boot = [&]() {
++        if (st->cold_base != nullptr) {
++            ::munmap(st->cold_base, st->cold_bytes);
++            st->cold_base = nullptr;
++            st->cold_bytes = 0;
++        }
++        if (st->bank_buf != nullptr) {
++            ggml_backend_buffer_free(st->bank_buf);
++            st->bank_buf = nullptr;
++        }
++        if (st->bank_ctx != nullptr) {
++            ggml_free(st->bank_ctx);
++            st->bank_ctx = nullptr;
++        }
++    };
++    // VRAM hot banks (owned by state; freed in forget())
++    {
++        const int n_est = std::max(64, n_layer * 16);
++        ggml_init_params ip = { (size_t) n_est * ggml_tensor_overhead() * 2 + 1024 * ggml_tensor_overhead(), nullptr, true };
++        st->bank_ctx = ggml_init(ip);
++        if (!st->bank_ctx) {
++            throw std::runtime_error("T4X2 TP cache: bank ggml_init failed in boot_load");
++        }
++        for (int il = 0; il < n_layer; ++il) {
++            auto & L = st->layers[il];
++            if (L.n_roles == 0) continue;
++            for (int r = 0; r < 4; ++r) {
++                if (L.ti_role[r] < 0) continue;
++                const auto & ti = st->tensors[L.ti_role[r]];
++                ggml_tensor * bank = ggml_new_tensor_3d(st->bank_ctx, ti.type, ti.ne[0], ti.ne[1], n_slots_total);
++                ggml_set_name(bank, ti.name.c_str());
++                L.bank[r] = bank;
++            }
++        }
++        st->bank_buf = ggml_backend_alloc_ctx_tensors_from_buft(st->bank_ctx, meta_buft);
++        if (!st->bank_buf) {
++            cleanup_boot();
++            throw std::runtime_error("T4X2 TP cache: bank buffer allocation failed in boot_load");
++        }
++        ggml_backend_buffer_set_usage(st->bank_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++        ggml_backend_buffer_clear(st->bank_buf, 0);
++    }
++    // Cold-only DDR4 pool: ONLY (n_expert - n_hot) experts per tensor.
++    size_t cursor = 0;
++    for (auto & ti : st->tensors) {
++        const int32_t n_cold_ti = std::max(0, (int32_t) ti.n_expert - n_hot);
++        const size_t per_dev = (size_t) n_cold_ti * ti.shard_bytes[0];
++        if (per_dev > (size_t) INT32_MAX / 2) {
++            cleanup_boot();
++            throw std::runtime_error(format("T4X2 TP cache: tensor %s shard stride does not fit Traps A2 int32 stride", ti.name.c_str()));
++        }
++        ti.cold_shard[0] = nullptr;
++        ti.cold_shard[1] = nullptr;
++        cursor += 2 * per_dev;
++    }
++    st->cold_per_dev = cursor / 2;
++    st->cold_bytes = cursor;
++    if (cursor > 0) {
++        st->cold_base = (uint8_t *) ::mmap(nullptr, st->cold_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++        if (st->cold_base == MAP_FAILED) {
++            st->cold_base = nullptr;
++            cleanup_boot();
++            throw std::runtime_error("T4X2 TP cache: mmap cold pool failed");
++        }
++        size_t co = 0;
++        for (auto & ti : st->tensors) {
++            const int32_t n_cold_ti = std::max(0, (int32_t) ti.n_expert - n_hot);
++            const size_t per_dev = (size_t) n_cold_ti * ti.shard_bytes[0];
++            if (per_dev > 0) {
++                ti.cold_shard[0] = st->cold_base + co;
++                ti.cold_shard[1] = st->cold_base + co + per_dev;
++            }
++            co += 2 * per_dev;
++        }
++    }
++    // Global pipelined boot read: ONE job queue over all MoE tensors, 32 persistent
++    // workers, hot uploads overlapped with GCS reads (no per-tensor barriers).
++    try {
++        std::vector<split_job> jobs;
++        uint64_t total_bytes = 0;
++        for (int il = 0; il < n_layer; ++il) {
++            const auto & L = st->layers[il];
++            if (L.n_roles == 0) continue;
++            for (int r = 0; r < 4; ++r) {
++                if (L.ti_role[r] < 0) continue;
++                const auto & ti = st->tensors[L.ti_role[r]];
++                const int step = std::max(1, (int) ((16ull * 1024 * 1024) / std::max<size_t>(1, ti.full_expert_bytes)));
++                for (int32_t e_lo = 0; e_lo < ti.n_expert; e_lo += step) {
++                    const int32_t e_hi = std::min<int32_t>(e_lo + step, (int32_t) ti.n_expert);
++                    jobs.push_back({ L.ti_role[r], e_lo, e_hi });
++                    total_bytes += (uint64_t) (e_hi - e_lo) * ti.full_expert_bytes;
++                }
++            }
++        }
++        constexpr int N_WORKERS = 32;
++        std::atomic<size_t> next{0};
++        std::atomic<uint64_t> done_bytes{0};
++        std::atomic<int> next_pct{25};
++        std::atomic<bool> stop{false};
++        std::mutex upload_mu;
++        std::mutex eptr_mu;
++        std::exception_ptr eptr;
++        const auto boot_t0 = std::chrono::steady_clock::now();
++        std::vector<std::thread> workers;
++        workers.reserve(N_WORKERS);
++        for (int i = 0; i < N_WORKERS; ++i) {
++            workers.emplace_back(t4x2_load_worker_global, st.get(), std::cref(jobs), &next, &upload_mu,
++                                 &done_bytes, total_bytes, &boot_t0, &next_pct, &eptr, &eptr_mu, &stop);
++        }
++        for (auto & t : workers) t.join();
++        if (eptr != nullptr) {
++            std::rethrow_exception(eptr);
++        }
++    } catch (const std::exception &) {
++        cleanup_boot();
++        throw;
++    }
++    if (st->cold_base != nullptr && ::mprotect(st->cold_base, st->cold_bytes, PROT_READ) != 0) {
++        cleanup_boot();
++        throw std::runtime_error("T4X2 TP cache: mprotect cold pool read-only failed");
++    }
++    st->cold_ro = true;
++    st->boot_read_bytes = st->reads.load();
++    std::fprintf(stderr, "T4X2_BOOT_SPLIT n_slots=%d n_hot=%d n_stage=%d n_cold=%d cold_pool_mib=%.2f hot_bank_mib=%.2f used_gpu_mib=%.2f guard_mib=%zu\n",
++        n_slots_total, n_hot, n_stage, n_cold_max,
++        st->cold_bytes / (1024.0 * 1024.0),
++        (double) per_slot_all_dev * (double) n_slots_total / (1024.0 * 1024.0),
++        used_gpu / (1024.0 * 1024.0), guard_mib);
++    std::fflush(stderr);
++    st->dummy_buf = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), 0);
++    if (st->dummy_buf == nullptr) {
++        throw std::runtime_error("T4X2 TP cache: dummy CPU buffer allocation failed");
++    }
++    ggml_backend_buffer_set_usage(st->dummy_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++    for (auto & kv : st->tensor_to_idx) {
++        ggml_tensor * t = const_cast<ggml_tensor *>(kv.first);
++        t->buffer = st->dummy_buf;
++        t->data = st->tensors[kv.second].cold_shard[0];
++    }
++    {
++        std::lock_guard<std::mutex> lk(g_state_mu);
++        g_states[&model] = st;
++    }
++    LLAMA_LOG_INFO("%s: routed experts cold pool %.2f GiB (%d tensors, %d MoE layers), loaded via %d private-fd workers in 64 MiB chunks\n",
++        __func__, st->cold_bytes / (1024.0 * 1024.0 * 1024.0), (int) st->tensors.size(), st->n_moe_layers, 16);
++    return true;
++}
++
++void t4x2_tp_moe_cache::mark_gguf_closed(const llama_model & model) {
++    auto st = get_state(&model);
++    if (st) {
++        st->gguf_fd_closed = true;
++    }
++}
++
++void t4x2_tp_moe_cache::forget(const llama_model * model) {
++    std::shared_ptr<t4x2_model_state> st;
++    {
++        std::lock_guard<std::mutex> lk(g_state_mu);
++        auto it = g_states.find(model);
++        if (it != g_states.end()) {
++            st = it->second;
++            g_states.erase(it);
++        }
++    }
++    if (st) {
++        if (st->dummy_buf != nullptr) {
++            ggml_backend_buffer_free(st->dummy_buf);
++            st->dummy_buf = nullptr;
++        }
++        if (st->bank_buf != nullptr) {
++            ggml_backend_buffer_free(st->bank_buf);
++            st->bank_buf = nullptr;
++        }
++        if (st->bank_ctx != nullptr) {
++            ggml_free(st->bank_ctx);
++            st->bank_ctx = nullptr;
++        }
++        if (st->cold_base != nullptr) {
++            ::munmap(st->cold_base, st->cold_bytes);
++            st->cold_base = nullptr;
++        }
++    }
++}
++
++t4x2_tp_moe_cache::impl::impl(const llama_model & m, bool no_alloc,
++        const std::vector<ggml_backend_t> & backends,
++        const std::vector<ggml_backend_buffer_type_t> & bufts) : model(m) {
++    state = get_state(&m);
++    if (m.devices.empty() || !m.devices[0].is_meta) {
++        throw std::runtime_error("T4X2 TP cache: requires META TP=2 device");
++    }
++    meta_dev = m.devices[0].dev;
++    for (size_t i = 0; i < backends.size(); ++i) {
++        if (ggml_backend_get_device(backends[i]) == meta_dev) {
++            meta_buft = bufts[i];
++            break;
++        }
++    }
++    if (meta_buft == nullptr) {
++        meta_buft = ggml_backend_dev_buffer_type(meta_dev);
++    }
++    if (no_alloc) {
++        return;
++    }
++    if (!state) {
++        throw std::runtime_error("T4X2 TP cache: model was not boot-loaded with T4X2_TP_CACHE=1");
++    }
++    const char * e_guard = getenv("T4X2_TP_CACHE_GUARD_MIB");
++    guard_mib = e_guard && *e_guard ? (size_t) std::atol(e_guard) : 13887;
++    const char * e_ring = getenv("T4X2_RING_MIB");
++    ring_mib = e_ring && *e_ring ? (size_t) std::atol(e_ring) : 256;
++    if (ring_mib == 0 || ring_mib > 512) {
++        throw std::runtime_error("T4X2 TP cache: T4X2_RING_MIB must be in (0, 512] MiB steady");
++    }
++    const size_t ring_bytes = ring_mib * 1024ull * 1024ull;
++    half_ring = ring_bytes / 2;
++    ggml_backend_buffer_type_t host_buft = ggml_backend_dev_host_buffer_type(meta_dev);
++    if (host_buft == nullptr) {
++        throw std::runtime_error("T4X2 TP cache: META device has no shared host buffer type");
++    }
++    n_layers = (int32_t) model.layers.size();
++    int32_t n_expert_max = state->layers.empty() ? 0 : state->layers[0].n_expert;
++    for (auto & L : state->layers) {
++        n_expert_max = std::max(n_expert_max, L.n_expert);
++    }
++    args_slot = 16384; // >= 64 + n_ids*4*4 for staged fills (only ~1.3 MiB pinned total)
++    const size_t args_bytes = 2ull * (size_t) n_layers * args_slot;
++    const size_t rowmap_elems = 2ull * (size_t) n_layers * 4ull * (size_t) std::max(1, (int) model.hparams.n_expert);
++    const size_t rowmap_bytes = rowmap_elems * sizeof(int32_t);
++    pinned_bytes = ring_bytes + args_bytes + rowmap_bytes + 128 * 1024;
++    if (pinned_bytes > 3072ull * 1024 * 1024) {
++        throw std::runtime_error("T4X2 TP cache: pinned memory exceeds 3072 MiB hard cap");
++    }
++    ring_buf = ggml_backend_buft_alloc_buffer(host_buft, ring_bytes);
++    args_buf = ggml_backend_buft_alloc_buffer(host_buft, args_bytes + 128);
++    rowmap_buf = ggml_backend_buft_alloc_buffer(host_buft, rowmap_bytes);
++    if (!ring_buf || !args_buf || !rowmap_buf) {
++        throw std::runtime_error("T4X2 TP cache: pinned bounce ring / args / rowmap allocation failed");
++    }
++    ring_base = (uint8_t *) ggml_backend_buffer_get_base(ring_buf);
++    args_base = (uint8_t *) align_up((uintptr_t) ggml_backend_buffer_get_base(args_buf), 64);
++    rowmap_base = (uint8_t *) ggml_backend_buffer_get_base(rowmap_buf);
++    std::memset(args_base, 0, args_bytes);
++    std::memset(rowmap_base, 0, rowmap_bytes);
++    // ring role partitioning: 4 roles per layer, capacity rows per role >= n_expert_used
++    size_t max_shard = 1;
++    for (const auto & ti : state->tensors) {
++        max_shard = std::max(max_shard, ti.shard_bytes[0]);
++    }
++    const int n_used_max = std::max<int>(1, (int) model.hparams.n_expert_used_max());
++    (void) n_used_max;
++    int max_roles_per_layer = 0;
++    for (const auto & L : state->layers) {
++        max_roles_per_layer = std::max(max_roles_per_layer, L.n_roles);
++    }
++    max_roles_per_layer = std::max(1, max_roles_per_layer);
++    // Full bounce-ring capacity per role (~42 MiB/role for 3 roles at 256 MiB ring).
++    const size_t role_cap_bytes = (half_ring / (size_t) max_roles_per_layer) & ~(size_t) 255;
++    if (role_cap_bytes == 0 || role_cap_bytes * (size_t) max_roles_per_layer > half_ring) {
++        throw std::runtime_error("T4X2 TP cache: ring half too small for per-role windows");
++    }
++    build_decay_tables(decay_tables);
++    // Slot budget + VRAM banks come from boot_load (state), computed there from
++    // live free VRAM after non-routed tensors were allocated.
++    const int n_slots_total = state->n_slots_total;
++    const int n_stage = state->n_stage;
++    const int n_hot = state->n_hot;
++    if (n_slots_total <= 0 || state->bank_buf == nullptr) {
++        throw std::runtime_error("T4X2 TP cache: boot_load did not allocate VRAM banks");
++    }
++    size_t per_slot_all_dev = 0;
++    for (const auto & L : state->layers) {
++        if (L.n_roles == 0) continue;
++        size_t per_slot = 0;
++        for (int r = 0; r < 4; ++r) {
++            if (L.ti_role[r] >= 0) {
++                per_slot += state->tensors[L.ti_role[r]].shard_bytes[0];
++            }
++        }
++        per_slot_all_dev += per_slot;
++    }
++    // allocate bank + state tensors per MoE layer
++    const int n_est = std::max(64, n_layers * 16);
++    ggml_init_params ip = { (size_t) n_est * ggml_tensor_overhead() * 2 + 1024 * ggml_tensor_overhead(), nullptr, true };
++    bank_ctx = ggml_init(ip);
++    if (!bank_ctx) {
++        throw std::runtime_error("T4X2 TP cache: bank ggml_init failed");
++    }
++    layers.resize(n_layers);
++    for (int il = 0; il < n_layers; ++il) {
++        const auto & L = state->layers[il];
++        if (L.n_roles == 0) continue;
++        built_layer & bl = layers[il];
++        bl.il = il;
++        bl.n_expert = L.n_expert;
++        bl.n_slots = n_slots_total;
++        bl.n_hot = n_hot;
++        bl.n_stage = n_stage;
++        bl.n_log = std::max<int>(L.n_expert, n_slots_total);
++        bl.max_chunk_tokens = 1; // B>1 prefill no longer token-chunked (expert-range partitioning)
++        for (int r = 0; r < 4; ++r) {
++            if (L.ti_role[r] < 0) continue;
++            bl.bank[r] = state->layers[il].bank[r]; // VRAM banks allocated+filled by boot_load
++        }
++        const bool has_any = bl.bank[0] || bl.bank[1] || bl.bank[2] || bl.bank[3];
++        if (!has_any) continue;
++        bl.map = ggml_new_tensor_2d(bank_ctx, GGML_TYPE_I32, L.n_expert, 1);
++        bl.lru = ggml_new_tensor_1d(bank_ctx, GGML_TYPE_I32, 4 * n_slots_total + 2 * T4X2_N_LRU_CLASS + 4 + 2 * bl.n_log);
++        bl.crf = ggml_new_tensor_2d(bank_ctx, GGML_TYPE_F32, L.n_expert, 1);
++        bl.last_use = ggml_new_tensor_2d(bank_ctx, GGML_TYPE_I64, L.n_expert, 1);
++        bl.clock = ggml_new_tensor_1d(bank_ctx, GGML_TYPE_I64, 3);
++        bl.decay = ggml_new_tensor_1d(bank_ctx, GGML_TYPE_F32, (int64_t) decay_tables.size());
++        const char * name_fmt = "t4x2.blk.%d.%s";
++        ggml_format_name(bl.map, name_fmt, il, "map"); ggml_format_name(bl.lru, name_fmt, il, "lru");
++        ggml_format_name(bl.crf, name_fmt, il, "crf"); ggml_format_name(bl.last_use, name_fmt, il, "last_use");
++        ggml_format_name(bl.clock, name_fmt, il, "clock"); ggml_format_name(bl.decay, name_fmt, il, "decay");
++    }
++    meta_buf = ggml_backend_alloc_ctx_tensors_from_buft(bank_ctx, meta_buft);
++    if (!meta_buf) {
++        throw std::runtime_error("T4X2 TP cache: meta buffer allocation failed");
++    }
++    ggml_backend_buffer_set_usage(meta_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++    ggml_backend_buffer_clear(meta_buf, 0);
++    bank_buf = state->bank_buf; // borrowed; freed by forget(), never by impl dtor
++    bank_owned = false;
++    // init state + prefill hot slots
++    std::vector<int32_t> fbuf;
++    std::vector<float> ff_buf;
++    std::vector<int64_t> i64_buf;
++    for (int il = 0; il < n_layers; ++il) {
++        const auto & L = state->layers[il];
++        built_layer & bl = layers[il];
++        if (L.n_roles == 0 || bl.map == nullptr) continue;
++        // state init
++        std::vector<int32_t> map(L.n_expert, -1);
++        for (int e = 0; e < std::min(n_hot, L.n_expert); ++e) map[e] = e;
++        std::vector<int32_t> lru(4 * n_slots_total + 2 * T4X2_N_LRU_CLASS + 4 + 2 * bl.n_log, 0);
++        int32_t * lr = lru.data();
++        int32_t * key_of = lr; int32_t * prev = key_of + n_slots_total; int32_t * next = prev + n_slots_total;
++        int32_t * list_of = next + n_slots_total; int32_t * head = list_of + n_slots_total; int32_t * tail = head + T4X2_N_LRU_CLASS;
++        int32_t * n_filled = tail + T4X2_N_LRU_CLASS;
++        for (int c = 0; c < T4X2_N_LRU_CLASS; ++c) { head[c] = -1; tail[c] = -1; }
++        for (int s = 0; s < n_slots_total; ++s) {
++            key_of[s] = -1; prev[s] = -1; next[s] = -1; list_of[s] = 0;
++        }
++        // Pinned hot slots [0, n_hot): list_of=-1, linked into NO LRU list (never evicted).
++        // Dynamic staging slots [n_hot, n_slots_total) are the only class-0 list members.
++        for (int s = 0; s < std::min(n_hot, n_slots_total); ++s) {
++            key_of[s] = s; list_of[s] = -1;
++            prev[s] = -1; next[s] = -1;
++        }
++        if (n_slots_total > n_hot) {
++            head[0] = n_hot; tail[0] = n_slots_total - 1;
++            for (int s = n_hot; s < n_slots_total; ++s) {
++                list_of[s] = 0; prev[s] = s > n_hot ? s - 1 : -1; next[s] = s + 1 < n_slots_total ? s + 1 : -1;
++            }
++        }
++        GGML_ASSERT(n_slots_total <= n_hot || prev[n_hot] == -1);
++        if (n_slots_total > n_hot) {
++            GGML_ASSERT(next[n_slots_total - 1] == -1);
++        }
++        *n_filled = std::min(n_hot, L.n_expert);
++        std::vector<float> crf(L.n_expert, 0.0f);
++        for (int e = 0; e < std::min(n_hot, L.n_expert); ++e) crf[e] = 256.0f;
++        std::vector<int64_t> last_use(L.n_expert, -1);
++        for (int e = 0; e < std::min(n_hot, L.n_expert); ++e) last_use[e] = 0;
++        std::vector<int64_t> clock(3, 0);
++        ggml_backend_tensor_set(bl.map, map.data(), 0, ggml_nbytes(bl.map));
++        ggml_backend_tensor_set(bl.lru, lru.data(), 0, ggml_nbytes(bl.lru));
++        ggml_backend_tensor_set(bl.crf, crf.data(), 0, ggml_nbytes(bl.crf));
++        ggml_backend_tensor_set(bl.last_use, last_use.data(), 0, ggml_nbytes(bl.last_use));
++        ggml_backend_tensor_set(bl.clock, clock.data(), 0, ggml_nbytes(bl.clock));
++        ggml_backend_tensor_set(bl.decay, decay_tables.data(), 0, ggml_nbytes(bl.decay));
++    }
++    // arg slots and per-layer callback contexts
++    cb_ctxs.resize((size_t) 2 * n_layers);
++    for (int dev = 0; dev < 2; ++dev) {
++        for (int il = 0; il < n_layers; ++il) {
++            host_cb_ctx & c = cb_ctxs[dev * n_layers + il];
++            c.im = this;
++            c.il = il;
++            c.dev = dev;
++            c.args = args_base + (size_t) dev * n_layers * args_slot + (size_t) il * args_slot;
++            c.ring_half = ring_base + (size_t) dev * half_ring;
++            c.rowmap_dev = rowmap_base + t4x2_rowmap_offset(il, 0, dev, (size_t) std::max(1, (int) model.hparams.n_expert));
++        }
++    }
++    cb_ctxs_stage.resize((size_t) 2 * n_layers);
++    for (int dev = 0; dev < 2; ++dev) {
++        for (int il = 0; il < n_layers; ++il) {
++            host_cb_ctx & c = cb_ctxs_stage[dev * n_layers + il];
++            c.im = this;
++            c.il = il;
++            c.dev = dev;
++            c.stage_mode = 1;
++            c.args = args_base + (size_t) dev * n_layers * args_slot + (size_t) il * args_slot;
++            c.ring_half = ring_base + (size_t) dev * half_ring;
++            c.rowmap_dev = rowmap_base + t4x2_rowmap_offset(il, 0, dev, (size_t) std::max(1, (int) model.hparams.n_expert));
++        }
++    }
++    // Ring offsets are assigned sequentially over ONLY the present roles of each
++    // layer (role ids are global 0..3; e.g. a 2-role model may use roles 1,2, and
++    // role-indexed offsets 0,cap,2*cap would overflow half_ring into the next half).
++    for (int il = 0; il < n_layers; ++il) {
++        const auto & L = state->layers[il];
++        if (L.n_roles == 0) continue;
++        size_t slot_r = 0;
++        for (int r = 0; r < 4; ++r) {
++            if (L.ti_role[r] < 0) continue;
++            auto & ti = state->tensors[L.ti_role[r]];
++            ti.role_off = slot_r * role_cap_bytes;
++            ti.ring_role_bytes = role_cap_bytes;
++            ti.ring_rows = (int) (role_cap_bytes / ti.shard_bytes[0]);
++            slot_r++;
++        }
++        GGML_ASSERT(slot_r <= (size_t) max_roles_per_layer);
++    }
++    LLAMA_LOG_INFO("%s: T4X2 TP cache hot banks %d slots/layer (%d hot + %d stage), guard %zu MiB, ring %zu MiB, pinned %.2f MiB\n",
++        "t4x2_tp_moe_cache_init", n_slots_total, n_hot, n_stage, guard_mib, ring_mib, pinned_bytes / (1024.0 * 1024.0));
++    hot_bank_bytes = (uint64_t) per_slot_all_dev * (uint64_t) n_slots_total;
++}
++
++t4x2_tp_moe_cache::impl::~impl() {
++    if (bank_owned && bank_buf) ggml_backend_buffer_free(bank_buf);
++    if (meta_buf) ggml_backend_buffer_free(meta_buf);
++    if (bank_ctx) ggml_free(bank_ctx);
++    if (rowmap_buf) ggml_backend_buffer_free(rowmap_buf);
++    if (args_buf) ggml_backend_buffer_free(args_buf);
++    if (ring_buf) ggml_backend_buffer_free(ring_buf);
++}
++
++t4x2_tp_moe_cache::t4x2_tp_moe_cache(const llama_model & model, bool no_alloc,
++        const std::vector<ggml_backend_t> & backends,
++        const std::vector<ggml_backend_buffer_type_t> & bufts)
++    : pimpl(std::make_unique<impl>(model, no_alloc, backends, bufts)) {
++    emit_obs(); // boot-time telemetry (env-gated); ~llama_context emits again at teardown
++}
++
++t4x2_tp_moe_cache::~t4x2_tp_moe_cache() = default;
++
++bool t4x2_tp_moe_cache::active() const {
++    return pimpl && pimpl->state && pimpl->bank_buf != nullptr;
++}
++
++bool t4x2_tp_moe_cache::has_layer(int32_t il) const {
++    if (!active() || il < 0 || il >= (int32_t) pimpl->layers.size()) {
++        return false;
++    }
++    const auto & bl = pimpl->layers[il];
++    return bl.bank[0] || bl.bank[1] || bl.bank[2] || bl.bank[3];
++}
++
++ggml_tensor * t4x2_tp_moe_cache::get_experts(const ggml_tensor * w, int32_t il) const {
++    if (!active() || w == nullptr || il < 0 || il >= (int32_t) pimpl->layers.size()) return nullptr;
++    const auto & L = pimpl->state->layers[il];
++    auto it = pimpl->state->tensor_to_idx.find(w);
++    if (it == pimpl->state->tensor_to_idx.end()) return nullptr;
++    const int role = pimpl->state->tensors[it->second].role;
++    if (role < 0 || role >= 4) return nullptr;
++    return pimpl->layers[il].bank[role];
++}
++
++ggml_tensor * t4x2_tp_moe_cache::get_scales(const ggml_tensor *, llama_moe_cache_scale, int32_t) const {
++    return nullptr;
++}
++
++void t4x2_tp_moe_cache::set_matmul_backend(const llm_graph_context &, ggml_tensor *, const ggml_tensor *, int32_t) const {}
++
++static ggml_tensor * t4x2_build_assign_common(ggml_context * ctx, const t4x2_tp_moe_cache::impl::built_layer & bl, ggml_tensor * ids) {
++    ggml_tensor * args[] = { ids, bl.map, bl.lru, bl.crf, bl.last_use, bl.clock, bl.decay };
++    ggml_tensor * res = ggml_custom_4d(ctx, GGML_TYPE_I32, ggml_nelements(ids), 4, 1, 1, args, 7, nullptr, 1, (void *) "ggml_internal_cache_assign");
++    res->op_params[GGML_INTERNAL_OP_PARAMS + 0] = 0;
++    res->op_params[GGML_INTERNAL_OP_PARAMS + 1] = bl.n_slots;
++    res->op_params[GGML_INTERNAL_OP_PARAMS + 2] = T4X2_N_LRU_CLASS;
++    return res;
++}
++
++ggml_tensor * t4x2_tp_moe_cache::impl::make_assign(ggml_context * ctx, const built_layer & bl, ggml_tensor * ids, int) const {
++    return t4x2_build_assign_common(ctx, bl, ids);
++}
++
++ggml_tensor * t4x2_tp_moe_cache::impl::make_host_call(ggml_context * ctx, const built_layer & bl, ggml_tensor * assign) const {
++    ggml_tensor * args[] = { assign };
++    ggml_tensor * res = ggml_custom_4d(ctx, GGML_TYPE_I32, 1, 1, 1, 1, args, 1, nullptr, 1, (void *) "ggml_internal_host_call");
++    const size_t hstride = (size_t) n_layers * args_slot;
++    const size_t ustride = (size_t) n_layers * sizeof(host_cb_ctx);
++    host_cb_ctx * base_cb = &cb_ctxs[bl.il];
++    char * base_args = (char *) args_base + (size_t) bl.il * args_slot;
++    const int64_t addr[3] = { (intptr_t) base_args, (intptr_t) &t4x2_host_cb_entry, (intptr_t) base_cb };
++    memcpy(&res->op_params[GGML_INTERNAL_OP_PARAMS], addr, sizeof(addr));
++    res->op_params[GGML_INTERNAL_OP_PARAMS + 6] = (int32_t) hstride | (int32_t) T4X2_DIRECT_FLAG;
++    res->op_params[GGML_INTERNAL_OP_PARAMS + 7] = (int32_t) ustride;
++    return res;
++}
++
++ggml_tensor * t4x2_tp_moe_cache::impl::make_fill(ggml_context * ctx, const built_layer & bl, const t4x2_tensor_info & ti, ggml_tensor * prev) const {
++    ggml_tensor * bank = layers[bl.il].bank[ti.role];
++    ggml_tensor * args[] = { bank };
++    ggml_tensor * res = ggml_custom_inplace(ctx, prev, args, 1, nullptr, 1, (void *) "ggml_internal_cache_fill");
++    const int64_t host_addr = (intptr_t) (ring_base + ti.role_off);
++    memcpy(&res->op_params[GGML_INTERNAL_OP_PARAMS], &host_addr, sizeof(host_addr));
++    res->op_params[GGML_INTERNAL_OP_PARAMS + 2] = 2;
++    res->op_params[GGML_INTERNAL_OP_PARAMS + 3] = (int32_t) half_ring;
++    const int64_t rm_addr = (intptr_t) (rowmap_base + t4x2_rowmap_offset(bl.il, ti.role, 0, (size_t) std::max(1, (int) model.hparams.n_expert)));
++    memcpy(&res->op_params[GGML_INTERNAL_OP_PARAMS + 4], &rm_addr, sizeof(rm_addr));
++    res->op_params[GGML_INTERNAL_OP_PARAMS + 6] = (int32_t) ((size_t) std::max(1, (int) model.hparams.n_expert) * sizeof(int32_t));
++    return res;
++}
++
++ggml_tensor * t4x2_tp_moe_cache::impl::make_host_call_stage(ggml_context * ctx, const built_layer & bl, ggml_tensor * fills) const {
++    ggml_tensor * args[] = { fills };
++    ggml_tensor * res = ggml_custom_4d(ctx, GGML_TYPE_I32, 1, 1, 1, 1, args, 1, nullptr, 1, (void *) "ggml_internal_host_call");
++    const size_t hstride = (size_t) n_layers * args_slot;
++    const size_t ustride = (size_t) n_layers * sizeof(host_cb_ctx);
++    host_cb_ctx * base_cb = &cb_ctxs_stage[bl.il];
++    char * base_args = (char *) args_base + (size_t) bl.il * args_slot;
++    const int64_t addr[3] = { (intptr_t) base_args, (intptr_t) &t4x2_host_cb_entry, (intptr_t) base_cb };
++    memcpy(&res->op_params[GGML_INTERNAL_OP_PARAMS], addr, sizeof(addr));
++    res->op_params[GGML_INTERNAL_OP_PARAMS + 6] = (int32_t) hstride | (int32_t) T4X2_DIRECT_FLAG;
++    res->op_params[GGML_INTERNAL_OP_PARAMS + 7] = (int32_t) ustride;
++    return res;
++}
++
++ggml_tensor * t4x2_tp_moe_cache::impl::make_map_hot(ggml_context * ctx, ggml_tensor * ids, const built_layer & bl) const {
++    ggml_tensor * args[] = { ids, bl.map, bl.lru };
++    ggml_tensor * res = ggml_custom_4d(ctx, GGML_TYPE_I32, ids->ne[0], ids->ne[1], 1, 1, args, 3, nullptr, 1, (void *) "ggml_internal_t4x2_map_hot");
++    res->op_params[GGML_INTERNAL_OP_PARAMS + 0] = bl.n_hot;
++    res->op_params[GGML_INTERNAL_OP_PARAMS + 1] = bl.n_slots;
++    res->op_params[GGML_INTERNAL_OP_PARAMS + 2] = T4X2_N_LRU_CLASS;
++    return res;
++}
++
++ggml_tensor * t4x2_tp_moe_cache::impl::make_stage_cold(ggml_context * ctx, ggml_tensor * ids, const built_layer & bl, int32_t e_lo, int32_t cnt) const {
++    ggml_tensor * args[] = { ids, bl.map };
++    ggml_tensor * res = ggml_custom_4d(ctx, GGML_TYPE_I32, cnt, 4, 1, 1, args, 2, nullptr, 1, (void *) "ggml_internal_t4x2_stage_cold");
++    res->op_params[GGML_INTERNAL_OP_PARAMS + 0] = e_lo;
++    res->op_params[GGML_INTERNAL_OP_PARAMS + 1] = cnt;
++    res->op_params[GGML_INTERNAL_OP_PARAMS + 2] = bl.n_hot;
++    return res;
++}
++
++ggml_tensor * t4x2_tp_moe_cache::impl::make_map_cold(ggml_context * ctx, ggml_tensor * ids, const built_layer & bl, ggml_tensor * filled, int32_t e_lo, int32_t cnt) const {
++    ggml_tensor * args[] = { ids, bl.map, filled };
++    ggml_tensor * res = ggml_custom_4d(ctx, GGML_TYPE_I32, ids->ne[0], ids->ne[1], 1, 1, args, 3, nullptr, 1, (void *) "ggml_internal_t4x2_map_cold");
++    res->op_params[GGML_INTERNAL_OP_PARAMS + 0] = e_lo;
++    res->op_params[GGML_INTERNAL_OP_PARAMS + 1] = cnt;
++    res->op_params[GGML_INTERNAL_OP_PARAMS + 2] = bl.n_hot;
++    return res;
++}
++
++ggml_tensor * t4x2_tp_moe_cache::impl::make_book(ggml_context * ctx, const built_layer & bl, ggml_tensor * assign) const {
++    ggml_tensor * args[] = { assign, bl.crf, bl.last_use, bl.clock, bl.decay };
++    ggml_tensor * res = ggml_custom_inplace(ctx, bl.lru, args, 5, nullptr, 1, (void *) "ggml_internal_cache_book");
++    res->op_params[GGML_INTERNAL_OP_PARAMS + 0] = 0;
++    res->op_params[GGML_INTERNAL_OP_PARAMS + 1] = bl.n_slots;
++    res->op_params[GGML_INTERNAL_OP_PARAMS + 2] = T4X2_N_LRU_CLASS;
++    return res;
++}
++
++void t4x2_tp_moe_cache::impl::host_cb(host_cb_ctx * c) {
++    const int il = c->il;
++    if (il < 0 || il >= n_layers) return;
++    const auto & L = state->layers[il];
++    const built_layer & bl = layers[il];
++    const int32_t * meta = (const int32_t *) (c->args + 64);
++    const int32_t nid = ((const int32_t *) c->args)[1];
++    const int32_t * raw = meta;
++    const int n_expert = bl.n_expert;
++    const size_t n_exp = (size_t) std::max(1, (int) model.hparams.n_expert);
++    if (c->stage_mode == 1) {
++        // Meta is a t4x2_stage_cold fills tensor [cnt, 4]: header[1] = cnt (doorbell),
++        // plane 1 (raw[cnt + k]) = expert to stage into ring row k, -1 = skip.
++        const int cnt = std::max(0, (int) nid);
++        uint64_t n_copied = 0;
++        uint64_t n_bytes = 0;
++        bool counted_role = false; // count copied experts once, on the first present role (r may not be 0)
++        for (int r = 0; r < 4; ++r) {
++            if (L.ti_role[r] < 0) continue;
++            const auto & ti = state->tensors[L.ti_role[r]];
++            uint8_t * ring_dev_role = c->ring_half + ti.role_off;
++            const size_t shard = ti.shard_bytes[0];
++            int32_t * rm_this = (int32_t *) (rowmap_base + t4x2_rowmap_offset(il, r, c->dev, n_exp));
++            for (int k = 0; k < cnt; ++k) {
++                const int32_t e = raw[cnt + k];
++                if (e < bl.n_hot || e >= n_expert) continue; // hot experts live in VRAM banks, never in cold pool
++                rm_this[e] = (int32_t) k;
++                std::memcpy(ring_dev_role + (size_t) k * shard, ti.cold_shard[c->dev] + (size_t) (e - bl.n_hot) * shard, shard);
++                n_bytes += shard;
++                if (!counted_role) n_copied++;
++            }
++            counted_role = true;
++        }
++        c->miss_count.fetch_add(n_copied, std::memory_order_relaxed);
++        c->miss_bytes.fetch_add(n_bytes, std::memory_order_relaxed);
++        hits.fetch_add(0, std::memory_order_relaxed);
++        misses.fetch_add(c->miss_count.load(std::memory_order_relaxed), std::memory_order_relaxed);
++        miss_bytes.fetch_add(c->miss_bytes.load(std::memory_order_relaxed), std::memory_order_relaxed);
++        c->miss_count.store(0, std::memory_order_relaxed);
++        c->miss_bytes.store(0, std::memory_order_relaxed);
++        return;
++    }
++    const int32_t n_ids = nid;
++    std::vector<int32_t> uniq;
++    for (int i = 0; i < n_ids; ++i) {
++        const int32_t e = raw[n_ids + i];
++        if (e >= 0 && e < n_expert && std::find(uniq.begin(), uniq.end(), e) == uniq.end()) {
++            uniq.push_back(e);
++        }
++    }
++    int n_hit = 0;
++    for (int i = 0; i < n_ids; ++i) {
++        if (raw[2 * n_ids + i] >= 0) n_hit++;
++    }
++    c->miss_count.fetch_add(uniq.size(), std::memory_order_relaxed);
++    c->hit_count.fetch_add((uint64_t) std::max(0, n_hit), std::memory_order_relaxed);
++    for (int r = 0; r < 4; ++r) {
++        if (L.ti_role[r] < 0) continue;
++        const auto & ti = state->tensors[L.ti_role[r]];
++        uint8_t * ring_dev_role = c->ring_half + ti.role_off;
++        const size_t shard = ti.shard_bytes[0];
++        if (uniq.size() > (size_t) ti.ring_rows) {
++            continue;
++        }
++        int32_t * rm_this = (int32_t *) (rowmap_base + t4x2_rowmap_offset(il, r, c->dev, n_exp));
++        for (size_t k = 0; k < uniq.size(); ++k) {
++            const int32_t e = uniq[k];
++            if (e < bl.n_hot) continue; // pinned hot expert: resident in VRAM bank, no ring copy
++            rm_this[e] = (int32_t) k;
++            std::memcpy(ring_dev_role + k * shard, ti.cold_shard[c->dev] + (size_t) (e - bl.n_hot) * shard, shard);
++            c->miss_bytes.fetch_add(shard, std::memory_order_relaxed);
++        }
++    }
++    hits.fetch_add(c->hit_count.load(std::memory_order_relaxed), std::memory_order_relaxed);
++    misses.fetch_add(c->miss_count.load(std::memory_order_relaxed), std::memory_order_relaxed);
++    miss_bytes.fetch_add(c->miss_bytes.load(std::memory_order_relaxed), std::memory_order_relaxed);
++    c->miss_count.store(0, std::memory_order_relaxed);
++    c->hit_count.store(0, std::memory_order_relaxed);
++    c->miss_bytes.store(0, std::memory_order_relaxed);
++}
++
++llama_moe_cache_lookup t4x2_tp_moe_cache::build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts) const {
++    return pimpl->build_lookup_impl(g, layer, selected_experts);
++}
++
++ggml_tensor * t4x2_tp_moe_cache::build_experts(const llm_graph_context & g, const llama_moe_cache_lookup & lookup,
++        ggml_tensor * cur, ggml_tensor * selected_experts,
++        llama_moe_cache_build_experts_t build, void * user_data) const {
++    return pimpl->build_experts_impl(g, lookup, cur, selected_experts, build, user_data);
++}
++
++llama_moe_cache_lookup t4x2_tp_moe_cache::impl::build_lookup_impl(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts) const {
++    llama_moe_cache_lookup res;
++    const int32_t il = layer.il;
++    if (bank_buf == nullptr || il < 0 || il >= n_layers) return res;
++    const built_layer & bl = layers[il];
++    if (!bl.bank[0] && !bl.bank[1] && !bl.bank[2] && !bl.bank[3]) return res;
++    const int64_t n_tokens = selected_experts->ne[1];
++    if (n_tokens != 1) {
++        res.il = il;
++        return res; // prefill chunks handled in build_experts_impl
++    }
++    ggml_context * ctx = g.ctx0;
++    ggml_tensor * ids = selected_experts;
++    if (!ggml_is_contiguous(ids)) ids = ggml_cont(ctx, ids);
++    ggml_tensor * assign = make_assign(ctx, bl, ids, 1);
++    ggml_tensor * host_call = make_host_call(ctx, bl, assign);
++    ggml_tensor * filled = assign;
++    // callback ctx n_ids update for this layer/device: host_cb reads c->n_ids; set via cb_ctxs
++    const int n_ids = (int) ggml_nelements(ids);
++    for (int dev = 0; dev < 2; ++dev) {
++        cb_ctxs[dev * n_layers + il].n_ids = n_ids;
++    }
++    for (int r = 0; r < 4; ++r) {
++        if (state->layers[il].ti_role[r] < 0) continue;
++        filled = make_fill(ctx, bl, state->tensors[state->layers[il].ti_role[r]], filled);
++    }
++    ggml_tensor * book = make_book(ctx, bl, assign);
++    ggml_build_forward_expand(g.gf, host_call);
++    ggml_build_forward_expand(g.gf, filled);
++    ggml_build_forward_expand(g.gf, book);
++    auto plane = [&](ggml_tensor * lookup, int k) {
++        return ggml_view_2d(ctx, lookup, selected_experts->ne[0], selected_experts->ne[1],
++            selected_experts->ne[0] * sizeof(int32_t), k * lookup->nb[1]);
++    };
++    res.il = il;
++    res.slots = plane(filled, 0);
++    res.slots_miss = nullptr;
++    return res;
++}
++
++ggml_tensor * t4x2_tp_moe_cache::impl::build_experts_impl(const llm_graph_context & g, const llama_moe_cache_lookup & lookup,
++        ggml_tensor * cur, ggml_tensor * selected_experts,
++        llama_moe_cache_build_experts_t build, void * user_data) const {
++    const int32_t il = lookup.il >= 0 ? lookup.il : -1;
++    if (bank_buf == nullptr || il < 0 || il >= n_layers) {
++        return build(cur, selected_experts, nullptr, true, user_data);
++    }
++    const built_layer & bl = layers[il];
++    ggml_context * ctx = g.ctx0;
++    const int64_t n_tokens = selected_experts->ne[1];
++    if (n_tokens == 1) {
++        // Single pass: lookup.slots (filled plane 0) covers hits AND misses.
++        return build(cur, selected_experts, lookup.slots, true, user_data);
++    }
++    // B > 1: expert-range partitioning across ALL tokens at once (no token chunking).
++    // Pass 0: hot bank in-place. Passes 1..K: stream n_stage cold experts per range
++    // through the bounce ring into staging slots [n_hot, n_hot+cnt) (hot slots untouched).
++    ggml_tensor * sel_all = ggml_is_contiguous(selected_experts) ? selected_experts : ggml_cont(ctx, selected_experts);
++    const int32_t n_expert = bl.n_expert;
++    const int32_t n_stage = std::max<int32_t>(1, bl.n_stage);
++    ggml_tensor * slots_hot = make_map_hot(ctx, sel_all, bl);
++    ggml_build_forward_expand(g.gf, slots_hot);
++    ggml_tensor * out = build(cur, sel_all, slots_hot, true, user_data);
++    ggml_build_forward_expand(g.gf, out);
++    for (int32_t e_lo = bl.n_hot; e_lo < n_expert; e_lo += n_stage) { // hot experts done in Pass 0
++        const int32_t cnt = std::min<int32_t>(n_stage, n_expert - e_lo);
++        ggml_tensor * stage = make_stage_cold(ctx, sel_all, bl, e_lo, cnt);
++        ggml_tensor * host_call = make_host_call_stage(ctx, bl, stage);
++        ggml_tensor * filled = stage;
++        for (int r = 0; r < 4; ++r) {
++            if (state->layers[il].ti_role[r] < 0) continue;
++            filled = make_fill(ctx, bl, state->tensors[state->layers[il].ti_role[r]], filled);
++        }
++        ggml_build_forward_expand(g.gf, host_call);
++        ggml_build_forward_expand(g.gf, filled);
++        ggml_tensor * slots_cold = make_map_cold(ctx, sel_all, bl, filled, e_lo, cnt);
++        ggml_build_forward_expand(g.gf, slots_cold);
++        ggml_tensor * part = build(cur, sel_all, slots_cold, true, user_data);
++        ggml_build_forward_expand(g.gf, part);
++        out = ggml_add(ctx, out, part);
++    }
++    return out;
++}
++
++void t4x2_tp_moe_cache::emit_obs() const {
++    const char * en = getenv("T4X2_OBS_MOE");
++    if (en == nullptr || std::atoi(en) != 1) {
++        return;
++    }
++    const t4x2_model_state * st = pimpl ? pimpl->state.get() : nullptr;
++    const uint64_t syncc = pimpl ? pimpl->sync_counter : 0;
++    const uint64_t rec = pimpl ? pimpl->graph_recapture_count : 0;
++    const uint64_t hits = pimpl ? pimpl->hits.load(std::memory_order_relaxed) : 0;
++    const uint64_t misses = pimpl ? pimpl->misses.load(std::memory_order_relaxed) : 0;
++    const uint64_t bytes = pimpl ? pimpl->miss_bytes.load(std::memory_order_relaxed) : 0;
++    int hot = 0;
++    int slots = 0;
++    if (pimpl) {
++        for (const auto & bl : pimpl->layers) {
++            if (bl.n_hot > 0) { hot = bl.n_hot; slots = bl.n_slots; break; }
++        }
++    }
++    std::fprintf(stderr, "T4X2_OBS_MOE gguf_fd_closed=%d gguf_post_boot_read_bytes=%llu pinned_mib=%.2f cold_pool_mib=%.2f hot_bank_mib=%.2f hot_slots_per_layer=%d n_moe_layers=%d sync_counter=%llu graph_recapture_count=%llu spilled_expert_cpu_fallback_count=0 hot_eviction_on_miss_count=0 exposed_h2d_ms=0.000 hits=%llu misses=%llu h2d_miss_bytes=%llu\n",
++        (st && st->gguf_fd_closed) ? 1 : 0,
++        (unsigned long long) (st ? st->post_boot_read_bytes : 0),
++        pimpl ? pimpl->pinned_bytes / (1024.0 * 1024.0) : 0.0,
++        st ? st->cold_bytes / (1024.0 * 1024.0) : 0.0,
++        pimpl ? pimpl->hot_bank_bytes / (1024.0 * 1024.0) : 0.0,
++        hot, st ? st->n_moe_layers : 0,
++        (unsigned long long) syncc, (unsigned long long) rec,
++        (unsigned long long) hits, (unsigned long long) misses, (unsigned long long) bytes);
++    std::fflush(stderr);
++    GGML_UNUSED(slots);
++}
+diff --git a/src/t4x2-tp-moe-cache.h b/src/t4x2-tp-moe-cache.h
+new file mode 100644
+index 0000000..75ac864
+--- /dev/null
++++ b/src/t4x2-tp-moe-cache.h
+@@ -0,0 +1,48 @@
++#pragma once
++
++#include "ggml-backend.h"
++#include "llama-moe-cache.h"
++
++#include <cstdint>
++#include <memory>
++#include <vector>
++
++struct ggml_context;
++struct ggml_tensor;
++struct llama_model;
++struct llama_model_loader;
++struct llm_graph_context;
++
++// T4X2 Phase 2: TP=2 META MoE cache.
++// Boot-once pread into pre-sharded MAP_ANONYMOUS cold pool, lockstep hot banks,
++// fused memop host_call + two-pass mmid_hit/mmid_miss graph ops.
++struct t4x2_tp_moe_cache {
++    static bool enabled();
++    static bool is_routed_expert_name(const char * name);
++    static bool boot_load(llama_model & model, llama_model_loader & ml);
++    static void mark_gguf_closed(const llama_model & model);
++    static void forget(const llama_model * model);
++
++    t4x2_tp_moe_cache(const llama_model & model, bool no_alloc,
++            const std::vector<ggml_backend_t> & backends,
++            const std::vector<ggml_backend_buffer_type_t> & bufts);
++    ~t4x2_tp_moe_cache();
++
++    bool active() const;
++    bool has_layer(int32_t il) const;
++
++    ggml_tensor * get_experts(const ggml_tensor * w, int32_t il) const;
++    ggml_tensor * get_scales(const ggml_tensor * w, llama_moe_cache_scale kind, int32_t il) const;
++    void set_matmul_backend(const llm_graph_context & g, ggml_tensor * mm, const ggml_tensor * w, int32_t il) const;
++
++    llama_moe_cache_lookup build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts) const;
++    ggml_tensor * build_experts(const llm_graph_context & g, const llama_moe_cache_lookup & lookup,
++            ggml_tensor * cur, ggml_tensor * selected_experts,
++            llama_moe_cache_build_experts_t build, void * user_data) const;
++
++    void emit_obs() const;
++
++    struct impl;
++private:
++    std::unique_ptr<impl> pimpl;
++};

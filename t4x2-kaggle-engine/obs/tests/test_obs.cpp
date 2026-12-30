@@ -319,6 +319,27 @@ static void test_cli() {
     CHECK_TRUE(r.status == CliStatus::Error);
     CHECK_TRUE(contains(r.error, "cap"));
   }
+  // --t4x2-tp-cache: default 1, space and = forms, env form, invalid values fail loud.
+  {
+    CliResult def = cli_parse_args({"--obs-dir", "/tmp/o"}, Env{});
+    CHECK_TRUE(def.status == CliStatus::Ok);
+    CHECK_EQ_INT(def.cfg.t4x2_tp_cache, 1);
+    CliResult sp = cli_parse_args({"--obs-dir", "/tmp/o", "--t4x2-tp-cache", "0"}, Env{});
+    CHECK_TRUE(sp.status == CliStatus::Ok);
+    CHECK_EQ_INT(sp.cfg.t4x2_tp_cache, 0);
+    CliResult eq = cli_parse_args({"--obs-dir", "/tmp/o", "--t4x2-tp-cache=1"}, Env{});
+    CHECK_TRUE(eq.status == CliStatus::Ok);
+    CHECK_EQ_INT(eq.cfg.t4x2_tp_cache, 1);
+    CliResult envr = cli_parse_args({}, Env{{"T4X2_OBS_DIR", "/tmp/o"}, {"T4X2_TP_CACHE", "0"}});
+    CHECK_TRUE(envr.status == CliStatus::Ok);
+    CHECK_EQ_INT(envr.cfg.t4x2_tp_cache, 0);
+    for (const char* bad : {"2", "-1", "yes", "x"}) {
+      CliResult r = cli_parse_args({"--obs-dir", "/tmp/o", "--t4x2-tp-cache", bad}, Env{});
+      CHECK_TRUE(r.status == CliStatus::Error);
+      CHECK_TRUE(contains(r.error, "tp-cache"));
+    }
+    CHECK_TRUE(contains(def.usage, "--t4x2-tp-cache"));
+  }
   // Invalid enum/range values.
   {
     CHECK_TRUE(cli_parse_args({"--obs-dir", "/tmp/o", "--profile", "weird"}, Env{}).status ==

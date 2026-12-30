@@ -358,6 +358,8 @@ struct EnginePlan {
   TransportPlan transport_pp;
   bool effective_p2p = false;
   bool has_spill = false;
+  int t4x2_tp_cache = 1;
+  int64_t vram_guard_mib = 0;
   std::string split_mode;
   int64_t moe_cache_mib = 0;
   int64_t pin_cap_mib = 0;
@@ -472,7 +474,18 @@ int prepare_plan(const ObsConfig& cfg, TelemetryLogger* logger, EnginePlan* ep) 
   // so llama_moe_cache T4X2_OBS_MOE lines are emitted (fork default is 3).
   const std::vector<std::string> sm75_flags = {"-t", "4", "-fa", "on", "-ctk", "f16", "-ctv", "f16",
                                                "-ub", "1024", "-b", "2048", "-lv", "4"};
-  if (!ep->has_spill) {
+  ep->t4x2_tp_cache = cfg.t4x2_tp_cache;
+  ep->vram_guard_mib = ep->cell.guard_mib_per_gpu;
+  if (cfg.t4x2_tp_cache == 1) {
+    // v1 TP=2 cache: tensor split in BOTH p2p regimes (Regime C uses SHM NCCL
+    // all-reduce; never fall back to layer split here).
+    ep->split_mode = "tensor";
+    ep->launch_args = {"-m", model_ref, "-sm", "tensor", "-ngl", "99", "-ts", "1,1"};
+    ep->launch_args.push_back("--t4x2-tp-cache");
+    ep->launch_args.push_back("1");
+    ep->launch_args.push_back("-ot");
+    ep->launch_args.push_back("token_embd\\.weight=CPU");
+  } else if (!ep->has_spill) {
     // Full-VRAM: upstream llama_moe_cache rejects split-mode tensor + moe-cache-size,
     // and only caches CPU-offloaded experts; keep cache disabled entirely.
     ep->split_mode = ep->effective_p2p ? "tensor" : "layer";
@@ -484,23 +497,33 @@ int prepare_plan(const ObsConfig& cfg, TelemetryLogger* logger, EnginePlan* ep) 
     ep->split_mode = "layer";
     ep->launch_args = {"-m", model_ref, "--split-mode", "layer", "-ngl", "99", "-ts", "1,1", "-cmoe",
                        "--moe-cache-size", std::to_string(ep->moe_cache_mib),
-                       "--moe-cache-cpu-share", "0", "-lm", "mmap"};
+                       "--moe-cache-cpu-share", "0"};
   }
   ep->launch_args.insert(ep->launch_args.end(), sm75_flags.begin(), sm75_flags.end());
 
-  ep->env_vars = {
-      {"T4X2_OBS_DIR", cfg.obs_dir},
-      {"T4X2_OBS_LEVEL", cfg.profile},
-      {"T4X2_RING_MIB", std::to_string(cfg.ring_mib)},
-      {"T4X2_DONTNEED", ep->has_spill ? "0" : "1"},
-  };
-  if (ep->has_spill) {
+  if (cfg.t4x2_tp_cache == 1) {
+    ep->env_vars = {
+        {"T4X2_OBS_DIR", cfg.obs_dir},
+        {"T4X2_OBS_LEVEL", cfg.profile},
+        {"T4X2_TP_CACHE", "1"},
+        {"T4X2_TP_CACHE_GUARD_MIB", std::to_string(ep->vram_guard_mib)},
+        {"T4X2_RING_MIB", "256"},
+        {"T4X2_OBS_MOE", "1"},
+    };
+    ep->pin_cap_mib = 0;
+  } else {
+    ep->env_vars = {
+        {"T4X2_OBS_DIR", cfg.obs_dir},
+        {"T4X2_OBS_LEVEL", cfg.profile},
+        {"T4X2_RING_MIB", std::to_string(cfg.ring_mib)},
+        {"T4X2_TP_CACHE", "0"},
+    };
+  }
+  if (cfg.t4x2_tp_cache == 0 && ep->has_spill) {
     // Keep ring + pin <= 3072 MiB (hard cap <= 4096 MiB); 2048 MiB when ring <= 1024.
     ep->pin_cap_mib = std::min<int64_t>(2048, std::max<int64_t>(0, 3072 - cfg.ring_mib));
     ep->env_vars.emplace_back("T4X2_MOE_CACHE_ENABLE", "1");
     ep->env_vars.emplace_back("T4X2_PIN_CAP_MIB", std::to_string(ep->pin_cap_mib));
-    ep->env_vars.emplace_back("LLAMA_MOE_CACHE_DIRECT_IO", "0");
-    ep->env_vars.emplace_back("T4X2_PINNED_STAGE", "1");
   } else {
     ep->pin_cap_mib = 0;
   }
@@ -562,6 +585,8 @@ int prepare_plan(const ObsConfig& cfg, TelemetryLogger* logger, EnginePlan* ep) 
       .i32("pp_degree", ep->transport_pp.pp_degree)
       .boolean("p2p_matrix", ep->effective_p2p)
       .str("p2p_mode", cfg.p2p_mode)
+      .i32("t4x2_tp_cache", ep->t4x2_tp_cache)
+      .i64("vram_guard_mib", ep->vram_guard_mib)
       .str("split_mode", ep->split_mode)
       .u64("moe_cache_mib", static_cast<uint64_t>(ep->moe_cache_mib))
       .str("transport_mode_tg", ep->transport_tg.mode)
@@ -604,6 +629,8 @@ struct MoeObs {
   bool has_gguf_fd_closed = false;
   uint64_t gguf_post_boot_read_bytes = 0;
   bool has_gguf_post_boot_read_bytes = false;
+  uint64_t pinned_mib = 0, cold_pool_mib = 0, hot_bank_mib = 0;
+  bool has_pinned_mib = false, has_cold_pool_mib = false, has_hot_bank_mib = false;
 };
 
 double moe_count_hit_pct(const MoeObs& moe) {
@@ -684,6 +711,13 @@ bool parse_moe_obs_line(const std::string& line, MoeObs* out) {
   if (root.get_bool("gguf_fd_closed", &out->gguf_fd_closed)) out->has_gguf_fd_closed = true;
   if (get_u64("gguf_post_boot_read_bytes", &out->gguf_post_boot_read_bytes))
     out->has_gguf_post_boot_read_bytes = true;
+  if (get_u64("pinned_mib", &out->pinned_mib)) out->has_pinned_mib = true;
+  if (get_u64("cold_pool_mib", &out->cold_pool_mib)) out->has_cold_pool_mib = true;
+  if (get_u64("hot_bank_mib", &out->hot_bank_mib)) out->has_hot_bank_mib = true;
+  // Plain aliases emitted by t4x2_tp_moe_cache (hits/misses/h2d_miss_bytes).
+  if (out->tg_hits == 0 && out->pp_hits == 0 && get_u64("hits", &out->tg_hits)) {}
+  if (out->tg_misses == 0 && out->pp_misses == 0 && get_u64("misses", &out->tg_misses)) {}
+  if (out->miss_bytes == 0) get_u64("h2d_miss_bytes", &out->miss_bytes);
   if (!out->has_hit_bytes && out->has_hit_pct_bytes) {
     const double pct = out->hit_pct_bytes;
     if (out->miss_bytes > 0 && pct > 0.0 && pct < 100.0) {
@@ -732,6 +766,7 @@ int run_backend(const ObsConfig& cfg, TelemetryLogger* logger, const EnginePlan&
     ::dup2(pipefd[1], STDERR_FILENO);
     ::close(pipefd[1]);
     for (const auto& kv : ep.env_vars) ::setenv(kv.first.c_str(), kv.second.c_str(), 1);
+    if (ep.t4x2_tp_cache == 1) ::unsetenv("GGML_CUDA_DISABLE_GRAPHS");
     std::vector<char*> argv;
     argv.push_back(const_cast<char*>(cfg.exec_backend.c_str()));
     for (const auto& a : all_args) argv.push_back(const_cast<char*>(a.c_str()));
@@ -828,6 +863,9 @@ int run_backend(const ObsConfig& cfg, TelemetryLogger* logger, const EnginePlan&
          .u64("sched_copy_misses", moe.sched_copy_misses)
          .u64("sched_copy_miss_bytes", moe.sched_copy_miss_bytes)
          .u64("gguf_post_boot_read_bytes", moe.gguf_post_boot_read_bytes)
+         .u64("pinned_mib", moe.pinned_mib)
+         .u64("cold_pool_mib", moe.cold_pool_mib)
+         .u64("hot_bank_mib", moe.hot_bank_mib)
          .u64("per_gpu_count", static_cast<uint64_t>(moe.per_gpu_count))
          .dbl("moe_exposed_h2d_ms", exposed);
     if (logger) logger->log_step_profile(stepj);
@@ -920,6 +958,8 @@ int main(int argc, char** argv) {
                 ep.desc->arch.c_str(), ep.oracle.model.c_str(), cfg.cap_vram_mib, cfg.ring_mib,
                 ep.split_mode.c_str(), static_cast<long long>(ep.moe_cache_mib),
                 ep.effective_p2p ? "true" : "false");
+    std::printf("  t4x2_tp_cache=%d vram_guard_mib=%lld\n", ep.t4x2_tp_cache,
+                static_cast<long long>(ep.vram_guard_mib));
     std::printf("  vram_total_gib=%.2f hot_routed_gib=%.2f spilled_routed_gib=%.2f spill_set_ok=true\n",
                 ep.cell.total_vram_gib, ep.cell.hot_routed_gib, ep.cell.spilled_routed_gib);
     if (!ep.integrity.checked) {
