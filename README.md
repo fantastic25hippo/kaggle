@@ -4,38 +4,17 @@ Model-agnostic `T4 x2` inference control plane and measurements for Kaggle (comp
 
 Docs: [KAGGLE_DISCOVERY_LOG.md](KAGGLE_DISCOVERY_LOG.md) · [AGENTS.md](AGENTS.md) · [2026-12-24-discovery.md](2026-12-24-discovery.md) · [kaggle_reliability.csv](kaggle_reliability.csv) · [docs/t4x2-hardware.md](docs/t4x2-hardware.md)
 
-## Install
+Packages: cmd/kgrun · internal/collect · internal/config · internal/jws · internal/keepalive · internal/plan · internal/probe · internal/proxy · internal/secreturl · internal/supervisor · internal/verify (pure-data model/engine/hardware configs in [configs/](configs/)).
 
-```sh
-make install              # builds kgrun into $(PREFIX)/bin (default ~/.local/bin)
-make install-pi-provider  # builds kgrun, then runs `kgrun models sync-pi`
-```
+## Install & sync Pi
 
-`kgrun models sync-pi` merges the opt-in provider exported from
-[configs/](configs/) into Pi's `models.json` without changing Pi defaults.
-By default it updates `~/.pi/agent/models.json` plus every Pi profile
-(`PI_CODING_AGENT_DIR/models.json`) referenced by the T3 settings file
-(read-only; `${T3_SETTINGS_FILE:-~/.t3/userdata/settings.json}`), preserving
-all other providers and keys and writing a `models.json.bak.<UTC>` backup
-only when a file actually changes (repeat runs are no-ops). Useful flags:
-`--models-file <path>` / `$PI_MODELS_FILE` (single explicit target; disables
-T3 profile auto-registration), `--pi-dir <dir>`, `--model <id>`,
-`--ctx <n>`, `--max-tokens <n>`, `--kv-type f16`, `--include-archived`,
-`--configs-dir <dir>`, `--dry-run`, and `--print-only`.
-`kgrun models export-pi` still prints the provider JSON to stdout.
+`make install` builds `kgrun` into `$(PREFIX)/bin` (default `~/.local/bin`); `make install-pi-provider` builds it and runs `kgrun models sync-pi`.
+
+`kgrun models sync-pi` merges the opt-in provider exported from [configs/](configs/) into Pi's `models.json` without changing Pi defaults: by default `~/.pi/agent/models.json` plus every Pi profile (`PI_CODING_AGENT_DIR/models.json`) referenced by the read-only T3 settings file (`${T3_SETTINGS_FILE:-~/.t3/userdata/settings.json}`), preserving all other providers/keys, with a `models.json.bak.<UTC>` backup only when a file changes (repeat runs are no-ops). Flags: `--models-file <path>`/`$PI_MODELS_FILE` (single explicit target, disables T3 auto-registration), `--pi-dir <dir>`, `--model <id>`, `--ctx <n>`, `--max-tokens <n>`, `--kv-type f16`, `--include-archived`, `--configs-dir <dir>`, `--dry-run`, `--print-only`. `kgrun models export-pi` prints the provider JSON to stdout.
 
 ## Kaggle GPU AGENTS rule (opt-in, manual)
 
-There is no installer script for the OpenCode/T3 Code AGENTS rule. To opt
-in, paste the sentinel-fenced block below into
-`${XDG_CONFIG_HOME:-~/.config}/opencode/AGENTS.md` (between
-`<!-- kgrun-kaggle-rule:start -->` and `<!-- kgrun-kaggle-rule:end -->`):
+No installer script: paste the sentinel-fenced block (`<!-- kgrun-kaggle-rule:start -->` … `<!-- kgrun-kaggle-rule:end -->`) into `${XDG_CONFIG_HOME:-~/.config}/opencode/AGENTS.md`:
 
-> Trigger only on a pasted Kaggle Jupyter proxy URL, "Kaggle GPU is up", or
-> an explicit `kaggle/<model-id>` request; never change default models or
-> providers, and never put Kaggle URLs/tokens in argv, files, logs, or
-> commits. Sync Pi first (`make install-pi-provider` or
-> `kgrun models sync-pi --model <model-id> --ctx <n_ctx>`), then boot with
-> `kgrun up --from-clipboard --model <model-id>` and refresh T3 discovery.
-> All hardware/engine/model parameters come from `configs/`; never hardcode
-> model IDs, split modes, or context sizes.
+> Trigger only on a pasted Kaggle Jupyter proxy URL, "Kaggle GPU is up", or an explicit `kaggle/<model-id>` request; never change default models/providers, and never put Kaggle URLs/tokens in argv, files, logs, or commits.
+> Sync Pi first (`make install-pi-provider` or `kgrun models sync-pi --model <id> --ctx <n>`), then boot with `kgrun up --from-clipboard --model <id>` and refresh T3 discovery. All hardware/engine/model parameters come from [configs/](configs/); never hardcode model IDs, split modes, or context sizes.
