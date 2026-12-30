@@ -83,6 +83,16 @@ func (c *Client) apiCall(ctx context.Context, method, path, body string) ([]byte
 	return data, resp.StatusCode, nil
 }
 
+// PutContents uploads content as a Jupyter contents file named name in
+// the kernel working directory via PUT /api/contents/<name> (base64
+// JSON). Live-verified on T4x2 (PR-3 gate): HTTP 201 in ~2s for a
+// ~2 MiB gzip, versus ~90 sequential JWS chunk round-trips at 32 KiB.
+func (c *Client) PutContents(ctx context.Context, name string, content []byte) error {
+	body := `{"type":"file","format":"base64","content":"` + base64.StdEncoding.EncodeToString(content) + `"}`
+	_, _, err := c.apiCall(ctx, http.MethodPut, "/api/contents/"+name, body)
+	return err
+}
+
 // EnsureKernel returns the first active kernel ID, or starts a new python3 kernel.
 func (c *Client) EnsureKernel(ctx context.Context) (string, error) {
 	body, _, err := c.apiCall(ctx, http.MethodGet, "/api/kernels", "")

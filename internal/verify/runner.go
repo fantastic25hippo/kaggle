@@ -43,12 +43,10 @@ type VerifyResult struct {
 	Workload *WorkloadArtifact     `json:"workload"`
 }
 
-// localBenchPython is strictly <= 40 lines for TestRepoHygiene.
+// localBenchPython is strictly <= 25 lines for TestRepoHygiene.
 const localBenchPython = `import json, subprocess, sys, time, urllib.request, urllib.error
-base = "http://127.0.0.1:8080"
-smi = ["nvidia-smi", "--query-gpu=clocks.current.sm,clocks.current.memory,power.draw,clocks_event_reasons.sw_power_cap", "--format=csv,noheader,nounits", "-lms", "250"]
+base = "http://127.0.0.1:8080"; smi = ["nvidia-smi", "--query-gpu=clocks.current.sm,clocks.current.memory,power.draw,clocks_event_reasons.sw_power_cap", "--format=csv,noheader,nounits", "-lms", "250"]
 def stop_smi(p):
-    if not p: return ""
     try: p.terminate(); return p.communicate(timeout=2)[0].decode(errors="replace")
     except Exception:
         try: p.kill(); return p.communicate(timeout=1)[0].decode(errors="replace")
@@ -56,30 +54,18 @@ def stop_smi(p):
 def post(path, body, sample=False):
     p = None
     try:
-        if sample:
-            try: p = subprocess.Popen(smi, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-            except Exception: p = None
-        req = urllib.request.Request(base + path, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
-        t0 = time.monotonic()
+        try: p = subprocess.Popen(smi, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) if sample else None
+        except Exception: p = None
+        req = urllib.request.Request(base + path, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"}); t0 = time.monotonic()
         with urllib.request.urlopen(req, timeout=120) as r: return json.loads(r.read().decode()), (time.monotonic() - t0) * 1000.0, stop_smi(p)
-    except Exception:
-        stop_smi(p); raise
-payload = json.loads(sys.stdin.read())
-out = {"cold": {}, "warm": {}, "prefill_smi": "", "decode_smi": "", "tools": [], "soak_ok": 0, "soak_http_err": 0, "soak_timeout": 0}
-d, ms, out["prefill_smi"] = post("/v1/chat/completions", {"messages": [{"role": "user", "content": payload["cold_prompt"]}], "max_tokens": 32, "temperature": 0, "cache_prompt": False}, True)
-out["cold"] = {"ms": ms, "timings": d.get("timings", {})}
-d, ms, out["decode_smi"] = post("/v1/chat/completions", {"messages": [{"role": "user", "content": payload["cold_prompt"]}], "max_tokens": 32, "temperature": 0, "cache_prompt": True}, True)
-out["warm"] = {"ms": ms, "timings": d.get("timings", {})}
+    except Exception: stop_smi(p); raise
+payload = json.loads(sys.stdin.read()); out = {"cold": {}, "warm": {}, "prefill_smi": "", "decode_smi": "", "tools": [], "soak_ok": 0, "soak_http_err": 0, "soak_timeout": 0}; hist = []
+d, ms, out["prefill_smi"] = post("/v1/chat/completions", {"messages": [{"role": "user", "content": payload["cold_prompt"]}], "max_tokens": 32, "temperature": 0, "cache_prompt": False}, True); out["cold"] = {"ms": ms, "timings": d.get("timings", {})}; d, ms, out["decode_smi"] = post("/v1/chat/completions", {"messages": [{"role": "user", "content": payload["cold_prompt"]}], "max_tokens": 32, "temperature": 0, "cache_prompt": True}, True); out["warm"] = {"ms": ms, "timings": d.get("timings", {})}
 for tc in payload.get("tool_cases", []):
-    d, _, _ = post("/v1/chat/completions", {"messages": [{"role": "user", "content": tc["prompt"]}], "tools": tc["tools"], "max_tokens": 512, "temperature": 0})
-    ch = (d.get("choices") or [{}])[0]; msg = ch.get("message") or {}
-    out["tools"].append({"finish_reason": ch.get("finish_reason", ""), "tool_calls": [{"name": t["function"]["name"], "arguments": t["function"]["arguments"]} for t in (msg.get("tool_calls") or []) if "function" in t]})
-hist = []
+    d, _, _ = post("/v1/chat/completions", {"messages": [{"role": "user", "content": tc["prompt"]}], "tools": tc["tools"], "max_tokens": 512, "temperature": 0}); ch = (d.get("choices") or [{}])[0]; msg = ch.get("message") or {}; out["tools"].append({"finish_reason": ch.get("finish_reason", ""), "tool_calls": [{"name": t["function"]["name"], "arguments": t["function"]["arguments"]} for t in (msg.get("tool_calls") or []) if "function" in t]})
 for turn in payload.get("soak_turns", []):
     hist.append({"role": "user", "content": turn})
-    try:
-        d, _, _ = post("/v1/chat/completions", {"messages": hist, "max_tokens": 64, "temperature": 0})
-        hist.append({"role": "assistant", "content": (d.get("choices") or [{}])[0].get("message", {}).get("content", "")}); out["soak_ok"] += 1
+    try: d, _, _ = post("/v1/chat/completions", {"messages": hist, "max_tokens": 64, "temperature": 0}); hist.append({"role": "assistant", "content": (d.get("choices") or [{}])[0].get("message", {}).get("content", "")}); out["soak_ok"] += 1
     except (TimeoutError, urllib.error.URLError) as e: hist.pop(); out["soak_timeout" if isinstance(e, TimeoutError) or isinstance(getattr(e, "reason", None), TimeoutError) else "soak_http_err"] += 1
     except Exception: hist.pop(); out["soak_http_err"] += 1
 print(json.dumps(out))`

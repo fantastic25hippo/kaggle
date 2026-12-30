@@ -183,6 +183,85 @@ func TestStageVMBinProbeUploadHook(t *testing.T) {
 	}
 }
 
+// restBashExec simulates Jupyter REST contents upload by writing the
+// gzipped payload into the process working directory (the fake
+// kernel's `pwd`), exercising uploadVMBinREST end to end.
+type restBashExec struct {
+	localBashExec
+	putErr error
+	puts   int
+}
+
+func (e *restBashExec) PutContents(_ context.Context, name string, content []byte) error {
+	e.puts++
+	if e.putErr != nil {
+		return e.putErr
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(cwd, name), content, 0o644)
+}
+
+func TestStageVMBinRESTPrimaryAndFallback(t *testing.T) {
+	root := t.TempDir()
+	content := strings.Repeat("fake-kgrun-vm-binary ", 40)
+	local := writeFakeVMBin(t, filepath.Join(root, "local"), content, 0755)
+	sha, err := supervisor.VMBinSHA256(local)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remoteDir := filepath.Join(root, "remote")
+
+	// REST primary: one PUT + pwd/gunzip finalize, no chunk writes.
+	exec := &restBashExec{}
+	remotePath, err := supervisor.StageVMBin(context.Background(), exec, "kid", local, supervisor.VMBinStageOptions{RemoteDir: remoteDir, ChunkBytes: 16})
+	if err != nil {
+		t.Fatalf("StageVMBin REST: %v (calls=%v)", err, exec.calls)
+	}
+	if exec.puts != 1 {
+		t.Fatalf("expected exactly 1 REST PUT, got %d", exec.puts)
+	}
+	for _, c := range exec.calls {
+		if strings.Contains(c, ".b64") {
+			t.Fatalf("REST path must not chunk-upload, call: %s", c)
+		}
+	}
+	got, err := os.ReadFile(remotePath)
+	if err != nil || string(got) != content {
+		t.Fatalf("REST staged content mismatch: len=%d err=%v", len(got), err)
+	}
+	if _, err := os.Stat(filepath.Join(mustGetwd(t), "kgrun-vm-"+sha+".gz")); !os.IsNotExist(err) {
+		t.Fatalf("REST gz payload should be cleaned up (err=%v)", err)
+	}
+
+	// REST failure falls back to chunked upload.
+	exec2 := &restBashExec{putErr: os.ErrPermission}
+	wantPath := supervisor.RemoteVMBinPath(remoteDir, sha)
+	exec2.calls = nil
+	remotePath2, err := supervisor.StageVMBin(context.Background(), exec2, "kid", local, supervisor.VMBinStageOptions{RemoteDir: filepath.Join(root, "remote2"), ChunkBytes: 16})
+	if err != nil {
+		t.Fatalf("StageVMBin fallback: %v (calls=%v)", err, exec2.calls)
+	}
+	if remotePath2 != supervisor.RemoteVMBinPath(filepath.Join(root, "remote2"), sha) || wantPath == remotePath2 {
+		t.Fatalf("fallback remote path mismatch: %q vs %q", remotePath2, wantPath)
+	}
+	got2, err := os.ReadFile(remotePath2)
+	if err != nil || string(got2) != content {
+		t.Fatalf("fallback staged content mismatch: len=%d err=%v", len(got2), err)
+	}
+}
+
+func mustGetwd(t *testing.T) string {
+	t.Helper()
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cwd
+}
+
 func TestStageVMBinErrors(t *testing.T) {
 	if _, err := supervisor.StageVMBin(context.Background(), nil, "kid", "/nonexistent/kgrun-vm", supervisor.VMBinStageOptions{}); err == nil {
 		t.Fatal("nil exec: expected error")

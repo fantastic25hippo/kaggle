@@ -24,9 +24,20 @@ const (
 	// VMBinEnvVar overrides the local kgrun-vm binary location.
 	VMBinEnvVar = "KGRUN_VM_BIN"
 	// VMBinName is the staged VM-side helper binary name.
-	VMBinName      = "kgrun-vm"
-	vmCachedMarker = "__KGRUN_VM_CACHED__"
+	VMBinName = "kgrun-vm"
+	// DefaultVMBinChunkBytes is the JWS chunked-fallback upload size for
+	// kgrun-vm (PR-3 live gate: 32 KiB chunks need ~90 sequential WS
+	// round-trips for ~2.9 MB base64 and are too slow; REST PUT is the
+	// primary path when available).
+	DefaultVMBinChunkBytes = 262144
+	vmCachedMarker         = "__KGRUN_VM_CACHED__"
 )
+
+// contentsPutter is implemented by *jws.Client: Jupyter REST contents
+// upload, proven ~2s live for the gzipped kgrun-vm (PR-3 gate).
+type contentsPutter interface {
+	PutContents(ctx context.Context, name string, content []byte) error
+}
 
 // ShellExecutor is the minimal JWS surface staging needs; *jws.Client satisfies it.
 type ShellExecutor interface {
@@ -36,7 +47,7 @@ type ShellExecutor interface {
 // VMBinStageOptions controls staging of kgrun-vm onto the VM.
 type VMBinStageOptions struct {
 	RemoteDir  string // default DefaultRemoteDir; binary lands in <RemoteDir>/bin
-	ChunkBytes int    // base64 bytes per JWS ExecShell write; default DefaultChunkBytes (32768)
+	ChunkBytes int    // base64 bytes per JWS ExecShell write; default DefaultVMBinChunkBytes (262144)
 	Timeout    time.Duration
 	// ProbeUpload, when set, replaces the default chunked upload (used by
 	// the live gate to benchmark alternative transports such as larger
@@ -47,7 +58,7 @@ type VMBinStageOptions struct {
 
 func (o VMBinStageOptions) withDefaults() VMBinStageOptions {
 	o.RemoteDir = cmp.Or(o.RemoteDir, DefaultRemoteDir)
-	o.ChunkBytes = cmp.Or(max(o.ChunkBytes, 0), DefaultChunkBytes)
+	o.ChunkBytes = cmp.Or(max(o.ChunkBytes, 0), DefaultVMBinChunkBytes)
 	o.Timeout = cmp.Or(max(o.Timeout, 0), 30*time.Second)
 	return o
 }
@@ -155,6 +166,8 @@ func StageVMBin(ctx context.Context, exec ShellExecutor, kernelID, localPath str
 		if err := opts.ProbeUpload(ctx, exec, kernelID, localPath, remotePath, sha, opts.ChunkBytes); err != nil {
 			return "", fmt.Errorf("stage kgrun-vm (probe upload): %w", err)
 		}
+	} else if putter, ok := exec.(contentsPutter); ok && uploadVMBinREST(ctx, exec, kernelID, putter, localPath, remotePath, opts) == nil {
+		// REST PUT succeeded; SHA verification below still applies.
 	} else if err := uploadVMBinChunked(ctx, exec, kernelID, localPath, remotePath, opts); err != nil {
 		return "", err
 	}
@@ -203,4 +216,38 @@ func uploadVMBinChunked(ctx context.Context, exec ShellExecutor, kernelID, local
 		return err
 	}
 	return nil
+}
+
+// uploadVMBinREST uploads the gzipped binary with a single Jupyter
+// REST PUT /api/contents request, then finalizes it (gunzip + atomic
+// mv + chmod) with one ExecShell call. The contents root is the kernel
+// working directory (live-verified on T4x2), discovered via `pwd`.
+// Any failure returns an error and the caller falls back to chunked.
+func uploadVMBinREST(ctx context.Context, exec ShellExecutor, kernelID string, putter contentsPutter, localPath, remotePath string, opts VMBinStageOptions) error {
+	data, err := os.ReadFile(localPath)
+	if err != nil {
+		return err
+	}
+	var gz bytes.Buffer
+	gw := gzip.NewWriter(&gz)
+	if _, err := gw.Write(data); err != nil {
+		return err
+	}
+	if err := gw.Close(); err != nil {
+		return err
+	}
+	name := path.Base(remotePath) + ".gz"
+	if err := putter.PutContents(ctx, name, gz.Bytes()); err != nil {
+		return err
+	}
+	res, err := execShellOK(ctx, exec, kernelID, "pwd", opts.Timeout, "contents root pwd")
+	if err != nil {
+		return err
+	}
+	gzPath := path.Join(strings.TrimSpace(res.Stdout), name)
+	tmpPath := remotePath + ".tmp"
+	finalize := fmt.Sprintf("gunzip -c %s > %s && mv %s %s && chmod +x %s && rm -f %s",
+		shellQuote(gzPath), shellQuote(tmpPath), shellQuote(tmpPath), shellQuote(remotePath), shellQuote(remotePath), shellQuote(gzPath))
+	_, err = execShellOK(ctx, exec, kernelID, finalize, opts.Timeout, "finalize vm bin (REST)")
+	return err
 }

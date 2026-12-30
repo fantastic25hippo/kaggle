@@ -13,7 +13,7 @@ import (
 	"unsafe"
 )
 
-// Prewarm ports supervisor.PrewarmScript exactly, in pure Go:
+// Prewarm ports the former supervisor PrewarmScript exactly, in pure Go:
 // cgroup/meminfo headroom gate (default 5 GiB), 16-page mmap+mincore
 // residency sample (>=90% resident => skip), then N=32 separate-fd
 // 8 MiB pread streaming. Fail-open: errors never abort boot.

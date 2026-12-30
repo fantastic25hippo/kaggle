@@ -34,48 +34,6 @@ const (
 //go:embed supervisor.sh
 var Script string
 
-// PrewarmScript is the staged Python 3 serial N=32 separate-fd /kaggle/input prewarmer.
-const PrewarmScript = `import ctypes, mmap, os, sys; from concurrent.futures import ThreadPoolExecutor
-def main():
-    path, sz = sys.argv[1], os.path.getsize(sys.argv[1])
-    if sz <= 0: return
-    headroom, avails, inact = int(os.environ.get("KGRUN_PREWARM_HEADROOM_BYTES", 5 << 30)), [], 0
-    try:
-        with open("/sys/fs/cgroup/memory.stat") as f: inact = sum(int(ln.split()[1]) for ln in f if ln.startswith("inactive_file "))
-    except Exception: pass
-    try:
-        with open("/sys/fs/cgroup/memory.max") as f1, open("/sys/fs/cgroup/memory.current") as f2: cm, cc = f1.read().strip(), f2.read().strip()
-        if cm.isdigit() and cc.isdigit(): avails.append(max(0, int(cm) - max(0, int(cc) - inact)))
-    except Exception: pass
-    try:
-        with open("/proc/meminfo") as f: avails += [int(ln.split()[1]) * 1024 for ln in f if ln.startswith("MemAvailable:")][:1]
-    except Exception: pass
-    if (min(avails) if avails else 0) < sz + headroom: return
-    pg = mmap.PAGESIZE; pages = (sz + pg - 1) // pg; n = min(16, pages); libc = ctypes.CDLL(None)
-    libc.mmap.restype, libc.mmap.argtypes = ctypes.c_void_p, [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int64]; libc.mincore.argtypes, libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p], [ctypes.c_void_p, ctypes.c_size_t]
-    bad, vec, res, fd = ctypes.c_void_p(-1).value, ctypes.create_string_buffer(1), 0, os.open(path, os.O_RDONLY)
-    try:
-        for i in range(n):
-            addr = libc.mmap(None, pg, mmap.PROT_READ, mmap.MAP_SHARED, fd, (i * (pages - 1) // (n - 1) if n > 1 else 0) * pg)
-            if addr and addr != bad: res += int(libc.mincore(addr, pg, vec) == 0 and (vec.raw[0] & 1) != 0); libc.munmap(addr, pg)
-    finally: os.close(fd)
-    if res * 10 >= n * 9: return
-    chunk = 8 << 20; n_chunks = (sz + chunk - 1) // chunk; workers = min(32, n_chunks)
-    def work(w):
-        wfd = os.open(path, os.O_RDONLY)
-        try:
-            for c in range(w, n_chunks, workers):
-                off, rem = c * chunk, min(chunk, sz - c * chunk)
-                while rem > 0:
-                    b = os.pread(wfd, rem, off)
-                    if not b: break
-                    off += len(b); rem -= len(b)
-        finally: os.close(wfd)
-    with ThreadPoolExecutor(max_workers=workers) as ex: list(ex.map(work, range(workers)))
-try: main()
-except Exception: pass
-`
-
 // ScriptSHA256 returns the lowercase hex SHA-256 of the embedded supervisor script.
 func ScriptSHA256() string {
 	sum := sha256.Sum256([]byte(Script))
@@ -91,8 +49,8 @@ type StageConfig struct {
 	Force            bool
 	// VMBinPath is the local kgrun-vm binary to stage before starting. Empty
 	// means auto-locate ($KGRUN_VM_BIN or sibling of os.Executable()); when
-	// no binary is available staging is skipped and supervisor.sh falls
-	// back to prewarm.py / curl.
+	// no binary is available staging is skipped and supervisor.sh
+	// falls back to curl health checks (no prewarm without kgrun-vm).
 	VMBinPath string
 	// VMBinChunkBytes overrides ChunkBytes for the kgrun-vm upload only
 	// (live-gate benchmarking of chunk sizes / transports).
@@ -148,7 +106,7 @@ type BootState struct {
 
 type stagedFile struct{ name, mode, b64, sha string }
 
-// StageAndStart stages supervisor.sh, prewarm.py, plan.env, argv, and plan.json in a single
+// StageAndStart stages supervisor.sh, plan.env, argv, and plan.json in a single
 // idempotent JWS ExecShell call (falling back to chunked writes when totalB64 > ChunkBytes).
 func StageAndStart(ctx context.Context, client *jws.Client, kernelID string, p *plan.RunPlan, bundle *config.Bundle, cfg StageConfig) (*BootState, error) {
 	if client == nil || p == nil || bundle == nil {
@@ -191,7 +149,7 @@ func StageAndStart(ctx context.Context, client *jws.Client, kernelID string, p *
 		name, mode string
 		data       []byte
 	}{
-		{"supervisor.sh", "0755", []byte(Script)}, {"prewarm.py", "0644", []byte(PrewarmScript)}, {"plan.env", "0600", []byte(buildPlanEnv(p, eng, model, cfg))},
+		{"supervisor.sh", "0755", []byte(Script)}, {"plan.env", "0600", []byte(buildPlanEnv(p, eng, model, cfg))},
 		{"argv", "0600", []byte(buildArgvFile(p, model))}, {"plan.json", "0600", append(planJSON, '\n')},
 	} {
 		b64, sum := base64.StdEncoding.EncodeToString(r.data), sha256.Sum256(r.data)

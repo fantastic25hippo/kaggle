@@ -223,8 +223,7 @@ if [[ ( -z "${MODEL_SIZE_BYTES:-}" || "$MODEL_SIZE_BYTES" == "0" ) && -f "${MODE
 T_STAGE_MS=$(( $(now_ms) - t0 ))
 if [[ "$MODEL_SOURCE" == "kaggle_input" ]]; then
   tp0="$(now_ms)"
-  if [[ -n "${KGRUN_VM_BIN:-}" && -x "$KGRUN_VM_BIN" ]]; then "$KGRUN_VM_BIN" prewarm "$MODEL_PATH" >/dev/null 2>&1 || true;
-  elif [[ -f "${BASE_DIR}/prewarm.py" ]] && command -v python3 >/dev/null 2>&1; then python3 "${BASE_DIR}/prewarm.py" "$MODEL_PATH" >/dev/null 2>&1 || true; fi
+  if [[ -n "${KGRUN_VM_BIN:-}" && -x "$KGRUN_VM_BIN" ]]; then "$KGRUN_VM_BIN" prewarm "$MODEL_PATH" >/dev/null 2>&1 || true; fi
   T_PREWARM_MS=$(( $(now_ms) - tp0 ))
 fi
 t0="$(now_ms)"
