@@ -109,3 +109,30 @@ func TestRunBuildFlagErrors(t *testing.T) {
 		t.Fatalf("runner calls=%d want 0 on flag errors", fr.calls)
 	}
 }
+
+func TestRunBuildPatchFlags(t *testing.T) {
+	dir := writeBuildTestConfigs(t, false)
+	coldOut := "KGRUN_BUILD_COLD_COMPILE src=/tmp/llama.cpp commit=abc1234\nKGRUN_BUILD_OK bin=/tmp/llama.cpp/build/bin/llama-server\n"
+
+	// No patch configured and not allowed: fail closed before the runner.
+	fr := &fakeBuildRunner{out: coldOut}
+	var buf bytes.Buffer
+	if ec := runBuildWith([]string{"--configs-dir", dir}, fr, &buf); ec != 1 || fr.calls != 0 {
+		t.Fatalf("unpatched cold ec=%d calls=%d out=%s", ec, fr.calls, buf.String())
+	}
+	// --allow-unpatched permits the guaranteed cold compile.
+	fr = &fakeBuildRunner{out: coldOut}
+	buf.Reset()
+	if ec := runBuildWith([]string{"--configs-dir", dir, "--allow-unpatched"}, fr, &buf); ec != 0 || fr.calls != 1 {
+		t.Fatalf("allow-unpatched ec=%d calls=%d out=%s", ec, fr.calls, buf.String())
+	}
+	// --patch-path is carried into the remote script.
+	fr = &fakeBuildRunner{out: coldOut}
+	buf.Reset()
+	if ec := runBuildWith([]string{"--configs-dir", dir, "--patch-path", "/tmp/x.patch"}, fr, &buf); ec != 0 || fr.calls != 1 {
+		t.Fatalf("patch-path ec=%d calls=%d out=%s", ec, fr.calls, buf.String())
+	}
+	if !strings.Contains(fr.script, "PATCH_PATH='/tmp/x.patch'") {
+		t.Fatalf("patch path not in script:\n%s", fr.script)
+	}
+}

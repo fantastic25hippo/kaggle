@@ -144,3 +144,42 @@ func TestRunErrors(t *testing.T) {
 		t.Fatal("missing KGRUN_BUILD_OK marker: expected error")
 	}
 }
+
+func TestBuildScriptPatchFailClosed(t *testing.T) {
+	opts := compileOpts()
+	script := build.BuildScript(opts)
+	if !strings.Contains(script, `[ ! -f "$PATCH_PATH" ]`) || !strings.Contains(script, "patch path set but missing on VM") {
+		t.Fatalf("set-but-missing patch must fail closed with exit 5:\n%s", script)
+	}
+	opts.PatchPath = ""
+	script = build.BuildScript(opts)
+	if !strings.Contains(script, "ALLOW_UNPATCHED=0") || !strings.Contains(script, `[ -z "$PATCH_PATH" ]`) ||
+		!strings.Contains(script, "cold compile without a patch is refused") {
+		t.Fatalf("empty patch without allow must be refused at cold compile:\n%s", script)
+	}
+	opts.AllowUnpatched = true
+	if script := build.BuildScript(opts); !strings.Contains(script, "ALLOW_UNPATCHED=1") {
+		t.Fatalf("allow-unpatched must render ALLOW_UNPATCHED=1:\n%s", script)
+	}
+}
+
+func TestRunColdCompileUnpatchedGuard(t *testing.T) {
+	opts := compileOpts()
+	opts.BuildCache = nil
+	opts.PatchPath = ""
+	fr := &fakeRunner{out: "KGRUN_BUILD_COLD_COMPILE src=/tmp/llama.cpp commit=abc1234\nKGRUN_BUILD_OK bin=/tmp/llama.cpp/build/bin/llama-server\n"}
+	if _, err := build.Run(context.Background(), fr, opts); err == nil {
+		t.Fatal("expected guaranteed-cold unpatched compile to fail closed")
+	}
+	if fr.calls != 0 {
+		t.Fatalf("runner called %d times, want 0", fr.calls)
+	}
+	opts.AllowUnpatched = true
+	res, err := build.Run(context.Background(), fr, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fr.calls != 1 || res.Action != "cold-compile" {
+		t.Fatalf("allowed unpatched cold compile: %+v calls=%d", res, fr.calls)
+	}
+}

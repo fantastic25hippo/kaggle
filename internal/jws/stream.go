@@ -404,8 +404,13 @@ func (c *Client) killDetachedJob(ctx context.Context, kernelID string, job *deta
 	deadline := time.Now().Add(job.termGrace)
 	for time.Now().Before(deadline) {
 		out, err := run(cleanupCtx, fmt.Sprintf("test -e /proc/%d/stat && echo %s", job.pid, detachedAlive), time.Second)
-		if err != nil || !strings.Contains(out, detachedAlive) {
-			return nil // process gone (or unverifiable-gone): never KILL blind
+		if err != nil {
+			// Transport error: liveness is unknown. Fail closed with a
+			// wrapped error (surfaced by RunDetached) and send no KILL.
+			return fmt.Errorf("alive probe after TERM failed (refusing blind KILL): %w", err)
+		}
+		if !strings.Contains(out, detachedAlive) {
+			return nil // probe succeeded and the process is gone
 		}
 		time.Sleep(25 * time.Millisecond)
 	}

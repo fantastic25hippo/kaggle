@@ -3,6 +3,7 @@ package jws_test
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -263,5 +264,46 @@ func TestRunDetachedCancelUnverifiedNoKill(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "unverified") && !strings.Contains(err.Error(), "cleanup") {
 		t.Fatalf("err should explain refusal: %v", err)
+	}
+}
+
+func TestRunDetachedCancelProbeErrorNoKill(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	f := &fakeDetachedExec{}
+	f.handler = func(script string) (string, error) {
+		switch {
+		case strings.Contains(script, "setsid"):
+			return "4242\n", nil
+		case strings.Contains(script, "cat /proc/4242/stat"):
+			return detStatLine(4242, 555), nil
+		case strings.Contains(script, "job.pid"):
+			return "4242\n", nil
+		case strings.Contains(script, "KGRUN_SIZE"):
+			cancel()
+			return "KGRUN_SIZE:0\n", nil
+		case strings.Contains(script, "KGRUN_ALIVE"):
+			return "", errors.New("transport boom")
+		case strings.Contains(script, "kill -"):
+			return "", nil
+		}
+		return "", fmt.Errorf("unexpected script: %s", script)
+	}
+	c := detTestClient(t)
+	_, err := c.RunDetached(ctx, "k", "sleep 60", jws.DetachedOptions{
+		RemoteTimeout: time.Minute, JobID: "killjob", PollInterval: time.Hour,
+		TermGrace: 120 * time.Millisecond, CleanupTimeout: 5 * time.Second, Exec: f.exec,
+	})
+	if err == nil {
+		t.Fatal("expected probe-error cleanup failure to surface")
+	}
+	if !strings.Contains(err.Error(), "alive probe") || !strings.Contains(err.Error(), "transport boom") {
+		t.Fatalf("cleanup error not surfaced in returned error: %v", err)
+	}
+	joined := f.joined()
+	if !strings.Contains(joined, "kill -TERM -4242") {
+		t.Fatalf("expected TERM before probe:\n%s", joined)
+	}
+	if strings.Contains(joined, "kill -KILL") {
+		t.Fatalf("blind KILL sent after probe error:\n%s", joined)
 	}
 }

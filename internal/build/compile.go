@@ -22,17 +22,21 @@ const (
 // from the selected engine config (see cmd/kgrun); SourceDir, BuildDir,
 // PatchPath and InputRoot describe the remote VM layout.
 type Options struct {
-	EngineID      string
-	BuildCache    *config.BuildCacheConfig
-	Commit        string
-	RequireCache  bool
-	CompileOnly   bool // accepted for CLI parity; this command only ever compiles/restores
-	RemoteTimeout time.Duration
-	InputRoot     string
-	SourceDir     string
-	BuildDir      string
-	PatchPath     string
-	RepoURL       string
+	EngineID     string
+	BuildCache   *config.BuildCacheConfig
+	Commit       string
+	RequireCache bool
+	CompileOnly  bool // accepted for CLI parity; this command only ever compiles/restores
+	// AllowUnpatched permits a cold compile with no TP MoE cache patch.
+	// Without it (and with empty PatchPath) a cold compile fails closed
+	// instead of silently building stock llama.cpp.
+	AllowUnpatched bool
+	RemoteTimeout  time.Duration
+	InputRoot      string
+	SourceDir      string
+	BuildDir       string
+	PatchPath      string
+	RepoURL        string
 }
 
 func (o Options) normalized() Options {
@@ -92,9 +96,9 @@ func BuildScript(opts Options) string {
 	o := opts.normalized()
 	var b strings.Builder
 	b.WriteString("set -euo pipefail\n")
-	fmt.Fprintf(&b, "SRC_DIR=%s\nBUILD_DIR=%s\nCOMMIT=%s\nREPO_URL=%s\nPATCH_PATH=%s\nINPUT_ROOT=%s\nREQUIRE_CACHE=%s\n",
+	fmt.Fprintf(&b, "SRC_DIR=%s\nBUILD_DIR=%s\nCOMMIT=%s\nREPO_URL=%s\nPATCH_PATH=%s\nINPUT_ROOT=%s\nREQUIRE_CACHE=%s\nALLOW_UNPATCHED=%s\n",
 		shellQuote(o.SourceDir), shellQuote(o.BuildDir), shellQuote(o.Commit), shellQuote(o.RepoURL),
-		shellQuote(o.PatchPath), shellQuote(o.InputRoot), bool01(o.RequireCache))
+		shellQuote(o.PatchPath), shellQuote(o.InputRoot), bool01(o.RequireCache), bool01(o.AllowUnpatched))
 	if o.BuildCache != nil {
 		owner, slug, _ := strings.Cut(o.BuildCache.KaggleDataset, "/")
 		fmt.Fprintf(&b, "BC_OWNER=%s\nBC_SLUG=%s\nBC_ARCHIVE=%s\nBC_EXPECTED_SHA=%s\n",
@@ -141,13 +145,15 @@ fi
 	}
 	b.WriteString(`
 echo "KGRUN_BUILD_COLD_COMPILE src=$SRC_DIR commit=$COMMIT"
+if [ -z "$PATCH_PATH" ] && [ "$ALLOW_UNPATCHED" != "1" ]; then echo "kgrun build: cold compile without a patch is refused (pass --patch-path or --allow-unpatched)" >&2; exit 5; fi
 if [ -z "$COMMIT" ]; then echo "kgrun build: empty engine commit for cold compile" >&2; exit 4; fi
 if [ ! -d "$SRC_DIR/.git" ]; then
   rm -rf "$SRC_DIR"
   git clone "$REPO_URL" "$SRC_DIR"
 fi
 git -C "$SRC_DIR" checkout "$COMMIT"
-if [ -n "$PATCH_PATH" ] && [ -f "$PATCH_PATH" ]; then
+if [ -n "$PATCH_PATH" ]; then
+  if [ ! -f "$PATCH_PATH" ]; then echo "kgrun build: patch path set but missing on VM: $PATCH_PATH" >&2; exit 5; fi
   if git -C "$SRC_DIR" apply --reverse --check "$PATCH_PATH" 2>/dev/null; then
     echo "kgrun build: patch already applied: $PATCH_PATH"
   elif git -C "$SRC_DIR" apply --check "$PATCH_PATH" 2>/dev/null; then
@@ -200,6 +206,12 @@ func Run(ctx context.Context, runner DetachedRunner, opts Options) (Result, erro
 	}
 	if o.RequireCache && o.BuildCache == nil {
 		return res, fmt.Errorf("build: --require-cache but engine has no build_cache configured")
+	}
+	// Guaranteed cold compile (no cache config to hit): refuse to build
+	// stock unpatched llama.cpp unless explicitly allowed. With a cache
+	// config the remote script gates at the actual cold-compile point.
+	if o.BuildCache == nil && !o.RequireCache && o.PatchPath == "" && !o.AllowUnpatched {
+		return res, fmt.Errorf("build: cold compile without a patch is refused (set --patch-path or pass --allow-unpatched)")
 	}
 	if ctx == nil {
 		ctx = context.Background()

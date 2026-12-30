@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/fantastic25hippo/kaggle/internal/build"
@@ -16,7 +18,7 @@ import (
 	"github.com/fantastic25hippo/kaggle/internal/secreturl"
 )
 
-const buildUsage = "usage: kgrun build [--engine id] [--compile-only] [--require-cache] [--remote-timeout 30m] [--configs-dir configs] [--json]"
+const buildUsage = "usage: kgrun build [--engine id] [--compile-only] [--require-cache] [--remote-timeout 30m] [--patch-path path] [--allow-unpatched] [--configs-dir configs] [--json]"
 
 // jwsDetachedRunner adapts the Jupyter WS client to build.DetachedRunner at
 // integration time; build.Run only depends on the small interface.
@@ -78,6 +80,8 @@ func runBuildWith(args []string, runner build.DetachedRunner, stdout io.Writer) 
 	compileOnly := fs.Bool("compile-only", false, "compile (or restore) only; no deploy step")
 	requireCache := fs.Bool("require-cache", false, "fail closed unless the build-cache archive is present and its SHA-256 verifies")
 	remoteTimeout := fs.Duration("remote-timeout", build.DefaultRemoteTimeout, "timeout for the remote build script")
+	patchPath := fs.String("patch-path", "", "remote VM path to the TP MoE cache patch (required for cold compile unless --allow-unpatched)")
+	allowUnpatched := fs.Bool("allow-unpatched", false, "permit a cold compile without the TP MoE cache patch")
 	jsonOut := fs.Bool("json", false, "emit JSON result")
 	if err := fs.Parse(args); err != nil || fs.NArg() > 0 {
 		return die(2, buildUsage)
@@ -95,12 +99,14 @@ func runBuildWith(args []string, runner build.DetachedRunner, stdout io.Writer) 
 		return die(2, fmt.Sprintf("kgrun build: unknown engine %q", id))
 	}
 	opts := build.Options{
-		EngineID:      id,
-		BuildCache:    eng.BuildCache,
-		Commit:        eng.Commit,
-		RequireCache:  *requireCache,
-		CompileOnly:   *compileOnly,
-		RemoteTimeout: *remoteTimeout,
+		EngineID:       id,
+		BuildCache:     eng.BuildCache,
+		Commit:         eng.Commit,
+		RequireCache:   *requireCache,
+		CompileOnly:    *compileOnly,
+		AllowUnpatched: *allowUnpatched,
+		PatchPath:      *patchPath,
+		RemoteTimeout:  *remoteTimeout,
 	}
 	if runner == nil {
 		sec, err := resolveSecret(false, false)
@@ -109,7 +115,11 @@ func runBuildWith(args []string, runner build.DetachedRunner, stdout io.Writer) 
 		}
 		runner = newJWSDetachedRunner(sec)
 	}
-	res, runErr := build.Run(context.Background(), runner, opts)
+	// Signal context (matching runExec) so Ctrl-C triggers RunDetached's
+	// verified pid_starttime PGID kill instead of orphaning the remote job.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	res, runErr := build.Run(ctx, runner, opts)
 	if *jsonOut {
 		out := buildJSONOut{Result: res, OK: runErr == nil}
 		if runErr != nil {
