@@ -27,7 +27,9 @@ type jwsDetachedRunner struct {
 }
 
 func newJWSDetachedRunner(sec *secreturl.SecretURL) *jwsDetachedRunner {
-	return &jwsDetachedRunner{client: jws.New(sec, sec.HTTPClient(nil, 30*time.Second))}
+	// Per-poll ExecShell calls carry their own <=30s timeouts; the transport
+	// timeout only bounds each individual HTTP/WS request.
+	return &jwsDetachedRunner{client: jws.New(sec, sec.HTTPClient(nil, 90*time.Second))}
 }
 
 func (r *jwsDetachedRunner) RunDetached(ctx context.Context, script string, timeout time.Duration) (string, error) {
@@ -42,17 +44,17 @@ func (r *jwsDetachedRunner) RunDetached(ctx context.Context, script string, time
 		}
 		r.kernelID = kid
 	}
-	res, err := r.client.ExecShell(ctx, kid, script, timeout)
+	// Detached path: jws.RunDetached runs the script under setsid behind
+	// the mandatory remote timeout and drains its combined log by offset,
+	// instead of blocking one ExecShell call for the whole compile.
+	if timeout <= 0 {
+		timeout = build.DefaultRemoteTimeout
+	}
+	res, err := r.client.RunDetached(ctx, kid, script, jws.DetachedOptions{RemoteTimeout: timeout})
 	if res == nil {
 		return "", err
 	}
-	out := res.Stdout
-	if res.Stderr != "" {
-		if out != "" {
-			out += "\n"
-		}
-		out += res.Stderr
-	}
+	out := res.Output
 	if err == nil && res.ExitCode != 0 {
 		return out, fmt.Errorf("remote build script exited %d", res.ExitCode)
 	}

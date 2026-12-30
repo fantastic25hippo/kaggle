@@ -4,7 +4,7 @@ Model-agnostic `T4 x2` inference control plane and measurements for Kaggle (comp
 
 Docs: [KAGGLE_DISCOVERY_LOG.md](KAGGLE_DISCOVERY_LOG.md) · [AGENTS.md](AGENTS.md) · [2026-12-24-discovery.md](2026-12-24-discovery.md) · [kaggle_reliability.csv](kaggle_reliability.csv) · [docs/t4x2-hardware.md](docs/t4x2-hardware.md)
 
-Packages: cmd/kgrun · internal/collect · internal/config · internal/jws · internal/keepalive · internal/plan · internal/probe · internal/proxy · internal/secreturl · internal/supervisor · internal/verify (pure-data model/engine/hardware configs in [configs/](configs/)).
+Packages: cmd/kgrun · internal/build · internal/collect · internal/config · internal/jws · internal/keepalive · internal/plan · internal/probe · internal/proxy · internal/qualify · internal/secreturl · internal/supervisor · internal/verify (pure-data model/engine/hardware configs in [configs/](configs/)).
 
 ## Install & sync Pi
 
