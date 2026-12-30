@@ -109,6 +109,10 @@ type GPUCollectOptions struct {
 	Timeout           time.Duration
 	DmonLogPath       string
 	ActiveSMThreshold float64
+	// VMBinPath is the remote staged kgrun-vm path used for `probe-sys`
+	// (RLIMIT_MEMLOCK + input disk bench). Empty discovers the staged
+	// /tmp/kgrun/bin/kgrun-vm-<sha256> binary on the VM, fail-open.
+	VMBinPath string
 }
 
 // LiveP2P returns true when every distinct GPU pair reports direct CUDA peer access.
@@ -229,10 +233,21 @@ done`
 		art.Topology.TopoMatrix = strings.TrimSpace(res.Stdout)
 		art.Topology.TopoLinks = parseTopoLinks(art.Topology.TopoMatrix)
 	}
+	// probe-sys via staged kgrun-vm (RLIMIT_MEMLOCK + input disk bench),
+	// merged fail-open: any failure leaves those fields zero and the lean
+	// inline CUDA probe below still runs.
+	vmBin := opts.VMBinPath
+	sysScript := "bin=" + shellQuoteCollect(vmBin) + "; if [ -z \"$bin\" ]; then bin=$(ls /tmp/kgrun/bin/kgrun-vm-* 2>/dev/null | head -n1); fi; if [ -n \"$bin\" ] && [ -x \"$bin\" ]; then \"$bin\" probe-sys; fi"
+	if res, err := client.ExecShell(ctx, kernelID, sysScript, timeout); err == nil && res != nil {
+		if po, perr := ParseProbeOutput(res.Stdout); perr == nil && po != nil {
+			mergeProbeSysValues(&art.Host, po)
+		}
+	}
 	if res, err := client.ExecPython(ctx, kernelID, inlineProbePython, timeout); err == nil && res != nil {
 		if po, perr := ParseProbeOutput(res.Stdout); perr == nil && po != nil {
 			art.Topology.P2PMatrix = po.P2PMatrix
-			art.Host.RLimitMemlockBytes, art.Host.CUDAPinnedMaxMiB = po.RLimitMemlockBytes, po.CUDAPinnedMaxMiB
+			art.Host.CUDAPinnedMaxMiB = po.CUDAPinnedMaxMiB
+			mergeProbeSysValues(&art.Host, po)
 			if po.InputSeqReadMiBS > 0 {
 				art.Host.InputSeqReadMiBS = po.InputSeqReadMiBS
 			}
