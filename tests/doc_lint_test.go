@@ -253,6 +253,7 @@ func runDesignDocLint(root string, opts docLintOptions) []string {
 	for _, e := range docLintCheckCapacity(lines) {
 		errs = append(errs, "doc_lint: "+e)
 	}
+	errs = append(errs, docLintCheckDeadRefs(string(docBytes), docPath)...)
 	oracles, _ := filepath.Glob(filepath.Join(eng, "oracles", "*.json"))
 	if len(oracles) == 0 {
 		errs = append(errs, "doc_lint: missing referenced repo path: t4x2-kaggle-engine/oracles/*.json")
@@ -261,6 +262,29 @@ func runDesignDocLint(root string, opts docLintOptions) []string {
 		errs = append(errs, "doc_lint: missing referenced repo path: tests/doc_lint_test.go")
 	}
 	errs = append(errs, docLintCheck4(docPath, hwPath, docBytes, docLintResolveHeaders(root, opts.generatedHeaderPath))...)
+	return errs
+}
+
+// docLintDeadRefs are scripts deleted in the Pure-Go rewrite; DESIGN.md
+// must carry zero live references to them (enforcement now lives in Go:
+// kgrun qualify / internal/qualify, receipt lint in tests/).
+var docLintDeadRefs = []string{
+	"verify_e2e.py",
+	"lint_receipts.py",
+	"analyze_forensics.py",
+	"doc_lint.sh",
+	"check_no_legacy_paging_hooks.sh",
+	"install-pi-provider.sh",
+	"install-t3-rule.sh",
+}
+
+func docLintCheckDeadRefs(text string, docPath string) []string {
+	var errs []string
+	for _, ref := range docLintDeadRefs {
+		if strings.Contains(text, ref) {
+			errs = append(errs, fmt.Sprintf("doc_lint: %s references deleted script %q (live enforcement: kgrun qualify / internal/qualify)", docPath, ref))
+		}
+	}
 	return errs
 }
 
@@ -342,4 +366,45 @@ func TestDesignDocLint(t *testing.T) {
 	// Positive: real DESIGN.md alone and with a matching generated header.
 	assertPasses("real DESIGN.md", docLintOptions{docPath: design})
 	assertPasses("real DESIGN.md with good header", docLintOptions{docPath: design, generatedHeaderPath: goodHeaderPath})
+}
+
+func TestDesignDocNoDeadRefs(t *testing.T) {
+	t.Parallel()
+	root := repoRoot(t)
+	design := filepath.Join(root, "t4x2-kaggle-engine", "DESIGN.md")
+	realDesign, err := os.ReadFile(design)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(realDesign) > 8192 {
+		t.Fatalf("DESIGN.md byte cap exceeded: %d > 8192 bytes", len(realDesign))
+	}
+	// Real DESIGN.md: zero live references to any deleted script.
+	if errs := docLintCheckDeadRefs(string(realDesign), design); len(errs) != 0 {
+		t.Fatalf("real DESIGN.md dead refs: %v", errs)
+	}
+	if errs := runDesignDocLint(root, docLintOptions{docPath: design}); len(errs) != 0 {
+		t.Fatalf("real DESIGN.md doc_lint: %v", errs)
+	}
+	// Negative: every dead script name is caught, bare or under scripts/.
+	for _, ref := range docLintDeadRefs {
+		for _, text := range []string{"see scripts/" + ref + " for enforcement\n", "run " + ref + " now\n"} {
+			errs := docLintCheckDeadRefs(text, "fixture.md")
+			if len(errs) != 1 || !strings.Contains(errs[0], ref) {
+				t.Fatalf("ref %q text %q: errs=%v", ref, text, errs)
+			}
+		}
+	}
+	// Negative through the full lint: real doc + one dead reference fails.
+	dir := t.TempDir()
+	dead := docLintWrite(t, dir, "dead_ref.md", string(realDesign)+"\nSee scripts/verify_e2e.py for enforcement.\n")
+	errs := runDesignDocLint(root, docLintOptions{docPath: dead})
+	if !strings.Contains(strings.Join(errs, "\n"), "references deleted script \"verify_e2e.py\"") {
+		t.Fatalf("full-lint dead-ref negative: %v", errs)
+	}
+	// Positive control: live Go enforcement references are not flagged.
+	live := "Receipt gate: `kgrun qualify` (`internal/qualify/`), `tests/doc_lint_test.go`.\n"
+	if errs := docLintCheckDeadRefs(live, "fixture.md"); len(errs) != 0 {
+		t.Fatalf("live refs falsely flagged: %v", errs)
+	}
 }
