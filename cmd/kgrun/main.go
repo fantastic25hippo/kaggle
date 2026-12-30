@@ -41,7 +41,7 @@ func run(args []string) int {
 		}
 		return runExec(args, args[2:])
 	}
-	if len(args) >= 2 && args[1] == "verify" {
+	if len(args) >= 2 && (args[1] == "verify" || args[1] == "qualify") {
 		if err := rejectVerifyArgs(args); err != nil {
 			return die(2, err)
 		}
@@ -51,7 +51,7 @@ func run(args []string) int {
 		return die(2, err)
 	}
 	if len(args) < 2 {
-		return die(2, "usage: kgrun <serve|probe|up|save-url|exec|stop|status|models|build|forensics|verify> [flags]")
+		return die(2, "usage: kgrun <serve|probe|up|save-url|exec|stop|status|models|build|forensics|qualify|verify> [flags]")
 	}
 	switch args[1] {
 	case "up":
@@ -72,7 +72,7 @@ func run(args []string) int {
 		return runForensics(args[2:])
 	case "serve":
 	default:
-		return die(2, "usage: kgrun <serve|probe|up|save-url|exec|stop|status|models|build|forensics|verify> [flags]")
+		return die(2, "usage: kgrun <serve|probe|up|save-url|exec|stop|status|models|build|forensics|qualify|verify> [flags]")
 	}
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	listen, kaInt, cInt := fs.String("listen", "127.0.0.1:18080", "loopback listen address"), fs.Duration("keepalive-interval", keepalive.DefaultInterval, "keep-alive interval"), fs.Duration("keepalive-comment-interval", proxy.DefaultKeepAliveCommentInterval, "SSE comment interval")

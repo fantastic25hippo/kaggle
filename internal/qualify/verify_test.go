@@ -1,4 +1,4 @@
-package verify_test
+package qualify_test
 
 import (
 	"context"
@@ -9,62 +9,62 @@ import (
 	"testing"
 
 	"github.com/fantastic25hippo/kaggle/internal/config"
-	"github.com/fantastic25hippo/kaggle/internal/verify"
+	"github.com/fantastic25hippo/kaggle/internal/qualify"
 )
 
 func TestEvaluateToolCall(t *testing.T) {
-	tc := verify.ToolCase{
+	tc := qualify.ToolCase{
 		ID:                   "t1",
 		ExpectedTool:         "read_file",
 		ArgSchema:            map[string]string{"path": "string", "line": "number"},
 		RequiredArgs:         map[string]string{"path": "main.go"},
 		ExpectedFinishReason: "tool_calls",
 	}
-	if r := verify.EvaluateToolCall(tc, verify.ToolResponse{
+	if r := qualify.EvaluateToolCall(tc, qualify.ToolResponse{
 		FinishReason: "tool_calls",
-		ToolCalls:    []verify.ToolCallPayload{{Name: "read_file", Arguments: `{"path":"main.go","line":10}`}},
+		ToolCalls:    []qualify.ToolCallPayload{{Name: "read_file", Arguments: `{"path":"main.go","line":10}`}},
 	}); !r.Pass {
 		t.Fatalf("expected pass, got %+v", r)
 	}
-	if r := verify.EvaluateToolCall(tc, verify.ToolResponse{
+	if r := qualify.EvaluateToolCall(tc, qualify.ToolResponse{
 		FinishReason: "length",
-		ToolCalls:    []verify.ToolCallPayload{{Name: "read_file", Arguments: `{"path":"main.go"}`}},
+		ToolCalls:    []qualify.ToolCallPayload{{Name: "read_file", Arguments: `{"path":"main.go"}`}},
 	}); !r.FinishReasonFail {
 		t.Fatalf("expected finish_reason failure, got %+v", r)
 	}
-	if r := verify.EvaluateToolCall(tc, verify.ToolResponse{
+	if r := qualify.EvaluateToolCall(tc, qualify.ToolResponse{
 		FinishReason: "tool_calls",
-		ToolCalls:    []verify.ToolCallPayload{{Name: "read_file", Arguments: `{"path":"other.go"}`}},
+		ToolCalls:    []qualify.ToolCallPayload{{Name: "read_file", Arguments: `{"path":"other.go"}`}},
 	}); !r.ArgFailure {
 		t.Fatalf("expected arg failure, got %+v", r)
 	}
-	if r := verify.EvaluateToolCall(tc, verify.ToolResponse{
+	if r := qualify.EvaluateToolCall(tc, qualify.ToolResponse{
 		FinishReason: "tool_calls",
-		ToolCalls:    []verify.ToolCallPayload{{Name: "read_file", Arguments: `{"path":123}`}},
+		ToolCalls:    []qualify.ToolCallPayload{{Name: "read_file", Arguments: `{"path":123}`}},
 	}); !r.SchemaFailure {
 		t.Fatalf("expected schema failure, got %+v", r)
 	}
 }
 
 func TestEvaluateToolCallFailureDetails(t *testing.T) {
-	tc := verify.ToolCase{
+	tc := qualify.ToolCase{
 		ID:                   "tc-arg",
 		ExpectedTool:         "read_file",
 		ArgSchema:            map[string]string{"path": "string", "line": "number"},
 		RequiredArgs:         map[string]string{"path": "main.go"},
 		ExpectedFinishReason: "tool_calls",
 	}
-	ok := verify.EvaluateToolCall(tc, verify.ToolResponse{
+	ok := qualify.EvaluateToolCall(tc, qualify.ToolResponse{
 		FinishReason: "tool_calls",
-		ToolCalls:    []verify.ToolCallPayload{{Name: "read_file", Arguments: `{"path":"main.go","line":10}`}},
+		ToolCalls:    []qualify.ToolCallPayload{{Name: "read_file", Arguments: `{"path":"main.go","line":10}`}},
 	})
 	if !ok.Pass || ok.Failure != nil {
 		t.Fatalf("expected clean pass with nil Failure, got %+v", ok)
 	}
 
-	finish := verify.EvaluateToolCall(tc, verify.ToolResponse{
+	finish := qualify.EvaluateToolCall(tc, qualify.ToolResponse{
 		FinishReason: "length",
-		ToolCalls:    []verify.ToolCallPayload{{Name: "read_file", Arguments: `{"path":"main.go"}`}},
+		ToolCalls:    []qualify.ToolCallPayload{{Name: "read_file", Arguments: `{"path":"main.go"}`}},
 	})
 	if !finish.FinishReasonFail || finish.Failure == nil {
 		t.Fatalf("expected finish_reason failure with details, got %+v", finish)
@@ -75,9 +75,9 @@ func TestEvaluateToolCallFailureDetails(t *testing.T) {
 		t.Fatalf("unexpected finish_reason failure details: %+v", ff)
 	}
 
-	schema := verify.EvaluateToolCall(tc, verify.ToolResponse{
+	schema := qualify.EvaluateToolCall(tc, qualify.ToolResponse{
 		FinishReason: "tool_calls",
-		ToolCalls:    []verify.ToolCallPayload{{Name: "write_file", Arguments: `{"path":"main.go"}`}},
+		ToolCalls:    []qualify.ToolCallPayload{{Name: "write_file", Arguments: `{"path":"main.go"}`}},
 	})
 	if !schema.SchemaFailure || schema.Failure == nil || schema.Failure.FailureKind != "schema" ||
 		schema.Failure.ActualTool != "write_file" || schema.Failure.FinishReason != "tool_calls" {
@@ -85,9 +85,9 @@ func TestEvaluateToolCallFailureDetails(t *testing.T) {
 	}
 
 	longRaw := `{"path":"other.go","line":10,"pad":"` + strings.Repeat("x", 900) + `"}`
-	arg := verify.EvaluateToolCall(tc, verify.ToolResponse{
+	arg := qualify.EvaluateToolCall(tc, qualify.ToolResponse{
 		FinishReason: "tool_calls",
-		ToolCalls:    []verify.ToolCallPayload{{Name: "read_file", Arguments: longRaw}},
+		ToolCalls:    []qualify.ToolCallPayload{{Name: "read_file", Arguments: longRaw}},
 	})
 	if !arg.ArgFailure || arg.Failure == nil {
 		t.Fatalf("expected arg failure with details, got %+v", arg)
@@ -103,29 +103,29 @@ func TestEvaluateWorkloadGates(t *testing.T) {
 	hw := &config.Hardware{VRAMPerGPUMiB: 14911, VRAMSafetyHeadroomMiB: 1024}
 	suite := &config.Suite{MinToolParity: "30/30", MinSoakTurns: 105, ExperimentalVRAMBarMiB: 13887}
 
-	okW := &verify.WorkloadArtifact{
-		Metrics: verify.WorkloadMetrics{PeakVRAMPerGPUMiB: []int{12400, 12500}},
-		Gates: verify.WorkloadGates{
-			ToolCallParity: verify.ToolCallParityGate{Passed: 30, Total: 30},
-			MultiTurnSoak:  verify.MultiTurnSoakGate{Passed: 105, Target: 105, StderrSink: "file"},
-			PiE2E:          verify.PiE2EGate{OK: true},
+	okW := &qualify.WorkloadArtifact{
+		Metrics: qualify.WorkloadMetrics{PeakVRAMPerGPUMiB: []int{12400, 12500}},
+		Gates: qualify.WorkloadGates{
+			ToolCallParity: qualify.ToolCallParityGate{Passed: 30, Total: 30},
+			MultiTurnSoak:  qualify.MultiTurnSoakGate{Passed: 105, Target: 105, StderrSink: "file"},
+			PiE2E:          qualify.PiE2EGate{OK: true},
 		},
 	}
-	if !verify.EvaluateWorkloadGates(okW, suite, hw) || !okW.Gates.VRAMHeadroom.ExperimentalOK {
+	if !qualify.EvaluateWorkloadGates(okW, suite, hw) || !okW.Gates.VRAMHeadroom.ExperimentalOK {
 		t.Fatalf("expected overall PASS: %+v", okW.Gates)
 	}
 
 	// Pipe stderr fails soak
 	badStderr := *okW
 	badStderr.Gates.MultiTurnSoak.StderrSink = "pipe"
-	if verify.EvaluateWorkloadGates(&badStderr, suite, hw) {
+	if qualify.EvaluateWorkloadGates(&badStderr, suite, hw) {
 		t.Fatalf("expected FAIL when stderr_sink != file")
 	}
 
 	// Exceeds safety ceiling 13887 fails overall
 	badVRAM := *okW
 	badVRAM.Metrics.PeakVRAMPerGPUMiB = []int{14337, 12000}
-	if verify.EvaluateWorkloadGates(&badVRAM, suite, hw) || badVRAM.Gates.VRAMHeadroom.SafetyOK {
+	if qualify.EvaluateWorkloadGates(&badVRAM, suite, hw) || badVRAM.Gates.VRAMHeadroom.SafetyOK {
 		t.Fatalf("expected FAIL when VRAM > 13887")
 	}
 }
@@ -146,8 +146,8 @@ func TestComputeRooflineUtilization(t *testing.T) {
 	}
 
 	// Single-GPU stage-active under -sm layer -np 1.
-	m1 := verify.WorkloadMetrics{ShortRawTGTokS: 65.69, Cold16KPPTokS: 1656.8}
-	verify.ComputeRooflineUtilization(&m1, hw, model, "layer", 1)
+	m1 := qualify.WorkloadMetrics{ShortRawTGTokS: 65.69, Cold16KPPTokS: 1656.8}
+	qualify.ComputeRooflineUtilization(&m1, hw, model, "layer", 1)
 	if m1.DecodeStageActiveMBUPct == nil || *m1.DecodeStageActiveMBUPct != 62.19 ||
 		m1.DecodeDualMBUPct == nil || *m1.DecodeDualMBUPct != 31.09 ||
 		m1.PrefillMFUC16FPct == nil || *m1.PrefillMFUC16FPct != 12.51 ||
@@ -156,16 +156,16 @@ func TestComputeRooflineUtilization(t *testing.T) {
 	}
 
 	// Dual-active per stream under -sm row.
-	mRow := verify.WorkloadMetrics{ShortRawTGTokS: 65.69}
-	verify.ComputeRooflineUtilization(&mRow, hw, model, "row", 1)
+	mRow := qualify.WorkloadMetrics{ShortRawTGTokS: 65.69}
+	qualify.ComputeRooflineUtilization(&mRow, hw, model, "row", 1)
 	if mRow.DecodeStageActiveMBUPct == nil || *mRow.DecodeStageActiveMBUPct != 31.09 ||
 		mRow.DecodeDualMBUPct == nil || *mRow.DecodeDualMBUPct != 31.09 {
 		t.Fatalf("row split: expected dual roof 31.09%%, got %+v", mRow)
 	}
 
 	// -sm layer -np 2 with single-stream tok/s only still uses single-GPU stage roof.
-	mLayerNP2Single := verify.WorkloadMetrics{ShortRawTGTokS: 65.69}
-	verify.ComputeRooflineUtilization(&mLayerNP2Single, hw, model, "layer", 2)
+	mLayerNP2Single := qualify.WorkloadMetrics{ShortRawTGTokS: 65.69}
+	qualify.ComputeRooflineUtilization(&mLayerNP2Single, hw, model, "layer", 2)
 	if mLayerNP2Single.DecodeStageActiveMBUPct == nil || *mLayerNP2Single.DecodeStageActiveMBUPct != 62.19 ||
 		mLayerNP2Single.DecodeDualMBUPct == nil || *mLayerNP2Single.DecodeDualMBUPct != 31.09 {
 		t.Fatalf("layer np2 single-stream: expected stage 62.19%% / dual 31.09%%, got %+v", mLayerNP2Single)
@@ -173,8 +173,8 @@ func TestComputeRooflineUtilization(t *testing.T) {
 
 	// -sm layer -np 2 with aggregate NP2AggTGTokS uses dual roof for both metrics.
 	np2Agg := 131.38
-	mLayerNP2Agg := verify.WorkloadMetrics{ShortRawTGTokS: 65.69, NP2AggTGTokS: &np2Agg}
-	verify.ComputeRooflineUtilization(&mLayerNP2Agg, hw, model, "layer", 2)
+	mLayerNP2Agg := qualify.WorkloadMetrics{ShortRawTGTokS: 65.69, NP2AggTGTokS: &np2Agg}
+	qualify.ComputeRooflineUtilization(&mLayerNP2Agg, hw, model, "layer", 2)
 	if mLayerNP2Agg.DecodeStageActiveMBUPct == nil || *mLayerNP2Agg.DecodeStageActiveMBUPct != 62.18 ||
 		mLayerNP2Agg.DecodeDualMBUPct == nil || *mLayerNP2Agg.DecodeDualMBUPct != 62.18 {
 		t.Fatalf("layer np2 agg: expected dual 62.18%%, got %+v", mLayerNP2Agg)
@@ -182,15 +182,15 @@ func TestComputeRooflineUtilization(t *testing.T) {
 
 	// Single-GPU config with only PureReadBWGBSPerGPU populated.
 	singleHW := config.Hardware{GPUCount: 1, PureReadBWGBSPerGPU: 277.4}
-	mSingle := verify.WorkloadMetrics{ShortRawTGTokS: 65.69}
-	verify.ComputeRooflineUtilization(&mSingle, singleHW, model, "none", 1)
+	mSingle := qualify.WorkloadMetrics{ShortRawTGTokS: 65.69}
+	qualify.ComputeRooflineUtilization(&mSingle, singleHW, model, "none", 1)
 	if mSingle.DecodeStageActiveMBUPct == nil || *mSingle.DecodeStageActiveMBUPct != 62.19 || mSingle.DecodeDualMBUPct != nil {
 		t.Fatalf("single-GPU: expected stage 62.19%% / dual nil, got %+v", mSingle)
 	}
 
 	// Omitted/nil model geometry leaves MBU/MFU nil.
-	mNil := verify.WorkloadMetrics{ShortRawTGTokS: 65.69, Cold16KPPTokS: 1656.8}
-	verify.ComputeRooflineUtilization(&mNil, hw, config.Model{}, "layer", 1)
+	mNil := qualify.WorkloadMetrics{ShortRawTGTokS: 65.69, Cold16KPPTokS: 1656.8}
+	qualify.ComputeRooflineUtilization(&mNil, hw, config.Model{}, "layer", 1)
 	if mNil.DecodeStageActiveMBUPct != nil || mNil.DecodeDualMBUPct != nil ||
 		mNil.PrefillMFUC16FPct != nil || mNil.PrefillMFUC32FPct != nil {
 		t.Fatalf("expected nil MBU/MFU when model geometry omitted, got %+v", mNil)
@@ -198,7 +198,7 @@ func TestComputeRooflineUtilization(t *testing.T) {
 }
 
 func TestSearchSymbolScopeSchemaDocumented(t *testing.T) {
-	fx, _, err := verify.LoadFixture()
+	fx, _, err := qualify.LoadFixture()
 	if err != nil {
 		t.Fatalf("LoadFixture: %v", err)
 	}
@@ -238,11 +238,11 @@ func TestSearchSymbolScopeSchemaDocumented(t *testing.T) {
 }
 
 func TestSearchSymbolScopeStrictArgMatch(t *testing.T) {
-	fx, _, err := verify.LoadFixture()
+	fx, _, err := qualify.LoadFixture()
 	if err != nil {
 		t.Fatalf("LoadFixture: %v", err)
 	}
-	var authCase *verify.ToolCase
+	var authCase *qualify.ToolCase
 	for i := range fx.ToolCases {
 		if fx.ToolCases[i].ID == "tc-12-search_symbol-auth" {
 			authCase = &fx.ToolCases[i]
@@ -252,16 +252,16 @@ func TestSearchSymbolScopeStrictArgMatch(t *testing.T) {
 	if authCase == nil {
 		t.Fatal("missing tc-12-search_symbol-auth")
 	}
-	bad := verify.EvaluateToolCall(*authCase, verify.ToolResponse{
+	bad := qualify.EvaluateToolCall(*authCase, qualify.ToolResponse{
 		FinishReason: "tool_calls",
-		ToolCalls:    []verify.ToolCallPayload{{Name: "search_symbol", Arguments: `{"symbol":"Handlekey_rotation","scope":"package auth"}`}},
+		ToolCalls:    []qualify.ToolCallPayload{{Name: "search_symbol", Arguments: `{"symbol":"Handlekey_rotation","scope":"package auth"}`}},
 	})
 	if bad.Pass || !bad.ArgFailure {
 		t.Fatalf("expected strict arg failure for scope='package auth', got %+v", bad)
 	}
-	good := verify.EvaluateToolCall(*authCase, verify.ToolResponse{
+	good := qualify.EvaluateToolCall(*authCase, qualify.ToolResponse{
 		FinishReason: "tool_calls",
-		ToolCalls:    []verify.ToolCallPayload{{Name: "search_symbol", Arguments: `{"symbol":"Handlekey_rotation","scope":"auth"}`}},
+		ToolCalls:    []qualify.ToolCallPayload{{Name: "search_symbol", Arguments: `{"symbol":"Handlekey_rotation","scope":"auth"}`}},
 	})
 	if !good.Pass {
 		t.Fatalf("expected pass for scope='auth', got %+v", good)
@@ -270,7 +270,7 @@ func TestSearchSymbolScopeStrictArgMatch(t *testing.T) {
 
 func TestRunDryRunWritesSchemaV2Artifacts(t *testing.T) {
 	outDir := t.TempDir()
-	res, err := verify.Run(context.Background(), verify.RunDeps{}, verify.RunOptions{
+	res, err := qualify.Run(context.Background(), qualify.RunDeps{}, qualify.RunOptions{
 		ConfigsDir: filepath.Join("..", "..", "configs"),
 		OutDir:     outDir,
 		DryRun:     true,
