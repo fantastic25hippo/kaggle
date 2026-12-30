@@ -299,3 +299,13 @@ ts_ist,window,accel,mode,assign_sec,censored,alive_30m,notes
 ```csv
 2026-12-30T18:30:00+05:30,EU-peak,T4x2,interactive,na,false,na,v2 Phase A partial wrap-up MEASURED clean base 7635c1fd sm75 binary plus incremental build cache persisted to zainzulu/t4x2-llamacpp-7635c1fd-sm75 140915470B gzip sha256 d7541d859310f67b86144a3516671eab65d2d5bf65a0763ad9632b8986f98d2a 436 files isPrivate=true submitted create accepted 403 post-upload status scope/processing visibility GAP; Phase A 0-GPU forensics A1..A5 R5 analyzer 199-target cold plus 125-step incremental build MEASURED; live forensic router-skew capture and Phase B GAP wrap-up deferred; no new throughput numbers
 ```
+
+---
+
+## 2026-12-30 — PR-3 Live T4x2 Gate (kgrun-vm parity + Check B `GAP`)
+
+- **Check A upload (`MEASURED`):** Jupyter REST `PUT /api/contents` staged the gzipped `kgrun-vm` (2,162,034 B) in ~2.1 s (HTTP 201) with remote SHA-256 match; 32 KiB JWS chunks need ~90 sequential round-trips and were abandoned mid-run (>180 s). `internal/supervisor/vmbin.go` now tries REST first and falls back to 262144 B JWS chunks; cached-stage SHA check skips re-upload.
+- **Prewarm parity (`MEASURED`):** staged Go `prewarm` vs Python `PrewarmScript` on the same VM: identical headroom-skip (34 GB GGUF, zero pread), cold-stream (512 MiB sparse file fully read, 32 workers/fds), and resident-skip (16/16 pages) behavior. `PrewarmScript` deleted from `supervisor.go` and the `prewarm.py` fallback removed from `supervisor.sh` only after this pass.
+- **Probe parity (`MEASURED`):** `probe-sys` returned non-zero `rlimit_memlock_bytes` (8 MiB) and input seq/rand rates; the lean 20-line inline CUDA-only `ctypes` probe returned the full 2x2 P2P matrix and 4096 MiB pinned max on the live VM.
+- **Check B decision (`GAP`):** `gcc` and `libcudart` are present on the VM, but the 20-line inline CUDA-only `ctypes` probe is already verified live with 0 `.py` files on disk and zero CMake/gcc coupling, so the C99 `cuda_probe.c` helper is skipped (`GAP` / skipped C99 helper in favor of 20-line inline CUDA-only `ctypes`). `maxInlinePyLines` enforcement tightened to <= 25 in `tests/guardrails_hygiene_test.go`.
+- **Build-cache dataset (`GAP`):** `zainzulu/t4x2-llamacpp-7635c1fd-sm75` still not mounted on the fresh VM; archive name/SHA-256 unconfirmed live, config unchanged, `persist_build_dataset.sh` kept.

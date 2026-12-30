@@ -34,48 +34,6 @@ const (
 //go:embed supervisor.sh
 var Script string
 
-// PrewarmScript is the staged Python 3 serial N=32 separate-fd /kaggle/input prewarmer.
-const PrewarmScript = `import ctypes, mmap, os, sys; from concurrent.futures import ThreadPoolExecutor
-def main():
-    path, sz = sys.argv[1], os.path.getsize(sys.argv[1])
-    if sz <= 0: return
-    headroom, avails, inact = int(os.environ.get("KGRUN_PREWARM_HEADROOM_BYTES", 5 << 30)), [], 0
-    try:
-        with open("/sys/fs/cgroup/memory.stat") as f: inact = sum(int(ln.split()[1]) for ln in f if ln.startswith("inactive_file "))
-    except Exception: pass
-    try:
-        with open("/sys/fs/cgroup/memory.max") as f1, open("/sys/fs/cgroup/memory.current") as f2: cm, cc = f1.read().strip(), f2.read().strip()
-        if cm.isdigit() and cc.isdigit(): avails.append(max(0, int(cm) - max(0, int(cc) - inact)))
-    except Exception: pass
-    try:
-        with open("/proc/meminfo") as f: avails += [int(ln.split()[1]) * 1024 for ln in f if ln.startswith("MemAvailable:")][:1]
-    except Exception: pass
-    if (min(avails) if avails else 0) < sz + headroom: return
-    pg = mmap.PAGESIZE; pages = (sz + pg - 1) // pg; n = min(16, pages); libc = ctypes.CDLL(None)
-    libc.mmap.restype, libc.mmap.argtypes = ctypes.c_void_p, [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int64]; libc.mincore.argtypes, libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p], [ctypes.c_void_p, ctypes.c_size_t]
-    bad, vec, res, fd = ctypes.c_void_p(-1).value, ctypes.create_string_buffer(1), 0, os.open(path, os.O_RDONLY)
-    try:
-        for i in range(n):
-            addr = libc.mmap(None, pg, mmap.PROT_READ, mmap.MAP_SHARED, fd, (i * (pages - 1) // (n - 1) if n > 1 else 0) * pg)
-            if addr and addr != bad: res += int(libc.mincore(addr, pg, vec) == 0 and (vec.raw[0] & 1) != 0); libc.munmap(addr, pg)
-    finally: os.close(fd)
-    if res * 10 >= n * 9: return
-    chunk = 8 << 20; n_chunks = (sz + chunk - 1) // chunk; workers = min(32, n_chunks)
-    def work(w):
-        wfd = os.open(path, os.O_RDONLY)
-        try:
-            for c in range(w, n_chunks, workers):
-                off, rem = c * chunk, min(chunk, sz - c * chunk)
-                while rem > 0:
-                    b = os.pread(wfd, rem, off)
-                    if not b: break
-                    off += len(b); rem -= len(b)
-        finally: os.close(wfd)
-    with ThreadPoolExecutor(max_workers=workers) as ex: list(ex.map(work, range(workers)))
-try: main()
-except Exception: pass
-`
-
 // ScriptSHA256 returns the lowercase hex SHA-256 of the embedded supervisor script.
 func ScriptSHA256() string {
 	sum := sha256.Sum256([]byte(Script))
@@ -89,6 +47,15 @@ type StageConfig struct {
 	HealthTimeoutSec int
 	EnginePort       int
 	Force            bool
+	// VMBinPath is the local kgrun-vm binary to stage before starting. Empty
+	// means auto-locate ($KGRUN_VM_BIN or sibling of os.Executable()); when
+	// no binary is available staging is skipped and supervisor.sh
+	// falls back to curl health checks (no prewarm without kgrun-vm).
+	VMBinPath string
+	// VMBinChunkBytes overrides ChunkBytes for the kgrun-vm upload only
+	// (live-gate benchmarking of chunk sizes / transports).
+	VMBinChunkBytes int
+	vmBinRemote     string
 }
 
 func (c StageConfig) withDefaults() StageConfig {
@@ -139,7 +106,7 @@ type BootState struct {
 
 type stagedFile struct{ name, mode, b64, sha string }
 
-// StageAndStart stages supervisor.sh, prewarm.py, plan.env, argv, and plan.json in a single
+// StageAndStart stages supervisor.sh, plan.env, argv, and plan.json in a single
 // idempotent JWS ExecShell call (falling back to chunked writes when totalB64 > ChunkBytes).
 func StageAndStart(ctx context.Context, client *jws.Client, kernelID string, p *plan.RunPlan, bundle *config.Bundle, cfg StageConfig) (*BootState, error) {
 	if client == nil || p == nil || bundle == nil {
@@ -154,6 +121,25 @@ func StageAndStart(ctx context.Context, client *jws.Client, kernelID string, p *
 	if !ok {
 		return nil, fmt.Errorf("unknown model %q in bundle", p.ModelID)
 	}
+	// Stage kgrun-vm first (when available/configured) so the reuse check in
+	// the preamble can require the staged binary, and plan.env can export
+	// KGRUN_VM_BIN=<remote path> for supervisor.sh. Missing binary during
+	// the transition is not an error: supervisor.sh falls back cleanly.
+	vmLocal := cfg.VMBinPath
+	if vmLocal == "" {
+		if located, lokErr := LocateVMBin(); lokErr == nil {
+			vmLocal = located
+		}
+	}
+	if vmLocal != "" {
+		staged, serr := StageVMBin(ctx, client, kernelID, vmLocal, VMBinStageOptions{
+			RemoteDir: cfg.RemoteDir, ChunkBytes: cmp.Or(cfg.VMBinChunkBytes, cfg.ChunkBytes),
+		})
+		if serr != nil {
+			return nil, fmt.Errorf("stage kgrun-vm: %w", serr)
+		}
+		cfg.vmBinRemote = staged
+	}
 	planJSON, err := json.MarshalIndent(p, "", "  ")
 	if err != nil {
 		return nil, fmt.Errorf("marshal plan.json: %w", err)
@@ -163,7 +149,7 @@ func StageAndStart(ctx context.Context, client *jws.Client, kernelID string, p *
 		name, mode string
 		data       []byte
 	}{
-		{"supervisor.sh", "0755", []byte(Script)}, {"prewarm.py", "0644", []byte(PrewarmScript)}, {"plan.env", "0600", []byte(buildPlanEnv(p, eng, model, cfg))},
+		{"supervisor.sh", "0755", []byte(Script)}, {"plan.env", "0600", []byte(buildPlanEnv(p, eng, model, cfg))},
 		{"argv", "0600", []byte(buildArgvFile(p, model))}, {"plan.json", "0600", append(planJSON, '\n')},
 	} {
 		b64, sum := base64.StdEncoding.EncodeToString(r.data), sha256.Sum256(r.data)
@@ -213,15 +199,22 @@ func StageAndStart(ctx context.Context, client *jws.Client, kernelID string, p *
 }
 
 func preambleScript(cfg StageConfig, p *plan.RunPlan, eng config.Engine) string {
-	s := fmt.Sprintf("RD=%s\nBOOT=\"$RD/state/boot.json\"\n", shellQuote(cfg.RemoteDir))
+	var b strings.Builder
+	fmt.Fprintf(&b, "RD=%s\nBOOT=\"$RD/state/boot.json\"\n", shellQuote(cfg.RemoteDir))
 	if !cfg.Force {
-		s += fmt.Sprintf(
-			"if [[ -f \"$BOOT\" ]] && grep -Fq '\"state\":\"READY\"' \"$BOOT\" && grep -Fq %s \"$BOOT\" && curl -fsS --max-time 2 %s >/dev/null 2>&1; then printf '%s\\n'; cat \"$BOOT\"; exit 0; fi\n",
-			shellQuote(fmt.Sprintf(`"plan_sha256":"%s"`, p.PlanSHA256)),
-			shellQuote(fmt.Sprintf("http://127.0.0.1:%d%s", cfg.EnginePort, cmp.Or(eng.Runtime.HealthPath, "/health"))), reusedMarker,
-		)
+		healthURL := fmt.Sprintf("http://127.0.0.1:%d%s", cfg.EnginePort, cmp.Or(eng.Runtime.HealthPath, "/health"))
+		b.WriteString("hurl=" + shellQuote(healthURL) + "\n")
+		// Hardened reuse health check: require HTTP 200 AND a valid JSON
+		// object/array body (curl -fsS alone would accept any 2xx body).
+		b.WriteString(`hbody="$(mktemp)"; hcode="$(curl -sS --max-time 2 -o "$hbody" -w '%{http_code}' "$hurl" 2>/dev/null || printf '000')"; hok=0; if [ "$hcode" = "200" ] && python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if isinstance(d,(dict,list)) else 1)' "$hbody" 2>/dev/null; then hok=1; fi; rm -f "$hbody"` + "\n")
+		cond := fmt.Sprintf(`[[ -f "$BOOT" ]] && grep -Fq '"state":"READY"' "$BOOT" && grep -Fq %s "$BOOT" && [ "$hok" = "1" ]`,
+			shellQuote(fmt.Sprintf(`"plan_sha256":"%s"`, p.PlanSHA256)))
+		if cfg.vmBinRemote != "" {
+			cond += fmt.Sprintf(" && [ -x %s ]", shellQuote(cfg.vmBinRemote))
+		}
+		fmt.Fprintf(&b, "if %s; then printf '%s\\n'; cat \"$BOOT\"; exit 0; fi\n", cond, reusedMarker)
 	}
-	return s + "mkdir -p \"$RD/state\"\n"
+	return b.String() + "mkdir -p \"$RD/state\"\n"
 }
 
 func parseBootResponse(res *jws.ExecResult, stageMS, startMS int64) (*BootState, error) {
@@ -316,6 +309,9 @@ func buildPlanEnv(p *plan.RunPlan, eng config.Engine, model config.Model, cfg St
 	if len(model.Artifact.Files) > 0 {
 		f := model.Artifact.Files[0]
 		mf, ms, mz, mm = path.Base(f.Path), f.SHA256, f.SizeBytes, f.MagicHex
+	}
+	if cfg.vmBinRemote != "" {
+		fmt.Fprintf(&buf, "KGRUN_VM_BIN=%s\n", shellQuote(cfg.vmBinRemote))
 	}
 	for _, kv := range [][2]string{
 		{"PLAN_SHA256", p.PlanSHA256}, {"HARDWARE_ID", p.HardwareID}, {"ENGINE_ID", p.EngineID}, {"ENGINE_VERSION", p.EngineVersion}, {"MODEL_ID", p.ModelID},

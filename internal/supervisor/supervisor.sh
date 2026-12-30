@@ -221,8 +221,10 @@ resolve_engine
 resolve_model
 if [[ ( -z "${MODEL_SIZE_BYTES:-}" || "$MODEL_SIZE_BYTES" == "0" ) && -f "${MODEL_PATH:-}" ]]; then MODEL_SIZE_BYTES="$(stat -c %s "$MODEL_PATH" 2>/dev/null || echo 0)"; fi
 T_STAGE_MS=$(( $(now_ms) - t0 ))
-if [[ "$MODEL_SOURCE" == "kaggle_input" && -f "${BASE_DIR}/prewarm.py" ]] && command -v python3 >/dev/null 2>&1; then
-  tp0="$(now_ms)"; python3 "${BASE_DIR}/prewarm.py" "$MODEL_PATH" >/dev/null 2>&1 || true; T_PREWARM_MS=$(( $(now_ms) - tp0 ))
+if [[ "$MODEL_SOURCE" == "kaggle_input" ]]; then
+  tp0="$(now_ms)"
+  if [[ -n "${KGRUN_VM_BIN:-}" && -x "$KGRUN_VM_BIN" ]]; then "$KGRUN_VM_BIN" prewarm "$MODEL_PATH" >/dev/null 2>&1 || true; fi
+  T_PREWARM_MS=$(( $(now_ms) - tp0 ))
 fi
 t0="$(now_ms)"
 mapfile -t RAW_ARGV < "$ARGV_FILE"
@@ -259,12 +261,13 @@ if (( DMON_PID > 0 )); then
   [[ -z "$DMON_STARTTIME" ]] && DMON_PID=0
 fi
 write_boot_json "STARTING"
+health_ok() { if [[ -n "${KGRUN_VM_BIN:-}" && -x "$KGRUN_VM_BIN" ]]; then "$KGRUN_VM_BIN" health-check "http://127.0.0.1:${ENGINE_PORT}${HEALTH_PATH}" "$PID"; else curl -fsS --max-time 2 "http://127.0.0.1:${ENGINE_PORT}${HEALTH_PATH}" >/dev/null 2>&1; fi; }
 deadline=$(( $(date +%s) + HEALTH_TIMEOUT_S ))
 while (( $(date +%s) < deadline )); do
   if ! kill -0 "$PID" 2>/dev/null; then
     fail_boot "engine exited before health became ready"
   fi
-  if curl -fsS --max-time 2 "http://127.0.0.1:${ENGINE_PORT}${HEALTH_PATH}" >/dev/null 2>&1; then
+  if health_ok; then
     T_START_MS=$(( $(now_ms) - t0 ))
     VRAM_POST="$(query_vram_json)"
     write_boot_json "READY"

@@ -228,7 +228,7 @@ func TestStageAndStartSingleShotAndFallback(t *testing.T) {
 			t.Fatalf("unexpected BootState: %+v", bs)
 		}
 		totalB64 := 0
-		for _, name := range []string{"supervisor.sh", "prewarm.py", "plan.env", "argv", "plan.json"} {
+		for _, name := range []string{"supervisor.sh", "plan.env", "argv", "plan.json"} {
 			data, rerr := os.ReadFile(filepath.Join(remoteDir, name))
 			if rerr != nil {
 				t.Fatalf("missing staged file %s: %v", name, rerr)
@@ -241,10 +241,6 @@ func TestStageAndStartSingleShotAndFallback(t *testing.T) {
 		gotSup, _ := os.ReadFile(filepath.Join(remoteDir, "supervisor.sh"))
 		if !bytes.Equal(gotSup, []byte(supervisor.Script)) {
 			t.Fatalf("staged supervisor.sh mismatch")
-		}
-		gotPrewarm, _ := os.ReadFile(filepath.Join(remoteDir, "prewarm.py"))
-		if !bytes.Equal(gotPrewarm, []byte(supervisor.PrewarmScript)) {
-			t.Fatalf("staged prewarm.py mismatch")
 		}
 	})
 
@@ -327,9 +323,8 @@ func TestStageAndStartSingleShotAndFallback(t *testing.T) {
 		if bs.Reused || bs.State != "READY" {
 			t.Fatalf("unexpected BootState in fallback: %+v", bs)
 		}
-		gotPrewarm, rerr := os.ReadFile(filepath.Join(remoteDir, "prewarm.py"))
-		if rerr != nil || !bytes.Equal(gotPrewarm, []byte(supervisor.PrewarmScript)) {
-			t.Fatalf("chunked fallback staged prewarm.py mismatch (err=%v)", rerr)
+		if _, rerr := os.Stat(filepath.Join(remoteDir, "prewarm.py")); !os.IsNotExist(rerr) {
+			t.Fatalf("prewarm.py must not be staged (err=%v)", rerr)
 		}
 	})
 

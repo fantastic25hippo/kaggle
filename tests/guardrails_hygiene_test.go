@@ -124,8 +124,8 @@ func TestRepoHygiene(t *testing.T) {
 		})
 	}
 
-	// Inline Python probe literal cap: <= 40 lines per Python probe string literal in non-test *.go.
-	const maxInlinePyLines = 40
+	// Inline Python probe literal cap: <= 25 lines per Python probe string literal in non-test *.go (PR-3 live gate: lean CUDA-only ctypes probe verified; cuda_probe.c skipped, see KAGGLE_DISCOVERY_LOG.md).
+	const maxInlinePyLines = 25
 	fset := token.NewFileSet()
 	pyProbeMarker := regexp.MustCompile(`(?m)\b(import\s+(torch|os|sys|json|ctypes|resource|mmap|subprocess|time)|from\s+\w+\s+import|torch\.cuda|can_device_access_peer)\b`)
 	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
