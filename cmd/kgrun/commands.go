@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -31,7 +32,7 @@ func loadSecretFallback(args []string, readStdin bool) (*secreturl.SecretURL, er
 	if err == nil {
 		return sec, nil
 	}
-	if err.Error() == "missing "+secreturl.EnvVar {
+	if errors.Is(err, secreturl.ErrMissingEnvVar) {
 		if urlPath := secreturl.RuntimeURLPath(); urlPath != "" {
 			return secreturl.LoadFile(urlPath)
 		}
@@ -157,8 +158,14 @@ func runExec(fullArgs, args []string) int {
 }
 
 func runModels(args []string) int {
-	if len(args) < 1 || args[0] != "export-pi" {
-		return die(2, "usage: kgrun models export-pi [--configs-dir configs] [--include-archived]")
+	if len(args) < 1 {
+		return die(2, "usage: kgrun models <export-pi|sync-pi> [...]")
+	}
+	if args[0] == "sync-pi" {
+		return runModelsSyncPi(args[1:])
+	}
+	if args[0] != "export-pi" {
+		return die(2, "usage: kgrun models <export-pi|sync-pi> [...]")
 	}
 	fs := flag.NewFlagSet("models export-pi", flag.ContinueOnError)
 	configsDir := fs.String("configs-dir", "configs", "path to configs directory")

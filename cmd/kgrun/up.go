@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -79,7 +80,7 @@ func resolveSecret(fromClip, saveMode bool) (*secreturl.SecretURL, error) {
 	}
 	if !fromClip {
 		fi, fe := os.Stdin.Stat()
-		if sec, err = secreturl.Load(nil, map[bool]io.Reader{true: os.Stdin}[fe == nil && fi.Mode()&os.ModeCharDevice == 0]); err != nil && err.Error() != "missing "+secreturl.EnvVar {
+		if sec, err = secreturl.Load(nil, map[bool]io.Reader{true: os.Stdin}[fe == nil && fi.Mode()&os.ModeCharDevice == 0]); err != nil && !errors.Is(err, secreturl.ErrMissingEnvVar) {
 			return nil, err
 		}
 		err = nil

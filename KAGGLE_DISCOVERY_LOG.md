@@ -127,7 +127,7 @@ Detail log: [2026-12-24-discovery.md](2026-12-24-discovery.md). No JWE URLs, tok
 - **Mellum Completion Workflow Additions (`DOCUMENTED`):**
   - Explicit target `cwd` contract for Kaggle-backed Pi subagents (`t3_project_list` + `target.projectId` + `Working directory (cwd): <TARGET_DIR>` in `delegate_task.task`, avoiding `/home/sahil/.t3/scratch`; raw `pi` CLI uses `(cd "$TARGET_DIR" && ...)` since `pi` has no `--cwd` flag).
   - Read-only OptMem inside Pi subagents (`OPTMEM_RO=1 OPTMEM_SUBAGENT=1 optmem --read-only --cwd <TARGET_DIR> wake|status|recall|zoom`; subagent `note`/`nap`/`sync`/`forget` banned; main orchestrator owns writes).
-  - Local `/tmp/kgrun.log` (UTC RFC3339 lifecycle, scrubbed errno/errors) and remote `/tmp/kgrun/llama-server.log` (`event=startup`, `event=vram_snapshot`, `tok/s`/LCP, `event=ready`) telemetry; private Kaggle Dataset fast-startup docs in `docs/pi-t3-workflow.md`.
+  - Local `/tmp/kgrun.log` (UTC RFC3339 lifecycle, scrubbed errno/errors) and remote `/tmp/kgrun/llama-server.log` (`event=startup`, `event=vram_snapshot`, `tok/s`/LCP, `event=ready`) telemetry.
   - Q1 decision gate (`Sat 2026-12-26 05:30 IST`) and ToS §4.3 boundaries remain intact; zero files changed in `fantastic25hippo/colab` and defaults untouched.
 
 ---
@@ -137,11 +137,11 @@ Detail log: [2026-12-24-discovery.md](2026-12-24-discovery.md). No JWE URLs, tok
 ### 7.1 Locked T4 `sm_75` Engine Build (`llama.cpp` `b13710` / `5090ef2`)
 - **Build spec (`DOCUMENTED` / `MEASURED`):** `ggml-org/llama.cpp` tag `b13710` (`5090ef2`), zero patches, `GGML_CUDA=ON`, `CMAKE_CUDA_ARCHITECTURES=75`, `GGML_NATIVE=OFF` (`AVX`/`AVX2`/`FMA`/`F16C` for Kaggle + Colab CPU portability), `GGML_CUDA_FA=ON`, `GGML_CUDA_FA_QUANTS="f16-f16"`, `GGML_CUDA_GRAPHS=ON`, `GGML_CUDA_FORCE_MMQ=OFF`, `GGML_CUDA_NCCL=OFF`, `BUILD_SHARED_LIBS=OFF`.
 - **ABI gates (`MEASURED`):** `GLIBC_2.38` (`<= 2.39`), `GLIBCXX_3.4.32` (`<= 3.4.32`), links `libcudart.so.13` / `libcublas.so.13` / `libcublasLt.so.13`, zero `libnccl.so`, `cuobjdump` `sm_75` ELF verified. Kaggle CPU image has no `nvcc` (`MEASURED`), so CUDA builds require a GPU session.
-- **Published artifacts (`DOCUMENTED`, `kaggle/models.json`):**
+- **Published artifacts (`DOCUMENTED`):**
   - Kaggle Dataset: `zainzulu/kgrun-engine-t4` (`datasets/zainzulu/kgrun-engine-t4/llama-server-t4-sm_75-cu130-5090ef2.tar.gz`, extracted binary `datasets/zainzulu/kgrun-engine-t4/llama-server`).
   - HF mirror: `avgrocketman/colab-compile-cache @ cf10fabb5c4f0b6b4fafe3ff6257c810902efa83` — `cpp/llamacpp/5090ef2/t4-sm_75-cu130/llama-server-t4-sm_75-cu130-5090ef2.tar.gz`.
   - Checksums: `tar_sha256: d2e6b5a1e331d0db81199222dbd9a8ed2ad6d7817e2dbdffbe24aa8dfffc19f3`; `binary_sha256: 7712c567c230d2f9f0caf95860c8bd8c087df28367b96ead6c55f13181223e2f`. Replaced old `7de1119f` T4; L4 untouched.
-  - `qwen3.6-35b-a3b` manifest flags (`DOCUMENTED`, `kaggle/models.json`): `gguf_size_bytes: 22134528992`, `cuda_visible_devices: "0,1"`, `split_mode: "layer"`, `n_ctx: 131072`, `kv_type: "f16"`, `extra_args`: `["--jinja", "-np", "1", "--flash-attn", "on", "--metrics", "--spec-type", "ngram-mod"]`.
+  - `qwen3.6-35b-a3b` manifest flags (`DOCUMENTED`, historical manifest): `gguf_size_bytes: 22134528992`, `cuda_visible_devices: "0,1"`, `split_mode: "layer"`, `n_ctx: 131072`, `kv_type: "f16"`, `extra_args`: `["--jinja", "-np", "1", "--flash-attn", "on", "--metrics", "--spec-type", "ngram-mod"]`.
 
 ### 7.2 Zero-HF Boot & `Qwen3.6-35B-A3B` Single-Agent Shootout (`MEASURED`, `128K` FP16 KV, `--split-mode layer`, `-np 1`)
 - **Session 1 `G0 PASS` (`MEASURED`, `2026-12-25T15:40:17+05:30`, `EU-peak`):** Zero-HF boot (`engine_source=kaggle_input`, `model_source=kaggle_input`, `bootstrapped=true`), wall `115.6s`, ready `111.6s` (engine `6.5s`, resolve `2.8s`, verify `0.22s`, `llama_ready` `101.4s`), VRAM `12,645 + 12,097 MiB`. *(Prior `2026-12-25T02:34:41+05:30` `US-peak` `G0 FAIL` fell back to `engine_source=hf` because the engine dataset held extracted `llama-server` instead of the manifest `.tar.gz`; fixed in PR `#10`.)*
@@ -154,7 +154,7 @@ Detail log: [2026-12-24-discovery.md](2026-12-24-discovery.md). No JWE URLs, tok
 | `--flash-attn on` | `61.5 tok/s` | Baseline | Clean `b13710` reference |
 | `--spec-type ngram-mod` | **`75.5 tok/s`** | **PROMOTED** | **`+23%`**, `0` extra VRAM, exact parity PASS |
 | MTP (`mtp_n2`) | `79.6 tok/s` | **REJECTED** | `-24%` prefill regression, only `1,373 MiB` free VRAM (`unsloth/Qwen3.6-35B-A3B-MTP-GGUF` staged separately in `zainzulu/qwen3-6-35b-a3b-mtp-gguf`; working dataset untouched) |
-| `--split-mode tensor` / `-sm row` | — | **NO-GO** | PCIe `PHB`; `llama-bench -sm row` returned `0` rows; 4 open `llama.cpp` bugs (`#29466`/`#30075`/`#23294`/`#27110`) + `-40%` PCIe all-reduce penalty; `TestStaticToSLint` guard kept |
+| `--split-mode tensor` / `-sm row` (historical trial, not a shipped mode) | — | **NO-GO** | PCIe `PHB`; `llama-bench -sm row` returned `0` rows; 4 open `llama.cpp` bugs (`#29466`/`#30075`/`#23294`/`#27110`) + `-40%` PCIe all-reduce penalty; `TestStaticToSLint` guard kept |
 | `-ub` sweep (`512` / `1024` / `2048`) | — | **`-ub 512` winner** | `1024`/`2048` burn VRAM for minimal prefill gain |
 
 ### 7.3 Live `profile.sh` Hardware, `dmon`, and Isolated `nsys` Ground Truth (`MEASURED`, `e0d83d4` + `944e559`)

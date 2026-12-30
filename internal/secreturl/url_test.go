@@ -1,7 +1,9 @@
 package secreturl_test
 
 import (
+	"errors"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/fantastic25hippo/kaggle/internal/secreturl"
@@ -59,5 +61,16 @@ func TestRejectExecArgs(t *testing.T) {
 		if err := secreturl.RejectExecArgs(args); err == nil {
 			t.Fatalf("expected rejected %v", args)
 		}
+	}
+}
+
+func TestLoadMissingEnvVar(t *testing.T) {
+	t.Setenv(secreturl.EnvVar, "")
+	_, err := secreturl.Load(nil, strings.NewReader(""))
+	if !errors.Is(err, secreturl.ErrMissingEnvVar) {
+		t.Fatalf("err=%v want ErrMissingEnvVar", err)
+	}
+	if err.Error() != "missing "+secreturl.EnvVar {
+		t.Fatalf("message changed: %q", err.Error())
 	}
 }
