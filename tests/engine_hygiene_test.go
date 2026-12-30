@@ -3,6 +3,7 @@ package tests
 import (
 	"bufio"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -25,13 +26,24 @@ func checkNoLegacyPagingHooks(targets []string) (matches []string, checked int) 
 			return
 		}
 		defer f.Close()
-		sc := bufio.NewScanner(f)
-		sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+		// bufio.Reader (not Scanner): arbitrarily long lines must never
+		// truncate the scan and hide a later legacy hook (fail-closed).
+		r := bufio.NewReaderSize(f, 64*1024)
 		lineNo := 0
-		for sc.Scan() {
-			lineNo++
-			if legacyPagingHookRe.MatchString(sc.Text()) {
-				matches = append(matches, fmt.Sprintf("%s:%d:%s", path, lineNo, sc.Text()))
+		for {
+			line, err := r.ReadString('\n')
+			if len(line) > 0 {
+				lineNo++
+				text := strings.TrimRight(line, "\r\n")
+				if legacyPagingHookRe.MatchString(text) {
+					matches = append(matches, fmt.Sprintf("%s:%d:%s", path, lineNo, text))
+				}
+			}
+			if err != nil {
+				if err != io.EOF {
+					matches = append(matches, fmt.Sprintf("%s: unreadable: %v", path, err))
+				}
+				break
 			}
 		}
 	}
@@ -45,12 +57,18 @@ func checkNoLegacyPagingHooks(targets []string) (matches []string, checked int) 
 			scanFile(target)
 			continue
 		}
-		_ = filepath.WalkDir(target, func(path string, d os.DirEntry, err error) error {
-			if err == nil && !d.IsDir() {
+		// Fail closed: propagate walk errors as matches, never discard.
+		if walkErr := filepath.WalkDir(target, func(path string, d os.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if !d.IsDir() {
 				scanFile(path)
 			}
 			return nil
-		})
+		}); walkErr != nil {
+			matches = append(matches, fmt.Sprintf("check_no_legacy_paging_hooks: walk error on %s: %v", target, walkErr))
+		}
 	}
 	return matches, checked
 }
@@ -104,5 +122,45 @@ func TestNoLegacyPagingHooks(t *testing.T) {
 	}
 	if matches, checked := checkNoLegacyPagingHooks(defaults); len(matches) > 0 || checked != 2 {
 		t.Fatalf("real targets: expected PASS, got matches=%v checked=%d", matches, checked)
+	}
+}
+
+func TestNoLegacyPagingHooksFailClosed(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+
+	// A legacy hook after an arbitrarily long (>1MiB) line must still be
+	// found: the old bufio.Scanner silently truncated at its token cap.
+	longLine := strings.Repeat("a", 2<<20)
+	longFile := docLintWrite(t, dir, "long.cpp", longLine+"\nlegacy: T4X2_DONTNEED\n")
+	matches, _ := checkNoLegacyPagingHooks([]string{longFile})
+	if !strings.Contains(strings.Join(matches, "\n"), "long.cpp:2:") {
+		t.Fatalf("long-line scan missed hook after >1MiB line: %v", matches)
+	}
+	// Token on the long line itself is also detected.
+	longTok := docLintWrite(t, dir, "longtok.cpp", strings.Repeat("b", 2<<20)+" DIRECT_IO\n")
+	matches, _ = checkNoLegacyPagingHooks([]string{longTok})
+	if len(matches) == 0 {
+		t.Fatal("long-line scan missed token on the >1MiB line itself")
+	}
+
+	// Unreadable entries fail closed: a dangling symlink inside a scanned
+	// dir surfaces as an unreadable match instead of being skipped.
+	brokenDir := filepath.Join(dir, "broken")
+	if err := os.MkdirAll(brokenDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(brokenDir, "no-such-target"), filepath.Join(brokenDir, "dangling")); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+	matches, _ = checkNoLegacyPagingHooks([]string{brokenDir})
+	if len(matches) == 0 || !strings.Contains(strings.Join(matches, "\n"), "unreadable") {
+		t.Fatalf("dangling symlink did not fail closed: %v", matches)
+	}
+
+	// Missing targets fail closed too (existing behavior, pinned here).
+	matches, _ = checkNoLegacyPagingHooks([]string{filepath.Join(dir, "does-not-exist")})
+	if len(matches) == 0 {
+		t.Fatal("missing target did not fail closed")
 	}
 }
