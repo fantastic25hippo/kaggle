@@ -325,7 +325,7 @@ func fetchDetachedChunk(ctx context.Context, run func(context.Context, string, t
 	if enc == "" {
 		return nil, nil
 	}
-	// Padded base64.URLEncoding, matching internal/verify nsys_fetch.
+	// Padded base64.URLEncoding, matching internal/qualify nsys_fetch.
 	decoded, err := base64.URLEncoding.DecodeString(enc)
 	if err != nil {
 		return nil, fmt.Errorf("decode detached log chunk at offset %d: %w", offset, err)

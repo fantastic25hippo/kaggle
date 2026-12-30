@@ -1,4 +1,4 @@
-package verify
+package qualify
 
 import (
 	"crypto/sha256"

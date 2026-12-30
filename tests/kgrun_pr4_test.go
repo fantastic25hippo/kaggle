@@ -20,7 +20,7 @@ import (
 	"github.com/fantastic25hippo/kaggle/internal/collect"
 	"github.com/fantastic25hippo/kaggle/internal/config"
 	"github.com/fantastic25hippo/kaggle/internal/plan"
-	"github.com/fantastic25hippo/kaggle/internal/verify"
+	"github.com/fantastic25hippo/kaggle/internal/qualify"
 )
 
 func TestKgrunPR4VerifyDryRun(t *testing.T) {
@@ -34,13 +34,13 @@ func TestKgrunPR4VerifyDryRun(t *testing.T) {
 		t.Fatalf("kaggle/profile.sh must be deleted")
 	}
 
-	out, errOut, ec := runKgrunCmd(bin, "", "", "verify", "--dry-run", "--configs-dir", cfgDir, "--out", outDir)
+	out, errOut, ec := runKgrunCmd(bin, "", "", "qualify", "--dry-run", "--configs-dir", cfgDir, "--out", outDir)
 	if ec != 0 {
-		t.Fatalf("verify --dry-run failed ec=%d out=%q err=%q", ec, out, errOut)
+		t.Fatalf("qualify --dry-run failed ec=%d out=%q err=%q", ec, out, errOut)
 	}
 
 	// Verify pinned fixture_sha256 in configs/suites/interactive-coding.json matches embedded fixture.
-	_, fxSHA, err := verify.LoadFixture()
+	_, fxSHA, err := qualify.LoadFixture()
 	if err != nil {
 		t.Fatalf("LoadFixture: %v", err)
 	}
@@ -104,7 +104,7 @@ func TestKgrunPR4VerifyFakeE2E(t *testing.T) {
 	}
 	livePlanSHA := livePlan.PlanSHA256
 
-	fx, _, err := verify.LoadFixture()
+	fx, _, err := qualify.LoadFixture()
 	if err != nil {
 		t.Fatalf("LoadFixture: %v", err)
 	}
@@ -265,7 +265,7 @@ func TestKgrunPR4VerifyFakeE2E(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read workload.json: %v", err)
 	}
-	var wl verify.WorkloadArtifact
+	var wl qualify.WorkloadArtifact
 	if err := json.Unmarshal(wlRaw, &wl); err != nil {
 		t.Fatalf("decode workload.json: %v", err)
 	}

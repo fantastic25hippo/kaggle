@@ -1,10 +1,10 @@
-package verify_test
+package qualify_test
 
 import (
 	"strings"
 	"testing"
 
-	"github.com/fantastic25hippo/kaggle/internal/verify"
+	"github.com/fantastic25hippo/kaggle/internal/qualify"
 )
 
 func TestParseNsysGPUTraceOverlapAndExtras(t *testing.T) {
@@ -18,7 +18,7 @@ func TestParseNsysGPUTraceOverlapAndExtras(t *testing.T) {
 0,20,0,DtoH,memcpy_dtoh
 0,30,0,DtoD,memcpy_dtod`
 
-	sum, err := verify.ParseNsysGPUTraceCSV(raw, 10)
+	sum, err := qualify.ParseNsysGPUTraceCSV(raw, 10)
 	if err != nil {
 		t.Fatalf("ParseNsysGPUTraceCSV: %v", err)
 	}
@@ -44,7 +44,7 @@ func TestParseNsysGPUTraceOverlapAndExtras(t *testing.T) {
 	apiCSV := `Time (%),Total Time (ns),Num Calls,Name
 50,500,40,cudaEventSynchronize
 30,300,80,cudaGraphLaunch`
-	if err := verify.ParseNsysAPISumCSV(apiCSV, sum, 10); err != nil {
+	if err := qualify.ParseNsysAPISumCSV(apiCSV, sum, 10); err != nil {
 		t.Fatalf("ParseNsysAPISumCSV: %v", err)
 	}
 	if sum.EventSyncCalls != 40 || sum.GraphLaunchCalls != 80 || sum.MicroGraphsPerStep != 8 {
@@ -54,7 +54,7 @@ func TestParseNsysGPUTraceOverlapAndExtras(t *testing.T) {
 	memCSV := `Operation,Total (MB)
 [CUDA memcpy HtoD],10
 [CUDA memcpy DtoD],2`
-	if err := verify.ParseNsysMemSizeCSV(memCSV, sum); err != nil {
+	if err := qualify.ParseNsysMemSizeCSV(memCSV, sum); err != nil {
 		t.Fatalf("ParseNsysMemSizeCSV: %v", err)
 	}
 	if sum.MemSizeBytes["[CUDA memcpy HtoD]"] != 10*1024*1024 {
@@ -75,7 +75,7 @@ func TestParseNsys202531PreambleScanner(t *testing.T) {
 		"0,30,0,DtoD,memcpy_dtod",
 	}, "\n")
 
-	sum, err := verify.ParseNsysGPUTraceCSV(traceCSV, 10)
+	sum, err := qualify.ParseNsysGPUTraceCSV(traceCSV, 10)
 	if err != nil {
 		t.Fatalf("ParseNsysGPUTraceCSV with preamble: %v", err)
 	}
@@ -100,7 +100,7 @@ func TestParseNsys202531PreambleScanner(t *testing.T) {
 		"50.0,1000000,40,25000,25000,20000,30000,0,cudaEventSynchronize",
 		"50.0,1000000,80,12500,12500,10000,15000,0,cudaGraphLaunch",
 	}, "\n")
-	if err := verify.ParseNsysAPISumCSV(apiCSV, sum, 10); err != nil {
+	if err := qualify.ParseNsysAPISumCSV(apiCSV, sum, 10); err != nil {
 		t.Fatalf("ParseNsysAPISumCSV with preamble: %v", err)
 	}
 	if sum.EventSyncCalls != 40 || sum.GraphLaunchCalls != 80 || sum.MicroGraphsPerStep != 8 {
@@ -118,7 +118,7 @@ func TestParseNsys202531PreambleScanner(t *testing.T) {
 		"50.0,1000000,1,1024,1024,1024,1024,0,[CUDA memcpy HtoD]",
 		"50.0,1000000,1,512,512,512,512,0,[CUDA memcpy DtoD]",
 	}, "\n")
-	if err := verify.ParseNsysMemSizeCSV(memCSV, sum); err != nil {
+	if err := qualify.ParseNsysMemSizeCSV(memCSV, sum); err != nil {
 		t.Fatalf("ParseNsysMemSizeCSV with preamble: %v", err)
 	}
 	if sum.MemSizeBytes["[CUDA memcpy HtoD]"] != 1024*1024 || sum.MemSizeBytes["[CUDA memcpy DtoD]"] != 512*1024 {
@@ -140,9 +140,9 @@ func TestParseNsysMemSizeUnits(t *testing.T) {
 		{name: "gb", header: "Operation,Total (GB)", value: "1", want: 1024 * 1024 * 1024},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			sum := &verify.NsysSummary{}
+			sum := &qualify.NsysSummary{}
 			csv := tc.header + "\n[CUDA memcpy HtoD]," + tc.value
-			if err := verify.ParseNsysMemSizeCSV(csv, sum); err != nil {
+			if err := qualify.ParseNsysMemSizeCSV(csv, sum); err != nil {
 				t.Fatalf("ParseNsysMemSizeCSV: %v", err)
 			}
 			if got := sum.MemSizeBytes["[CUDA memcpy HtoD]"]; got != tc.want {

@@ -1,9 +1,10 @@
-package verify
+package qualify
 
 import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -29,6 +30,11 @@ type RunOptions struct {
 	OutDir       string
 	ProxyBaseURL string
 	DryRun       bool
+	// VMBinPath is the remote staged kgrun-vm path for `bench-suite`.
+	// Empty discovers the staged /tmp/kgrun/bin/kgrun-vm-<sha256> binary;
+	// when none is staged the bench falls back to localBenchPython (held
+	// until the PR-4a live A/B gate passes).
+	VMBinPath string
 }
 
 type RunDeps struct {
@@ -184,7 +190,6 @@ func Run(ctx context.Context, deps RunDeps, opts RunOptions) (*VerifyResult, err
 	payload, _ := json.Marshal(map[string]any{
 		"cold_prompt": strings.Join(fx.DiffSegments, "\n\n"), "tool_cases": fx.ToolCases, "soak_turns": fx.SoakTurns,
 	})
-	pyCmd := "import io, sys\nsys.stdin = io.StringIO(" + quotePythonString(string(payload)) + ")\n" + localBenchPython
 	_, _ = deps.JWS.ExecShell(ctx, deps.KernelID, vramSamplerStartScript, 15*time.Second)
 	samplerStopped := false
 	stopSampler := func() {
@@ -198,9 +203,21 @@ func Run(ctx context.Context, deps RunDeps, opts RunOptions) (*VerifyResult, err
 	}
 	defer stopSampler()
 
-	execRes, err := deps.JWS.ExecPython(ctx, deps.KernelID, pyCmd, 10*time.Minute)
-	if err != nil {
-		return nil, fmt.Errorf("live localhost bench failed: %w", err)
+	// Bench via staged `kgrun-vm bench-suite` (same JSON config on stdin,
+	// same JSON result) when a staged binary is present; otherwise fall
+	// back to localBenchPython. localBenchPython is HELD until the PR-4a
+	// live T4x2 A/B gate (<=5% / <=50ms) passes — do not delete it yet.
+	benchStdout, usedVM, berr := runRemoteBenchSuite(ctx, deps.JWS, deps.KernelID, payload, opts.VMBinPath)
+	if berr != nil {
+		return nil, fmt.Errorf("kgrun-vm bench-suite: %w", berr)
+	}
+	if !usedVM {
+		pyCmd := "import io, sys\nsys.stdin = io.StringIO(" + quotePythonString(string(payload)) + ")\n" + localBenchPython
+		execRes, err := deps.JWS.ExecPython(ctx, deps.KernelID, pyCmd, 10*time.Minute)
+		if err != nil {
+			return nil, fmt.Errorf("live localhost bench failed: %w", err)
+		}
+		benchStdout = execRes.Stdout
 	}
 	var bench struct {
 		Cold struct {
@@ -218,7 +235,7 @@ func Run(ctx context.Context, deps RunDeps, opts RunOptions) (*VerifyResult, err
 		SoakHTTPErr int            `json:"soak_http_err"`
 		SoakTimeout int            `json:"soak_timeout"`
 	}
-	if jerr := json.Unmarshal([]byte(lastJSONLine(execRes.Stdout)), &bench); jerr != nil {
+	if jerr := json.Unmarshal([]byte(lastJSONLine(benchStdout)), &bench); jerr != nil {
 		return nil, fmt.Errorf("parse localhost bench JSON: %w", jerr)
 	}
 
@@ -280,6 +297,62 @@ func Run(ctx context.Context, deps RunDeps, opts RunOptions) (*VerifyResult, err
 		}
 	}
 	return res, nil
+}
+
+const (
+	benchSuiteUsedMarker        = "__KGRUN_BENCH_SUITE_USED__"
+	benchSuiteUnavailableMarker = "__KGRUN_BENCH_SUITE_UNAVAILABLE__"
+)
+
+// runRemoteBenchSuite runs `"$KGRUN_VM_BIN" bench-suite` on the VM with the
+// bench JSON config on stdin, expecting the same JSON result shape
+// localBenchPython prints. usedVM=false means no staged binary was found
+// (caller falls back to localBenchPython, held until the PR-4a A/B gate);
+// a staged binary that fails or exits nonzero is an error, not a silent
+// fallback, so the gate cannot pass vacuously.
+func benchSuiteScript(payload []byte, vmBinPath string) string {
+	return fmt.Sprintf("bin=%s; if [ -z \"$bin\" ]; then bin=$(ls /tmp/kgrun/bin/kgrun-vm-* 2>/dev/null | head -n1); fi\n"+
+		"if [ -z \"$bin\" ] || [ ! -x \"$bin\" ]; then echo %s; exit 0; fi\n"+
+		"echo %s\n"+
+		"printf '%%s' %s | base64 -d | \"$bin\" bench-suite\n",
+		shellQuote(vmBinPath), benchSuiteUnavailableMarker, benchSuiteUsedMarker,
+		shellQuote(base64.StdEncoding.EncodeToString(payload)))
+}
+
+// parseBenchSuiteResult classifies probe output: used=false means fall back
+// to localBenchPython (unavailable marker, or neither marker when the
+// probe script did not run as bash). The USED marker is echoed by the
+// script itself before invoking the binary, so a staged-binary failure
+// (nonzero exit) is an error rather than a silent fallback.
+func parseBenchSuiteResult(stdout string, exitCode int, stderr string) (bool, error) {
+	if strings.Contains(stdout, benchSuiteUnavailableMarker) {
+		return false, nil
+	}
+	if !strings.Contains(stdout, benchSuiteUsedMarker) {
+		return false, nil
+	}
+	if exitCode != 0 {
+		return true, fmt.Errorf("bench-suite exited %d: %s", exitCode, strings.TrimSpace(stderr))
+	}
+	return true, nil
+}
+
+func runRemoteBenchSuite(ctx context.Context, client *jws.Client, kernelID string, payload []byte, vmBinPath string) (string, bool, error) {
+	if client == nil {
+		return "", false, nil
+	}
+	res, err := client.ExecShell(ctx, kernelID, benchSuiteScript(payload, vmBinPath), 10*time.Minute)
+	if err != nil {
+		return "", false, err
+	}
+	if res == nil {
+		return "", false, fmt.Errorf("nil bench-suite result")
+	}
+	used, perr := parseBenchSuiteResult(res.Stdout, res.ExitCode, res.Stderr)
+	if perr != nil {
+		return res.Stdout, used, perr
+	}
+	return res.Stdout, used, nil
 }
 
 func runProxyE2E(ctx context.Context, hc *http.Client, baseURL string, localhostTTFTMS float64) PiE2EGate {
