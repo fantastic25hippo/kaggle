@@ -114,7 +114,7 @@ func fakeSMIStarter(counter *atomic.Int32) smiStarter {
 	return func() (func() string, error) {
 		n := counter.Add(1)
 		return func() string {
-			return fmt.Sprintf("SMI-SAMPLE-%d\n80, 5000\n", n)
+			return fmt.Sprintf("SMI-SAMPLE-%d\n1020, 5000, 69.5, Active\n", n)
 		}, nil
 	}
 }
@@ -252,6 +252,14 @@ func TestBenchSuiteColdFailureFatal(t *testing.T) {
 	code := runBenchSuite([]string{"--base-url", srv.URL}, strings.NewReader(`{"cold_prompt":"x"}`), &out, &errb)
 	if code != 1 {
 		t.Fatalf("CLI cold failure exit=%d, want 1 (stderr=%s)", code, errb.String())
+	}
+}
+
+func TestBenchSMIArgsMatchPythonQuery(t *testing.T) {
+	// collect.ParseSMIWindow expects exactly this 4-column output.
+	want := "nvidia-smi --query-gpu=clocks.current.sm,clocks.current.memory,power.draw,clocks_event_reasons.sw_power_cap --format=csv,noheader,nounits -lms 250"
+	if got := strings.Join(benchSMIArgs, " "); got != want {
+		t.Fatalf("benchSMIArgs = %q, want %q", got, want)
 	}
 }
 

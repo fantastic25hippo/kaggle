@@ -26,8 +26,12 @@ import (
 // Requests stream (SSE); a plain JSON response is also accepted.
 const defaultBenchBaseURL = "http://127.0.0.1:8080"
 
+// benchSMIArgs matches localBenchPython's smi command exactly (PR-4a
+// integration alignment): collect.ParseSMIWindow expects the 4-column
+// clocks/power-cap output, so the utilization/memory query would
+// silently yield nil prefill/decode windows.
 var benchSMIArgs = []string{
-	"nvidia-smi", "--query-gpu=utilization.gpu,memory.used",
+	"nvidia-smi", "--query-gpu=clocks.current.sm,clocks.current.memory,power.draw,clocks_event_reasons.sw_power_cap",
 	"--format=csv,noheader,nounits", "-lms", "250",
 }
 
