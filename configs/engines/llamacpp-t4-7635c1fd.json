@@ -19,8 +19,8 @@
   },
   "artifacts": {
     "kaggle_dataset": "zainzulu/kgrun-engine-t4",
-    "kaggle_input_path": "datasets/zainzulu/kgrun-engine-t4/llama-server-t4-sm_75-cu130-7635c1fd.tar.gz",
-    "kaggle_binary_path": "datasets/zainzulu/kgrun-engine-t4/llama-server",
+    "kaggle_input_path": "",
+    "kaggle_binary_path": "datasets/zainzulu/kgrun-engine-t4/llama-server-t4-sm_75-cu130-7635c1fd/llama-server",
     "hf_url": "",
     "archive_sha256": "f9496ae8a76b04bd7bf799e5073b266fafb7b6fafe4de6d41145920c7fea8acc",
     "binary_sha256": "b4a8feae0d65c21517e0137d43bb39de79f5c22b18028ebe2245dc90acea88c9"

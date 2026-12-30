@@ -238,8 +238,8 @@ func TestKgrunPR4VerifyFakeE2E(t *testing.T) {
 			return "0, Tesla T4, 580.178.04, 0000:00:04.0, 3, 16, Disabled, 70.00, 1590, 5001, 1590, 5001, 45, 0x0, Not Active, Not Active\n" + marker + "0\n", "", 0
 		case strings.Contains(code, "cudaDeviceCanAccessPeer"):
 			return `{"p2p_matrix":[[true,true],[true,true]],"rlimit_memlock_bytes":67108864,"cuda_pinned_max_mib":128}` + "\n", "", 0
-		case strings.Contains(code, "127.0.0.1:8080"):
-			return string(localBenchJSON) + "\n", "", 0
+		case strings.Contains(script, "bench-suite"):
+			return "__KGRUN_BENCH_SUITE_USED__\n" + string(localBenchJSON) + "\n" + marker + "0\n", "", 0
 		default:
 			return marker + "0\n", "", 0
 		}
@@ -398,8 +398,8 @@ func TestKgrunPR4VerifyLiveZeroVRAMSamplesFailsAndStopsSampler(t *testing.T) {
 			return "0, Tesla T4, 580.178.04, 0000:00:04.0, 3, 16, Disabled, 70.00, 1590, 5001, 1590, 5001, 45, 0x0, Not Active, Not Active\n" + marker + "0\n", "", 0
 		case strings.Contains(code, "cudaDeviceCanAccessPeer"):
 			return `{"p2p_matrix":[[true,true],[true,true]],"rlimit_memlock_bytes":67108864}` + "\n", "", 0
-		case strings.Contains(code, "127.0.0.1:8080"):
-			return localBenchJSON + "\n", "", 0
+		case strings.Contains(script, "bench-suite"):
+			return "__KGRUN_BENCH_SUITE_USED__\n" + localBenchJSON + "\n" + marker + "0\n", "", 0
 		default:
 			return marker + "0\n", "", 0
 		}
