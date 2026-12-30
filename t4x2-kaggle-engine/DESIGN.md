@@ -43,4 +43,4 @@ Spillable-set invariant: cold pool is routed experts only; trunk, shared/latent/
 
 ## 4. Gates & Guardrails
 
-`scripts/doc_lint.sh` enforces byte cap `<= 8,192 B`, Rule-4 labels, zero ephemeral `/tmp/<path>` citations, zero stale phrases, and exact `t4x2.json` / generated-header numeric parity. `scripts/check_no_legacy_paging_hooks.sh` pre-lands the Phase 3 deletion guard for legacy `v0` hooks. Oracles live in `t4x2-kaggle-engine/oracles/*.json`; parity/teardown gates bind to `configs/hardware/t4x2.json`.
+`tests/doc_lint_test.go` (`TestDesignDocLint`) enforces byte cap `<= 8,192 B`, Rule-4 labels, zero ephemeral `/tmp/<path>` citations, zero stale phrases, and exact `t4x2.json` / generated-header numeric parity. `tests/engine_hygiene_test.go` (`TestNoLegacyPagingHooks`) pre-lands the Phase 3 deletion guard for legacy `v0` hooks. Oracles live in `t4x2-kaggle-engine/oracles/*.json`; parity/teardown gates bind to `configs/hardware/t4x2.json`.

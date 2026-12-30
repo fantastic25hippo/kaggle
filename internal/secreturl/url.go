@@ -17,6 +17,10 @@ import (
 	"time"
 )
 
+// ErrMissingEnvVar is returned by Load when neither the environment nor
+// stdin supplies a Kaggle Jupyter URL.
+var ErrMissingEnvVar = errors.New("missing " + EnvVar)
+
 const (
 	EnvVar             = "KAGGLE_JUPYTER_URL"
 	UserAgent          = "Mozilla/5.0"
@@ -122,7 +126,7 @@ func Load(args []string, stdin io.Reader) (*SecretURL, error) {
 			return Parse(s)
 		}
 	}
-	return nil, errors.New("missing " + EnvVar)
+	return nil, ErrMissingEnvVar
 }
 func RuntimeURLPath() string {
 	return cmp.Or(os.Getenv("KGRUN_URL_FILE"), map[bool]string{true: filepath.Join(os.Getenv("XDG_RUNTIME_DIR"), "kgrun.url")}[os.Getenv("XDG_RUNTIME_DIR") != ""])

@@ -1,4 +1,4 @@
-.PHONY: install install-pi-provider install-t3-rule test
+.PHONY: install install-pi-provider test
 
 PREFIX ?= $(HOME)/.local
 BIN_DIR ?= $(PREFIX)/bin
@@ -11,11 +11,8 @@ install:
 	test -x "$(KGRUN_BIN)"
 	("$(KGRUN_BIN)" 2>&1 || true) | grep -q "kgrun"
 
-install-pi-provider:
-	./scripts/install-pi-provider.sh
-
-install-t3-rule:
-	./scripts/install-t3-rule.sh
+install-pi-provider: install
+	"$(KGRUN_BIN)" models sync-pi
 
 test:
 	go test -race ./... && go vet ./...

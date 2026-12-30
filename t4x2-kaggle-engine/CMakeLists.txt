@@ -102,17 +102,6 @@ if(TARGET t4x2_runtime AND TARGET t4x2_models)
             --obs-dir "${CMAKE_CURRENT_BINARY_DIR}/ctest_obs_plan_qwen35moe")
 endif()
 
-find_program(T4X2_BASH_PROGRAM bash)
-if(T4X2_BASH_PROGRAM AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_doc_lint.sh")
-  add_test(NAME test_doc_lint
-    COMMAND "${T4X2_BASH_PROGRAM}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_doc_lint.sh")
-endif()
-
-if(T4X2_BASH_PROGRAM AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_check_no_legacy_paging_hooks.sh")
-  add_test(NAME test_check_no_legacy_paging_hooks
-    COMMAND "${T4X2_BASH_PROGRAM}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_check_no_legacy_paging_hooks.sh")
-endif()
-
 find_program(T4X2_PYTHON3 python3)
 if(T4X2_PYTHON3 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_verify_e2e.py")
   add_test(NAME test_verify_e2e

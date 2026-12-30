@@ -18,21 +18,13 @@ jobs:
           python-version: '3.11'
       - name: Install build tools
         run: sudo apt-get update && sudo apt-get install -y cmake ninja-build
-      - name: Go tests and repo hygiene
-        run: go test ./...
       - name: CMake build and CTest
         run: |
           cmake -S t4x2-kaggle-engine -B t4x2-kaggle-engine/build -G Ninja -DT4X2_ENABLE_CUDA=OFF
           cmake --build t4x2-kaggle-engine/build
           ctest --test-dir t4x2-kaggle-engine/build --output-on-failure
-      - name: Design doc lint
-        run: bash t4x2-kaggle-engine/scripts/doc_lint.sh
-      - name: Design doc lint negative fixtures
-        run: bash t4x2-kaggle-engine/scripts/test_doc_lint.sh
-      - name: Legacy paging hooks guard
-        run: bash t4x2-kaggle-engine/scripts/check_no_legacy_paging_hooks.sh
-      - name: Legacy paging hooks negative fixtures
-        run: bash t4x2-kaggle-engine/scripts/test_check_no_legacy_paging_hooks.sh
+      - name: Go tests and repo hygiene
+        run: go test -race -count=1 ./... && go vet ./...
       - name: Fail-closed receipt verifier tests
         run: python3 -m unittest t4x2-kaggle-engine/scripts/test_verify_e2e.py
       - name: Receipt schema lint

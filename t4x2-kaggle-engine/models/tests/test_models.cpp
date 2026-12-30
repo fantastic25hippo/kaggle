@@ -403,7 +403,7 @@ void test_tiny_gguf_meta() {
     while (buf.size() % kAlignment != 0) buf.push_back('\0');
     buf.append(512, '\0'); // dummy data section
 
-    const std::filesystem::path path = "/tmp/opencode/t4x2_tiny_meta_test.gguf";
+    const std::filesystem::path path = std::filesystem::temp_directory_path() / "t4x2_tiny_meta_test.gguf";
     {
         std::ofstream out(path, std::ios::binary | std::ios::trunc);
         check(static_cast<bool>(out), "tiny-gguf: temp file opens");

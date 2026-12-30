@@ -2,22 +2,19 @@
 
 Model-agnostic `T4 x2` inference control plane and measurements for Kaggle (companion to Colab).
 
-Docs: [KAGGLE_DISCOVERY_LOG.md](KAGGLE_DISCOVERY_LOG.md) · [AGENTS.md](AGENTS.md) · [2026-12-24-discovery.md](2026-12-24-discovery.md) · [kaggle_reliability.csv](kaggle_reliability.csv) · [docs/pi-t3-workflow.md](docs/pi-t3-workflow.md) · [docs/t4x2-hardware.md](docs/t4x2-hardware.md)
+Docs: [KAGGLE_DISCOVERY_LOG.md](KAGGLE_DISCOVERY_LOG.md) · [AGENTS.md](AGENTS.md) · [2026-12-24-discovery.md](2026-12-24-discovery.md) · [kaggle_reliability.csv](kaggle_reliability.csv) · [docs/t4x2-hardware.md](docs/t4x2-hardware.md)
 
-## Repo Map
+Packages: cmd/kgrun · internal/collect · internal/config · internal/jws · internal/keepalive · internal/plan · internal/probe · internal/proxy · internal/secreturl · internal/supervisor · internal/verify (pure-data model/engine/hardware configs in [configs/](configs/)).
 
-| Path | Role |
-| --- | --- |
-| [cmd/kgrun/](cmd/kgrun/) | Go stdlib CLI control plane (`up`, `stop`, `serve`, `verify`, `save-url`, run logs) |
-| [configs/](configs/) | Pure-data v2 configs (`defaults.json`, `hardware/`, `engines/`, `suites/`, `models/`) |
-| [internal/collect/](internal/collect/) | Host, cgroup, `nvidia-smi`, `dmon`, `ctypes` P2P, and `boot.json`/`gpu.json` collectors |
-| [internal/config/](internal/config/) | v2 config loader, strict validation, ToS/arch checks, and Pi provider export |
-| [internal/jws/](internal/jws/) | Kaggle Jupyter REST + WebSocket execution client |
-| [internal/keepalive/](internal/keepalive/) | Background session keepalive loop |
-| [internal/plan/](internal/plan/) | Deterministic `RunPlan` compiler and `plan_sha256` hashing |
-| [internal/probe/](internal/probe/) | Remote endpoint health and boot-state probes |
-| [internal/proxy/](internal/proxy/) | Loopback OpenAI-compatible HTTP proxy with SSE keepalives |
-| [internal/remoteboot/](internal/remoteboot/) | Remote bootstrap orchestration and health wait |
-| [internal/secreturl/](internal/secreturl/) | Secret URL parsing, redaction, stdin/runtime-file IO, loopback guard |
-| [internal/supervisor/](internal/supervisor/) | Remote staging (`supervisor.sh`), plan-hash reuse/start, and stderr tail fetch |
-| [internal/verify/](internal/verify/) | Live suite gates (tool-call parity, soak, VRAM headroom, `nsys` summary) |
+## Install & sync Pi
+
+`make install` builds `kgrun` into `$(PREFIX)/bin` (default `~/.local/bin`); `make install-pi-provider` builds it and runs `kgrun models sync-pi`.
+
+`kgrun models sync-pi` merges the opt-in provider exported from [configs/](configs/) into Pi's `models.json` without changing Pi defaults: by default `~/.pi/agent/models.json` plus every Pi profile (`PI_CODING_AGENT_DIR/models.json`) referenced by the read-only T3 settings file (`${T3_SETTINGS_FILE:-~/.t3/userdata/settings.json}`), preserving all other providers/keys, with a `models.json.bak.<UTC>` backup only when a file changes (repeat runs are no-ops). Flags: `--models-file <path>`/`$PI_MODELS_FILE` (single explicit target, disables T3 auto-registration), `--pi-dir <dir>`, `--model <id>`, `--ctx <n>`, `--max-tokens <n>`, `--kv-type f16`, `--include-archived`, `--configs-dir <dir>`, `--dry-run`, `--print-only`. `kgrun models export-pi` prints the provider JSON to stdout.
+
+## Kaggle GPU AGENTS rule (opt-in, manual)
+
+No installer script: paste the sentinel-fenced block (`<!-- kgrun-kaggle-rule:start -->` … `<!-- kgrun-kaggle-rule:end -->`) into `${XDG_CONFIG_HOME:-~/.config}/opencode/AGENTS.md`:
+
+> Trigger only on a pasted Kaggle Jupyter proxy URL, "Kaggle GPU is up", or an explicit `kaggle/<model-id>` request; never change default models/providers, and never put Kaggle URLs/tokens in argv, files, logs, or commits.
+> Sync Pi first (`make install-pi-provider` or `kgrun models sync-pi --model <id> --ctx <n>`), then boot with `kgrun up --from-clipboard --model <id>` and refresh T3 discovery. All hardware/engine/model parameters come from [configs/](configs/); never hardcode model IDs, split modes, or context sizes.
