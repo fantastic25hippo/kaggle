@@ -15,8 +15,8 @@ import (
 	"time"
 
 	"github.com/fantastic25hippo/kaggle/internal/jws"
+	"github.com/fantastic25hippo/kaggle/internal/qualify"
 	"github.com/fantastic25hippo/kaggle/internal/secreturl"
-	"github.com/fantastic25hippo/kaggle/internal/verify"
 )
 
 const (
@@ -381,6 +381,7 @@ func runVerify(fullArgs, args []string) int {
 	dryRun := fs.Bool("dry-run", false, "validate configs and fixture with zero GPU/network spend")
 	outDir := fs.String("out", "", "directory to write boot.json, gpu.json, workload.json")
 	proxyURL := fs.String("proxy-url", "http://127.0.0.1:18080", "loopback proxy base URL for Pi E2E")
+	vmBin := fs.String("vm-bin", "", "remote staged kgrun-vm path for bench-suite (empty discovers /tmp/kgrun/bin/kgrun-vm-*)")
 	_ = fs.Bool("json", true, "output JSON")
 	if err := fs.Parse(args); err != nil || fs.NArg() > 0 {
 		return die(2, "usage: kgrun verify [--suite id] [--model id] [--engine id] [--hardware id] [--configs-dir configs] [--nsys auto|on|off] [--dry-run] [--out dir] [--proxy-url http://127.0.0.1:18080] [--json]")
@@ -391,12 +392,12 @@ func runVerify(fullArgs, args []string) int {
 	if *nsysMode != "auto" && *nsysMode != "on" && *nsysMode != "off" {
 		return die(2, "invalid --nsys mode (expected auto|on|off)")
 	}
-	opts := verify.RunOptions{
+	opts := qualify.RunOptions{
 		SuiteID: *suiteID, HardwareID: *hwID, EngineID: *engineID, ModelID: *modelID,
-		ConfigsDir: *configsDir, NsysMode: *nsysMode, OutDir: *outDir, ProxyBaseURL: *proxyURL, DryRun: *dryRun,
+		ConfigsDir: *configsDir, NsysMode: *nsysMode, OutDir: *outDir, ProxyBaseURL: *proxyURL, DryRun: *dryRun, VMBinPath: *vmBin,
 	}
 	if *dryRun {
-		res, err := verify.Run(context.Background(), verify.RunDeps{}, opts)
+		res, err := qualify.Run(context.Background(), qualify.RunDeps{}, opts)
 		if err != nil {
 			return die(1, err)
 		}
@@ -417,7 +418,7 @@ func runVerify(fullArgs, args []string) int {
 	if err != nil {
 		return die(1, secret.ScrubError(err))
 	}
-	res, err := verify.Run(ctx, verify.RunDeps{JWS: jc, KernelID: kid, HTTPClient: &http.Client{Timeout: 2 * time.Minute}}, opts)
+	res, err := qualify.Run(ctx, qualify.RunDeps{JWS: jc, KernelID: kid, HTTPClient: &http.Client{Timeout: 2 * time.Minute}}, opts)
 	if err != nil {
 		return die(1, secret.ScrubError(err))
 	}

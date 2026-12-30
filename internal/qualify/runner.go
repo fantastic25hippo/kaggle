@@ -1,9 +1,10 @@
-package verify
+package qualify
 
 import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -29,6 +30,11 @@ type RunOptions struct {
 	OutDir       string
 	ProxyBaseURL string
 	DryRun       bool
+	// VMBinPath is the remote staged kgrun-vm path for `bench-suite`.
+	// Empty discovers the staged /tmp/kgrun/bin/kgrun-vm-<sha256> binary;
+	// when none is staged the live bench fails closed (the Python
+	// localBenchPython was deleted after the PR-4a live A/B gate).
+	VMBinPath string
 }
 
 type RunDeps struct {
@@ -42,33 +48,6 @@ type VerifyResult struct {
 	GPU      *collect.GPUArtifact  `json:"gpu"`
 	Workload *WorkloadArtifact     `json:"workload"`
 }
-
-// localBenchPython is strictly <= 25 lines for TestRepoHygiene.
-const localBenchPython = `import json, subprocess, sys, time, urllib.request, urllib.error
-base = "http://127.0.0.1:8080"; smi = ["nvidia-smi", "--query-gpu=clocks.current.sm,clocks.current.memory,power.draw,clocks_event_reasons.sw_power_cap", "--format=csv,noheader,nounits", "-lms", "250"]
-def stop_smi(p):
-    try: p.terminate(); return p.communicate(timeout=2)[0].decode(errors="replace")
-    except Exception:
-        try: p.kill(); return p.communicate(timeout=1)[0].decode(errors="replace")
-        except Exception: return ""
-def post(path, body, sample=False):
-    p = None
-    try:
-        try: p = subprocess.Popen(smi, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) if sample else None
-        except Exception: p = None
-        req = urllib.request.Request(base + path, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"}); t0 = time.monotonic()
-        with urllib.request.urlopen(req, timeout=120) as r: return json.loads(r.read().decode()), (time.monotonic() - t0) * 1000.0, stop_smi(p)
-    except Exception: stop_smi(p); raise
-payload = json.loads(sys.stdin.read()); out = {"cold": {}, "warm": {}, "prefill_smi": "", "decode_smi": "", "tools": [], "soak_ok": 0, "soak_http_err": 0, "soak_timeout": 0}; hist = []
-d, ms, out["prefill_smi"] = post("/v1/chat/completions", {"messages": [{"role": "user", "content": payload["cold_prompt"]}], "max_tokens": 32, "temperature": 0, "cache_prompt": False}, True); out["cold"] = {"ms": ms, "timings": d.get("timings", {})}; d, ms, out["decode_smi"] = post("/v1/chat/completions", {"messages": [{"role": "user", "content": payload["cold_prompt"]}], "max_tokens": 32, "temperature": 0, "cache_prompt": True}, True); out["warm"] = {"ms": ms, "timings": d.get("timings", {})}
-for tc in payload.get("tool_cases", []):
-    d, _, _ = post("/v1/chat/completions", {"messages": [{"role": "user", "content": tc["prompt"]}], "tools": tc["tools"], "max_tokens": 512, "temperature": 0}); ch = (d.get("choices") or [{}])[0]; msg = ch.get("message") or {}; out["tools"].append({"finish_reason": ch.get("finish_reason", ""), "tool_calls": [{"name": t["function"]["name"], "arguments": t["function"]["arguments"]} for t in (msg.get("tool_calls") or []) if "function" in t]})
-for turn in payload.get("soak_turns", []):
-    hist.append({"role": "user", "content": turn})
-    try: d, _, _ = post("/v1/chat/completions", {"messages": hist, "max_tokens": 64, "temperature": 0}); hist.append({"role": "assistant", "content": (d.get("choices") or [{}])[0].get("message", {}).get("content", "")}); out["soak_ok"] += 1
-    except (TimeoutError, urllib.error.URLError) as e: hist.pop(); out["soak_timeout" if isinstance(e, TimeoutError) or isinstance(getattr(e, "reason", None), TimeoutError) else "soak_http_err"] += 1
-    except Exception: hist.pop(); out["soak_http_err"] += 1
-print(json.dumps(out))`
 
 // Run executes the verification suite in dry-run (0 GPU/network spend) or live mode.
 func Run(ctx context.Context, deps RunDeps, opts RunOptions) (*VerifyResult, error) {
@@ -184,7 +163,6 @@ func Run(ctx context.Context, deps RunDeps, opts RunOptions) (*VerifyResult, err
 	payload, _ := json.Marshal(map[string]any{
 		"cold_prompt": strings.Join(fx.DiffSegments, "\n\n"), "tool_cases": fx.ToolCases, "soak_turns": fx.SoakTurns,
 	})
-	pyCmd := "import io, sys\nsys.stdin = io.StringIO(" + quotePythonString(string(payload)) + ")\n" + localBenchPython
 	_, _ = deps.JWS.ExecShell(ctx, deps.KernelID, vramSamplerStartScript, 15*time.Second)
 	samplerStopped := false
 	stopSampler := func() {
@@ -198,9 +176,16 @@ func Run(ctx context.Context, deps RunDeps, opts RunOptions) (*VerifyResult, err
 	}
 	defer stopSampler()
 
-	execRes, err := deps.JWS.ExecPython(ctx, deps.KernelID, pyCmd, 10*time.Minute)
-	if err != nil {
-		return nil, fmt.Errorf("live localhost bench failed: %w", err)
+	// Bench via staged `kgrun-vm bench-suite` (same JSON config on stdin,
+	// same JSON result). The PR-4a live A/B gate passed (cold/warm ms
+	// within 2ms), so localBenchPython is deleted and a missing staged
+	// binary is a hard error instead of a Python fallback.
+	benchStdout, usedVM, berr := runRemoteBenchSuite(ctx, deps.JWS, deps.KernelID, payload, opts.VMBinPath)
+	if berr != nil {
+		return nil, fmt.Errorf("kgrun-vm bench-suite: %w", berr)
+	}
+	if !usedVM {
+		return nil, fmt.Errorf("kgrun-vm bench-suite binary not staged on VM (set RunOptions.VMBinPath or stage kgrun-vm first); refusing Python fallback")
 	}
 	var bench struct {
 		Cold struct {
@@ -218,7 +203,7 @@ func Run(ctx context.Context, deps RunDeps, opts RunOptions) (*VerifyResult, err
 		SoakHTTPErr int            `json:"soak_http_err"`
 		SoakTimeout int            `json:"soak_timeout"`
 	}
-	if jerr := json.Unmarshal([]byte(lastJSONLine(execRes.Stdout)), &bench); jerr != nil {
+	if jerr := json.Unmarshal([]byte(lastJSONLine(benchStdout)), &bench); jerr != nil {
 		return nil, fmt.Errorf("parse localhost bench JSON: %w", jerr)
 	}
 
@@ -280,6 +265,62 @@ func Run(ctx context.Context, deps RunDeps, opts RunOptions) (*VerifyResult, err
 		}
 	}
 	return res, nil
+}
+
+const (
+	benchSuiteUsedMarker        = "__KGRUN_BENCH_SUITE_USED__"
+	benchSuiteUnavailableMarker = "__KGRUN_BENCH_SUITE_UNAVAILABLE__"
+)
+
+// runRemoteBenchSuite runs `"$KGRUN_VM_BIN" bench-suite` on the VM with the
+// bench JSON config on stdin, expecting the bench JSON result shape.
+// usedVM=false means no staged binary was found (caller fails closed);
+// a staged binary that fails or exits nonzero is an error, not a silent
+// fallback, so the gate cannot pass vacuously.
+func benchSuiteScript(payload []byte, vmBinPath string) string {
+	return fmt.Sprintf("bin=%s; if [ -z \"$bin\" ]; then bin=$(ls /tmp/kgrun/bin/kgrun-vm-* 2>/dev/null | head -n1); fi\n"+
+		"if [ -z \"$bin\" ] || [ ! -x \"$bin\" ]; then echo %s; exit 0; fi\n"+
+		"echo %s\n"+
+		"printf '%%s' %s | base64 -d | \"$bin\" bench-suite\n",
+		shellQuote(vmBinPath), benchSuiteUnavailableMarker, benchSuiteUsedMarker,
+		shellQuote(base64.StdEncoding.EncodeToString(payload)))
+}
+
+// parseBenchSuiteResult classifies probe output: used=false means no
+// staged binary (unavailable marker, or neither marker when the probe
+// script did not run as bash); the caller then fails closed. The USED
+// marker is echoed by the
+// script itself before invoking the binary, so a staged-binary failure
+// (nonzero exit) is an error rather than a silent fallback.
+func parseBenchSuiteResult(stdout string, exitCode int, stderr string) (bool, error) {
+	if strings.Contains(stdout, benchSuiteUnavailableMarker) {
+		return false, nil
+	}
+	if !strings.Contains(stdout, benchSuiteUsedMarker) {
+		return false, nil
+	}
+	if exitCode != 0 {
+		return true, fmt.Errorf("bench-suite exited %d: %s", exitCode, strings.TrimSpace(stderr))
+	}
+	return true, nil
+}
+
+func runRemoteBenchSuite(ctx context.Context, client *jws.Client, kernelID string, payload []byte, vmBinPath string) (string, bool, error) {
+	if client == nil {
+		return "", false, nil
+	}
+	res, err := client.ExecShell(ctx, kernelID, benchSuiteScript(payload, vmBinPath), 10*time.Minute)
+	if err != nil {
+		return "", false, err
+	}
+	if res == nil {
+		return "", false, fmt.Errorf("nil bench-suite result")
+	}
+	used, perr := parseBenchSuiteResult(res.Stdout, res.ExitCode, res.Stderr)
+	if perr != nil {
+		return res.Stdout, used, perr
+	}
+	return res.Stdout, used, nil
 }
 
 func runProxyE2E(ctx context.Context, hc *http.Client, baseURL string, localhostTTFTMS float64) PiE2EGate {

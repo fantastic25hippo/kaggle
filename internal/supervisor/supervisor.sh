@@ -147,6 +147,7 @@ resolve_engine() {
       cp "$in_bin" "$cached_bin" || fail_boot "engine binary copy failed"
       chmod +x "$cached_bin" || fail_boot "engine binary chmod failed"
     fi
+    cp "$(dirname "$in_bin")"/*.so* "${CACHE_DIR}/engine/" 2>/dev/null || true; for so in "${CACHE_DIR}/engine"/*.so.*.*; do [[ -s "$so" ]] || continue; ln -sf "$(basename "$so")" "${so%.*.*}"; ln -sf "$(basename "$so")" "${so%.so.*}.so"; done
     verify_sha256 "$cached_bin" "${ENGINE_BINARY_SHA256:-}" || fail_boot "engine binary sha256 mismatch"
     ENGINE_SOURCE="kaggle_input"
     ENGINE_BIN="$cached_bin"
