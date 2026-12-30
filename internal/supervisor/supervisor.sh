@@ -262,7 +262,7 @@ if (( DMON_PID > 0 )); then
   [[ -z "$DMON_STARTTIME" ]] && DMON_PID=0
 fi
 write_boot_json "STARTING"
-health_ok() { if [[ -n "${KGRUN_VM_BIN:-}" && -x "$KGRUN_VM_BIN" ]]; then "$KGRUN_VM_BIN" health-check "http://127.0.0.1:${ENGINE_PORT}${HEALTH_PATH}"; else curl -fsS --max-time 2 "http://127.0.0.1:${ENGINE_PORT}${HEALTH_PATH}" >/dev/null 2>&1; fi; }
+health_ok() { if [[ -n "${KGRUN_VM_BIN:-}" && -x "$KGRUN_VM_BIN" ]]; then "$KGRUN_VM_BIN" health-check "http://127.0.0.1:${ENGINE_PORT}${HEALTH_PATH}" "$PID"; else curl -fsS --max-time 2 "http://127.0.0.1:${ENGINE_PORT}${HEALTH_PATH}" >/dev/null 2>&1; fi; }
 deadline=$(( $(date +%s) + HEALTH_TIMEOUT_S ))
 while (( $(date +%s) < deadline )); do
   if ! kill -0 "$PID" 2>/dev/null; then
