@@ -19,8 +19,9 @@ func TestRepoHygiene(t *testing.T) {
 	t.Parallel()
 	root := repoRoot(t)
 
-	// Zero .py files (outside the engine verifier scripts) & per-file raw
-	// line ceiling for every .go file, test files included.
+	// Zero .py files repo-wide (zero carve-outs; PR-4b cutover after
+	// live T4x2 A/B parity) & per-file raw line ceiling for every
+	// .go file, test files included.
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -32,13 +33,6 @@ func TestRepoHygiene(t *testing.T) {
 			return nil
 		}
 		if strings.HasSuffix(path, ".py") {
-			// Scoped exception: the t4x2 engine's fail-closed verifier and its
-			// unit tests are Python by design (scripts/verify_e2e.py,
-			// scripts/test_verify_e2e.py). Zero .py everywhere else.
-			rel, _ := filepath.Rel(root, path)
-			if strings.HasPrefix(rel, "t4x2-kaggle-engine/scripts/") {
-				return nil
-			}
 			t.Fatalf("forbidden Python file: %s", path)
 		}
 		if strings.HasSuffix(path, ".go") {

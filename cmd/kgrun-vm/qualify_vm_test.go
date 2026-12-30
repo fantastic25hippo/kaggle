@@ -73,7 +73,8 @@ func TestParseCompletionShapes(t *testing.T) {
 		t.Fatalf("shape3 wrong: %+v err=%v", res3, err)
 	}
 
-	// Errors: missing logprob everywhere, missing timings, empty tokens.
+	// Errors: missing logprob everywhere, missing timings. Empty
+	// tokens list falls back to cp_ids (live 7635c1fd MEASURED).
 	bad := completionBody(nil, []any{map[string]any{"id": float64(1)}})
 	if _, err := parseCompletionResponse(bad); err == nil {
 		t.Fatal("missing logprob must error")
@@ -83,9 +84,10 @@ func TestParseCompletionShapes(t *testing.T) {
 	if _, err := parseCompletionResponse(bad2); err == nil {
 		t.Fatal("missing timings must error")
 	}
-	bad3 := completionBody([]any{}, []any{map[string]any{"id": float64(1), "logprob": -0.1}})
-	if _, err := parseCompletionResponse(bad3); err == nil {
-		t.Fatal("empty tokens must error")
+	emptyToks := completionBody([]any{}, []any{map[string]any{"id": float64(1), "logprob": -0.1}})
+	resE, err := parseCompletionResponse(emptyToks)
+	if err != nil || fmt.Sprint(resE.Tokens) != "[1]" || fmt.Sprint(resE.CpIDs) != "[1]" {
+		t.Fatalf("empty tokens must fall back to cp_ids: %+v err=%v", resE, err)
 	}
 }
 

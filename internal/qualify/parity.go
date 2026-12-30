@@ -191,6 +191,11 @@ func ParseCompletionResponse(body map[string]any) (CompletionResult, error) {
 			toks = append(toks, n)
 		}
 		res.Tokens = toks
+		if len(res.Tokens) == 0 {
+			// llama-server 7635c1fd returns "tokens": [] live
+			// (MEASURED PR-4b gate); generated ids are cp_ids.
+			res.Tokens = res.CpIDs
+		}
 	} else {
 		res.Tokens = res.CpIDs
 	}

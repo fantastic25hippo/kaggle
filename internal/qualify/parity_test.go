@@ -205,6 +205,17 @@ func TestParseTokensFallbackToCpIDs(t *testing.T) {
 	if _, err := qualify.ParseCompletionResponse(body2); err == nil {
 		t.Fatal("expected error for invalid tokens")
 	}
+	// Empty tokens list (live 7635c1fd always sends []) falls
+	// back to cp_ids, same as omitted.
+	body3 := completionBody([]int{5, 6}, []float64{-0.1, -0.2})
+	body3["tokens"] = []any{}
+	res3, err := qualify.ParseCompletionResponse(body3)
+	if err != nil {
+		t.Fatalf("parse empty tokens: %v", err)
+	}
+	if len(res3.Tokens) != 2 || res3.Tokens[0] != 5 || res3.Tokens[1] != 6 {
+		t.Fatalf("empty tokens should fall back to cp_ids, got %v", res3.Tokens)
+	}
 }
 
 type fakeCompleter struct {
