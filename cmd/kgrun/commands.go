@@ -103,8 +103,10 @@ func runExec(fullArgs, args []string) int {
 	timeout := fs.Duration("timeout", 60*time.Second, "command timeout")
 	asJSON := fs.Bool("json", false, "output JSON ExecResult")
 	fromStdin := fs.Bool("stdin", false, "read shell script from stdin")
-	if err := fs.Parse(args); err != nil || *timeout <= 0 {
-		return die(2, "usage: kgrun exec [--timeout 60s] [--json] [--stdin] [-- <cmd...>]")
+	detach := fs.Bool("detach", false, "run detached remotely (setsid) and drain output by byte offset")
+	remoteTimeout := fs.Duration("remote-timeout", 15*time.Minute, "mandatory remote timeout for --detach (must be > 0)")
+	if err := fs.Parse(args); err != nil || *timeout <= 0 || (*detach && *remoteTimeout <= 0) {
+		return die(2, "usage: kgrun exec [--timeout 60s] [--json] [--stdin] [--detach --remote-timeout 15m] [-- <cmd...>]")
 	}
 	var script string
 	if *fromStdin {
@@ -116,7 +118,7 @@ func runExec(fullArgs, args []string) int {
 	} else {
 		cmdArgs := fs.Args()
 		if len(cmdArgs) == 0 {
-			return die(2, "usage: kgrun exec [--timeout 60s] [--json] [--stdin] [-- <cmd...>]")
+			return die(2, "usage: kgrun exec [--timeout 60s] [--json] [--stdin] [--detach --remote-timeout 15m] [-- <cmd...>]")
 		}
 		script = strings.Join(cmdArgs, " ")
 	}
@@ -134,6 +136,9 @@ func runExec(fullArgs, args []string) int {
 	kid, err := jc.EnsureKernel(ctx)
 	if err != nil {
 		return die(1, secret.ScrubError(err))
+	}
+	if *detach {
+		return runExecDetached(ctx, jc, secret, kid, script, *remoteTimeout, *asJSON)
 	}
 	res, err := jc.ExecShell(ctx, kid, script, *timeout)
 	if err != nil {
