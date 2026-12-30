@@ -12,7 +12,10 @@ import (
 )
 
 // Detached execution (PR-2): the remote command runs under setsid behind a
-// mandatory `timeout --kill-after=10s <dur>`, with stdout+stderr appended to
+// mandatory `timeout --foreground --kill-after=10s <dur>` (--foreground keeps
+// the child in the setsid leader's process group so a PGID TERM reaches the
+// whole job; plain timeout would orphan it in its own PGID), with
+// stdout+stderr appended to
 // a remote log file and the exit code published atomically
 // (job.rc.tmp -> mv -> job.rc). The local side polls by byte offset using
 // one fresh ExecShell call (hence one fresh WebSocket dial) per poll/chunk,
@@ -253,7 +256,7 @@ func detachedLaunchScript(job *detachedJob, script string, remoteTimeout time.Du
 	return fmt.Sprintf(`mkdir -p %[1]s
 printf %%s '%[2]s' | base64 -d > %[1]s/job.sh
 rm -f %[1]s/job.log %[1]s/job.rc %[1]s/job.rc.tmp %[1]s/job.pid
-setsid bash -c 'timeout --kill-after=10s %[3]s bash %[1]s/job.sh >> %[1]s/job.log 2>&1; echo $? > %[1]s/job.rc.tmp; mv %[1]s/job.rc.tmp %[1]s/job.rc' >/dev/null 2>&1 &
+setsid bash -c 'timeout --foreground --kill-after=10s %[3]s bash %[1]s/job.sh >> %[1]s/job.log 2>&1; echo $? > %[1]s/job.rc.tmp; mv %[1]s/job.rc.tmp %[1]s/job.rc' >/dev/null 2>&1 &
 pid=$!
 echo $pid > %[1]s/job.pid
 echo $pid

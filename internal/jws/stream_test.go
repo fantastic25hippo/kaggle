@@ -139,7 +139,7 @@ func TestRunDetachedChunkedDrainFinalDrain(t *testing.T) {
 		t.Fatalf("res=%+v", res)
 	}
 	joined := f.joined()
-	if !strings.Contains(joined, "setsid") || !strings.Contains(joined, "timeout --kill-after=10s 90s") {
+	if !strings.Contains(joined, "setsid") || !strings.Contains(joined, "timeout --foreground --kill-after=10s 90s") {
 		t.Fatalf("launch missing setsid/timeout:\n%s", joined)
 	}
 	if !strings.Contains(joined, "job.rc.tmp") || !strings.Contains(joined, "mv ") {
