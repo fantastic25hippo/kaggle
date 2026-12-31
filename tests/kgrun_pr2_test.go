@@ -22,16 +22,18 @@ import (
 )
 
 type fakeJWSServer struct {
-	srv         *httptest.Server
-	secretURL   string
-	mu          sync.Mutex
-	kernelID    string
-	healthCode  int
-	kernelsCode int
-	modelsBody  string
-	interrupts  int
-	lastCode    string
-	handler     func(code string) (stdout, stderr string, delay time.Duration)
+	srv           *httptest.Server
+	secretURL     string
+	mu            sync.Mutex
+	kernelID      string
+	kernelDeleted bool
+	shutdownCalls int
+	healthCode    int
+	kernelsCode   int
+	modelsBody    string
+	interrupts    int
+	lastCode      string
+	handler       func(code string) (stdout, stderr string, delay time.Duration)
 }
 
 func newFakeJWSServer(t *testing.T, fn func(code string) (string, string, time.Duration)) *fakeJWSServer {
@@ -47,12 +49,34 @@ func newFakeJWSServer(t *testing.T, fn func(code string) (string, string, time.D
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/api/kernels") && r.Method == http.MethodGet:
 			f.mu.Lock()
-			kc, kid := f.kernelsCode, f.kernelID
+			kc, kid, del := f.kernelsCode, f.kernelID, f.kernelDeleted
 			f.mu.Unlock()
 			w.WriteHeader(kc)
 			if kc == http.StatusOK {
-				_, _ = fmt.Fprintf(w, `[{"id":%q,"name":"python3","execution_state":"idle"}]`, kid)
+				if del {
+					_, _ = w.Write([]byte(`[]`))
+				} else {
+					_, _ = fmt.Fprintf(w, `[{"id":%q,"name":"python3","execution_state":"idle"}]`, kid)
+				}
 			}
+		case strings.HasSuffix(r.URL.Path, "/api/kernels") && r.Method == http.MethodPost:
+			f.mu.Lock()
+			f.kernelDeleted = false
+			kid := f.kernelID
+			f.mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_, _ = fmt.Fprintf(w, `{"id":%q,"name":"python3","execution_state":"idle"}`, kid)
+		case strings.Contains(r.URL.Path, "/api/kernels/") && r.Method == http.MethodDelete:
+			f.mu.Lock()
+			f.kernelDeleted = true
+			f.mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+		case strings.HasSuffix(r.URL.Path, "/api/shutdown") && r.Method == http.MethodPost:
+			f.mu.Lock()
+			f.shutdownCalls++
+			f.mu.Unlock()
+			w.WriteHeader(http.StatusOK)
 		case strings.HasSuffix(r.URL.Path, "/interrupt") && r.Method == http.MethodPost:
 			f.mu.Lock()
 			f.interrupts++

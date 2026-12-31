@@ -88,10 +88,10 @@ func TestKgrunPR2StopStatusProbeAndModels(t *testing.T) {
 		t.Fatalf("probe 502 expected upstream_unavailable, got ec=%d out=%q", ec, out)
 	}
 
-	// status with local missing + remote boot/gpu
+	// status with local missing + remote boot/gpu exits 1 because local proxy is unhealthy
 	out, errOut, ec = runKgrunCmd(bin, urlFile, "", "status", "--pidfile", pidFile, "--json")
-	if ec != 0 || !strings.Contains(out, `"plan_sha256":"abc123"`) || !strings.Contains(out, `"p2p_0_to_1":true`) {
-		t.Fatalf("status failed ec=%d out=%q err=%q", ec, out, errOut)
+	if ec != 1 || !strings.Contains(out, `"plan_sha256":"abc123"`) || !strings.Contains(out, `"p2p_0_to_1":true`) || !strings.Contains(out, `"remote_kernels_count":1`) {
+		t.Fatalf("status expected ec=1 with remote boot/gpu, got ec=%d out=%q err=%q", ec, out, errOut)
 	}
 
 	// stop mismatch refusal (engine and dmon both mismatched)
@@ -103,13 +103,13 @@ func TestKgrunPR2StopStatusProbeAndModels(t *testing.T) {
 		t.Fatalf("stop mismatch expected refusal, got ec=%d out=%q", ec, out)
 	}
 
-	// stop valid with VRAM poll and --keep-proxy
+	// stop valid with VRAM poll, --keep-proxy, and full Jupyter REST teardown
 	stateMu.Lock()
 	mode = "valid_stop"
 	pollCount = 0
 	stateMu.Unlock()
 	out, errOut, ec = runKgrunCmd(bin, urlFile, "", "stop", "--keep-proxy", "--pidfile", pidFile, "--vram-timeout", "300ms")
-	if ec != 0 || !strings.Contains(out, `"stopped":true`) || !strings.Contains(out, `"kept_proxy":true`) || !strings.Contains(out, `"killed_engine":true`) || !strings.Contains(out, `"killed_dmon":true`) {
+	if ec != 0 || !strings.Contains(out, `"stopped":true`) || !strings.Contains(out, `"kept_proxy":true`) || !strings.Contains(out, `"killed_engine":true`) || !strings.Contains(out, `"killed_dmon":true`) || !strings.Contains(out, `"kernels_deleted":1`) || !strings.Contains(out, `"kernels_remaining":0`) || !strings.Contains(out, `"server_shutdown":true`) || !strings.Contains(out, `"kernel_kept":false`) {
 		t.Fatalf("stop valid failed ec=%d out=%q err=%q", ec, out, errOut)
 	}
 	assertNoLeak(t, "stop", out+errOut)

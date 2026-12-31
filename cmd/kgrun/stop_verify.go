@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"os"
 	"os/signal"
 	"strconv"
 	"strings"
@@ -47,22 +46,26 @@ type remoteBootFile struct {
 }
 
 type stopResult struct {
-	Stopped         bool   `json:"stopped"`
-	VRAMUsedMiB     []int  `json:"vram_used_mib,omitempty"`
-	HealthDown      bool   `json:"health_down"`
-	KeptProxy       bool   `json:"kept_proxy"`
-	KilledEngine    bool   `json:"killed_engine"`
-	KilledDmon      bool   `json:"killed_dmon"`
-	RefusedMismatch bool   `json:"refused_mismatch,omitempty"`
-	StoppedProxy    bool   `json:"stopped_proxy"`
-	Error           string `json:"error,omitempty"`
+	Stopped          bool   `json:"stopped"`
+	VRAMUsedMiB      []int  `json:"vram_used_mib,omitempty"`
+	HealthDown       bool   `json:"health_down"`
+	KeptProxy        bool   `json:"kept_proxy"`
+	KilledEngine     bool   `json:"killed_engine"`
+	KilledDmon       bool   `json:"killed_dmon"`
+	RefusedMismatch  bool   `json:"refused_mismatch,omitempty"`
+	StoppedProxy     bool   `json:"stopped_proxy"`
+	KernelsDeleted   int    `json:"kernels_deleted"`
+	KernelsRemaining int    `json:"kernels_remaining"`
+	ServerShutdown   bool   `json:"server_shutdown"`
+	KernelKept       bool   `json:"kernel_kept"`
+	Error            string `json:"error,omitempty"`
 }
 
 type stopOptions struct {
-	keepProxy, allowEmptyVRAM bool
-	timeout, vramTimeout      time.Duration
-	baselineMiB               int
-	pidPath                   string
+	keepProxy, keepKernel, allowEmptyVRAM bool
+	timeout, vramTimeout                  time.Duration
+	baselineMiB                           int
+	pidPath                               string
 }
 
 func posixSingleQuote(s string) string {
@@ -118,7 +121,7 @@ func executeStop(parent context.Context, secret *secreturl.SecretURL, opts stopO
 	defer cancel()
 	hc := secret.HTTPClient(nil, opts.timeout)
 	jc := jws.New(secret, hc)
-	out := stopResult{KeptProxy: opts.keepProxy}
+	out := stopResult{KeptProxy: opts.keepProxy, KernelKept: opts.keepKernel}
 	stopProxy := func() {
 		if !opts.keepProxy {
 			out.StoppedProxy, _ = stopLocalProxy(opts.pidPath)
@@ -222,7 +225,15 @@ func executeStop(parent context.Context, secret *secreturl.SecretURL, opts stopO
 		}
 	}
 	stopProxy()
-	out.Stopped = vramOK && out.HealthDown && !out.RefusedMismatch
+	kernelTeardownOK := true
+	if !opts.keepKernel {
+		if vramOK && out.HealthDown && !out.RefusedMismatch {
+			kernelTeardownOK = teardownJupyter(ctx, jc, secret, &out)
+		} else {
+			kernelTeardownOK = false
+		}
+	}
+	out.Stopped = vramOK && out.HealthDown && !out.RefusedMismatch && kernelTeardownOK
 	if !out.Stopped && out.Error == "" {
 		if out.RefusedMismatch {
 			out.Error = "refused to kill mismatched pid/starttime/cmdline"
@@ -233,9 +244,41 @@ func executeStop(parent context.Context, secret *secreturl.SecretURL, opts stopO
 	return out
 }
 
+func teardownJupyter(ctx context.Context, jc *jws.Client, secret *secreturl.SecretURL, out *stopResult) bool {
+	kernels, err := jc.ListKernels(ctx)
+	if err != nil {
+		out.Error = secret.ScrubError(err).Error()
+		return false
+	}
+	for _, k := range kernels {
+		if err := jc.DeleteKernel(ctx, k.ID); err != nil {
+			out.Error = secret.ScrubError(err).Error()
+			return false
+		}
+		out.KernelsDeleted++
+	}
+	remaining, err := jc.ListKernels(ctx)
+	if err != nil {
+		out.Error = secret.ScrubError(err).Error()
+		return false
+	}
+	out.KernelsRemaining = len(remaining)
+	if len(remaining) > 0 {
+		out.Error = fmt.Sprintf("%d jupyter kernel(s) still active after delete", len(remaining))
+		return false
+	}
+	if err := jc.ShutdownServer(ctx); err != nil {
+		out.Error = secret.ScrubError(err).Error()
+		return false
+	}
+	out.ServerShutdown = true
+	return true
+}
+
 func runStop(fullArgs, args []string) int {
 	fs := flag.NewFlagSet("stop", flag.ContinueOnError)
 	keepProxy := fs.Bool("keep-proxy", false, "keep local proxy running")
+	keepKernel := fs.Bool("keep-kernel", false, "keep Kaggle Jupyter kernel and server running")
 	timeout := fs.Duration("timeout", stopHardTimeoutCap, "overall stop timeout (capped at 30s)")
 	vramTO := fs.Duration("vram-timeout", 15*time.Second, "timeout waiting for VRAM baseline")
 	baseline := fs.Int("vram-baseline-mib", 256, "per-GPU VRAM baseline MiB")
@@ -243,7 +286,7 @@ func runStop(fullArgs, args []string) int {
 	allowEmptyVRAM := fs.Bool("allow-empty-vram", false, "allow empty nvidia-smi output (CPU/mock runs)")
 	_ = fs.Bool("json", true, "output JSON")
 	if err := fs.Parse(args); err != nil || fs.NArg() > 0 || *timeout <= 0 || *vramTO <= 0 || *baseline < 0 {
-		return die(2, "usage: kgrun stop [--keep-proxy] [--timeout 30s] [--vram-timeout 15s] [--vram-baseline-mib 256] [--allow-empty-vram] [--json]")
+		return die(2, "usage: kgrun stop [--keep-proxy] [--keep-kernel] [--timeout 30s] [--vram-timeout 15s] [--vram-baseline-mib 256] [--allow-empty-vram] [--json]")
 	}
 	*timeout = min(*timeout, stopHardTimeoutCap)
 	*vramTO = min(*vramTO, *timeout)
@@ -254,77 +297,11 @@ func runStop(fullArgs, args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	out := executeStop(ctx, secret, stopOptions{
-		keepProxy: *keepProxy, allowEmptyVRAM: *allowEmptyVRAM,
+		keepProxy: *keepProxy, keepKernel: *keepKernel, allowEmptyVRAM: *allowEmptyVRAM,
 		timeout: *timeout, vramTimeout: *vramTO, baselineMiB: *baseline, pidPath: *pidPath,
 	})
 	if err := writeJSON(out); err != nil || !out.Stopped {
 		return 1
-	}
-	return 0
-}
-
-type localProxyStatus struct {
-	PID     int    `json:"pid,omitempty"`
-	PIDFile string `json:"pidfile"`
-	Listen  string `json:"listen"`
-	Alive   bool   `json:"alive"`
-}
-
-type statusReport struct {
-	LocalProxy localProxyStatus `json:"local_proxy"`
-	RemoteBoot json.RawMessage  `json:"remote_boot,omitempty"`
-	RemoteGPU  json.RawMessage  `json:"remote_gpu,omitempty"`
-	RemoteErr  string           `json:"remote_error,omitempty"`
-}
-
-func runStatus(fullArgs, args []string) int {
-	fs := flag.NewFlagSet("status", flag.ContinueOnError)
-	pidPath := fs.String("pidfile", "/tmp/kgrun.pid", "local proxy pidfile")
-	listen := fs.String("listen", "127.0.0.1:18080", "local proxy listen address")
-	timeout := fs.Duration("timeout", 15*time.Second, "remote status timeout")
-	_ = fs.Bool("json", true, "output JSON")
-	if err := fs.Parse(args); err != nil || fs.NArg() > 0 || *timeout <= 0 {
-		return die(2, "usage: kgrun status [--pidfile path] [--listen addr] [--timeout 15s] [--json]")
-	}
-	rep := statusReport{LocalProxy: localProxyStatus{PIDFile: *pidPath, Listen: *listen}}
-	if b, err := os.ReadFile(*pidPath); err == nil {
-		if pid, pe := strconv.Atoi(strings.TrimSpace(string(b))); pe == nil && isKgrunPID(pid) {
-			rep.LocalProxy.PID = pid
-			p, _ := os.FindProcess(pid)
-			rep.LocalProxy.Alive = p.Signal(syscall.Signal(0)) == nil
-		}
-	}
-	secret, err := loadSecretFallback(fullArgs, false)
-	if err != nil {
-		rep.RemoteErr = err.Error()
-		_ = writeJSON(rep)
-		return 0
-	}
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-	hc := secret.HTTPClient(nil, *timeout)
-	jc := jws.New(secret, hc)
-	kid, err := jc.EnsureKernel(ctx)
-	if err != nil {
-		rep.RemoteErr = secret.ScrubError(err).Error()
-		_ = writeJSON(rep)
-		return 0
-	}
-	readJSONFile := func(path string) json.RawMessage {
-		res, re := jc.ExecShell(ctx, kid, "cat "+path+" 2>/dev/null || true", *timeout)
-		if re != nil {
-			return nil
-		}
-		raw := strings.TrimSpace(res.Stdout)
-		if raw == "" || !json.Valid([]byte(raw)) {
-			return nil
-		}
-		return json.RawMessage(raw)
-	}
-	rep.RemoteBoot = readJSONFile("/tmp/kgrun/state/boot.json")
-	rep.RemoteGPU = readJSONFile("/tmp/kgrun/state/gpu.json")
-	if err := writeJSON(rep); err != nil {
-		return die(1, err)
 	}
 	return 0
 }

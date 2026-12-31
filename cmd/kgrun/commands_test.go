@@ -171,7 +171,7 @@ func TestTightPollingIntervalsAndDeadlineClamp(t *testing.T) {
 }
 
 func TestCmdKgrunFileLineBudget(t *testing.T) {
-	for _, name := range []string{"commands.go", "up.go", "runlog.go", "main.go", "stop_verify.go"} {
+	for _, name := range []string{"commands.go", "up.go", "runlog.go", "main.go", "stop_verify.go", "status.go"} {
 		raw, err := os.ReadFile(name)
 		if err != nil {
 			t.Fatalf("read %s: %v", name, err)
@@ -198,13 +198,23 @@ func mockStopServer(t *testing.T, cfg mockStopCfg) (*secreturl.SecretURL, string
 	jwe := "eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2R0NNIn0.." + "MOCK_IV_1.MOCK_CT_2.MOCK_TAG_3"
 	secPath := "/k/99999999/" + jwe + "/proxy"
 	var killCalls, vramCalls, healthCalls atomic.Int32
+	var kernelDeleted atomic.Bool
 	release := make(chan struct{})
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == secPath+"/api/kernels":
 			w.Header().Set("Content-Type", "application/json")
+			if kernelDeleted.Load() {
+				_, _ = w.Write([]byte(`[]`))
+				return
+			}
 			_, _ = w.Write([]byte(`[{"id":"kid-s"}]`))
+		case r.Method == http.MethodDelete && r.URL.Path == secPath+"/api/kernels/kid-s":
+			kernelDeleted.Store(true)
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodPost && r.URL.Path == secPath+"/api/shutdown":
+			w.WriteHeader(http.StatusOK)
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/interrupt"):
 			if cfg.stallInterrupt {
 				<-release
@@ -378,7 +388,7 @@ func TestExecuteStopStalledHealthAndStalledJWS(t *testing.T) {
 		})
 		start := time.Now()
 		res := executeStop(context.Background(), sec, stopOptions{
-			timeout: 400 * time.Millisecond, vramTimeout: 400 * time.Millisecond,
+			keepKernel: true, timeout: 400 * time.Millisecond, vramTimeout: 400 * time.Millisecond,
 			baselineMiB: 256, pidPath: filepath.Join(t.TempDir(), "kgrun.pid"),
 		})
 		if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {

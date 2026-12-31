@@ -93,30 +93,45 @@ func (c *Client) PutContents(ctx context.Context, name string, content []byte) e
 	return err
 }
 
+type Kernel struct {
+	ID             string `json:"id"`
+	Name           string `json:"name,omitempty"`
+	ExecutionState string `json:"execution_state,omitempty"`
+}
+
+// ListKernels returns active Jupyter kernels via GET /api/kernels without spawning one.
+func (c *Client) ListKernels(ctx context.Context) ([]Kernel, error) {
+	body, _, err := c.apiCall(ctx, http.MethodGet, "/api/kernels", "")
+	if err != nil {
+		return nil, err
+	}
+	var raw []Kernel
+	if err := json.Unmarshal(body, &raw); err != nil {
+		return nil, errors.New("invalid /api/kernels JSON")
+	}
+	kernels := make([]Kernel, 0, len(raw))
+	for _, k := range raw {
+		if strings.TrimSpace(k.ID) != "" {
+			kernels = append(kernels, k)
+		}
+	}
+	return kernels, nil
+}
+
 // EnsureKernel returns the first active kernel ID, or starts a new python3 kernel.
 func (c *Client) EnsureKernel(ctx context.Context) (string, error) {
-	body, _, err := c.apiCall(ctx, http.MethodGet, "/api/kernels", "")
+	kernels, err := c.ListKernels(ctx)
 	if err != nil {
 		return "", err
 	}
-	var kernels []struct {
-		ID string `json:"id"`
-	}
-	if err := json.Unmarshal(body, &kernels); err != nil {
-		return "", errors.New("invalid /api/kernels JSON")
-	}
-	for _, k := range kernels {
-		if k.ID != "" {
-			return k.ID, nil
-		}
+	if len(kernels) > 0 {
+		return kernels[0].ID, nil
 	}
 	createdBody, _, err := c.apiCall(ctx, http.MethodPost, "/api/kernels", `{"name":"python3"}`)
 	if err != nil {
 		return "", err
 	}
-	var created struct {
-		ID string `json:"id"`
-	}
+	var created Kernel
 	if err := json.Unmarshal(createdBody, &created); err != nil || created.ID == "" {
 		return "", errors.New("missing kernel ID in /api/kernels response")
 	}
@@ -130,6 +145,22 @@ func (c *Client) InterruptKernel(ctx context.Context, kernelID string) error {
 	}
 	path := "/api/kernels/" + url.PathEscape(kernelID) + "/interrupt"
 	_, _, err := c.apiCall(ctx, http.MethodPost, path, "")
+	return err
+}
+
+// DeleteKernel sends DELETE /api/kernels/{id}.
+func (c *Client) DeleteKernel(ctx context.Context, kernelID string) error {
+	if strings.TrimSpace(kernelID) == "" {
+		return errors.New("empty kernel id")
+	}
+	path := "/api/kernels/" + url.PathEscape(kernelID)
+	_, _, err := c.apiCall(ctx, http.MethodDelete, path, "")
+	return err
+}
+
+// ShutdownServer sends POST /api/shutdown to terminate the Jupyter server.
+func (c *Client) ShutdownServer(ctx context.Context) error {
+	_, _, err := c.apiCall(ctx, http.MethodPost, "/api/shutdown", "")
 	return err
 }
 
