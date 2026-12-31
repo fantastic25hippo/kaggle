@@ -247,7 +247,7 @@ func runStop(fullArgs, args []string) int {
 	}
 	*timeout = min(*timeout, stopHardTimeoutCap)
 	*vramTO = min(*vramTO, *timeout)
-	secret, err := loadSecretFallback(fullArgs, true)
+	secret, err := secreturl.Resolve(secreturl.ResolveOptions{Args: fullArgs})
 	if err != nil {
 		return die(1, err)
 	}
@@ -294,7 +294,7 @@ func runStatus(fullArgs, args []string) int {
 			rep.LocalProxy.Alive = p.Signal(syscall.Signal(0)) == nil
 		}
 	}
-	secret, err := loadSecretFallback(fullArgs, false)
+	secret, err := secreturl.Resolve(secreturl.ResolveOptions{Args: fullArgs})
 	if err != nil {
 		rep.RemoteErr = err.Error()
 		_ = writeJSON(rep)
@@ -430,7 +430,7 @@ func runVerify(fullArgs, args []string) int {
 		}
 		return 0
 	}
-	secret, err := resolveSecret(false, false)
+	secret, err := secreturl.Resolve(secreturl.ResolveOptions{})
 	if err != nil {
 		return die(1, err)
 	}

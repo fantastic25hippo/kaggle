@@ -113,20 +113,75 @@ func isLoopbackURLArg(s string) bool {
 	h := u.Hostname()
 	return h == "127.0.0.1" || h == "::1" || h == "localhost"
 }
-func Load(args []string, stdin io.Reader) (*SecretURL, error) {
-	if err := RejectArgs(args); err != nil {
-		return nil, err
+// ResolveOptions configures secreturl.Resolve.
+type ResolveOptions struct {
+	Args      []string
+	FilePath  string
+	Clipboard func() (*SecretURL, error)
+	ReadStdin bool
+	Stdin     io.Reader
+	SkipFile  bool
+}
+
+// Resolve loads a Kaggle Jupyter URL in strict order:
+// 1. Validate Args with RejectArgs (when non-empty).
+// 2. KAGGLE_JUPYTER_URL env var (always unset immediately).
+// 3. Optional Clipboard callback (returning (nil, nil) falls through).
+// 4. Saved runtime URL file (0600 regular non-symlink; fails closed on unsafe files).
+// 5. Optional Stdin (only when ReadStdin is true and Stdin is non-nil).
+func Resolve(opts ResolveOptions) (*SecretURL, error) {
+	if len(opts.Args) > 0 {
+		if err := RejectArgs(opts.Args); err != nil {
+			return nil, err
+		}
 	}
 	val, _ := os.Getenv(EnvVar), os.Unsetenv(EnvVar)
 	if s := strings.TrimSpace(val); s != "" {
 		return Parse(s)
 	}
-	for sc := bufio.NewScanner(io.LimitReader(cmp.Or(stdin, io.Reader(strings.NewReader(""))), 16<<10)); sc.Scan(); {
-		if s := strings.TrimSpace(sc.Text()); s != "" {
-			return Parse(s)
+	if opts.Clipboard != nil {
+		u, err := opts.Clipboard()
+		if err != nil {
+			return nil, err
+		}
+		if u != nil {
+			return u, nil
 		}
 	}
+	path := opts.FilePath
+	if path == "" && !opts.SkipFile {
+		path = RuntimeURLPath()
+	}
+	fileExists := false
+	if path != "" {
+		if err := checkFile(path, true); err != nil {
+			if !os.IsNotExist(err) {
+				return nil, err
+			}
+		} else {
+			fileExists = true
+		}
+	}
+	if opts.ReadStdin && opts.Stdin != nil {
+		for sc := bufio.NewScanner(io.LimitReader(opts.Stdin, 16<<10)); sc.Scan(); {
+			if s := strings.TrimSpace(sc.Text()); s != "" {
+				return Parse(s)
+			}
+		}
+	}
+	if fileExists {
+		return LoadFile(path)
+	}
 	return nil, ErrMissingEnvVar
+}
+
+func Load(args []string, stdin io.Reader) (*SecretURL, error) {
+	return Resolve(ResolveOptions{
+		Args:      args,
+		SkipFile:  true,
+		ReadStdin: stdin != nil,
+		Stdin:     stdin,
+	})
 }
 func RuntimeURLPath() string {
 	return cmp.Or(os.Getenv("KGRUN_URL_FILE"), map[bool]string{true: filepath.Join(os.Getenv("XDG_RUNTIME_DIR"), "kgrun.url")}[os.Getenv("XDG_RUNTIME_DIR") != ""])
