@@ -19,6 +19,7 @@ import (
 	"github.com/fantastic25hippo/kaggle/internal/config"
 	"github.com/fantastic25hippo/kaggle/internal/jws"
 	"github.com/fantastic25hippo/kaggle/internal/plan"
+	"github.com/fantastic25hippo/kaggle/internal/shellquote"
 )
 
 const (
@@ -156,14 +157,14 @@ func StageAndStart(ctx context.Context, client *jws.Client, kernelID string, p *
 		files = append(files, stagedFile{r.name, r.mode, b64, hex.EncodeToString(sum[:])})
 		totalB64 += len(b64)
 	}
-	startCmd := fmt.Sprintf("KGRUN_REMOTE_DIR=%s bash %s start", shellQuote(cfg.RemoteDir), shellQuote(path.Join(cfg.RemoteDir, "supervisor.sh")))
+	startCmd := fmt.Sprintf("KGRUN_REMOTE_DIR=%s bash %s start", shellquote.Quote(cfg.RemoteDir), shellquote.Quote(path.Join(cfg.RemoteDir, "supervisor.sh")))
 	startTimeout, preamble := time.Duration(cfg.HealthTimeoutSec+60)*time.Second, preambleScript(cfg, p, eng)
 	if totalB64 <= cfg.ChunkBytes {
 		var sb, sums strings.Builder
 		sb.WriteString(preamble)
 		for _, f := range files {
 			rp := path.Join(cfg.RemoteDir, f.name)
-			fmt.Fprintf(&sb, "printf '%%s' %s | base64 -d > %s && chmod %s %s\n", shellQuote(f.b64), shellQuote(rp), f.mode, shellQuote(rp))
+			fmt.Fprintf(&sb, "printf '%%s' %s | base64 -d > %s && chmod %s %s\n", shellquote.Quote(f.b64), shellquote.Quote(rp), f.mode, shellquote.Quote(rp))
 			fmt.Fprintf(&sums, "%s  %s\n", f.sha, rp)
 		}
 		sb.WriteString("sha256sum -c - >/dev/null <<'__KGRUN_SHA__' || exit 1\n" + sums.String() + "__KGRUN_SHA__\n" + startCmd + "\n")
@@ -200,17 +201,17 @@ func StageAndStart(ctx context.Context, client *jws.Client, kernelID string, p *
 
 func preambleScript(cfg StageConfig, p *plan.RunPlan, eng config.Engine) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "RD=%s\nBOOT=\"$RD/state/boot.json\"\n", shellQuote(cfg.RemoteDir))
+	fmt.Fprintf(&b, "RD=%s\nBOOT=\"$RD/state/boot.json\"\n", shellquote.Quote(cfg.RemoteDir))
 	if !cfg.Force {
 		healthURL := fmt.Sprintf("http://127.0.0.1:%d%s", cfg.EnginePort, cmp.Or(eng.Runtime.HealthPath, "/health"))
-		b.WriteString("hurl=" + shellQuote(healthURL) + "\n")
+		b.WriteString("hurl=" + shellquote.Quote(healthURL) + "\n")
 		// Hardened reuse health check: require HTTP 200 AND a valid JSON
 		// object/array body (curl -fsS alone would accept any 2xx body).
 		b.WriteString(`hbody="$(mktemp)"; hcode="$(curl -sS --max-time 2 -o "$hbody" -w '%{http_code}' "$hurl" 2>/dev/null || printf '000')"; hok=0; if [ "$hcode" = "200" ] && python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if isinstance(d,(dict,list)) else 1)' "$hbody" 2>/dev/null; then hok=1; fi; rm -f "$hbody"` + "\n")
 		cond := fmt.Sprintf(`[[ -f "$BOOT" ]] && grep -Fq '"state":"READY"' "$BOOT" && grep -Fq %s "$BOOT" && [ "$hok" = "1" ]`,
-			shellQuote(fmt.Sprintf(`"plan_sha256":"%s"`, p.PlanSHA256)))
+			shellquote.Quote(fmt.Sprintf(`"plan_sha256":"%s"`, p.PlanSHA256)))
 		if cfg.vmBinRemote != "" {
-			cond += fmt.Sprintf(" && [ -x %s ]", shellQuote(cfg.vmBinRemote))
+			cond += fmt.Sprintf(" && [ -x %s ]", shellquote.Quote(cfg.vmBinRemote))
 		}
 		fmt.Fprintf(&b, "if %s; then printf '%s\\n'; cat \"$BOOT\"; exit 0; fi\n", cond, reusedMarker)
 	}
@@ -256,7 +257,7 @@ func FetchEngineStderrSnippet(ctx context.Context, client *jws.Client, kernelID,
 	half := max(1, (maxBytes-32)/2)
 	script := fmt.Sprintf(
 		"f=%s; if [[ -f \"$f\" && ! -L \"$f\" ]]; then sz=$(stat -c %%s \"$f\" 2>/dev/null || wc -c < \"$f\" 2>/dev/null || echo 0); sz=${sz//[[:space:]]/}; [[ \"$sz\" =~ ^[0-9]+$ ]] || sz=0; if (( sz <= %d )); then cat \"$f\"; else head -c %d \"$f\"; printf '\\n... [truncated] ...\\n'; tail -c %d \"$f\"; fi; fi",
-		shellQuote(path.Join(cmp.Or(remoteDir, DefaultRemoteDir), "state", "engine.stderr.log")), maxBytes, half, half,
+		shellquote.Quote(path.Join(cmp.Or(remoteDir, DefaultRemoteDir), "state", "engine.stderr.log")), maxBytes, half, half,
 	)
 	res, err := client.ExecShell(ctx, kernelID, script, 15*time.Second)
 	if err != nil {
@@ -280,16 +281,16 @@ func stageFile(ctx context.Context, client *jws.Client, kernelID, rp string, f s
 		}
 		return res, nil
 	}
-	if _, err := run("truncate", ": > "+shellQuote(b64p)); err != nil {
+	if _, err := run("truncate", ": > "+shellquote.Quote(b64p)); err != nil {
 		return err
 	}
 	for off := 0; off < len(f.b64); off += chunkBytes {
-		if _, err := run("chunk write", fmt.Sprintf("printf '%%s' %s >> %s", shellQuote(f.b64[off:min(off+chunkBytes, len(f.b64))]), shellQuote(b64p))); err != nil {
+		if _, err := run("chunk write", fmt.Sprintf("printf '%%s' %s >> %s", shellquote.Quote(f.b64[off:min(off+chunkBytes, len(f.b64))]), shellquote.Quote(b64p))); err != nil {
 			return err
 		}
 	}
 	res, err := run("finalize", fmt.Sprintf("base64 -d %s > %s && rm -f %s && chmod %s %s && sha256sum %s | cut -d' ' -f1",
-		shellQuote(b64p), shellQuote(rp), shellQuote(b64p), f.mode, shellQuote(rp), shellQuote(rp)))
+		shellquote.Quote(b64p), shellquote.Quote(rp), shellquote.Quote(b64p), f.mode, shellquote.Quote(rp), shellquote.Quote(rp)))
 	if err != nil {
 		return err
 	}
@@ -311,7 +312,7 @@ func buildPlanEnv(p *plan.RunPlan, eng config.Engine, model config.Model, cfg St
 		mf, ms, mz, mm = path.Base(f.Path), f.SHA256, f.SizeBytes, f.MagicHex
 	}
 	if cfg.vmBinRemote != "" {
-		fmt.Fprintf(&buf, "KGRUN_VM_BIN=%s\n", shellQuote(cfg.vmBinRemote))
+		fmt.Fprintf(&buf, "KGRUN_VM_BIN=%s\n", shellquote.Quote(cfg.vmBinRemote))
 	}
 	for _, kv := range [][2]string{
 		{"PLAN_SHA256", p.PlanSHA256}, {"HARDWARE_ID", p.HardwareID}, {"ENGINE_ID", p.EngineID}, {"ENGINE_VERSION", p.EngineVersion}, {"MODEL_ID", p.ModelID},
@@ -320,7 +321,7 @@ func buildPlanEnv(p *plan.RunPlan, eng config.Engine, model config.Model, cfg St
 		{"ENGINE_BINARY_SHA256", eng.Artifacts.BinarySHA256}, {"MODEL_FILE_NAME", mf}, {"MODEL_INPUT_PATH", model.Artifact.KaggleInputPath}, {"MODEL_HF_URL", model.Artifact.URL},
 		{"MODEL_VERIFY_MODE", model.Artifact.VerifyMode}, {"MODEL_SHA256", ms}, {"MODEL_SIZE_BYTES", fmt.Sprintf("%d", mz)}, {"MODEL_MAGIC_HEX", mm},
 	} {
-		fmt.Fprintf(&buf, "%s=%s\n", kv[0], shellQuote(kv[1]))
+		fmt.Fprintf(&buf, "%s=%s\n", kv[0], shellquote.Quote(kv[1]))
 	}
 	keys := make([]string, 0, len(p.Env))
 	for k := range p.Env {
@@ -328,7 +329,7 @@ func buildPlanEnv(p *plan.RunPlan, eng config.Engine, model config.Model, cfg St
 	}
 	sort.Strings(keys)
 	for _, k := range keys {
-		fmt.Fprintf(&buf, "export %s=%s\n", k, shellQuote(p.Env[k]))
+		fmt.Fprintf(&buf, "export %s=%s\n", k, shellquote.Quote(p.Env[k]))
 	}
 	return buf.String()
 }
@@ -343,5 +344,3 @@ func buildArgvFile(p *plan.RunPlan, model config.Model) string {
 	}
 	return strings.Join(lines, "\n") + "\n"
 }
-
-func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }

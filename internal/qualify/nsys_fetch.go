@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/fantastic25hippo/kaggle/internal/jws"
+	"github.com/fantastic25hippo/kaggle/internal/shellquote"
 )
 
 const (
@@ -42,13 +43,9 @@ func jwsNsysExec(c *jws.Client) nsysShellExec {
 	}
 }
 
-func shellQuote(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
-}
-
 func nsysPrepareScript(remotePath string) string {
-	q := shellQuote(remotePath)
-	tmp := shellQuote(nsysTmpB64Path)
+	q := shellquote.Quote(remotePath)
+	tmp := shellquote.Quote(nsysTmpB64Path)
 	return fmt.Sprintf(`mkdir -p /tmp/kgrun/state
 rm -f %s
 if [ ! -s %s ]; then
@@ -65,7 +62,7 @@ echo "%s$(wc -c < %s | tr -d ' ')"
 }
 
 func nsysChunkScript(offset int64, chunkBytes int) string {
-	return fmt.Sprintf("tail -c +%d %s | head -c %d", offset+1, shellQuote(nsysTmpB64Path), chunkBytes)
+	return fmt.Sprintf("tail -c +%d %s | head -c %d", offset+1, shellquote.Quote(nsysTmpB64Path), chunkBytes)
 }
 
 const nsysCleanupScript = "rm -f " + nsysTmpB64Path
