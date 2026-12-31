@@ -23,10 +23,17 @@ import (
 
 const tightPollInterval = 10 * time.Millisecond
 
+func nonTTYStdin() io.Reader {
+	if fi, err := os.Stdin.Stat(); err == nil && fi.Mode()&os.ModeCharDevice == 0 {
+		return os.Stdin
+	}
+	return nil
+}
+
 func loadSecretFallback(args []string, readStdin bool) (*secreturl.SecretURL, error) {
 	var r io.Reader
 	if readStdin {
-		r = os.Stdin
+		r = nonTTYStdin()
 	}
 	sec, err := secreturl.Load(args, r)
 	if err == nil {

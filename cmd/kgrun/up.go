@@ -8,7 +8,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"os"
@@ -79,8 +78,7 @@ func resolveSecret(fromClip, saveMode bool) (*secreturl.SecretURL, error) {
 		return nil, fmt.Errorf("KGRUN_URL_FILE or XDG_RUNTIME_DIR not set")
 	}
 	if !fromClip {
-		fi, fe := os.Stdin.Stat()
-		if sec, err = secreturl.Load(nil, map[bool]io.Reader{true: os.Stdin}[fe == nil && fi.Mode()&os.ModeCharDevice == 0]); err != nil && !errors.Is(err, secreturl.ErrMissingEnvVar) {
+		if sec, err = secreturl.Load(nil, nonTTYStdin()); err != nil && !errors.Is(err, secreturl.ErrMissingEnvVar) {
 			return nil, err
 		}
 		err = nil
