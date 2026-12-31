@@ -393,7 +393,7 @@ func FormatImpossibleEntry(receipt map[string]any, diagnosis, goal, nextTry stri
 	return fmt.Sprintf("## IMPOSSIBLE — %s\n"+
 		"- Status: FAIL (receipt ok=False, phase_profile=%s)\n"+
 		"- Diagnosis: %s\n"+
-		"- Model/Harness: %s / verify_e2e.py\n"+
+		"- Model/Harness: %s / kgrun qualify\n"+
 		"- Goal: %s\n"+
 		"- Exact Failing Check + Receipt Path: %s | receipt: %s\n"+
 		"- nsys <= 5%% residual: %s\n"+
