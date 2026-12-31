@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"path"
 	"strings"
 	"time"
 
@@ -136,6 +137,68 @@ func (h *Handler) logTimings(path string, status int, bytesLen int, dur time.Dur
 	)
 }
 
+func hasForbiddenPathContent(s string) bool {
+	if strings.ContainsAny(s, "%\\?#") {
+		return true
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	for _, seg := range strings.Split(s, "/") {
+		if seg == "." || seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+func requestURIPath(rawURI string) (string, bool) {
+	if rawURI == "" {
+		return "", true
+	}
+	if strings.HasPrefix(rawURI, "/") {
+		p, _, _ := strings.Cut(rawURI, "?")
+		return p, true
+	}
+	idx := strings.Index(rawURI, "://")
+	if idx == -1 {
+		return "", false
+	}
+	rest := rawURI[idx+3:]
+	slash := strings.IndexByte(rest, '/')
+	if slash == -1 {
+		return "", false
+	}
+	p, _, _ := strings.Cut(rest[slash:], "?")
+	return p, true
+}
+
+func isAllowedProxyPath(r *http.Request) bool {
+	if r == nil || r.URL == nil {
+		return false
+	}
+	p := r.URL.Path
+	if !strings.HasPrefix(p, "/") || hasForbiddenPathContent(p) {
+		return false
+	}
+	if r.URL.RawPath != "" && (hasForbiddenPathContent(r.URL.RawPath) || r.URL.RawPath != p) {
+		return false
+	}
+	if r.RequestURI != "" {
+		rawPath, ok := requestURIPath(r.RequestURI)
+		if !ok || hasForbiddenPathContent(rawPath) || rawPath != p {
+			return false
+		}
+	}
+	cleaned := path.Clean(p)
+	if p == "/health" {
+		return true
+	}
+	return strings.HasPrefix(cleaned, "/v1/") && (p == cleaned || p == cleaned+"/")
+}
+
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	wrote := false
 	defer func() {
@@ -150,7 +213,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.act()
 		defer h.act()
 	}
-	if strings.Contains(r.URL.Path, "..") || strings.Contains(strings.ToLower(r.URL.RawPath), "%2e%2e") || (r.URL.Path != "/health" && !strings.HasPrefix(r.URL.Path, "/v1/")) {
+	if !isAllowedProxyPath(r) {
 		writeJSON(w, http.StatusNotFound, `{"error":{"code":"not_found","message":"route not allowed"}}`)
 		return
 	}

@@ -1,13 +1,18 @@
 package proxy_test
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -107,6 +112,126 @@ func TestBodyCapsAndMalformedToolCallsAndTimings(t *testing.T) {
 	for _, want := range []string{"event=upstream_timings", "upstream_ms=", "bytes=", "stream=false"} {
 		if !strings.Contains(logs, want) {
 			t.Fatalf("missing %q in logs: %s", want, logs)
+		}
+	}
+}
+
+func TestStrictProxyPathValidation(t *testing.T) {
+	var upstreamHits atomic.Int32
+	var lastPath, lastRawQuery string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		lastPath = r.URL.Path
+		lastRawQuery = r.URL.RawQuery
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer upstream.Close()
+
+	sec, err := secreturl.Parse(upstream.URL + testProxyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := proxy.New(proxy.Config{Secret: sec})
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxySrv := httptest.NewServer(h)
+	defer proxySrv.Close()
+
+	sendRaw := func(target string) (*http.Response, string) {
+		t.Helper()
+		conn, err := net.Dial("tcp", proxySrv.Listener.Addr().String())
+		if err != nil {
+			t.Fatalf("dial %q: %v", target, err)
+		}
+		defer conn.Close()
+		_, err = fmt.Fprintf(conn, "GET %s HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", target)
+		if err != nil {
+			t.Fatalf("write %q: %v", target, err)
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodGet})
+		if err != nil {
+			t.Fatalf("read response %q: %v", target, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp, string(body)
+	}
+
+	rejectedTargets := []string{
+		"/v1/%2e%2e/%2e%2e/api/kernels",
+		"/v1/%2E%2E/%2E%2E/api/kernels",
+		"/v1/%252e%252e/%252e%252e/%252e%252e/api/kernels",
+		"/v1/%20/%252e%252e/%252e%252e/%252e%252e/%252e%252e/api/kernels",
+		"/v1/models%2f..%2fapi/kernels",
+		"/v1/models%2Ffoo",
+		"/v1/models%3fcanary=1",
+		"/v1/models%3Fcanary=1",
+		"/v1/models%23frag",
+		`/v1/..\api/kernels`,
+		`/v1/models\foo`,
+		"/v1/../api/kernels",
+		"/v1/./models",
+		"/v1/models/.",
+		"/v1//models",
+		"/v1/",
+		"/health/",
+		"/health%3fcanary=1",
+		"/api/kernels",
+		"/proxy/8080/health",
+	}
+
+	for _, target := range rejectedTargets {
+		resp, body := sendRaw(target)
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("target %q: expected 404, got %d (body=%q)", target, resp.StatusCode, body)
+		}
+		if !strings.Contains(body, `"code":"not_found"`) {
+			t.Fatalf("target %q: expected not_found JSON body, got %q", target, body)
+		}
+	}
+	if got := upstreamHits.Load(); got != 0 {
+		t.Fatalf("expected 0 upstream hits for rejected targets, got %d (lastPath=%q)", got, lastPath)
+	}
+
+	// Direct handler checks for control characters and synthetic RawPath/RequestURI mismatches.
+	badReqs := []*http.Request{
+		{Method: http.MethodGet, URL: &url.URL{Path: "/v1/models\x00"}, RequestURI: "/v1/models\x00"},
+		{Method: http.MethodGet, URL: &url.URL{Path: "/v1/models\n"}, RequestURI: "/v1/models\n"},
+		{Method: http.MethodGet, URL: &url.URL{Path: "/v1/models", RawPath: "/v1/%6dodels"}},
+		{Method: http.MethodGet, URL: &url.URL{Path: "/v1/models"}, RequestURI: "*"},
+	}
+	for i, req := range badReqs {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("badReq[%d]: expected 404, got %d: %s", i, rec.Code, rec.Body.String())
+		}
+	}
+	if got := upstreamHits.Load(); got != 0 {
+		t.Fatalf("expected 0 upstream hits after direct bad requests, got %d", got)
+	}
+
+	// Allowed paths must continue working and preserve RawQuery.
+	allowed := []struct {
+		target    string
+		wantPath  string
+		wantQuery string
+	}{
+		{"/health", testProxyPath + "/proxy/8080/health", ""},
+		{"/v1/models", testProxyPath + "/proxy/8080/v1/models", ""},
+		{"/v1/models?foo=bar&x=1%202", testProxyPath + "/proxy/8080/v1/models", "foo=bar&x=1%202"},
+		{"/v1/chat/completions", testProxyPath + "/proxy/8080/v1/chat/completions", ""},
+		{"/v1/completions", testProxyPath + "/proxy/8080/v1/completions", ""},
+	}
+	for _, tc := range allowed {
+		resp, body := sendRaw(tc.target)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("allowed target %q: expected 200, got %d (body=%q)", tc.target, resp.StatusCode, body)
+		}
+		if lastPath != tc.wantPath || lastRawQuery != tc.wantQuery {
+			t.Fatalf("allowed target %q: upstream got path=%q query=%q, want path=%q query=%q", tc.target, lastPath, lastRawQuery, tc.wantPath, tc.wantQuery)
 		}
 	}
 }

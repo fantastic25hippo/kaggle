@@ -34,7 +34,10 @@ var (
 	badExecArgRe = regexp.MustCompile(`/k/|/proxy|kaggle\.net|kaggle\.com|` + EnvVar + `|(?:^|[^a-zA-Z0-9])--?url|--jupyter-url|--token|-token`)
 )
 
-type SecretURL struct{ base, jwe, path string }
+type SecretURL struct {
+	base, jwe, path string
+	parsed          url.URL
+}
 type scrubbedErr struct {
 	msg   string
 	cause error
@@ -60,7 +63,7 @@ func Parse(raw string) (*SecretURL, error) {
 	if (u.Scheme != "https" && !(u.Scheme == "http" && (h == "127.0.0.1" || h == "::1" || h == "localhost"))) || u.User != nil || u.RawQuery != "" || u.Fragment != "" || len(p) != 4 || p[0] != "k" || p[1] == "" || p[2] == "" || p[1] == ".." || p[2] == ".." || p[3] != "proxy" {
 		return nil, errors.New("URL must match /k/<id>/<jwe>/proxy")
 	}
-	return &SecretURL{cleaned, p[2], u.Path}, nil
+	return &SecretURL{base: cleaned, jwe: p[2], path: u.Path, parsed: *u}, nil
 }
 func RejectArgs(args []string) error {
 	for _, a := range args[min(1, len(args)):] {
@@ -192,8 +195,57 @@ func (u *SecretURL) WithTarget(sub string, fn func(scheme, host, reqURI string) 
 	rel, q, _ := strings.Cut(sub, "?")
 	return u.ScrubError(fn(p.Scheme, p.Host, strings.TrimRight(p.Path, "/")+"/"+strings.TrimPrefix(rel, "/")+map[bool]string{true: "?" + q}[q != ""]))
 }
+func validateRelPath(relPath string) error {
+	if strings.ContainsAny(relPath, "?#\\") {
+		return errors.New("invalid request path")
+	}
+	for i := 0; i < len(relPath); i++ {
+		if relPath[i] < 0x20 || relPath[i] == 0x7f {
+			return errors.New("invalid request path")
+		}
+	}
+	for _, seg := range strings.Split(relPath, "/") {
+		if seg == ".." {
+			return errors.New("invalid request path")
+		}
+	}
+	return nil
+}
+func validateRawQuery(rawQuery string) error {
+	if strings.ContainsRune(rawQuery, '#') {
+		return errors.New("invalid request query")
+	}
+	for i := 0; i < len(rawQuery); i++ {
+		if rawQuery[i] < 0x20 || rawQuery[i] == 0x7f {
+			return errors.New("invalid request query")
+		}
+	}
+	return nil
+}
 func (u *SecretURL) NewRequest(ctx context.Context, method, relPath, rawQuery string, body io.Reader) (*http.Request, error) {
-	req, err := http.NewRequestWithContext(ctx, method, u.base+"/"+strings.TrimPrefix(relPath, "/")+map[bool]string{true: "?" + rawQuery}[rawQuery != ""], body)
+	if u == nil {
+		return nil, errors.New("nil SecretURL")
+	}
+	if err := validateRelPath(relPath); err != nil {
+		return nil, u.ScrubError(err)
+	}
+	if err := validateRawQuery(rawQuery); err != nil {
+		return nil, u.ScrubError(err)
+	}
+	baseURL := u.parsed
+	if baseURL.Scheme == "" {
+		parsed, err := url.Parse(u.base)
+		if err != nil {
+			return nil, u.ScrubError(err)
+		}
+		baseURL = *parsed
+	}
+	targetURL := baseURL
+	targetURL.Path = strings.TrimRight(baseURL.Path, "/") + "/" + strings.TrimPrefix(relPath, "/")
+	targetURL.RawPath = ""
+	targetURL.RawQuery = rawQuery
+	targetURL.Fragment = ""
+	req, err := http.NewRequestWithContext(ctx, method, targetURL.String(), body)
 	if err == nil {
 		req.Header.Set("User-Agent", UserAgent)
 	}
