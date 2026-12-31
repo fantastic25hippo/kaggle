@@ -91,7 +91,13 @@ func run(args []string) int {
 		return die(1, "bind failed")
 	}
 	keeper := keepalive.New(secret, nil, *kaInt, nil)
-	h, err := proxy.New(proxy.Config{Secret: secret, KeepAliveCommentInterval: *cInt, OnActivity: keeper.Touch, Logger: stderrLog})
+	h, err := proxy.New(proxy.Config{
+		Secret:                   secret,
+		KeepAliveCommentInterval: *cInt,
+		OnActivity:               keeper.Touch,
+		Logger:                   stderrLog,
+		BearerToken:              os.Getenv("KGRUN_BEARER_TOKEN"),
+	})
 	if err != nil {
 		_ = ln.Close()
 		return die(1, secret.ScrubError(err))

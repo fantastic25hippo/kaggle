@@ -40,7 +40,14 @@ func checkV1ModelsReady(listen, expectedModelID string) bool {
 		return false
 	}
 	client := &http.Client{Timeout: 5 * time.Second}
-	resp, err := client.Get("http://" + listen + "/v1/models")
+	req, err := http.NewRequest(http.MethodGet, "http://"+listen+"/v1/models", nil)
+	if err != nil {
+		return false
+	}
+	if tok := os.Getenv("KGRUN_BEARER_TOKEN"); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return false
 	}
