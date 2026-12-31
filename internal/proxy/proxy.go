@@ -71,19 +71,24 @@ func writeJSON(w http.ResponseWriter, code int, body string) {
 	_, _ = io.WriteString(w, body)
 }
 
-func (h *Handler) rewriteModel(path string, body []byte) []byte {
+func (h *Handler) rewriteRequest(method, path string, body []byte) ([]byte, bool) {
 	if path != "/v1/chat/completions" && path != "/v1/completions" {
-		return body
+		return body, false
 	}
-	var p map[string]any
+	var p map[string]json.RawMessage
 	if json.Unmarshal(body, &p) != nil || p == nil {
-		return body
+		return body, false
 	}
 	changed := false
 	if _, ok := p["cache_prompt"]; !ok {
-		p["cache_prompt"], changed = true, true
+		p["cache_prompt"], changed = json.RawMessage("true"), true
 	}
-	rawModel, _ := p["model"].(string)
+	var rawModel string
+	if raw, ok := p["model"]; ok {
+		if err := json.Unmarshal(raw, &rawModel); err != nil {
+			rawModel = ""
+		}
+	}
 	target := ""
 	if rawModel != "" && len(h.aliasMap) > 0 {
 		target = h.aliasMap[rawModel]
@@ -92,16 +97,30 @@ func (h *Handler) rewriteModel(path string, body []byte) []byte {
 		target = h.servedModelID
 	}
 	if target != "" && target != rawModel {
-		p["model"], changed = target, true
+		if encoded, err := json.Marshal(target); err == nil {
+			p["model"], changed = encoded, true
+		}
+	}
+	stream := false
+	if method == http.MethodPost && path == "/v1/chat/completions" {
+		if raw, ok := p["stream"]; ok {
+			var isStream bool
+			if json.Unmarshal(raw, &isStream) == nil && isStream {
+				stream = true
+				p["stream"] = json.RawMessage("false")
+				delete(p, "stream_options")
+				changed = true
+			}
+		}
 	}
 	if !changed {
-		return body
+		return body, stream
 	}
 	out, err := json.Marshal(p)
 	if err != nil {
-		return body
+		return body, stream
 	}
-	return out
+	return out, stream
 }
 
 func (h *Handler) doUpstream(r *http.Request, body []byte) (st int, ct string, data []byte, exp bool, dur time.Duration, err error) {
@@ -166,14 +185,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, `{"error":{"code":"bad_request","message":"failed to read request body"}}`)
 		return
 	}
-	body = h.rewriteModel(r.URL.Path, body)
-
-	var p map[string]any
-	if r.Method == http.MethodPost && r.URL.Path == "/v1/chat/completions" && json.Unmarshal(body, &p) == nil && p["stream"] == true {
-		p["stream"] = false
-		delete(p, "stream_options")
-		rw, _ := json.Marshal(p)
-		h.serveSSE(w, r, rw, &wrote)
+	body, stream := h.rewriteRequest(r.Method, r.URL.Path, body)
+	if stream {
+		h.serveSSE(w, r, body, &wrote)
 		return
 	}
 
