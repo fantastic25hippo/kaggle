@@ -219,11 +219,13 @@ func EvaluateWorkloadGates(w *WorkloadArtifact, suite *config.Suite, hw *config.
 		peak = w.Gates.VRAMHeadroom.PeakMiB
 	}
 	safety := hw.SafetyCeilingMiB()
+	liveGPU := !w.DryRun && (hw.GPUCount > 0 || hw.VRAMPerGPUMiB > 0)
+	vramMeasured := !liveGPU || peak > 0
 	w.Gates.VRAMHeadroom.PeakMiB = peak
 	w.Gates.VRAMHeadroom.SafetyCeilingMiB = safety
 	w.Gates.VRAMHeadroom.ExperimentalBarMiB = suite.ExperimentalVRAMBarMiB
-	w.Gates.VRAMHeadroom.SafetyOK = peak <= safety
-	w.Gates.VRAMHeadroom.ExperimentalOK = peak <= suite.ExperimentalVRAMBarMiB
+	w.Gates.VRAMHeadroom.SafetyOK = vramMeasured && peak <= safety
+	w.Gates.VRAMHeadroom.ExperimentalOK = vramMeasured && peak <= suite.ExperimentalVRAMBarMiB
 
 	overall := p.Pass && s.Pass && w.Gates.PiE2E.OK && w.Gates.VRAMHeadroom.SafetyOK
 	w.Gates.OverallPass = overall

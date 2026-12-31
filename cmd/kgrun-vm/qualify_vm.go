@@ -313,6 +313,10 @@ func secondsOr(v float64, def time.Duration) time.Duration {
 }
 
 func (cfg qualifyConfig) probeResult(name string, pid int, comp *completionResult, mon *gpuMonitor, deps qualifyDeps, stderrTail string) qualifyProbeResult {
+	ggufOpen, ggufErr := ggufFdsOpen(deps.procRoot, pid)
+	if ggufErr != nil {
+		ggufOpen = -1
+	}
 	return qualifyProbeResult{
 		Name:        name,
 		Pid:         pid,
@@ -324,7 +328,7 @@ func (cfg qualifyConfig) probeResult(name string, pid int, comp *completionResul
 		GpuMonitor:  mon.snapshot(),
 		Cgroup:      readCgroup(deps.cgroupRoot, deps.procSelf),
 		ProcIO:      readProcIO(deps.procRoot, pid),
-		GgufFdsOpen: ggufFdsOpen(deps.procRoot, pid),
+		GgufFdsOpen: ggufOpen,
 		StderrTail:  stderrTail,
 	}
 }

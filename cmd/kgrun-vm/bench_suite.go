@@ -71,6 +71,8 @@ type benchResult struct {
 	DecodeSMI   string            `json:"decode_smi"`
 	Tools       []benchToolResult `json:"tools"`
 	SoakOK      int               `json:"soak_ok"`
+	SoakOOM     int               `json:"soak_oom"`
+	SoakHang    int               `json:"soak_hang"`
 	SoakHTTPErr int               `json:"soak_http_err"`
 	SoakTimeout int               `json:"soak_timeout"`
 }
@@ -407,9 +409,13 @@ func (r *benchRunner) runBenchSuiteWith(ctx context.Context, cfg benchConfig) (*
 		res, err := r.postStream(ctx, chatPayload(hist, 64, nil))
 		if err != nil {
 			hist = hist[:len(hist)-1]
-			if isTimeoutErr(err) {
+			low := strings.ToLower(err.Error())
+			switch {
+			case strings.Contains(low, "out of memory") || strings.Contains(low, "cudamalloc") || strings.Contains(low, "oom_kill"):
+				out.SoakOOM++
+			case isTimeoutErr(err):
 				out.SoakTimeout++
-			} else {
+			default:
 				out.SoakHTTPErr++
 			}
 			continue

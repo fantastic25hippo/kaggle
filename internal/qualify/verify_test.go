@@ -128,6 +128,43 @@ func TestEvaluateWorkloadGates(t *testing.T) {
 	if qualify.EvaluateWorkloadGates(&badVRAM, suite, hw) || badVRAM.Gates.VRAMHeadroom.SafetyOK {
 		t.Fatalf("expected FAIL when VRAM > 13887")
 	}
+
+	// Empty or [0, 0] peak VRAM fails closed in live GPU mode
+	for _, tc := range []struct {
+		name string
+		vram []int
+	}{
+		{"nil_vram", nil},
+		{"empty_vram", []int{}},
+		{"zero_vram", []int{0, 0}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := *okW
+			w.DryRun = false
+			w.Metrics.PeakVRAMPerGPUMiB = tc.vram
+			w.Gates.VRAMHeadroom.PeakMiB = 0
+			if qualify.EvaluateWorkloadGates(&w, suite, hw) || w.Gates.VRAMHeadroom.SafetyOK || w.Gates.VRAMHeadroom.ExperimentalOK {
+				t.Fatalf("%s: expected live GPU zero/empty VRAM to fail closed, got %+v", tc.name, w.Gates)
+			}
+		})
+	}
+
+	// Dry-run and CPU-only fixtures remain allowed with zero VRAM
+	dryW := *okW
+	dryW.DryRun = true
+	dryW.Metrics.PeakVRAMPerGPUMiB = nil
+	dryW.Gates.VRAMHeadroom.PeakMiB = 0
+	if !qualify.EvaluateWorkloadGates(&dryW, suite, hw) || !dryW.Gates.VRAMHeadroom.SafetyOK {
+		t.Fatalf("expected dry-run fixture with empty VRAM to pass, got %+v", dryW.Gates)
+	}
+	cpuHW := &config.Hardware{}
+	cpuW := *okW
+	cpuW.DryRun = false
+	cpuW.Metrics.PeakVRAMPerGPUMiB = nil
+	cpuW.Gates.VRAMHeadroom.PeakMiB = 0
+	if !qualify.EvaluateWorkloadGates(&cpuW, suite, cpuHW) || !cpuW.Gates.VRAMHeadroom.SafetyOK {
+		t.Fatalf("expected CPU-only fixture with empty VRAM to pass, got %+v", cpuW.Gates)
+	}
 }
 
 func TestComputeRooflineUtilization(t *testing.T) {

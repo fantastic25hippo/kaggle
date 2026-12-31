@@ -202,3 +202,76 @@ func TestFragmentDetectionVsSingleShot(t *testing.T) {
 		t.Fatalf("stderr=%s", errb.String())
 	}
 }
+
+const fakeFragSIGTERMBackendPy = `
+import signal, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+def on_term(signum, frame):
+    print('T4X2_OBS_MOE {"phase":"tg","sync_counter":7,"graph_recapture_count":0,"spilled_expert_cpu_fallback_count":0,"hot_eviction_on_miss_count":0,"exposed_h2d_ms":2.25,"gguf_fd_closed":true,"gguf_post_boot_read_bytes":0,"pinned_mib":128.0,"meta_split1_syncs":0,"host_call_overhead_pct":0.5,"host_call_us_per_layer":2.0}', flush=True)
+    sys.exit(0)
+signal.signal(signal.SIGTERM, on_term)
+port = 0
+args = sys.argv[1:]
+for i, a in enumerate(args):
+    if a == "--port" and i + 1 < len(args):
+        port = int(args[i+1])
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        self.send_response(200); self.send_header("Content-Type","application/json"); self.end_headers()
+        self.wfile.write(b'{"status":"ok"}')
+    def do_POST(self):
+        ln = int(self.headers.get("Content-Length") or 0)
+        self.rfile.read(ln)
+        body = b'{"tokens":[1,2],"completion_probabilities":[{"id":1,"logprob":-0.1,"top_logprobs":[{"logprob":-0.1},{"logprob":-1.1}]},{"id":2,"logprob":-0.2,"probs":[{"logprob":-0.2},{"logprob":-2.2}]}],"timings":{"prompt_per_second":10,"predicted_per_second":20,"prompt_ms":1,"predicted_ms":2}}'
+        self.send_response(200); self.send_header("Content-Type","application/json"); self.send_header("Content-Length",str(len(body))); self.end_headers()
+        self.wfile.write(body)
+HTTPServer(("127.0.0.1", port), H).serve_forever()
+`
+
+func TestQualifyFragmentSIGTERMFlushAndUnreadableProc(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 required for fake backend")
+	}
+	helper := filepath.Join(t.TempDir(), "fake_sigterm_backend.py")
+	if err := os.WriteFile(helper, []byte(fakeFragSIGTERMBackendPy), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	deps := fragTestDeps(t)
+	deps.startBackend = func(_, _ string, argv, env []string, logPath string) (backendProc, error) {
+		f, err := os.Create(logPath)
+		if err != nil {
+			return nil, err
+		}
+		cmd := exec.Command("python3", append([]string{helper}, argv...)...)
+		cmd.Stdout = f
+		cmd.Stderr = f
+		cmd.Env = env
+		if err := cmd.Start(); err != nil {
+			_ = f.Close()
+			return nil, err
+		}
+		_ = f.Close()
+		return &osBackendProc{cmd: cmd}, nil
+	}
+	// Unreadable /proc root must force gguf_fd_closed=false even when backend logs gguf_fd_closed=true.
+	deps.procRoot = filepath.Join(t.TempDir(), "nonexistent-proc")
+
+	cfg := fragTestConfig()
+	cfg.ObsDir = t.TempDir()
+	frag, err := runQualifyFragment(context.Background(), cfg, deps)
+	if err != nil {
+		t.Fatalf("fragment: %v", err)
+	}
+	moe, _ := frag["moe"].([]any)
+	if len(moe) != 1 {
+		t.Fatalf("expected SIGTERM-flushed T4X2_OBS_MOE line to be captured after shutdown, got %d lines", len(moe))
+	}
+	mt, _ := frag["moe_telemetry"].(map[string]any)
+	if mt["counters_wired"] != true || mt["exposed_h2d_ms"] != 2.25 {
+		t.Fatalf("unexpected SIGTERM-flushed moe_telemetry: %+v", mt)
+	}
+	if frag["gguf_fd_closed"] != false {
+		t.Fatalf("expected unreadable /proc to set gguf_fd_closed=false, got %v", frag["gguf_fd_closed"])
+	}
+}

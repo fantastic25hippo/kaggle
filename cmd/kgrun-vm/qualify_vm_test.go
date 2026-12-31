@@ -9,7 +9,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -167,11 +170,14 @@ func TestProcIOAndGGUFFDsFixture(t *testing.T) {
 	if io.Rchar != 12345 || io.ReadBytes != 4096 || io.Syscr != 9 {
 		t.Fatalf("proc io wrong: %+v", io)
 	}
-	if got := ggufFdsOpen(root, 4242); got != 2 {
-		t.Fatalf("gguf fds = %d, want 2", got)
+	if got, err := ggufFdsOpen(root, 4242); err != nil || got != 2 {
+		t.Fatalf("gguf fds = (%d, %v), want (2, nil)", got, err)
 	}
-	if got := ggufFdsOpen(root, 9999); got != 0 {
-		t.Fatalf("missing pid gguf fds = %d, want 0", got)
+	if _, err := ggufFdsOpen(root, 9999); err == nil {
+		t.Fatalf("missing pid ggufFdsOpen must return error")
+	}
+	if _, err := ggufFdsOpen(root, 0); err == nil {
+		t.Fatalf("non-positive pid ggufFdsOpen must return error")
 	}
 }
 
@@ -320,5 +326,98 @@ func TestQualifySingleShotCLIAndDaemonGuards(t *testing.T) {
 	out.Reset()
 	if code := runQualifyVM(nil, strings.NewReader("{nope"), &out, &errb); code != 2 {
 		t.Fatalf("bad config exit=%d want 2", code)
+	}
+}
+
+type slowExitProc struct {
+	killCh chan struct{}
+	exited atomic.Bool
+}
+
+func (p *slowExitProc) Pid() int         { return 12345 }
+func (p *slowExitProc) Terminate() error { return p.Kill() }
+func (p *slowExitProc) Kill() error {
+	select {
+	case p.killCh <- struct{}{}:
+	default:
+	}
+	return nil
+}
+func (p *slowExitProc) Wait() (int, error) {
+	<-p.killCh
+	time.Sleep(60 * time.Millisecond)
+	p.exited.Store(true)
+	return 137, nil
+}
+
+func TestDaemonTeardownSetpgidFDCloseAndSyncWait(t *testing.T) {
+	// 1. defaultBackendStarter sets Setpgid, closes parent log FD, and kills grandchild process group.
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "server.log")
+	grandPidFile := filepath.Join(dir, "grand.pid")
+	proc, err := defaultBackendStarter("test", "sh", []string{"-c", "sleep 30 & echo $! > " + grandPidFile + "; wait"}, os.Environ(), logPath)
+	if err != nil {
+		t.Fatalf("defaultBackendStarter: %v", err)
+	}
+	osProc := proc.(*osBackendProc)
+	if osProc.cmd.SysProcAttr == nil || !osProc.cmd.SysProcAttr.Setpgid {
+		t.Fatalf("expected Setpgid=true on defaultBackendStarter")
+	}
+	// Verify parent does not keep logPath open.
+	if fds, rerr := os.ReadDir("/proc/self/fd"); rerr == nil {
+		for _, fd := range fds {
+			if target, lerr := os.Readlink(filepath.Join("/proc/self/fd", fd.Name())); lerr == nil && target == logPath {
+				t.Fatalf("parent leaked log FD %s -> %s", fd.Name(), target)
+			}
+		}
+	}
+	// Wait briefly for grandchild PID to be written.
+	var grandPid int
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if raw, rerr := os.ReadFile(grandPidFile); rerr == nil {
+			if n, perr := strconv.Atoi(strings.TrimSpace(string(raw))); perr == nil && n > 0 {
+				grandPid = n
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if grandPid <= 0 {
+		_ = proc.Kill()
+		_, _ = proc.Wait()
+		t.Fatalf("grandchild pid was not recorded")
+	}
+	if err := proc.Kill(); err != nil {
+		t.Fatalf("proc.Kill: %v", err)
+	}
+	_, _ = proc.Wait()
+	// Grandchild in the same process group must be terminated too.
+	grandDead := false
+	for i := 0; i < 50; i++ {
+		if err := syscall.Kill(grandPid, 0); err == syscall.ESRCH {
+			grandDead = true
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !grandDead {
+		_ = syscall.Kill(grandPid, syscall.SIGKILL)
+		t.Fatalf("grandchild pid %d survived process-group kill", grandPid)
+	}
+
+	// 2. terminateNow() waits synchronously on waitCh before returning.
+	sp := &slowExitProc{killCh: make(chan struct{}, 1)}
+	d := &backendDaemon{proc: sp, waitCh: make(chan int, 1)}
+	go func() {
+		code, _ := sp.Wait()
+		d.waitCh <- code
+	}()
+	d.terminateNow()
+	if !sp.exited.Load() {
+		t.Fatalf("terminateNow returned before child process exited")
+	}
+	if !d.done {
+		t.Fatalf("terminateNow did not mark daemon done")
 	}
 }
