@@ -103,6 +103,8 @@ func normalizeDetachedOptions(opts DetachedOptions) (DetachedOptions, error) {
 	}
 	if opts.RemoteDir == "" {
 		opts.RemoteDir = "/tmp/kgrun/jobs/" + opts.JobID
+	} else if err := validateRemoteDir(opts.RemoteDir); err != nil {
+		return opts, err
 	}
 	if opts.PollInterval <= 0 {
 		opts.PollInterval = defaultDetachedPollInterval
@@ -126,6 +128,26 @@ func normalizeDetachedOptions(opts DetachedOptions) (DetachedOptions, error) {
 		opts.MaxOutputBytes = defaultDetachedMaxOutput
 	}
 	return opts, nil
+}
+
+func validateRemoteDir(dir string) error {
+	if strings.TrimSpace(dir) == "" {
+		return fmt.Errorf("invalid detached RemoteDir %q: must not be whitespace-only", dir)
+	}
+	if !strings.HasPrefix(dir, "/") {
+		return fmt.Errorf("invalid detached RemoteDir %q: must be an absolute path", dir)
+	}
+	for i := 0; i < len(dir); i++ {
+		if dir[i] < 0x20 || dir[i] == 0x7f {
+			return fmt.Errorf("invalid detached RemoteDir %q: contains control character", dir)
+		}
+	}
+	for _, seg := range strings.Split(dir, "/") {
+		if seg == ".." {
+			return fmt.Errorf("invalid detached RemoteDir %q: must not contain '..' segment", dir)
+		}
+	}
+	return nil
 }
 
 func remoteTimeoutString(d time.Duration) string {
@@ -256,7 +278,7 @@ func detachedLaunchScript(job *detachedJob, script string, remoteTimeout time.Du
 	return fmt.Sprintf(`mkdir -p %[1]s
 printf %%s '%[2]s' | base64 -d > %[1]s/job.sh
 rm -f %[1]s/job.log %[1]s/job.rc %[1]s/job.rc.tmp %[1]s/job.pid
-setsid bash -c 'timeout --foreground --kill-after=10s %[3]s bash %[1]s/job.sh >> %[1]s/job.log 2>&1; echo $? > %[1]s/job.rc.tmp; mv %[1]s/job.rc.tmp %[1]s/job.rc' >/dev/null 2>&1 &
+setsid bash -c 'timeout --foreground --kill-after=10s %[3]s bash "$1/job.sh" >> "$1/job.log" 2>&1; echo $? > "$1/job.rc.tmp"; mv "$1/job.rc.tmp" "$1/job.rc"' _ %[1]s >/dev/null 2>&1 &
 pid=$!
 echo $pid > %[1]s/job.pid
 echo $pid
@@ -275,8 +297,8 @@ func detachedChunkScript(dir string, offset int64, chunkBytes int) string {
 		offset+1, shellQuotePath(dir), chunkBytes)
 }
 
-// shellQuotePath single-quotes a validated remote path (no embedded quotes
-// possible: RemoteDir is operator config, job ids are charset-validated).
+// shellQuotePath single-quotes a validated remote path, escaping any embedded
+// single quotes.
 func shellQuotePath(p string) string {
 	return "'" + strings.ReplaceAll(p, "'", `'\''`) + "'"
 }
