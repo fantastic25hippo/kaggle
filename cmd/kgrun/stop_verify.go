@@ -3,8 +3,10 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -106,6 +108,39 @@ func parseVRAMLines(out string) []int {
 	return vals
 }
 
+func checkHealthDown(ctx context.Context, secret *secreturl.SecretURL, hc *http.Client) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	hTO := stopHealthProbeTimeout
+	if dl, ok := ctx.Deadline(); ok {
+		rem := time.Until(dl)
+		if rem <= 0 {
+			return false
+		}
+		hTO = min(hTO, rem)
+	}
+	hCtx, hCancel := context.WithTimeout(ctx, hTO)
+	defer hCancel()
+	req, re := secret.NewRequest(hCtx, http.MethodGet, "/proxy/8080/health", "", nil)
+	if re != nil {
+		return false
+	}
+	resp, re := hc.Do(req)
+	if re != nil {
+		if errors.Is(re, context.DeadlineExceeded) || errors.Is(re, context.Canceled) || ctx.Err() != nil || hCtx.Err() != nil {
+			return false
+		}
+		var ne net.Error
+		if errors.As(re, &ne) && ne.Timeout() {
+			return false
+		}
+		return true
+	}
+	_ = resp.Body.Close()
+	return resp.StatusCode != http.StatusOK
+}
+
 func executeStop(parent context.Context, secret *secreturl.SecretURL, opts stopOptions) stopResult {
 	if opts.timeout <= 0 || opts.timeout > stopHardTimeoutCap {
 		opts.timeout = stopHardTimeoutCap
@@ -164,28 +199,6 @@ func executeStop(parent context.Context, secret *secreturl.SecretURL, opts stopO
 			}
 		}
 	}
-	checkHealthDown := func() bool {
-		hTO := stopHealthProbeTimeout
-		if dl, ok := ctx.Deadline(); ok {
-			if rem := time.Until(dl); rem <= 0 {
-				return true
-			} else {
-				hTO = min(hTO, rem)
-			}
-		}
-		hCtx, hCancel := context.WithTimeout(ctx, hTO)
-		defer hCancel()
-		req, re := secret.NewRequest(hCtx, http.MethodGet, "/proxy/8080/health", "", nil)
-		if re != nil {
-			return true
-		}
-		resp, re := hc.Do(req)
-		if re != nil {
-			return true
-		}
-		_ = resp.Body.Close()
-		return resp.StatusCode != http.StatusOK
-	}
 	checkVRAM := func(capD time.Duration) bool {
 		if ctx.Err() != nil {
 			return false
@@ -207,7 +220,7 @@ func executeStop(parent context.Context, secret *secreturl.SecretURL, opts stopO
 	vramOK := false
 	if pidAbsent {
 		vramOK = checkVRAM(5 * time.Second)
-		out.HealthDown = checkHealthDown()
+		out.HealthDown = checkHealthDown(ctx, secret, hc)
 	} else {
 		dl := time.Now().Add(opts.vramTimeout)
 		if cdl, ok := ctx.Deadline(); ok && cdl.Before(dl) {
@@ -215,7 +228,7 @@ func executeStop(parent context.Context, secret *secreturl.SecretURL, opts stopO
 		}
 		for {
 			vramOK = checkVRAM(10 * time.Second)
-			out.HealthDown = checkHealthDown()
+			out.HealthDown = checkHealthDown(ctx, secret, hc)
 			if (vramOK && out.HealthDown) || ctx.Err() != nil || !sleepForPoll(dl, stopVRAMPollInterval) {
 				break
 			}

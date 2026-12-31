@@ -384,8 +384,8 @@ func TestExecuteStopStalledHealthAndStalledJWS(t *testing.T) {
 		if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
 			t.Fatalf("stalled health exceeded timeout: %v", elapsed)
 		}
-		if !res.HealthDown || !res.Stopped {
-			t.Fatalf("expected HealthDown=true Stopped=true, got %+v", res)
+		if res.HealthDown || res.Stopped || res.Error == "" {
+			t.Fatalf("expected HealthDown=false Stopped=false with error, got %+v", res)
 		}
 		if strings.Contains(res.Error, jwe) || strings.Contains(res.Error, secPath) {
 			t.Fatalf("secret leaked: %q", res.Error)

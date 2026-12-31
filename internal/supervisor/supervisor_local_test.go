@@ -334,3 +334,111 @@ func TestSupervisorDmonTrackingAndStaleLogTruncation(t *testing.T) {
 		t.Fatalf("stale dmon.log was not truncated: %q", string(logRaw))
 	}
 }
+
+func TestSupervisorFailBootReapsChildren(t *testing.T) {
+	t.Run("health_timeout", func(t *testing.T) {
+		env := newLocalSupervisorEnv(t)
+		failCurl := "#!/usr/bin/env bash\nexit 22\n"
+		if err := os.WriteFile(filepath.Join(env.binDir, "curl"), []byte(failCurl), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		childPidFile := filepath.Join(env.remoteDir, "state", "engine_child.pid")
+		engineBody := []byte(fmt.Sprintf(
+			"#!/usr/bin/env bash\ntrap '' TERM\necho 'ENGINE_TIMEOUT_DIAG: error loading layers' >&2\nsleep 30 &\necho $! > %q\nwhile true; do sleep 0.1; done\n",
+			childPidFile,
+		))
+		stageLocalInputs(t, env, 0o666, engineBody, "")
+		planPath := filepath.Join(env.remoteDir, "plan.env")
+		planRaw, err := os.ReadFile(planPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(planPath, []byte(strings.ReplaceAll(string(planRaw), "HEALTH_TIMEOUT_S='10'", "HEALTH_TIMEOUT_S='1'")), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		out, err := runLocalSupervisor(t, env)
+		if err == nil {
+			t.Fatalf("expected supervisor to fail on health timeout\n%s", out)
+		}
+		bs := readLocalBootState(t, env.remoteDir)
+		t.Cleanup(func() { killBootProcesses(bs) })
+		if bs.State != "FAILED" || !strings.Contains(bs.Error, "timed out waiting for engine health") {
+			t.Fatalf("unexpected boot state: %+v\n%s", bs, out)
+		}
+		if bs.PID <= 0 || bs.DmonPID <= 0 {
+			t.Fatalf("expected non-zero pid and dmon_pid recorded in boot.json, got %+v", bs)
+		}
+		if testPidRunning(bs.PID) {
+			t.Fatalf("orphan engine pid %d still running after health timeout", bs.PID)
+		}
+		if testPidRunning(bs.DmonPID) {
+			t.Fatalf("orphan dmon pid %d still running after health timeout", bs.DmonPID)
+		}
+		if rawChild, rerr := os.ReadFile(childPidFile); rerr == nil {
+			if cpid, perr := strconv.Atoi(strings.TrimSpace(string(rawChild))); perr == nil && cpid > 0 {
+				t.Cleanup(func() { _ = syscall.Kill(cpid, syscall.SIGKILL) })
+				if testPidRunning(cpid) {
+					t.Fatalf("orphan engine child pid %d still running after PGID teardown", cpid)
+				}
+			}
+		}
+		if _, err := os.Stat(filepath.Join(env.remoteDir, "state", "dmon.pid")); !os.IsNotExist(err) {
+			t.Fatalf("dmon.pid was not removed on fail_boot: %v", err)
+		}
+		errRaw, err := os.ReadFile(filepath.Join(env.remoteDir, "state", "engine.stderr.log"))
+		if err != nil {
+			t.Fatalf("engine.stderr.log was not preserved: %v", err)
+		}
+		if !strings.Contains(string(errRaw), "ENGINE_TIMEOUT_DIAG") {
+			t.Fatalf("engine.stderr.log missing diagnostics: %q", string(errRaw))
+		}
+		if !strings.Contains(bs.StderrTail, "ENGINE_TIMEOUT_DIAG") {
+			t.Fatalf("boot.json stderr_tail missing diagnostics: %q", bs.StderrTail)
+		}
+		if len(bs.VRAMPostMiB) == 0 {
+			t.Fatalf("expected vram_post_mib populated after teardown, got %+v", bs.VRAMPostMiB)
+		}
+	})
+
+	t.Run("immediate_engine_exit", func(t *testing.T) {
+		env := newLocalSupervisorEnv(t)
+		engineBody := []byte("#!/usr/bin/env bash\necho 'ENGINE_EARLY_EXIT_DIAG: fatal init failure' >&2\nexit 1\n")
+		stageLocalInputs(t, env, 0o666, engineBody, "")
+
+		out, err := runLocalSupervisor(t, env)
+		if err == nil {
+			t.Fatalf("expected supervisor to fail on immediate engine exit\n%s", out)
+		}
+		bs := readLocalBootState(t, env.remoteDir)
+		t.Cleanup(func() { killBootProcesses(bs) })
+		if bs.State != "FAILED" || !strings.Contains(bs.Error, "engine exited before health became ready") {
+			t.Fatalf("unexpected boot state: %+v\n%s", bs, out)
+		}
+		if bs.DmonPID <= 0 {
+			t.Fatalf("expected non-zero dmon_pid recorded in boot.json, got %+v", bs)
+		}
+		if testPidRunning(bs.PID) {
+			t.Fatalf("engine pid %d still running after immediate exit", bs.PID)
+		}
+		if testPidRunning(bs.DmonPID) {
+			t.Fatalf("orphan dmon pid %d still running after immediate engine exit", bs.DmonPID)
+		}
+		if _, err := os.Stat(filepath.Join(env.remoteDir, "state", "dmon.pid")); !os.IsNotExist(err) {
+			t.Fatalf("dmon.pid was not removed on fail_boot: %v", err)
+		}
+		errRaw, err := os.ReadFile(filepath.Join(env.remoteDir, "state", "engine.stderr.log"))
+		if err != nil {
+			t.Fatalf("engine.stderr.log was not preserved: %v", err)
+		}
+		if !strings.Contains(string(errRaw), "ENGINE_EARLY_EXIT_DIAG") {
+			t.Fatalf("engine.stderr.log missing diagnostics: %q", string(errRaw))
+		}
+		if !strings.Contains(bs.StderrTail, "ENGINE_EARLY_EXIT_DIAG") {
+			t.Fatalf("boot.json stderr_tail missing diagnostics: %q", bs.StderrTail)
+		}
+		if len(bs.VRAMPostMiB) == 0 {
+			t.Fatalf("expected vram_post_mib populated after teardown, got %+v", bs.VRAMPostMiB)
+		}
+	})
+}
