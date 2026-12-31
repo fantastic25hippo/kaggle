@@ -165,19 +165,44 @@ func TestCLIUpRejectsBadReconfigureFlags(t *testing.T) {
 	bin := buildKgrun(t)
 	rawURL := "http://127.0.0.1:1/k/123/" + testJWE + "/proxy"
 	env := append(baseEnvWithoutURL(), secreturl.EnvVar+"="+rawURL)
-	badArgs := [][]string{
-		{"up", "--kv-type", "q8_0"},
-		{"up", "--ctx", "100"},
-		{"up", "--ctx", "-1"},
-		{"up", "--model", "bad model"},
-		{"up", "--model", "../evil"},
-		{"up", "--skip-bootstrap", "--ctx", "65536"},
-		{"up", "--skip-bootstrap", "--reconfigure"},
+	cases := []struct {
+		args    []string
+		wantSub string
+	}{
+		{args: []string{"up", "--kv-type", "q8_0"}, wantSub: "invalid --kv-type: only f16 is supported"},
+		{args: []string{"up", "--ctx", "100"}, wantSub: "invalid --ctx: must be 0 or >= 512"},
+		{args: []string{"up", "--ctx", "256"}, wantSub: "invalid --ctx: must be 0 or >= 512"},
+		{args: []string{"up", "--ctx", "-1"}, wantSub: "invalid --ctx: must be 0 or >= 512"},
+		{args: []string{"up", "--model", "bad model"}, wantSub: "invalid --model: must contain only [A-Za-z0-9._-]"},
+		{args: []string{"up", "--model", "../evil"}, wantSub: "invalid --model: must contain only [A-Za-z0-9._-]"},
+		{args: []string{"up", "--skip-bootstrap", "--ctx", "65536"}, wantSub: "--skip-bootstrap cannot be combined with --model, --ctx, --kv-type, --force, or --reconfigure"},
+		{args: []string{"up", "--skip-bootstrap", "--model", "qwen"}, wantSub: "--skip-bootstrap cannot be combined with --model, --ctx, --kv-type, --force, or --reconfigure"},
+		{args: []string{"up", "--skip-bootstrap", "--reconfigure"}, wantSub: "--skip-bootstrap cannot be combined with --model, --ctx, --kv-type, --force, or --reconfigure"},
+		{args: []string{"up", "--skip-bootstrap", "--force"}, wantSub: "--skip-bootstrap cannot be combined with --model, --ctx, --kv-type, --force, or --reconfigure"},
+		{args: []string{"up", "--listen", "0.0.0.0:18080"}, wantSub: "listen address must be loopback IP:port"},
+		{args: []string{"up", "extra-positional"}, wantSub: "unexpected positional arguments"},
+		{args: []string{"up", "--unknown-flag"}, wantSub: "flag provided but not defined: -unknown-flag"},
 	}
-	for _, args := range badArgs {
-		stdout, stderr, code := runKgrun(t, bin, env, "", args...)
+	for _, tc := range cases {
+		stdout, stderr, code := runKgrun(t, bin, env, "", tc.args...)
 		if code != 2 {
-			t.Fatalf("args=%v: expected exit 2, got %d (stdout=%q stderr=%q)", args, code, stdout, stderr)
+			t.Fatalf("args=%v: expected exit 2, got %d (stdout=%q stderr=%q)", tc.args, code, stdout, stderr)
+		}
+		if strings.Contains(stderr, "invalid flags or arguments") {
+			t.Fatalf("args=%v: expected specific error, got generic stderr=%q", tc.args, stderr)
+		}
+		if !strings.Contains(stderr, tc.wantSub) {
+			t.Fatalf("args=%v: expected stderr to contain %q, got %q", tc.args, tc.wantSub, stderr)
+		}
+		assertNoSecretLeak(t, rawURL, stdout, stderr)
+	}
+	for _, helpFlag := range []string{"-h", "--help"} {
+		stdout, stderr, code := runKgrun(t, bin, env, "", "up", helpFlag)
+		if code != 0 {
+			t.Fatalf("up %s: expected exit 0, got %d (stdout=%q stderr=%q)", helpFlag, code, stdout, stderr)
+		}
+		if !strings.Contains(stderr, "Usage of up:") {
+			t.Fatalf("up %s: expected usage on stderr, got %q", helpFlag, stderr)
 		}
 		assertNoSecretLeak(t, rawURL, stdout, stderr)
 	}
