@@ -93,8 +93,9 @@ func (c *Client) PutContents(ctx context.Context, name string, content []byte) e
 	return err
 }
 
-// EnsureKernel returns the first active kernel ID, or starts a new python3 kernel.
-func (c *Client) EnsureKernel(ctx context.Context) (string, error) {
+// FindKernel returns the first active kernel ID without creating a new kernel.
+// When no kernel is running, it returns ("", nil).
+func (c *Client) FindKernel(ctx context.Context) (string, error) {
 	body, _, err := c.apiCall(ctx, http.MethodGet, "/api/kernels", "")
 	if err != nil {
 		return "", err
@@ -109,6 +110,15 @@ func (c *Client) EnsureKernel(ctx context.Context) (string, error) {
 		if k.ID != "" {
 			return k.ID, nil
 		}
+	}
+	return "", nil
+}
+
+// EnsureKernel returns the first active kernel ID, or starts a new python3 kernel.
+func (c *Client) EnsureKernel(ctx context.Context) (string, error) {
+	kid, err := c.FindKernel(ctx)
+	if err != nil || kid != "" {
+		return kid, err
 	}
 	createdBody, _, err := c.apiCall(ctx, http.MethodPost, "/api/kernels", `{"name":"python3"}`)
 	if err != nil {

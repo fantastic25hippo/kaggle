@@ -3,6 +3,7 @@ package probe
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -60,7 +61,10 @@ func Run(ctx context.Context, s *secreturl.SecretURL, c *http.Client) Report {
 				Error: s.ScrubError(err).Error(),
 			}
 		}
-		defer resp.Body.Close()
+		defer func() {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+		}()
 		if secreturl.IsSessionExpired(resp) {
 			return CheckResult{
 				Status:         resp.StatusCode,
@@ -114,19 +118,29 @@ func RunWithBoot(ctx context.Context, s *secreturl.SecretURL, c *http.Client, jc
 	if !rep.Kernels.OK || jc == nil {
 		return rep
 	}
-	if bs, err := QueryBootState(ctx, jc); err == nil && bs != nil {
+	bs, err := QueryBootState(ctx, jc)
+	if err != nil {
+		errMsg := err.Error()
+		if s != nil {
+			errMsg = s.ScrubError(err).Error()
+		}
+		rep.Boot = &BootState{Error: errMsg}
+		return rep
+	}
+	if bs != nil {
 		rep.Boot = bs
 	}
 	return rep
 }
 
-// QueryBootState reads /tmp/kgrun/state/boot.json from the remote Kaggle kernel via JWS.
+// QueryBootState reads /tmp/kgrun/state/boot.json from an active Kaggle kernel via JWS.
+// When no kernel is running, it returns (nil, nil) without starting a kernel.
 func QueryBootState(ctx context.Context, jc *jws.Client) (*BootState, error) {
 	if jc == nil {
 		return nil, nil
 	}
-	kid, err := jc.EnsureKernel(ctx)
-	if err != nil {
+	kid, err := jc.FindKernel(ctx)
+	if err != nil || kid == "" {
 		return nil, err
 	}
 	res, err := jc.ExecShell(ctx, kid, "cat /tmp/kgrun/state/boot.json 2>/dev/null || true", DefaultTimeout)

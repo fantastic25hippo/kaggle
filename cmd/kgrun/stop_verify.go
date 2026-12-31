@@ -304,10 +304,16 @@ func runStatus(fullArgs, args []string) int {
 	defer stop()
 	hc := secret.HTTPClient(nil, *timeout)
 	jc := jws.New(secret, hc)
-	kid, err := jc.EnsureKernel(ctx)
+	kid, err := jc.FindKernel(ctx)
 	if err != nil {
 		rep.RemoteErr = secret.ScrubError(err).Error()
 		_ = writeJSON(rep)
+		return 0
+	}
+	if kid == "" {
+		if err := writeJSON(rep); err != nil {
+			return die(1, err)
+		}
 		return 0
 	}
 	readJSONFile := func(path string) json.RawMessage {

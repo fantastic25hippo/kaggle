@@ -2,12 +2,15 @@ package probe_test
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/fantastic25hippo/kaggle/internal/jws"
 	"github.com/fantastic25hippo/kaggle/internal/probe"
 	"github.com/fantastic25hippo/kaggle/internal/secreturl"
 )
@@ -61,5 +64,141 @@ func TestProbeTransportErrorNotSessionExpired(t *testing.T) {
 	}
 	if rep.Kernels.SessionExpired || rep.Health.SessionExpired {
 		t.Fatalf("transport error must not set SessionExpired=true: %+v", rep)
+	}
+}
+
+func TestRunWithBootEmptyKernelsNoPost(t *testing.T) {
+	t.Parallel()
+	var postCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			postCalls.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/api/kernels") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[]`))
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/proxy/8080/health") {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	sec, err := secreturl.Parse(srv.URL + testProbePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hc := sec.HTTPClient(nil, 2*time.Second)
+	jc := jws.New(sec, hc)
+	rep := probe.RunWithBoot(context.Background(), sec, hc, jc)
+	if !rep.OK || rep.Class != probe.ClassOK {
+		t.Fatalf("expected OK report, got %+v", rep)
+	}
+	if rep.Boot != nil {
+		t.Fatalf("expected nil Boot when no kernel is running, got %+v", rep.Boot)
+	}
+	if postCalls.Load() != 0 {
+		t.Fatalf("RunWithBoot sent %d POST /api/kernels requests, want 0", postCalls.Load())
+	}
+}
+
+func TestRunWithBootSurfacesQueryBootStateError(t *testing.T) {
+	t.Parallel()
+	var postCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			postCalls.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/api/kernels") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[{"id":"kid-1"}]`))
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/proxy/8080/health") {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		// Reject WebSocket upgrade on /channels so QueryBootState fails.
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer srv.Close()
+
+	sec, err := secreturl.Parse(srv.URL + testProbePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hc := sec.HTTPClient(nil, 2*time.Second)
+	jc := jws.New(sec, hc)
+	rep := probe.RunWithBoot(context.Background(), sec, hc, jc)
+	if postCalls.Load() != 0 {
+		t.Fatalf("RunWithBoot sent %d POST /api/kernels requests, want 0", postCalls.Load())
+	}
+	if rep.Boot == nil || rep.Boot.Error == "" {
+		t.Fatalf("expected RunWithBoot to surface QueryBootState error in rep.Boot.Error, got %+v", rep.Boot)
+	}
+	if strings.Contains(rep.Boot.Error, testProbePath) || strings.Contains(rep.Boot.Error, "eyJhbGci") {
+		t.Fatalf("secret leaked in Boot.Error: %q", rep.Boot.Error)
+	}
+}
+
+type trackingBody struct {
+	r      io.Reader
+	eof    bool
+	closed bool
+}
+
+func (b *trackingBody) Read(p []byte) (int, error) {
+	n, err := b.r.Read(p)
+	if err == io.EOF {
+		b.eof = true
+	}
+	return n, err
+}
+
+func (b *trackingBody) Close() error {
+	b.closed = true
+	return nil
+}
+
+type rtFunc func(*http.Request) (*http.Response, error)
+
+func (f rtFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestRunDrainsResponseBodies(t *testing.T) {
+	t.Parallel()
+	var bodies []*trackingBody
+	sec, err := secreturl.Parse("https://example.invalid" + testProbePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hc := sec.HTTPClient(rtFunc(func(r *http.Request) (*http.Response, error) {
+		tb := &trackingBody{r: strings.NewReader("payload-to-drain")}
+		bodies = append(bodies, tb)
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       tb,
+		}, nil
+	}), time.Second)
+
+	rep := probe.Run(context.Background(), sec, hc)
+	if !rep.OK {
+		t.Fatalf("expected OK report, got %+v", rep)
+	}
+	if len(bodies) != 2 {
+		t.Fatalf("expected 2 responses, got %d", len(bodies))
+	}
+	for i, tb := range bodies {
+		if !tb.eof || !tb.closed {
+			t.Fatalf("body %d not drained and closed: eof=%v closed=%v", i, tb.eof, tb.closed)
+		}
 	}
 }

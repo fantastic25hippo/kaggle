@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -90,7 +92,7 @@ func run(args []string) int {
 		stderrLog.Error("bind failed", "event", "bind_failed", "listen", *listen, "err", secret.ScrubError(err))
 		return die(1, "bind failed")
 	}
-	keeper := keepalive.New(secret, nil, *kaInt, nil)
+	keeper := keepalive.New(secret, nil, *kaInt, keepaliveCallback(stderrLog, secret))
 	h, err := proxy.New(proxy.Config{Secret: secret, KeepAliveCommentInterval: *cInt, OnActivity: keeper.Touch, Logger: stderrLog})
 	if err != nil {
 		_ = ln.Close()
@@ -112,6 +114,22 @@ func run(args []string) int {
 		return die(1, secret.ScrubError(err))
 	}
 	return 0
+}
+
+func keepaliveCallback(log *slog.Logger, secret *secreturl.SecretURL) func(int, error) {
+	return func(status int, err error) {
+		if err == nil || log == nil {
+			return
+		}
+		event := "keepalive_error"
+		if errors.Is(err, keepalive.ErrSessionExpired) || strings.Contains(err.Error(), "session expired") {
+			event = "keepalive_session_expired"
+		}
+		if secret != nil {
+			err = secret.ScrubError(err)
+		}
+		log.Warn("keepalive failed", "event", event, "status", status, "err", err)
+	}
 }
 
 func writeJSON(v any) error {
