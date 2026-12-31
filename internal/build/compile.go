@@ -24,6 +24,7 @@ const (
 type Options struct {
 	EngineID     string
 	BuildCache   *config.BuildCacheConfig
+	BinarySHA256 string // optional expected SHA-256 of extracted bin/llama-server
 	Commit       string
 	RequireCache bool
 	CompileOnly  bool // accepted for CLI parity; this command only ever compiles/restores
@@ -101,8 +102,10 @@ func BuildScript(opts Options) string {
 		shellQuote(o.PatchPath), shellQuote(o.InputRoot), bool01(o.RequireCache), bool01(o.AllowUnpatched))
 	if o.BuildCache != nil {
 		owner, slug, _ := strings.Cut(o.BuildCache.KaggleDataset, "/")
-		fmt.Fprintf(&b, "BC_OWNER=%s\nBC_SLUG=%s\nBC_ARCHIVE=%s\nBC_EXPECTED_SHA=%s\n",
-			shellQuote(owner), shellQuote(slug), shellQuote(o.BuildCache.ArchiveName), shellQuote(strings.ToLower(o.BuildCache.ArchiveSHA256)))
+		fmt.Fprintf(&b, "BC_OWNER=%s\nBC_SLUG=%s\nBC_ARCHIVE=%s\nBC_EXPECTED_SHA=%s\nBC_EXPECTED_BIN_SHA=%s\n",
+			shellQuote(owner), shellQuote(slug), shellQuote(o.BuildCache.ArchiveName),
+			shellQuote(strings.ToLower(strings.TrimSpace(o.BuildCache.ArchiveSHA256))),
+			shellQuote(strings.ToLower(strings.TrimSpace(o.BinarySHA256))))
 		b.WriteString(`
 CACHE_PATH=""
 for cand in "$INPUT_ROOT/datasets/$BC_OWNER/$BC_SLUG/$BC_ARCHIVE" "$INPUT_ROOT/$BC_SLUG/$BC_ARCHIVE"; do
@@ -127,14 +130,50 @@ else
 fi
 if [ "$CACHE_OK" = "1" ]; then
   echo "KGRUN_BUILD_CACHE_HIT path=$CACHE_PATH sha256=$ACTUAL_SHA"
-  mkdir -p "$BUILD_DIR"
+  BUILD_TARGET="${BUILD_DIR%/}"
+  if [ -z "$BUILD_TARGET" ] || [ "$BUILD_TARGET" = "/" ]; then echo "kgrun build: invalid BUILD_DIR=$BUILD_DIR" >&2; exit 3; fi
+  BUILD_PARENT="$(dirname "$BUILD_TARGET")"
+  mkdir -p "$BUILD_PARENT"
+  STAGE_DIR="$(mktemp -d "$BUILD_PARENT/.kgrun-build-stage.XXXXXX")"
+  EXTRACT_RC=0
   case "$CACHE_PATH" in
-    *.tar.zst) tar --zstd -xf "$CACHE_PATH" -C "$BUILD_DIR" ;;
-    *.tar.gz|*.tgz) tar -xzf "$CACHE_PATH" -C "$BUILD_DIR" ;;
-    *) tar -xf "$CACHE_PATH" -C "$BUILD_DIR" ;;
+    *.tar.zst) tar --zstd -xf "$CACHE_PATH" -C "$STAGE_DIR" || EXTRACT_RC=$? ;;
+    *.tar.gz|*.tgz) tar -xzf "$CACHE_PATH" -C "$STAGE_DIR" || EXTRACT_RC=$? ;;
+    *) tar -xf "$CACHE_PATH" -C "$STAGE_DIR" || EXTRACT_RC=$? ;;
   esac
-  test -x "$BUILD_DIR/bin/llama-server"
-  echo "KGRUN_BUILD_OK bin=$BUILD_DIR/bin/llama-server"
+  if [ "$EXTRACT_RC" -ne 0 ]; then
+    rm -rf "$STAGE_DIR"
+    echo "kgrun build: failed to extract cache archive $CACHE_PATH (rc=$EXTRACT_RC)" >&2
+    exit 3
+  fi
+  if [ ! -x "$STAGE_DIR/bin/llama-server" ]; then
+    rm -rf "$STAGE_DIR"
+    echo "kgrun build: extracted cache missing executable bin/llama-server" >&2
+    exit 3
+  fi
+  if [ -n "$BC_EXPECTED_BIN_SHA" ]; then
+    ACTUAL_BIN_SHA="$(sha256sum "$STAGE_DIR/bin/llama-server" | awk '{print $1}')"
+    if [ "$ACTUAL_BIN_SHA" != "$BC_EXPECTED_BIN_SHA" ]; then
+      rm -rf "$STAGE_DIR"
+      echo "kgrun build: binary SHA-256 mismatch for bin/llama-server: got $ACTUAL_BIN_SHA want $BC_EXPECTED_BIN_SHA" >&2
+      exit 3
+    fi
+  fi
+  OLD_DIR=""
+  if [ -e "$BUILD_TARGET" ]; then
+    OLD_DIR="$BUILD_PARENT/.kgrun-build-old.$$"
+    rm -rf "$OLD_DIR"
+    mv "$BUILD_TARGET" "$OLD_DIR"
+  fi
+  if ! mv "$STAGE_DIR" "$BUILD_TARGET"; then
+    if [ -n "$OLD_DIR" ] && [ -e "$OLD_DIR" ]; then mv "$OLD_DIR" "$BUILD_TARGET" || true; fi
+    rm -rf "$STAGE_DIR"
+    echo "kgrun build: failed to atomically swap $BUILD_TARGET" >&2
+    exit 3
+  fi
+  if [ -n "$OLD_DIR" ]; then rm -rf "$OLD_DIR"; fi
+  test -x "$BUILD_TARGET/bin/llama-server"
+  echo "KGRUN_BUILD_OK bin=$BUILD_TARGET/bin/llama-server"
   exit 0
 fi
 `)
