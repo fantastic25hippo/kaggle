@@ -17,6 +17,7 @@ import (
 	"github.com/fantastic25hippo/kaggle/internal/jws"
 	"github.com/fantastic25hippo/kaggle/internal/qualify"
 	"github.com/fantastic25hippo/kaggle/internal/secreturl"
+	"github.com/fantastic25hippo/kaggle/internal/shellquote"
 )
 
 const (
@@ -65,10 +66,6 @@ type stopOptions struct {
 	pidPath                   string
 }
 
-func posixSingleQuote(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
-}
-
 func stopRemoteScript(b remoteBootFile) string {
 	return fmt.Sprintf(`check_and_kill() {
   pid="$1"; pgid="$2"; want_st="$3"; want_cmd="$4"; is_grp="$5"
@@ -93,7 +90,7 @@ check_and_kill %d %d %s %s 1; ec_e=$?
 check_and_kill %d 0 %s '' 0; ec_d=$?
 rm -f /tmp/kgrun/state/dmon.pid 2>/dev/null || true
 printf 'STOP_EC:%%d:%%d\n' "$ec_e" "$ec_d"
-`, b.PID, b.PGID, posixSingleQuote(b.PIDStartTime), posixSingleQuote(b.CmdlineMatch), b.DmonPID, posixSingleQuote(b.DmonStart))
+`, b.PID, b.PGID, shellquote.Quote(b.PIDStartTime), shellquote.Quote(b.CmdlineMatch), b.DmonPID, shellquote.Quote(b.DmonStart))
 }
 
 func parseVRAMLines(out string) []int {
