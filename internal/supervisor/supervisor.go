@@ -66,6 +66,19 @@ func (c StageConfig) withDefaults() StageConfig {
 	return c
 }
 
+func validateRemoteDir(dir string) error {
+	if dir == "" {
+		return errors.New("invalid remote dir: empty")
+	}
+	for i := 0; i < len(dir); i++ {
+		b := dir[i]
+		if b < 0x20 || b == 0x7f {
+			return fmt.Errorf("invalid remote dir %q: contains control character 0x%02x", dir, b)
+		}
+	}
+	return nil
+}
+
 // TimingsMS mirrors timings_ms inside remote boot.json.
 type TimingsMS struct {
 	Probe         int64 `json:"probe"`
@@ -113,6 +126,9 @@ func StageAndStart(ctx context.Context, client *jws.Client, kernelID string, p *
 		return nil, errors.New("nil jws client, run plan, or config bundle")
 	}
 	cfg = cfg.withDefaults()
+	if err := validateRemoteDir(cfg.RemoteDir); err != nil {
+		return nil, err
+	}
 	eng, ok := bundle.Engines[p.EngineID]
 	if !ok {
 		return nil, fmt.Errorf("unknown engine %q in bundle", p.EngineID)
@@ -159,14 +175,14 @@ func StageAndStart(ctx context.Context, client *jws.Client, kernelID string, p *
 	startCmd := fmt.Sprintf("KGRUN_REMOTE_DIR=%s bash %s start", shellQuote(cfg.RemoteDir), shellQuote(path.Join(cfg.RemoteDir, "supervisor.sh")))
 	startTimeout, preamble := time.Duration(cfg.HealthTimeoutSec+60)*time.Second, preambleScript(cfg, p, eng)
 	if totalB64 <= cfg.ChunkBytes {
-		var sb, sums strings.Builder
+		var sb strings.Builder
 		sb.WriteString(preamble)
 		for _, f := range files {
 			rp := path.Join(cfg.RemoteDir, f.name)
-			fmt.Fprintf(&sb, "printf '%%s' %s | base64 -d > %s && chmod %s %s\n", shellQuote(f.b64), shellQuote(rp), f.mode, shellQuote(rp))
-			fmt.Fprintf(&sums, "%s  %s\n", f.sha, rp)
+			fmt.Fprintf(&sb, "printf '%%s' %s | base64 -d > %s && chmod %s %s && [ \"$(sha256sum %s | cut -d' ' -f1)\" = %s ] || exit 1\n",
+				shellQuote(f.b64), shellQuote(rp), f.mode, shellQuote(rp), shellQuote(rp), shellQuote(f.sha))
 		}
-		sb.WriteString("sha256sum -c - >/dev/null <<'__KGRUN_SHA__' || exit 1\n" + sums.String() + "__KGRUN_SHA__\n" + startCmd + "\n")
+		sb.WriteString(startCmd + "\n")
 		tStart := time.Now()
 		res, err := client.ExecShell(ctx, kernelID, sb.String(), startTimeout)
 		if err != nil {
@@ -252,11 +268,15 @@ func FetchEngineStderrSnippet(ctx context.Context, client *jws.Client, kernelID,
 	if client == nil {
 		return "", errors.New("nil jws client")
 	}
+	remoteDir = cmp.Or(remoteDir, DefaultRemoteDir)
+	if err := validateRemoteDir(remoteDir); err != nil {
+		return "", err
+	}
 	maxBytes = cmp.Or(max(maxBytes, 0), MaxEngineStderrBytes)
 	half := max(1, (maxBytes-32)/2)
 	script := fmt.Sprintf(
 		"f=%s; if [[ -f \"$f\" && ! -L \"$f\" ]]; then sz=$(stat -c %%s \"$f\" 2>/dev/null || wc -c < \"$f\" 2>/dev/null || echo 0); sz=${sz//[[:space:]]/}; [[ \"$sz\" =~ ^[0-9]+$ ]] || sz=0; if (( sz <= %d )); then cat \"$f\"; else head -c %d \"$f\"; printf '\\n... [truncated] ...\\n'; tail -c %d \"$f\"; fi; fi",
-		shellQuote(path.Join(cmp.Or(remoteDir, DefaultRemoteDir), "state", "engine.stderr.log")), maxBytes, half, half,
+		shellQuote(path.Join(remoteDir, "state", "engine.stderr.log")), maxBytes, half, half,
 	)
 	res, err := client.ExecShell(ctx, kernelID, script, 15*time.Second)
 	if err != nil {
