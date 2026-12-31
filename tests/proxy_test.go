@@ -243,7 +243,8 @@ func TestKeepAliveIdleOnly(t *testing.T) {
 	})
 
 	var pinged atomic.Int32
-	k := keepalive.New(u, nil, 60*time.Millisecond, func(status int, err error) {
+	const idleInterval = 250 * time.Millisecond
+	k := keepalive.New(u, nil, idleInterval, func(status int, err error) {
 		if status == http.StatusOK && err == nil {
 			pinged.Add(1)
 		}
@@ -256,7 +257,9 @@ func TestKeepAliveIdleOnly(t *testing.T) {
 		k.Run(ctx)
 	}()
 
-	for i := 0; i < 3; i++ {
+	// Touch continuously for > idleInterval (10 * 30ms = 300ms > 250ms) with generous
+	// scheduling margin so CPU contention under -race cannot cause a spurious idle ping.
+	for i := 0; i < 10; i++ {
 		time.Sleep(30 * time.Millisecond)
 		k.Touch()
 	}
@@ -264,7 +267,10 @@ func TestKeepAliveIdleOnly(t *testing.T) {
 		t.Fatalf("expected 0 pings during continuous activity, got %d", n)
 	}
 
-	time.Sleep(110 * time.Millisecond)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && (pings.Load() < 1 || pinged.Load() < 1) {
+		time.Sleep(10 * time.Millisecond)
+	}
 	if n := pings.Load(); n < 1 {
 		t.Fatalf("expected >=1 ping after idle gap, got %d", n)
 	}
