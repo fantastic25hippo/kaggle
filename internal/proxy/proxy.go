@@ -20,7 +20,7 @@ const (
 	DefaultUpstreamTimeout          = 5 * time.Minute
 	MaxBodyBytes                    = 16 << 20
 
-	UpstreamUnavailableJSON = `{"error":{"code":"upstream_unavailable","message":"Upstream engine unavailable"}}`
+	UpstreamUnavailableJSON = `{"error":{"code":"upstream_unavailable","message":"Upstream engine unavailable. Run 'kgrun status' to inspect or restart with 'kgrun up'."}}`
 	RequestTooLargeJSON     = `{"error":{"code":"request_too_large","message":"Request body exceeds 16 MiB limit"}}`
 	ResponseTooLargeJSON    = `{"error":{"code":"upstream_response_too_large","message":"Upstream response body exceeds 16 MiB limit"}}`
 )

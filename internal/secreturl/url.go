@@ -25,7 +25,7 @@ const (
 	EnvVar             = "KAGGLE_JUPYTER_URL"
 	UserAgent          = "Mozilla/5.0"
 	Redacted           = "[REDACTED]"
-	SessionExpiredJSON = `{"error":{"code":"kaggle_session_expired","message":"Kaggle Jupyter Server session expired or unreachable"}}`
+	SessionExpiredJSON = `{"error":{"code":"kaggle_session_expired","message":"Kaggle Jupyter Server session expired or unreachable. Refresh the Kaggle URL with 'kgrun save-url' or 'kgrun up --from-clipboard'."}}`
 )
 
 var (
