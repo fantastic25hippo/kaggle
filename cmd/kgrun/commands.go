@@ -164,13 +164,16 @@ func runExec(fullArgs, args []string) int {
 
 func runModels(args []string) int {
 	if len(args) < 1 {
-		return die(2, "usage: kgrun models <export-pi|sync-pi> [...]")
+		return die(2, "usage: kgrun models <list|ls|export-pi|sync-pi> [...]")
 	}
-	if args[0] == "sync-pi" {
+	switch args[0] {
+	case "list", "ls":
+		return runModelsList(args[1:])
+	case "sync-pi":
 		return runModelsSyncPi(args[1:])
-	}
-	if args[0] != "export-pi" {
-		return die(2, "usage: kgrun models <export-pi|sync-pi> [...]")
+	case "export-pi":
+	default:
+		return die(2, "usage: kgrun models <list|ls|export-pi|sync-pi> [...]")
 	}
 	fs := flag.NewFlagSet("models export-pi", flag.ContinueOnError)
 	configsDir := fs.String("configs-dir", "configs", "path to configs directory")
