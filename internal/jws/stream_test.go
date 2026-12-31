@@ -1,13 +1,16 @@
 package jws_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"os/exec"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -192,31 +195,17 @@ func TestRunDetachedScrubsSecretURL(t *testing.T) {
 	}
 }
 
-func detCancelSetup(t *testing.T, cancel context.CancelFunc, statStarts []uint64) (*fakeDetachedExec, *jws.Client) {
+func detCancelSetup(t *testing.T, cancel context.CancelFunc, launchStart uint64, killOut string, killErr error) (*fakeDetachedExec, *jws.Client) {
 	f := &fakeDetachedExec{}
-	statCalls := 0
 	f.handler = func(script string) (string, error) {
 		switch {
 		case strings.Contains(script, "setsid"):
-			return "4242\n", nil
-		case strings.Contains(script, "cat /proc/4242/stat"):
-			f.mu.Lock()
-			i := statCalls
-			statCalls++
-			f.mu.Unlock()
-			if i >= len(statStarts) {
-				i = len(statStarts) - 1
-			}
-			return detStatLine(4242, statStarts[i]), nil
-		case strings.Contains(script, "job.pid"):
-			return "4242\n", nil
+			return fmt.Sprintf("KGRUN_PID:4242\nKGRUN_STAT:%s", detStatLine(4242, launchStart)), nil
 		case strings.Contains(script, "KGRUN_SIZE"):
 			cancel()
 			return "KGRUN_SIZE:0\n", nil
-		case strings.Contains(script, "KGRUN_ALIVE"):
-			return "KGRUN_ALIVE\n", nil
-		case strings.Contains(script, "kill -"):
-			return "", nil
+		case strings.Contains(script, "verify_proc"):
+			return killOut, killErr
 		}
 		return "", fmt.Errorf("unexpected script: %s", script)
 	}
@@ -225,7 +214,7 @@ func detCancelSetup(t *testing.T, cancel context.CancelFunc, statStarts []uint64
 
 func TestRunDetachedCancelVerifiedPGIDKill(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
-	f, c := detCancelSetup(t, cancel, []uint64{555, 555, 555, 555})
+	f, c := detCancelSetup(t, cancel, 555, "KGRUN_KILL:TERMED\nKGRUN_KILL:KILLED\n", nil)
 	res, err := c.RunDetached(ctx, "k", "sleep 60", jws.DetachedOptions{
 		RemoteTimeout: time.Minute, JobID: "killjob", PollInterval: time.Hour,
 		TermGrace: 120 * time.Millisecond, CleanupTimeout: 5 * time.Second, Exec: f.exec,
@@ -233,25 +222,32 @@ func TestRunDetachedCancelVerifiedPGIDKill(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "context canceled") {
 		t.Fatalf("err=%v res=%+v", err, res)
 	}
-	joined := f.joined()
-	termIdx := strings.Index(joined, "kill -TERM -4242")
-	killIdx := strings.Index(joined, "kill -KILL -4242")
-	if termIdx < 0 || killIdx < 0 || killIdx < termIdx {
-		t.Fatalf("expected verified TERM then KILL of PGID 4242:\n%s", joined)
-	}
-	// All kill-path calls ran under context.WithoutCancel (ctx.Err() nil
-	// even though the parent ctx was cancelled first).
+	killDials := 0
 	for i, s := range f.scripts {
-		if strings.Contains(s, "kill -") && f.ctxErrs[i] != nil {
-			t.Fatalf("kill call %d ran with cancelled ctx: %v", i, f.ctxErrs[i])
+		if strings.Contains(s, "verify_proc") {
+			killDials++
+			if f.ctxErrs[i] != nil {
+				t.Fatalf("kill call %d ran with cancelled ctx: %v", i, f.ctxErrs[i])
+			}
+			termIdx := strings.Index(s, "kill -TERM -4242")
+			killIdx := strings.Index(s, "kill -KILL -4242")
+			if termIdx < 0 || killIdx < 0 || killIdx < termIdx {
+				t.Fatalf("expected verified TERM then KILL of PGID 4242:\n%s", s)
+			}
+			if !strings.Contains(s, `if [ "$st" != "555" ]`) || !strings.Contains(s, `if [ "$pgrp" != "4242" ]`) {
+				t.Fatalf("kill script missing starttime/pgrp verification:\n%s", s)
+			}
 		}
+	}
+	if killDials != 1 {
+		t.Fatalf("expected exactly 1 dial for killDetachedJob, got %d (scripts=%d)", killDials, len(f.scripts))
 	}
 }
 
 func TestRunDetachedCancelUnverifiedNoKill(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
-	// Launch captures starttime 555; verification sees 999 (PID reuse).
-	f, c := detCancelSetup(t, cancel, []uint64{555, 999})
+	// Launch captures starttime 555; remote verification sees mismatch (PID reuse).
+	f, c := detCancelSetup(t, cancel, 555, "KGRUN_KILL:START_MISMATCH\n", nil)
 	_, err := c.RunDetached(ctx, "k", "sleep 60", jws.DetachedOptions{
 		RemoteTimeout: time.Minute, JobID: "killjob", PollInterval: time.Hour,
 		TermGrace: 120 * time.Millisecond, CleanupTimeout: 5 * time.Second, Exec: f.exec,
@@ -259,36 +255,23 @@ func TestRunDetachedCancelUnverifiedNoKill(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected unverified-kill refusal error")
 	}
-	if strings.Contains(f.joined(), "kill -") {
-		t.Fatalf("kill sent despite starttime mismatch:\n%s", f.joined())
-	}
 	if !strings.Contains(err.Error(), "unverified") && !strings.Contains(err.Error(), "cleanup") {
 		t.Fatalf("err should explain refusal: %v", err)
+	}
+	killDials := 0
+	for _, s := range f.scripts {
+		if strings.Contains(s, "verify_proc") {
+			killDials++
+		}
+	}
+	if killDials != 1 {
+		t.Fatalf("expected exactly 1 dial for killDetachedJob, got %d", killDials)
 	}
 }
 
 func TestRunDetachedCancelProbeErrorNoKill(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
-	f := &fakeDetachedExec{}
-	f.handler = func(script string) (string, error) {
-		switch {
-		case strings.Contains(script, "setsid"):
-			return "4242\n", nil
-		case strings.Contains(script, "cat /proc/4242/stat"):
-			return detStatLine(4242, 555), nil
-		case strings.Contains(script, "job.pid"):
-			return "4242\n", nil
-		case strings.Contains(script, "KGRUN_SIZE"):
-			cancel()
-			return "KGRUN_SIZE:0\n", nil
-		case strings.Contains(script, "KGRUN_ALIVE"):
-			return "", errors.New("transport boom")
-		case strings.Contains(script, "kill -"):
-			return "", nil
-		}
-		return "", fmt.Errorf("unexpected script: %s", script)
-	}
-	c := detTestClient(t)
+	f, c := detCancelSetup(t, cancel, 555, "", errors.New("transport boom"))
 	_, err := c.RunDetached(ctx, "k", "sleep 60", jws.DetachedOptions{
 		RemoteTimeout: time.Minute, JobID: "killjob", PollInterval: time.Hour,
 		TermGrace: 120 * time.Millisecond, CleanupTimeout: 5 * time.Second, Exec: f.exec,
@@ -296,14 +279,81 @@ func TestRunDetachedCancelProbeErrorNoKill(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected probe-error cleanup failure to surface")
 	}
-	if !strings.Contains(err.Error(), "alive probe") || !strings.Contains(err.Error(), "transport boom") {
+	if !strings.Contains(err.Error(), "refusing blind KILL") || !strings.Contains(err.Error(), "transport boom") {
 		t.Fatalf("cleanup error not surfaced in returned error: %v", err)
 	}
-	joined := f.joined()
-	if !strings.Contains(joined, "kill -TERM -4242") {
-		t.Fatalf("expected TERM before probe:\n%s", joined)
+	killDials := 0
+	for _, s := range f.scripts {
+		if strings.Contains(s, "verify_proc") {
+			killDials++
+		}
 	}
-	if strings.Contains(joined, "kill -KILL") {
-		t.Fatalf("blind KILL sent after probe error:\n%s", joined)
+	if killDials != 1 {
+		t.Fatalf("expected exactly 1 dial for killDetachedJob, got %d", killDials)
 	}
+}
+
+func TestRunDetachedCancelRealBashKillScript(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	dir := t.TempDir()
+	var mu sync.Mutex
+	var launchDials, killDials int
+	var launchedPID int
+
+	localExec := func(callCtx context.Context, _ string, script string, _ time.Duration) (*jws.ExecResult, error) {
+		cmd := exec.CommandContext(callCtx, "bash", "-c", script)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		err := cmd.Run()
+		out := stdout.String()
+		mu.Lock()
+		switch {
+		case strings.Contains(script, "setsid"):
+			launchDials++
+			for _, line := range strings.Split(out, "\n") {
+				if strings.HasPrefix(line, "KGRUN_PID:") {
+					launchedPID, _ = strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(line, "KGRUN_PID:")))
+				}
+			}
+		case strings.Contains(script, "KGRUN_SIZE"):
+			cancel()
+		case strings.Contains(script, "verify_proc"):
+			killDials++
+		}
+		mu.Unlock()
+		if err != nil {
+			if ee, ok := err.(*exec.ExitError); ok {
+				return &jws.ExecResult{Stdout: out, Stderr: stderr.String(), ExitCode: ee.ExitCode()}, nil
+			}
+			return nil, err
+		}
+		return &jws.ExecResult{Stdout: out, Stderr: stderr.String()}, nil
+	}
+
+	c := detTestClient(t)
+	_, err := c.RunDetached(ctx, "k", "sleep 30", jws.DetachedOptions{
+		RemoteTimeout: 30 * time.Second, RemoteDir: dir, JobID: "realkill",
+		PollInterval: time.Hour, TermGrace: 200 * time.Millisecond, CleanupTimeout: 5 * time.Second,
+		Exec: localExec,
+	})
+	if err == nil || !strings.Contains(err.Error(), "context canceled") {
+		t.Fatalf("expected context canceled without cleanup error, got: %v", err)
+	}
+	if launchDials != 1 || killDials != 1 {
+		t.Fatalf("expected launchDials=1 killDials=1, got %d/%d", launchDials, killDials)
+	}
+	if launchedPID <= 0 {
+		t.Fatalf("expected valid launched pid, got %d", launchedPID)
+	}
+	// Verify the setsid process group is actually gone.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if err := syscall.Kill(-launchedPID, 0); err != nil {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	_ = syscall.Kill(-launchedPID, syscall.SIGKILL)
+	t.Fatalf("setsid process group %d still alive after single-dial killDetachedJob", launchedPID)
 }

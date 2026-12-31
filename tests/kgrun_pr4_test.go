@@ -228,16 +228,23 @@ func TestKgrunPR4VerifyFakeE2E(t *testing.T) {
 			samplerStarts++
 			mu.Unlock()
 			return marker + "0\n", "", 0
-		case strings.Contains(script, "cat /tmp/kgrun/state/boot.json"):
-			return `{"state":"READY","plan_sha256":"` + livePlanSHA + `","hardware_id":"hw-test","engine_id":"eng-test","engine_version":"v1","model_id":"model-alpha","engine_source":"kaggle_input","model_source":"kaggle_input","verify_mode":"fast_size_magic","stderr_sink":"file","vram_pre_mib":[0,0],"vram_post_mib":[12000,12000],"timings_ms":{"probe":100,"stage":200,"launch_to_ready":300,"total":600}}` + "\n" + marker + "0\n", "", 0
-		case strings.Contains(script, "/tmp/kgrun/state/engine.stdout.log"):
-			return "llama_model_loader: flash_attn enabled\nCUDA graph enabled\nsplit_mode = layer\ntype_k = f16\n" + marker + "0\n", "", 0
+		case strings.Contains(script, "__KGRUN_GPU_"):
+			gi := strings.Index(script, "__KGRUN_GPU_")
+			pfx := script[gi : gi+strings.Index(script[gi:], "SMI")]
+			out := pfx + "SMI\n" +
+				"0, Tesla T4, 580.178.04, 00000000:00:04.0, 3, 16, Disabled, 70.00, 1590, 5001, 1590, 5001, 45, 0x0, Not Active, Not Active\n" +
+				pfx + "CUDA\n" + `{"p2p_matrix":[[true,true],[true,true]],"rlimit_memlock_bytes":67108864,"cuda_pinned_max_mib":128}` + "\n" +
+				pfx + "DMON\n" + dmonRaw + "\n" +
+				pfx + "END\n"
+			return out + marker + "0\n", "", 0
+		case strings.Contains(script, "__KGRUN_BOOTLOG_"):
+			bi := strings.Index(script, "__KGRUN_BOOTLOG_")
+			pfx := script[bi : bi+strings.Index(script[bi:], "BOOT_BEGIN")]
+			bootBody := `{"state":"READY","plan_sha256":"` + livePlanSHA + `","hardware_id":"hw-test","engine_id":"eng-test","engine_version":"v1","model_id":"model-alpha","engine_source":"kaggle_input","model_source":"kaggle_input","verify_mode":"fast_size_magic","stderr_sink":"file","vram_pre_mib":[0,0],"vram_post_mib":[12000,12000],"timings_ms":{"probe":100,"stage":200,"launch_to_ready":300,"total":600}}`
+			logBody := "llama_model_loader: flash_attn enabled\nCUDA graph enabled\nsplit_mode = layer\ntype_k = f16"
+			return pfx + "BOOT_BEGIN\n" + bootBody + "\n" + pfx + "BOOT_END\n" + pfx + "LOG_BEGIN\n" + logBody + "\n" + pfx + "LOG_END\n" + marker + "0\n", "", 0
 		case strings.Contains(script, "/tmp/kgrun/state/dmon.log"):
 			return dmonRaw + "\n" + marker + "0\n", "", 0
-		case strings.Contains(script, "nvidia-smi"):
-			return "0, Tesla T4, 580.178.04, 0000:00:04.0, 3, 16, Disabled, 70.00, 1590, 5001, 1590, 5001, 45, 0x0, Not Active, Not Active\n" + marker + "0\n", "", 0
-		case strings.Contains(code, "cudaDeviceCanAccessPeer"):
-			return `{"p2p_matrix":[[true,true],[true,true]],"rlimit_memlock_bytes":67108864,"cuda_pinned_max_mib":128}` + "\n", "", 0
 		case strings.Contains(script, "bench-suite"):
 			return "__KGRUN_BENCH_SUITE_USED__\n" + string(localBenchJSON) + "\n" + marker + "0\n", "", 0
 		default:
@@ -392,12 +399,18 @@ func TestKgrunPR4VerifyLiveZeroVRAMSamplesFailsAndStopsSampler(t *testing.T) {
 			samplerStarts++
 			mu.Unlock()
 			return marker + "0\n", "", 0
-		case strings.Contains(script, "cat /tmp/kgrun/state/boot.json"):
-			return `{"state":"READY","engine_source":"kaggle_input","model_source":"kaggle_input","stderr_sink":"file"}` + "\n" + marker + "0\n", "", 0
-		case strings.Contains(script, "nvidia-smi"):
-			return "0, Tesla T4, 580.178.04, 0000:00:04.0, 3, 16, Disabled, 70.00, 1590, 5001, 1590, 5001, 45, 0x0, Not Active, Not Active\n" + marker + "0\n", "", 0
-		case strings.Contains(code, "cudaDeviceCanAccessPeer"):
-			return `{"p2p_matrix":[[true,true],[true,true]],"rlimit_memlock_bytes":67108864}` + "\n", "", 0
+		case strings.Contains(script, "__KGRUN_GPU_"):
+			gi := strings.Index(script, "__KGRUN_GPU_")
+			pfx := script[gi : gi+strings.Index(script[gi:], "SMI")]
+			out := pfx + "SMI\n" +
+				"0, Tesla T4, 580.178.04, 0000:00:04.0, 3, 16, Disabled, 70.00, 1590, 5001, 1590, 5001, 45, 0x0, Not Active, Not Active\n" +
+				pfx + "CUDA\n" + `{"p2p_matrix":[[true,true],[true,true]],"rlimit_memlock_bytes":67108864}` + "\n" +
+				pfx + "END\n"
+			return out + marker + "0\n", "", 0
+		case strings.Contains(script, "__KGRUN_BOOTLOG_"):
+			bi := strings.Index(script, "__KGRUN_BOOTLOG_")
+			pfx := script[bi : bi+strings.Index(script[bi:], "BOOT_BEGIN")]
+			return pfx + "BOOT_BEGIN\n" + `{"state":"READY","engine_source":"kaggle_input","model_source":"kaggle_input","stderr_sink":"file"}` + "\n" + pfx + "BOOT_END\n" + pfx + "LOG_BEGIN\n\n" + pfx + "LOG_END\n" + marker + "0\n", "", 0
 		case strings.Contains(script, "bench-suite"):
 			return "__KGRUN_BENCH_SUITE_USED__\n" + localBenchJSON + "\n" + marker + "0\n", "", 0
 		default:

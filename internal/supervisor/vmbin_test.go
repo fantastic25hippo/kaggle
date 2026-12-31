@@ -128,11 +128,14 @@ func TestStageVMBinChunkedAndCached(t *testing.T) {
 		t.Fatalf("expected chunked upload with ChunkBytes=16, got %d chunk writes", chunkWrites)
 	}
 
-	// Second stage of the same SHA is a cache hit: no chunk writes.
+	// Second stage of the same SHA is a cache hit: exactly 1 dial, no chunk writes.
 	exec.calls = nil
 	again, err := supervisor.StageVMBin(context.Background(), exec, "kid", local, opts)
 	if err != nil || again != wantPath {
 		t.Fatalf("cached StageVMBin: path=%q err=%v", again, err)
+	}
+	if len(exec.calls) != 1 {
+		t.Fatalf("expected exactly 1 ExecShell dial on cache hit, got %d: %v", len(exec.calls), exec.calls)
 	}
 	for _, c := range exec.calls {
 		if strings.Contains(c, ">>") {
@@ -222,6 +225,9 @@ func TestStageVMBinRESTPrimaryAndFallback(t *testing.T) {
 	}
 	if exec.puts != 1 {
 		t.Fatalf("expected exactly 1 REST PUT, got %d", exec.puts)
+	}
+	if len(exec.calls) != 2 {
+		t.Fatalf("expected exactly 2 ExecShell dials on REST cache miss (mkdir+check, finalize+verify), got %d: %v", len(exec.calls), exec.calls)
 	}
 	for _, c := range exec.calls {
 		if strings.Contains(c, ".b64") {

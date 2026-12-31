@@ -2,6 +2,8 @@ package qualify
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"strings"
 	"time"
@@ -55,4 +57,64 @@ func fetchRemoteBootJSONWith(ctx context.Context, exec bootShellExec, kernelID s
 		lastErr = err
 	}
 	return "", lastErr
+}
+
+func bootLogNonce() string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+func bootLogScript(nonce string) string {
+	pfx := "__KGRUN_BOOTLOG_" + nonce + "_"
+	return fmt.Sprintf(`printf '%[1]sBOOT_BEGIN\n'
+cat /tmp/kgrun/state/boot.json 2>/dev/null || true
+printf '\n%[1]sBOOT_END\n%[1]sLOG_BEGIN\n'
+tail -c 65536 /tmp/kgrun/state/engine.stdout.log 2>/dev/null || true
+printf '\n%[1]sLOG_END\n'
+`, pfx)
+}
+
+func extractBootLogSection(raw, beginMarker, endMarker string) string {
+	start := strings.Index(raw, beginMarker)
+	if start < 0 {
+		return ""
+	}
+	rest := raw[start+len(beginMarker):]
+	if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
+		rest = rest[nl+1:]
+	}
+	if end := strings.Index(rest, endMarker); end >= 0 {
+		return rest[:end]
+	}
+	return rest
+}
+
+// fetchRemoteBootAndLog batches remote boot.json and engine.stdout.log tail
+// into 1 nonce-delimited JWS call, retrying once on transient failure or empty boot.json.
+func fetchRemoteBootAndLog(ctx context.Context, jwsClient *jws.Client, kernelID string) (string, string, error) {
+	return fetchRemoteBootAndLogWith(ctx, jwsBootExec(jwsClient), kernelID)
+}
+
+func fetchRemoteBootAndLogWith(ctx context.Context, exec bootShellExec, kernelID string) (string, string, error) {
+	if exec == nil {
+		return "", "", fmt.Errorf("nil boot shell exec")
+	}
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		nonce := bootLogNonce()
+		pfx := "__KGRUN_BOOTLOG_" + nonce + "_"
+		out, err := exec(ctx, kernelID, bootLogScript(nonce), 15*time.Second)
+		if err == nil {
+			bootRaw := strings.TrimSpace(extractBootLogSection(out, pfx+"BOOT_BEGIN", pfx+"BOOT_END"))
+			logTail := extractBootLogSection(out, pfx+"LOG_BEGIN", pfx+"LOG_END")
+			if bootRaw != "" {
+				return bootRaw, logTail, nil
+			}
+			lastErr = fmt.Errorf("empty remote boot.json")
+			continue
+		}
+		lastErr = err
+	}
+	return "", "", lastErr
 }

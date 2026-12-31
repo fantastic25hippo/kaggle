@@ -139,31 +139,13 @@ func executeStop(parent context.Context, secret *secreturl.SecretURL, opts stopO
 	if err != nil {
 		return fail(err)
 	}
-	bootRes, err := jc.ExecShell(ctx, kid, "cat /tmp/kgrun/state/boot.json 2>/dev/null || true", remTO(15*time.Second))
+	nonce := randScriptNonce()
+	stopRes, err := jc.ExecShell(ctx, kid, stopAtomicScript(opts, nonce), remTO(opts.timeout))
 	if err != nil {
 		return fail(err)
 	}
-	var boot remoteBootFile
-	if raw := strings.TrimSpace(bootRes.Stdout); raw != "" {
-		_ = json.Unmarshal([]byte(raw), &boot)
-	}
-	pidAbsent := boot.PID <= 0 && boot.DmonPID <= 0
-	if !pidAbsent {
-		kRes, kErr := jc.ExecShell(ctx, kid, stopRemoteScript(boot), remTO(15*time.Second))
-		if kErr != nil {
-			return fail(kErr)
-		}
-		for _, line := range strings.Split(kRes.Stdout, "\n") {
-			if parts := strings.Split(strings.TrimPrefix(strings.TrimSpace(line), "STOP_EC:"), ":"); strings.HasPrefix(line, "STOP_EC:") && len(parts) == 2 {
-				out.KilledEngine = out.KilledEngine || parts[0] == "0"
-				out.KilledDmon = out.KilledDmon || parts[1] == "0"
-				out.RefusedMismatch = out.RefusedMismatch || parts[0] == "3" || parts[1] == "3"
-				if parts[0] == "2" && parts[1] == "2" {
-					pidAbsent = true
-				}
-			}
-		}
-	}
+	var pidAbsent, vramOK bool
+	out.KilledEngine, out.KilledDmon, out.RefusedMismatch, pidAbsent, out.VRAMUsedMiB, vramOK = parseStopAtomicOutput(stopRes.Stdout, nonce, opts)
 	checkHealthDown := func() bool {
 		hTO := stopHealthProbeTimeout
 		if dl, ok := ctx.Deadline(); ok {
@@ -186,27 +168,7 @@ func executeStop(parent context.Context, secret *secreturl.SecretURL, opts stopO
 		_ = resp.Body.Close()
 		return resp.StatusCode != http.StatusOK
 	}
-	checkVRAM := func(capD time.Duration) bool {
-		if ctx.Err() != nil {
-			return false
-		}
-		vRes, vErr := jc.ExecShell(ctx, kid, "nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null || true", remTO(capD))
-		if vErr != nil {
-			return false
-		}
-		out.VRAMUsedMiB = parseVRAMLines(vRes.Stdout)
-		allLow := len(out.VRAMUsedMiB) > 0
-		for _, m := range out.VRAMUsedMiB {
-			if m > opts.baselineMiB {
-				allLow = false
-				break
-			}
-		}
-		return allLow || (opts.allowEmptyVRAM && len(out.VRAMUsedMiB) == 0)
-	}
-	vramOK := false
 	if pidAbsent {
-		vramOK = checkVRAM(5 * time.Second)
 		out.HealthDown = checkHealthDown()
 	} else {
 		dl := time.Now().Add(opts.vramTimeout)
@@ -214,9 +176,8 @@ func executeStop(parent context.Context, secret *secreturl.SecretURL, opts stopO
 			dl = cdl
 		}
 		for {
-			vramOK = checkVRAM(10 * time.Second)
 			out.HealthDown = checkHealthDown()
-			if (vramOK && out.HealthDown) || ctx.Err() != nil || !sleepForPoll(dl, stopVRAMPollInterval) {
+			if out.HealthDown || ctx.Err() != nil || !sleepForPoll(dl, stopVRAMPollInterval) {
 				break
 			}
 		}
@@ -310,19 +271,7 @@ func runStatus(fullArgs, args []string) int {
 		_ = writeJSON(rep)
 		return 0
 	}
-	readJSONFile := func(path string) json.RawMessage {
-		res, re := jc.ExecShell(ctx, kid, "cat "+path+" 2>/dev/null || true", *timeout)
-		if re != nil {
-			return nil
-		}
-		raw := strings.TrimSpace(res.Stdout)
-		if raw == "" || !json.Valid([]byte(raw)) {
-			return nil
-		}
-		return json.RawMessage(raw)
-	}
-	rep.RemoteBoot = readJSONFile("/tmp/kgrun/state/boot.json")
-	rep.RemoteGPU = readJSONFile("/tmp/kgrun/state/gpu.json")
+	rep.RemoteBoot, rep.RemoteGPU = fetchRemoteStatus(ctx, jc, kid, *timeout)
 	if err := writeJSON(rep); err != nil {
 		return die(1, err)
 	}

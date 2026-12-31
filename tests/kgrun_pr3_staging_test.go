@@ -29,15 +29,13 @@ func TestKgrunPR3StopEmptyVRAMGateAndPOSIXQuoting(t *testing.T) {
 	srv := newFakeJWSServer(t, func(code string) (string, string, time.Duration) {
 		script, marker := decodeExecShellScript(code)
 		switch {
-		case strings.Contains(script, "cat /tmp/kgrun/state/boot.json"):
-			return `{"state":"READY","pid":555,"pgid":555,"pid_starttime":"77","cmdline_match":"srv'$x\"` + "`" + `"}` + "\n" + marker + "0\n", "", 0
-		case strings.Contains(script, "check_and_kill"):
+		case strings.Contains(script, "__KGRUN_STOP_"):
 			mu.Lock()
 			sawScript = script
 			mu.Unlock()
-			return "STOP_EC:0:2\n" + marker + "0\n", "", 0
-		case strings.Contains(script, "nvidia-smi"):
-			return marker + "0\n", "", 0
+			si := strings.Index(script, "__KGRUN_STOP_")
+			pfx := script[si : si+strings.Index(script[si:], "VRAM_BEGIN")]
+			return "STOP_EC:0:2\n" + pfx + "VRAM_BEGIN\n\n" + pfx + "VRAM_END\n" + marker + "0\n", "", 0
 		default:
 			return marker + "0\n", "", 0
 		}
@@ -56,12 +54,12 @@ func TestKgrunPR3StopEmptyVRAMGateAndPOSIXQuoting(t *testing.T) {
 		t.Fatalf("expected stop to fail on empty VRAM reading without --allow-empty-vram, got ec=%d out=%q", ec, out)
 	}
 
-	// Verify POSIX single-quote escaping protected '$x"` in cmdline_match.
+	// Verify atomic stop script reads boot.json safely via base64 + grep -qF -- "$kwant_cmd".
 	mu.Lock()
 	s := sawScript
 	mu.Unlock()
-	if !strings.Contains(s, `'srv'\''$x"`+"`"+`'`) {
-		t.Fatalf("expected POSIX single-quoted cmdline_match in stop script, got:\n%s", s)
+	if !strings.Contains(s, "base64.b64encode") || !strings.Contains(s, `grep -qF -- "$kwant_cmd"`) {
+		t.Fatalf("expected injection-safe base64 boot.json extraction and fixed-string grep in atomic stop script, got:\n%s", s)
 	}
 
 	// --allow-empty-vram passes on empty nvidia-smi output.
@@ -192,16 +190,16 @@ func TestKgrunPR3HotSwapAndChunkedStaging(t *testing.T) {
 			b := activeBoot
 			mu.Unlock()
 			return b + "\n" + marker + "0\n", "", 0
-		case strings.Contains(script, "check_and_kill"):
+		case strings.Contains(script, "__KGRUN_STOP_"):
+			si := strings.Index(script, "__KGRUN_STOP_")
+			pfx := script[si : si+strings.Index(script[si:], "VRAM_BEGIN")]
 			mu.Lock()
 			activeBoot = `{"state":"IDLE"}`
 			mu.Unlock()
 			srv.mu.Lock()
 			srv.healthCode = http.StatusServiceUnavailable
 			srv.mu.Unlock()
-			return "STOP_EC:0:0\n" + marker + "0\n", "", 0
-		case strings.Contains(script, "nvidia-smi --query-gpu=memory.used"):
-			return "128\n128\n" + marker + "0\n", "", 0
+			return "STOP_EC:0:0\n" + pfx + "VRAM_BEGIN\n128\n128\n" + pfx + "VRAM_END\n" + marker + "0\n", "", 0
 		case strings.Contains(script, "supervisor.sh") && strings.Contains(script, "start"):
 			mu.Lock()
 			activeBoot = `{"state":"READY","plan_sha256":"` + betaPlan.PlanSHA256 + `","hardware_id":"hw-test","engine_id":"eng-test","model_id":"model-beta","stderr_sink":"file","pid":2345,"pgid":2345,"pid_starttime":"99"}`

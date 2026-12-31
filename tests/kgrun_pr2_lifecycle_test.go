@@ -26,32 +26,31 @@ func TestKgrunPR2StopStatusProbeAndModels(t *testing.T) {
 	mode := "valid_stop"
 	bootJSON := `{"state":"READY","plan_sha256":"abc123","pid":1111,"pgid":1111,"pid_starttime":"99","cmdline_match":"llama-server","dmon_pid":2222,"dmon_starttime":"100"}`
 	gpuJSON := `{"topology":{"p2p_0_to_1":true}}`
-	pollCount := 0
 
 	srv := newFakeJWSServer(t, func(code string) (string, string, time.Duration) {
 		script, marker := decodeExecShellScript(code)
 		switch {
+		case strings.Contains(script, "__KGRUN_STATUS_"):
+			si := strings.Index(script, "__KGRUN_STATUS_")
+			pfx := script[si : si+strings.Index(script[si:], "BOOT_BEGIN")]
+			out := pfx + "BOOT_BEGIN\n" + bootJSON + "\n" + pfx + "BOOT_END\n" +
+				pfx + "GPU_BEGIN\n" + gpuJSON + "\n" + pfx + "GPU_END\n"
+			return out + marker + "0\n", "", 0
+		case strings.Contains(script, "__KGRUN_STOP_"):
+			si := strings.Index(script, "__KGRUN_STOP_")
+			pfx := script[si : si+strings.Index(script[si:], "VRAM_BEGIN")]
+			stateMu.Lock()
+			m := mode
+			stateMu.Unlock()
+			ecLine := "STOP_EC:0:0\n"
+			if m == "mismatch" {
+				ecLine = "STOP_EC:3:3\n"
+			}
+			return ecLine + pfx + "VRAM_BEGIN\n128\n64\n" + pfx + "VRAM_END\n" + marker + "0\n", "", 0
 		case strings.Contains(script, "cat /tmp/kgrun/state/boot.json"):
 			return bootJSON + "\n" + marker + "0\n", "", 0
 		case strings.Contains(script, "cat /tmp/kgrun/state/gpu.json"):
 			return gpuJSON + "\n" + marker + "0\n", "", 0
-		case strings.Contains(script, "check_and_kill"):
-			stateMu.Lock()
-			m := mode
-			stateMu.Unlock()
-			if m == "mismatch" {
-				return "STOP_EC:3:3\n" + marker + "0\n", "", 0
-			}
-			return "STOP_EC:0:0\n" + marker + "0\n", "", 0
-		case strings.Contains(script, "nvidia-smi"):
-			stateMu.Lock()
-			pollCount++
-			m, pc := mode, pollCount
-			stateMu.Unlock()
-			if m == "valid_stop" && pc == 1 {
-				return "4096\n4096\n" + marker + "0\n", "", 0
-			}
-			return "128\n64\n" + marker + "0\n", "", 0
 		default:
 			return marker + "0\n", "", 0
 		}
@@ -106,7 +105,6 @@ func TestKgrunPR2StopStatusProbeAndModels(t *testing.T) {
 	// stop valid with VRAM poll and --keep-proxy
 	stateMu.Lock()
 	mode = "valid_stop"
-	pollCount = 0
 	stateMu.Unlock()
 	out, errOut, ec = runKgrunCmd(bin, urlFile, "", "stop", "--keep-proxy", "--pidfile", pidFile, "--vram-timeout", "300ms")
 	if ec != 0 || !strings.Contains(out, `"stopped":true`) || !strings.Contains(out, `"kept_proxy":true`) || !strings.Contains(out, `"killed_engine":true`) || !strings.Contains(out, `"killed_dmon":true`) {

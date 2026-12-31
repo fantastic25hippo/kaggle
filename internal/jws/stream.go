@@ -34,7 +34,6 @@ const (
 
 	detachedRCMarker   = "KGRUN_RC:"
 	detachedSizeMarker = "KGRUN_SIZE:"
-	detachedAlive      = "KGRUN_ALIVE"
 )
 
 var errDetachedNoVerifiedKill = errors.New("refusing PGID kill: pid_starttime unverified")
@@ -176,20 +175,18 @@ func (c *Client) RunDetached(ctx context.Context, kernelID, script string, opts 
 		return r.Stdout, nil
 	}
 
-	// Launch: fresh per-call WS dial via ExecShell.
+	// Launch + initial /proc/<pid>/stat capture in 1 fresh per-call WS dial.
 	launchOut, err := run(ctx, detachedLaunchScript(job, script, opts.RemoteTimeout), opts.PollTimeout)
 	if err != nil {
 		return nil, err
 	}
-	pid, ok := parseLaunchedPID(launchOut)
+	pid, start, haveStart, ok := parseLaunchOutput(launchOut)
 	if !ok {
 		return nil, errors.New("detached launch did not report a pid")
 	}
 	job.pid = pid
 	// Best-effort expected starttime; unknown starttime later refuses kills.
-	if start, perr := c.fetchProcStat(ctx, run, pid, opts.PollTimeout); perr == nil {
-		job.expectedStart, job.haveStart = start, true
-	}
+	job.expectedStart, job.haveStart = start, haveStart
 
 	fail := func(cause error) (*DetachedResult, error) {
 		res.Output = c.Base.Scrub(output.String())
@@ -248,47 +245,6 @@ func (c *Client) RunDetached(ctx context.Context, kernelID, script string, opts 
 		case <-time.After(opts.PollInterval):
 		}
 	}
-}
-
-func detachedLaunchScript(job *detachedJob, script string, remoteTimeout time.Duration) string {
-	encoded := base64.StdEncoding.EncodeToString([]byte(script))
-	dir := shellQuotePath(job.dir)
-	return fmt.Sprintf(`mkdir -p %[1]s
-printf %%s '%[2]s' | base64 -d > %[1]s/job.sh
-rm -f %[1]s/job.log %[1]s/job.rc %[1]s/job.rc.tmp %[1]s/job.pid
-setsid bash -c 'timeout --foreground --kill-after=10s %[3]s bash %[1]s/job.sh >> %[1]s/job.log 2>&1; echo $? > %[1]s/job.rc.tmp; mv %[1]s/job.rc.tmp %[1]s/job.rc' >/dev/null 2>&1 &
-pid=$!
-echo $pid > %[1]s/job.pid
-echo $pid
-`, dir, encoded, remoteTimeoutString(remoteTimeout))
-}
-
-func detachedPollScript(dir string) string {
-	q := shellQuotePath(dir)
-	return fmt.Sprintf(`if [ -f %[1]s/job.rc ]; then printf 'KGRUN_RC:%%s\n' "$(cat %[1]s/job.rc)"; fi
-if [ -f %[1]s/job.log ]; then printf 'KGRUN_SIZE:%%s\n' "$(wc -c < %[1]s/job.log | tr -d ' ')"; else printf 'KGRUN_SIZE:0\n'; fi
-`, q)
-}
-
-func detachedChunkScript(dir string, offset int64, chunkBytes int) string {
-	return fmt.Sprintf("tail -c +%d %s/job.log | head -c %d | base64 -w 0 | tr '+/' '-_'",
-		offset+1, shellQuotePath(dir), chunkBytes)
-}
-
-// shellQuotePath single-quotes a validated remote path (no embedded quotes
-// possible: RemoteDir is operator config, job ids are charset-validated).
-func shellQuotePath(p string) string {
-	return "'" + strings.ReplaceAll(p, "'", `'\''`) + "'"
-}
-
-func parseLaunchedPID(out string) (int, bool) {
-	lines := strings.Split(out, "\n")
-	for i := len(lines) - 1; i >= 0; i-- {
-		if n, err := strconv.Atoi(strings.TrimSpace(lines[i])); err == nil && n > 0 {
-			return n, true
-		}
-	}
-	return 0, false
 }
 
 func parsePollOutput(out string) (rc int, rcFound bool, size int64, err error) {
@@ -356,73 +312,21 @@ func parseProcStat(stat string) (pgrp int, startTime uint64, err error) {
 	return pgrp, startTime, nil
 }
 
-func (c *Client) fetchProcStat(ctx context.Context, run func(context.Context, string, time.Duration) (string, error), pid int, timeout time.Duration) (uint64, error) {
-	out, err := run(ctx, fmt.Sprintf("cat /proc/%d/stat", pid), timeout)
-	if err != nil {
-		return 0, err
-	}
-	_, start, err := parseProcStat(out)
-	return start, err
-}
-
-// killDetachedJob runs the bounded WithoutCancel cleanup: re-read pid and
-// /proc/<pid>/stat, verify pid_starttime still matches the launch-time
-// value and pgrp == pid (setsid leader), then TERM the PGID, wait TermGrace,
-// re-verify, and KILL the PGID if the process is still alive.
+// killDetachedJob runs the bounded WithoutCancel cleanup in 1 atomic remote
+// script: verifies job.pid, /proc/<pid>/stat starttime, and pgrp == pid,
+// sends PGID TERM, polls locally on the VM during TermGrace, re-verifies,
+// and sends PGID KILL only if still alive and matching.
 func (c *Client) killDetachedJob(ctx context.Context, kernelID string, job *detachedJob, run func(context.Context, string, time.Duration) (string, error), opts DetachedOptions) error {
+	if !job.haveStart {
+		return errDetachedNoVerifiedKill
+	}
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), job.cleanupTimeout)
 	defer cancel()
-	verify := func() (int, uint64, error) {
-		out, err := run(cleanupCtx, fmt.Sprintf("cat %s/job.pid", shellQuotePath(job.dir)), time.Second)
-		if err != nil {
-			return 0, 0, err
-		}
-		pid, ok := parseLaunchedPID(out)
-		if !ok || pid != job.pid {
-			return 0, 0, fmt.Errorf("pidfile pid does not match launched pid %d", job.pid)
-		}
-		statOut, err := run(cleanupCtx, fmt.Sprintf("cat /proc/%d/stat", pid), time.Second)
-		if err != nil {
-			return 0, 0, err
-		}
-		pgrp, start, err := parseProcStat(statOut)
-		if err != nil {
-			return 0, 0, err
-		}
-		if !job.haveStart || start != job.expectedStart {
-			return 0, 0, errDetachedNoVerifiedKill
-		}
-		if pgrp != pid {
-			return 0, 0, fmt.Errorf("%w: pgrp %d != pid %d", errDetachedNoVerifiedKill, pgrp, pid)
-		}
-		return pgrp, start, nil
-	}
-	pgrp, _, err := verify()
+	out, err := run(cleanupCtx, detachedKillScript(job), job.cleanupTimeout)
 	if err != nil {
-		return err
+		// Transport error: liveness is unknown. Fail closed with a
+		// wrapped error (surfaced by RunDetached) and send no blind KILL.
+		return fmt.Errorf("detached cleanup failed (refusing blind KILL): %w", err)
 	}
-	if _, err := run(cleanupCtx, fmt.Sprintf("kill -TERM -%d", pgrp), time.Second); err != nil {
-		return err
-	}
-	deadline := time.Now().Add(job.termGrace)
-	for time.Now().Before(deadline) {
-		out, err := run(cleanupCtx, fmt.Sprintf("test -e /proc/%d/stat && echo %s", job.pid, detachedAlive), time.Second)
-		if err != nil {
-			// Transport error: liveness is unknown. Fail closed with a
-			// wrapped error (surfaced by RunDetached) and send no KILL.
-			return fmt.Errorf("alive probe after TERM failed (refusing blind KILL): %w", err)
-		}
-		if !strings.Contains(out, detachedAlive) {
-			return nil // probe succeeded and the process is gone
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	if cleanupCtx.Err() != nil {
-		return cleanupCtx.Err()
-	}
-	if _, _, err := verify(); err != nil {
-		return err // died or reused during grace: do not KILL
-	}
-	_, err = run(cleanupCtx, fmt.Sprintf("kill -KILL -%d", pgrp), time.Second)
-	return err
+	return parseKillOutput(out, job.pid)
 }
