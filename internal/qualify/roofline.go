@@ -119,7 +119,7 @@ func posNum(v any) *float64 {
 // LoadModelPhysics mirrors load_model_physics: CLI override > oracle
 // fields > configs/models/*.json name match. modelsDir "" skips the
 // config lookup (fail-closed None, mirroring the deleted hardcoded
-// nemochonk fallback). modelName is the --model CLI value.
+// model fallback). modelName is the --model CLI value.
 func LoadModelPhysics(activeOverride, flopsOverride float64, modelName string, oracleData map[string]any, modelsDir string) map[string]any {
 	active := activeOverride
 	flops := flopsOverride
