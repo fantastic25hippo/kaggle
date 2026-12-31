@@ -3,6 +3,7 @@ package build_test
 import (
 	"context"
 	"errors"
+	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -181,5 +182,97 @@ func TestRunColdCompileUnpatchedGuard(t *testing.T) {
 	}
 	if fr.calls != 1 || res.Action != "cold-compile" {
 		t.Fatalf("allowed unpatched cold compile: %+v calls=%d", res, fr.calls)
+	}
+}
+
+func TestBuildScriptCacheMissDiagnostics(t *testing.T) {
+	cases := []struct {
+		name       string
+		setup      func(root string)
+		sha        string
+		wantReason string
+	}{
+		{
+			name:       "missing_archive",
+			setup:      func(string) {},
+			sha:        strings.Repeat("a", 64),
+			wantReason: build.CacheMissMissing,
+		},
+		{
+			name: "sha256_mismatch",
+			setup: func(root string) {
+				writeArchive(t, root, "datasets/owner1/cache-slug/cache.tar.gz", "wrong-bytes")
+			},
+			sha:        strings.Repeat("a", 64),
+			wantReason: build.CacheMissSHAMismatch,
+		},
+		{
+			name: "unset_sha256",
+			setup: func(root string) {
+				writeArchive(t, root, "datasets/owner1/cache-slug/cache.tar.gz", "some-bytes")
+			},
+			sha:        "",
+			wantReason: build.CacheMissUnsetSHA256,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			tc.setup(root)
+			opts := compileOpts()
+			opts.InputRoot = root
+			opts.PatchPath = ""
+			opts.AllowUnpatched = false
+			opts.RequireCache = false
+			opts.BuildCache.ArchiveSHA256 = tc.sha
+
+			script := build.BuildScript(opts)
+			cmd := exec.Command("bash", "-c", script)
+			outBytes, err := cmd.CombinedOutput()
+			out := string(outBytes)
+			if err == nil {
+				t.Fatalf("expected non-zero exit, got 0; out=%s", out)
+			}
+			var ee *exec.ExitError
+			if !errors.As(err, &ee) || ee.ExitCode() != 5 {
+				t.Fatalf("expected exit 5, got %v; out=%s", err, out)
+			}
+			for _, want := range []string{
+				"KGRUN_BUILD_CACHE_MISS reason=" + tc.wantReason,
+				"owner1/cache-slug",
+				root + "/datasets/owner1/cache-slug/cache.tar.gz",
+				root + "/cache-slug/cache.tar.gz",
+				"--require-cache",
+				"--patch-path",
+				"--allow-unpatched",
+			} {
+				if !strings.Contains(out, want) {
+					t.Fatalf("output missing %q\n--- out ---\n%s", want, out)
+				}
+			}
+
+			// Verify build.Run classifies the cache miss and includes recovery guidance.
+			fr := &fakeRunner{out: out, err: errors.New("remote build script exited 5")}
+			res, runErr := build.Run(context.Background(), fr, opts)
+			if runErr == nil {
+				t.Fatal("expected build.Run error")
+			}
+			if res.CacheMissReason != tc.wantReason {
+				t.Fatalf("CacheMissReason=%q want %q", res.CacheMissReason, tc.wantReason)
+			}
+			for _, want := range []string{
+				"cache_miss=" + tc.wantReason,
+				"dataset=owner1/cache-slug",
+				root + "/datasets/owner1/cache-slug/cache.tar.gz",
+				"--require-cache",
+				"--patch-path",
+				"--allow-unpatched",
+			} {
+				if !strings.Contains(runErr.Error(), want) {
+					t.Fatalf("runErr missing %q: %v", want, runErr)
+				}
+			}
+		})
 	}
 }

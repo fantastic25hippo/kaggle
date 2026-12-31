@@ -55,7 +55,16 @@ type StageConfig struct {
 	// VMBinChunkBytes overrides ChunkBytes for the kgrun-vm upload only
 	// (live-gate benchmarking of chunk sizes / transports).
 	VMBinChunkBytes int
-	vmBinRemote     string
+	// OnPhase, if non-nil, is called on stage_vm_bin, stage_files, and
+	// supervisor_start transitions without changing the ExecShell protocol.
+	OnPhase     func(phase string)
+	vmBinRemote string
+}
+
+func (c StageConfig) reportPhase(phase string) {
+	if c.OnPhase != nil {
+		c.OnPhase(phase)
+	}
 }
 
 func (c StageConfig) withDefaults() StageConfig {
@@ -132,6 +141,7 @@ func StageAndStart(ctx context.Context, client *jws.Client, kernelID string, p *
 		}
 	}
 	if vmLocal != "" {
+		cfg.reportPhase("stage_vm_bin")
 		staged, serr := StageVMBin(ctx, client, kernelID, vmLocal, VMBinStageOptions{
 			RemoteDir: cfg.RemoteDir, ChunkBytes: cmp.Or(cfg.VMBinChunkBytes, cfg.ChunkBytes),
 		})
@@ -159,6 +169,7 @@ func StageAndStart(ctx context.Context, client *jws.Client, kernelID string, p *
 	startCmd := fmt.Sprintf("KGRUN_REMOTE_DIR=%s bash %s start", shellQuote(cfg.RemoteDir), shellQuote(path.Join(cfg.RemoteDir, "supervisor.sh")))
 	startTimeout, preamble := time.Duration(cfg.HealthTimeoutSec+60)*time.Second, preambleScript(cfg, p, eng)
 	if totalB64 <= cfg.ChunkBytes {
+		cfg.reportPhase("stage_files")
 		var sb, sums strings.Builder
 		sb.WriteString(preamble)
 		for _, f := range files {
@@ -167,6 +178,7 @@ func StageAndStart(ctx context.Context, client *jws.Client, kernelID string, p *
 			fmt.Fprintf(&sums, "%s  %s\n", f.sha, rp)
 		}
 		sb.WriteString("sha256sum -c - >/dev/null <<'__KGRUN_SHA__' || exit 1\n" + sums.String() + "__KGRUN_SHA__\n" + startCmd + "\n")
+		cfg.reportPhase("supervisor_start")
 		tStart := time.Now()
 		res, err := client.ExecShell(ctx, kernelID, sb.String(), startTimeout)
 		if err != nil {
@@ -174,6 +186,7 @@ func StageAndStart(ctx context.Context, client *jws.Client, kernelID string, p *
 		}
 		return parseBootResponse(res, 0, time.Since(tStart).Milliseconds())
 	}
+	cfg.reportPhase("stage_files")
 	tStage := time.Now()
 	preRes, err := client.ExecShell(ctx, kernelID, preamble, 30*time.Second)
 	if err != nil {
@@ -190,6 +203,7 @@ func StageAndStart(ctx context.Context, client *jws.Client, kernelID string, p *
 			return nil, fmt.Errorf("stage %s: %w", f.name, err)
 		}
 	}
+	cfg.reportPhase("supervisor_start")
 	stageMS, tStart := time.Since(tStage).Milliseconds(), time.Now()
 	res, err := client.ExecShell(ctx, kernelID, startCmd, startTimeout)
 	if err != nil {

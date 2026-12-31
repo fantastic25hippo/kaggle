@@ -25,8 +25,9 @@ import (
 // /proc/<pid>/stat before any PGID kill, so a reused PID is never killed.
 
 const (
-	defaultDetachedPollInterval = time.Second
-	defaultDetachedChunkBytes   = 256 << 10
+	defaultDetachedPollInterval      = time.Second
+	defaultDetachedHeartbeatInterval = 15 * time.Second
+	defaultDetachedChunkBytes        = 256 << 10
 	defaultDetachedPollTimeout  = 30 * time.Second
 	defaultDetachedCleanup      = 5 * time.Second
 	defaultDetachedTermGrace    = time.Second
@@ -65,6 +66,14 @@ type DetachedOptions struct {
 	TermGrace time.Duration
 	// MaxOutputBytes caps accumulated drained output (default 64MiB).
 	MaxOutputBytes int64
+	// HeartbeatInterval controls how often OnHeartbeat fires while no new
+	// log bytes arrive (default 15s).
+	HeartbeatInterval time.Duration
+	// OnChunk, if non-nil, receives each scrubbed log chunk as polls drain it.
+	OnChunk func(chunk string)
+	// OnHeartbeat, if non-nil, fires during silent poll intervals with
+	// elapsed job time and total drained bytes.
+	OnHeartbeat func(elapsed time.Duration, bytes int64)
 	// Exec overrides the per-call shell exec (default Client.ExecShell).
 	Exec ShellExecFunc
 }
@@ -124,6 +133,9 @@ func normalizeDetachedOptions(opts DetachedOptions) (DetachedOptions, error) {
 	}
 	if opts.MaxOutputBytes <= 0 {
 		opts.MaxOutputBytes = defaultDetachedMaxOutput
+	}
+	if opts.HeartbeatInterval <= 0 {
+		opts.HeartbeatInterval = defaultDetachedHeartbeatInterval
 	}
 	return opts, nil
 }
@@ -203,6 +215,8 @@ func (c *Client) RunDetached(ctx context.Context, kernelID, script string, opts 
 	}
 
 	var offset int64
+	started := time.Now()
+	lastActivity := started
 	for {
 		if ctx.Err() != nil {
 			return fail(ctx.Err())
@@ -234,6 +248,10 @@ func (c *Client) RunDetached(ctx context.Context, kernelID, script string, opts 
 			}
 			output.Write(chunk)
 			offset += int64(len(chunk))
+			lastActivity = time.Now()
+			if opts.OnChunk != nil {
+				opts.OnChunk(c.Base.Scrub(string(chunk)))
+			}
 		}
 		if rcFound {
 			res.ExitCode = rc
@@ -241,6 +259,10 @@ func (c *Client) RunDetached(ctx context.Context, kernelID, script string, opts 
 			res.Output = c.Base.Scrub(output.String())
 			res.Bytes = int64(output.Len())
 			return res, nil
+		}
+		if opts.OnHeartbeat != nil && time.Since(lastActivity) >= opts.HeartbeatInterval {
+			opts.OnHeartbeat(time.Since(started), offset)
+			lastActivity = time.Now()
 		}
 		select {
 		case <-ctx.Done():

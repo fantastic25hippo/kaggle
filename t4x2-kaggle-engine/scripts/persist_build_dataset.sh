@@ -76,4 +76,67 @@ else
     echo "dataset not found: creating private dataset"
     kaggle datasets create -p "$STAGE"
 fi
+
+# Verify post-upload dataset status and file visibility before reporting done.
+VERIFY_TIMEOUT_SEC="${T4X2_VERIFY_TIMEOUT_SEC:-120}"
+VERIFY_POLL_SEC="${T4X2_VERIFY_POLL_SEC:-5}"
+PAYLOAD_NAME="$(basename "$PAYLOAD")"
+START_TS="$(date +%s)"
+READY=0
+LAST_STATUS=""
+
+echo "verifying dataset status for $DATASET (timeout=${VERIFY_TIMEOUT_SEC}s)..."
+while true; do
+    STATUS_RC=0
+    STATUS_OUT="$(kaggle datasets status "$DATASET" 2>&1)" || STATUS_RC=$?
+    LAST_STATUS="$STATUS_OUT"
+    if [ "$STATUS_RC" -ne 0 ]; then
+        if printf '%s' "$STATUS_OUT" | grep -Eiq '403|forbidden'; then
+            echo "error: Kaggle returned HTTP 403 while checking dataset status for $DATASET: $STATUS_OUT" >&2
+            echo "remediation: verify Kaggle API token permissions/owner match and dataset privacy settings, then re-run 'kaggle datasets status $DATASET'" >&2
+            exit 1
+        fi
+    else
+        if printf '%s' "$STATUS_OUT" | grep -iq 'ready'; then
+            READY=1
+            break
+        fi
+        if printf '%s' "$STATUS_OUT" | grep -iq 'error'; then
+            echo "error: dataset $DATASET entered processing error state: $STATUS_OUT" >&2
+            echo "remediation: inspect the dataset on Kaggle and re-upload after resolving the processing error" >&2
+            exit 1
+        fi
+    fi
+    NOW_TS="$(date +%s)"
+    ELAPSED="$((NOW_TS - START_TS))"
+    if [ "$ELAPSED" -ge "$VERIFY_TIMEOUT_SEC" ]; then
+        echo "error: timed out after ${VERIFY_TIMEOUT_SEC}s waiting for dataset $DATASET to become ready (last status: $LAST_STATUS)" >&2
+        echo "remediation: run 'kaggle datasets status $DATASET' to check processing state before using this cache" >&2
+        exit 1
+    fi
+    sleep "$VERIFY_POLL_SEC"
+done
+
+if [ "$READY" -ne 1 ]; then
+    echo "error: dataset $DATASET did not reach ready state" >&2
+    exit 1
+fi
+
+FILES_RC=0
+FILES_OUT="$(kaggle datasets files "$DATASET" 2>&1)" || FILES_RC=$?
+if [ "$FILES_RC" -ne 0 ]; then
+    if printf '%s' "$FILES_OUT" | grep -Eiq '403|forbidden'; then
+        echo "error: Kaggle returned HTTP 403 while listing files for $DATASET: $FILES_OUT" >&2
+        echo "remediation: verify Kaggle API credentials have read access to private dataset $DATASET" >&2
+        exit 1
+    fi
+    echo "error: failed to list files for dataset $DATASET: $FILES_OUT" >&2
+    exit 1
+fi
+if ! printf '%s' "$FILES_OUT" | grep -Fq "$PAYLOAD_NAME"; then
+    echo "error: uploaded archive $PAYLOAD_NAME not visible in 'kaggle datasets files $DATASET'" >&2
+    echo "remediation: inspect 'kaggle datasets files $DATASET' and re-upload if missing" >&2
+    exit 1
+fi
+
 echo "persist_build_dataset: done dataset=$DATASET sha256=$SHA256 bytes=$BYTES"
