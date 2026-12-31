@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/fantastic25hippo/kaggle/internal/httpbody"
 	"github.com/fantastic25hippo/kaggle/internal/jws"
 	"github.com/fantastic25hippo/kaggle/internal/secreturl"
 )
@@ -60,7 +61,7 @@ func Run(ctx context.Context, s *secreturl.SecretURL, c *http.Client) Report {
 				Error: s.ScrubError(err).Error(),
 			}
 		}
-		defer resp.Body.Close()
+		defer httpbody.DrainAndClose(resp.Body)
 		if secreturl.IsSessionExpired(resp) {
 			return CheckResult{
 				Status:         resp.StatusCode,

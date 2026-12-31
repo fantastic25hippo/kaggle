@@ -2,9 +2,12 @@ package probe_test
 
 import (
 	"context"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -61,5 +64,50 @@ func TestProbeTransportErrorNotSessionExpired(t *testing.T) {
 	}
 	if rep.Kernels.SessionExpired || rep.Health.SessionExpired {
 		t.Fatalf("transport error must not set SessionExpired=true: %+v", rep)
+	}
+}
+
+func TestProbeReusesConnectionAcrossChecks(t *testing.T) {
+	var newConns atomic.Int64
+	var kernelsHits, healthHits atomic.Int64
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/api/kernels"):
+			kernelsHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = fmt.Fprint(w, `[{"id":"kernel-1","name":"python3","execution_state":"idle"}]`)
+		case strings.HasSuffix(r.URL.Path, "/proxy/8080/health"):
+			healthHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = fmt.Fprint(w, `{"status":"ok"}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			newConns.Add(1)
+		}
+	}
+	srv.Start()
+	defer srv.Close()
+
+	sec, err := secreturl.Parse(srv.URL + testProbePath)
+	if err != nil {
+		t.Fatalf("secreturl.Parse failed: %v", err)
+	}
+	client := sec.HTTPClient(nil, 2*time.Second)
+	defer client.CloseIdleConnections()
+
+	rep := probe.Run(context.Background(), sec, client)
+	if !rep.OK || rep.Class != probe.ClassOK {
+		t.Fatalf("expected probe OK, got %+v", rep)
+	}
+	if kernelsHits.Load() != 1 || healthHits.Load() != 1 {
+		t.Fatalf("expected 1 hit each, got kernels=%d health=%d", kernelsHits.Load(), healthHits.Load())
+	}
+	if got := newConns.Load(); got != 1 {
+		t.Fatalf("probe.Run opened %d HTTP connections across /api/kernels and /proxy/8080/health, want 1", got)
 	}
 }

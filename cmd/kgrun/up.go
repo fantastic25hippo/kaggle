@@ -22,6 +22,7 @@ import (
 
 	"github.com/fantastic25hippo/kaggle/internal/collect"
 	"github.com/fantastic25hippo/kaggle/internal/config"
+	"github.com/fantastic25hippo/kaggle/internal/httpbody"
 	"github.com/fantastic25hippo/kaggle/internal/jws"
 	"github.com/fantastic25hippo/kaggle/internal/plan"
 	"github.com/fantastic25hippo/kaggle/internal/secreturl"
@@ -252,7 +253,7 @@ func runUp(args []string) int {
 		checkUpstreamHealth := func() bool {
 			if hreq, he := sec.NewRequest(ctx, http.MethodGet, "/proxy/8080/health", "", nil); he == nil {
 				if hresp, he := hc.Do(hreq); he == nil {
-					_ = hresp.Body.Close()
+					httpbody.DrainAndClose(hresp.Body)
 					return hresp.StatusCode == http.StatusOK
 				}
 			}

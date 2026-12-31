@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/fantastic25hippo/kaggle/internal/httpbody"
 )
 
 // Go port of the /completion parity surface of verify_e2e.py:
@@ -282,7 +284,7 @@ func HTTPHealth(ctx context.Context, hc *http.Client, baseURL string, timeout ti
 	if err != nil {
 		return false
 	}
-	defer resp.Body.Close()
+	defer httpbody.DrainAndClose(resp.Body)
 	return resp.StatusCode >= 200 && resp.StatusCode < 300
 }
 

@@ -4,10 +4,11 @@ import (
 	"cmp"
 	"context"
 	"errors"
-	"github.com/fantastic25hippo/kaggle/internal/secreturl"
-	"io"
 	"net/http"
 	"time"
+
+	"github.com/fantastic25hippo/kaggle/internal/httpbody"
+	"github.com/fantastic25hippo/kaggle/internal/secreturl"
 )
 
 const DefaultInterval = 5 * time.Minute
@@ -45,8 +46,7 @@ func (k *Keeper) Run(ctx context.Context) {
 			if req, err = k.s.NewRequest(ctx, "GET", "/api/kernels", "", nil); err == nil {
 				if resp, re := k.c.Do(req); resp != nil {
 					st = resp.StatusCode
-					_, _ = io.Copy(io.Discard, resp.Body)
-					_ = resp.Body.Close()
+					httpbody.DrainAndClose(resp.Body)
 					err = map[bool]error{true: errors.New("kaggle session expired")}[re == nil && secreturl.IsSessionExpired(resp)]
 				} else {
 					err = k.s.ScrubError(re)

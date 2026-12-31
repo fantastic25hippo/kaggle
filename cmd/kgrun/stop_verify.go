@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/fantastic25hippo/kaggle/internal/httpbody"
 	"github.com/fantastic25hippo/kaggle/internal/jws"
 	"github.com/fantastic25hippo/kaggle/internal/qualify"
 	"github.com/fantastic25hippo/kaggle/internal/secreturl"
@@ -183,7 +184,7 @@ func executeStop(parent context.Context, secret *secreturl.SecretURL, opts stopO
 		if re != nil {
 			return true
 		}
-		_ = resp.Body.Close()
+		httpbody.DrainAndClose(resp.Body)
 		return resp.StatusCode != http.StatusOK
 	}
 	checkVRAM := func(capD time.Duration) bool {

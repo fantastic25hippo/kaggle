@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"syscall"
 	"time"
+
+	"github.com/fantastic25hippo/kaggle/internal/httpbody"
 )
 
 // backendProc is the minimal process surface BackendDaemon needs;
@@ -113,15 +115,24 @@ func (d *backendDaemon) baseURL() string {
 }
 
 func (d *backendDaemon) httpHealth(timeout time.Duration) bool {
-	client := d.httpClient
-	if client == nil {
-		client = &http.Client{Timeout: timeout}
+	if d.httpClient == nil {
+		d.httpClient = &http.Client{}
 	}
-	resp, err := client.Get(d.baseURL() + "/health")
+	ctx := context.Background()
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, d.baseURL()+"/health", nil)
 	if err != nil {
 		return false
 	}
-	defer resp.Body.Close() //nolint:errcheck
+	resp, err := d.httpClient.Do(req)
+	if err != nil {
+		return false
+	}
+	defer httpbody.DrainAndClose(resp.Body)
 	return resp.StatusCode >= 200 && resp.StatusCode < 300
 }
 
