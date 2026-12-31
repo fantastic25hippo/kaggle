@@ -20,7 +20,7 @@ import (
 	"github.com/fantastic25hippo/kaggle/internal/secreturl"
 )
 
-func dialWSConn(ctx context.Context, scheme, host, reqURI, wsKey string) (net.Conn, error) {
+func dialWSConn(ctx context.Context, scheme, host, reqURI, wsKey string) (net.Conn, *bufio.Reader, error) {
 	hn, _, err := net.SplitHostPort(host)
 	tlsOn, addr := scheme == "https" || scheme == "wss", host
 	if err != nil {
@@ -36,7 +36,7 @@ func dialWSConn(ctx context.Context, scheme, host, reqURI, wsKey string) (net.Co
 		conn, err = (&net.Dialer{}).DialContext(ctx, "tcp", addr)
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	stopClose := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stopClose()
@@ -52,25 +52,29 @@ func dialWSConn(ctx context.Context, scheme, host, reqURI, wsKey string) (net.Co
 	)
 	if err != nil {
 		_ = conn.Close()
-		return nil, err
+		return nil, nil, err
 	}
-	resp, rerr := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodGet})
+	br := bufio.NewReader(conn)
+	resp, rerr := http.ReadResponse(br, &http.Request{Method: http.MethodGet})
 	if rerr != nil || resp == nil {
 		_ = conn.Close()
-		return nil, cmp.Or(rerr, errors.New("websocket upgrade failed"))
+		return nil, nil, cmp.Or(rerr, errors.New("websocket upgrade failed"))
 	}
 	_ = resp.Body.Close()
-	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusNotFound {
+	if resp.StatusCode != http.StatusSwitchingProtocols {
 		_ = conn.Close()
-		return nil, ErrSessionExpired
+		if secreturl.IsSessionExpired(resp) {
+			return nil, nil, ErrSessionExpired
+		}
+		return nil, nil, fmt.Errorf("websocket upgrade failed: %d", resp.StatusCode)
 	}
 	sum := sha1.Sum([]byte(wsKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
 	wantAccept := base64.StdEncoding.EncodeToString(sum[:])
-	if resp.StatusCode != http.StatusSwitchingProtocols || !strings.EqualFold(resp.Header.Get("Upgrade"), "websocket") || resp.Header.Get("Sec-WebSocket-Accept") != wantAccept {
+	if !strings.EqualFold(resp.Header.Get("Upgrade"), "websocket") || resp.Header.Get("Sec-WebSocket-Accept") != wantAccept {
 		_ = conn.Close()
-		return nil, fmt.Errorf("websocket upgrade failed: %d", resp.StatusCode)
+		return nil, nil, fmt.Errorf("websocket upgrade failed: %d", resp.StatusCode)
 	}
-	return conn, nil
+	return conn, br, nil
 }
 
 func writeMaskedFrame(w io.Writer, op byte, p []byte) error {

@@ -1,7 +1,6 @@
 package jws
 
 import (
-	"bufio"
 	"cmp"
 	"context"
 	"encoding/base64"
@@ -188,9 +187,13 @@ func (c *Client) ExecPython(ctx context.Context, kernelID, code string, timeout 
 	var stdoutBuf, stderrBuf strings.Builder
 	subPath := "/api/kernels/" + url.PathEscape(kernelID) + "/channels?session_id=" + sid
 
+	var sessionExpired bool
 	err := c.Base.WithTarget(subPath, func(scheme, host, reqURI string) error {
-		conn, err := dialWSConn(ctx, scheme, host, reqURI, wsKey)
+		conn, br, err := dialWSConn(ctx, scheme, host, reqURI, wsKey)
 		if err != nil {
+			if errors.Is(err, ErrSessionExpired) {
+				sessionExpired = true
+			}
 			return err
 		}
 		defer conn.Close()
@@ -222,7 +225,6 @@ func (c *Client) ExecPython(ctx context.Context, kernelID, code string, timeout 
 			return err
 		}
 
-		br := bufio.NewReader(conn)
 		var frag []byte
 		for {
 			op, fin, data, err := readFrame(br)
@@ -272,6 +274,10 @@ func (c *Client) ExecPython(ctx context.Context, kernelID, code string, timeout 
 
 	res.Stdout = c.Base.Scrub(stdoutBuf.String())
 	res.Stderr = c.Base.Scrub(stderrBuf.String())
+
+	if sessionExpired {
+		return res, ErrSessionExpired
+	}
 
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || ctx.Err() != nil {
 		res.TimedOut = true
