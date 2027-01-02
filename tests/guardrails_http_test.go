@@ -177,12 +177,12 @@ func TestRejectArgsAndLoad(t *testing.T) {
 	if err := os.Setenv(secreturl.EnvVar, sentinelURL); err != nil {
 		t.Fatal(err)
 	}
-	u, err := secreturl.Load([]string{"kgrun", "probe"}, nil)
+	u, err := secreturl.Resolve(secreturl.ResolveOptions{Args: []string{"kgrun", "probe"}, SkipFile: true})
 	if err != nil {
-		t.Fatalf("Load from valid env: %v", err)
+		t.Fatalf("Resolve from valid env: %v", err)
 	}
 	if _, ok := os.LookupEnv(secreturl.EnvVar); ok {
-		t.Fatalf("expected %s to be unset after valid Load", secreturl.EnvVar)
+		t.Fatalf("expected %s to be unset after valid Resolve", secreturl.EnvVar)
 	}
 	assertNoLeak(t, "loaded env String()", u.String())
 
@@ -190,7 +190,7 @@ func TestRejectArgsAndLoad(t *testing.T) {
 	if err := os.Setenv(secreturl.EnvVar, "bad-value-"+sentinelJWE); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := secreturl.Load([]string{"kgrun", "probe"}, nil); err == nil {
+	if _, err := secreturl.Resolve(secreturl.ResolveOptions{Args: []string{"kgrun", "probe"}, SkipFile: true}); err == nil {
 		t.Fatalf("expected error for invalid env")
 	} else {
 		assertNoLeak(t, "invalid env error", err.Error())
@@ -201,14 +201,14 @@ func TestRejectArgsAndLoad(t *testing.T) {
 
 	// Stdin fallback
 	_ = os.Unsetenv(secreturl.EnvVar)
-	u, err = secreturl.Load([]string{"kgrun", "probe"}, strings.NewReader(sentinelURL+"\n"))
+	u, err = secreturl.Resolve(secreturl.ResolveOptions{Args: []string{"kgrun", "probe"}, SkipFile: true, ReadStdin: true, Stdin: strings.NewReader(sentinelURL + "\n")})
 	if err != nil {
-		t.Fatalf("Load from stdin: %v", err)
+		t.Fatalf("Resolve from stdin: %v", err)
 	}
 	assertNoLeak(t, "loaded stdin String()", u.String())
 
 	// Missing both
-	if _, err := secreturl.Load([]string{"kgrun", "probe"}, strings.NewReader("   ")); err == nil {
+	if _, err := secreturl.Resolve(secreturl.ResolveOptions{Args: []string{"kgrun", "probe"}, SkipFile: true, ReadStdin: true, Stdin: strings.NewReader("   ")}); err == nil {
 		t.Fatalf("expected error when both env and stdin empty")
 	}
 
@@ -217,7 +217,7 @@ func TestRejectArgsAndLoad(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer os.Unsetenv(secreturl.EnvVar)
-	if _, err := secreturl.Load([]string{"kgrun", "--url"}, nil); err == nil {
-		t.Fatalf("expected Load to reject forbidden arg")
+	if _, err := secreturl.Resolve(secreturl.ResolveOptions{Args: []string{"kgrun", "--url"}, SkipFile: true}); err == nil {
+		t.Fatalf("expected Resolve to reject forbidden arg")
 	}
 }
