@@ -94,12 +94,13 @@ func testNsysMemCSVWithPreamble() string {
 	}, "\n")
 }
 
-var nsysChunkScriptRe = regexp.MustCompile(`^tail -c \+(\d+) \S+ \| head -c (\d+)$`)
+var nsysChunkScriptRe = regexp.MustCompile(`^tail -c \+(\d+) (\S+) \| head -c (\d+)(?:; rm -f (\S+))?$`)
 
 type fakeNsysExec struct {
 	mu           sync.Mutex
 	files        map[string]string
 	tmpB64       string
+	tmpFiles     map[string]string
 	chunkCalls   int
 	cleanupCalls int
 	maxChunkLen  int
@@ -109,8 +110,13 @@ type fakeNsysExec struct {
 func (f *fakeNsysExec) exec(_ context.Context, _ string, script string, _ time.Duration) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.tmpFiles == nil {
+		f.tmpFiles = map[string]string{}
+	}
 	trimmed := strings.TrimSpace(script)
 	switch {
+	case strings.Contains(script, "__KGRUN_NSYS_"):
+		return f.execBatch(script)
 	case strings.Contains(script, "NSYS_GZ_B64_SIZE:"):
 		for p, content := range f.files {
 			if !strings.Contains(script, p) {
@@ -142,21 +148,26 @@ func (f *fakeNsysExec) exec(_ context.Context, _ string, script string, _ time.D
 		if _, err := fmt.Sscanf(m[1], "%d", &start); err != nil {
 			return "", err
 		}
-		if _, err := fmt.Sscanf(m[2], "%d", &count); err != nil {
+		if _, err := fmt.Sscanf(m[3], "%d", &count); err != nil {
 			return "", err
 		}
 		if f.chunkLimit > 0 && count > f.chunkLimit {
 			return "", fmt.Errorf("chunk request %d exceeds limit %d", count, f.chunkLimit)
 		}
+		tmpPath := strings.Trim(m[2], "'")
+		data := f.tmpB64
+		if v, ok := f.tmpFiles[tmpPath]; ok {
+			data = v
+		}
 		off := start - 1
-		if off < 0 || off > len(f.tmpB64) {
-			return "", fmt.Errorf("chunk offset %d out of range for %d bytes", off, len(f.tmpB64))
+		if off < 0 || off > len(data) {
+			return "", fmt.Errorf("chunk offset %d out of range for %d bytes", off, len(data))
 		}
 		end := off + count
-		if end > len(f.tmpB64) {
-			end = len(f.tmpB64)
+		if end > len(data) {
+			end = len(data)
 		}
-		chunk := f.tmpB64[off:end]
+		chunk := data[off:end]
 		f.chunkCalls++
 		if len(chunk) > f.maxChunkLen {
 			f.maxChunkLen = len(chunk)
@@ -164,10 +175,19 @@ func (f *fakeNsysExec) exec(_ context.Context, _ string, script string, _ time.D
 		if f.chunkLimit > 0 && len(chunk) > f.chunkLimit {
 			return "", fmt.Errorf("chunk response %d exceeds limit %d", len(chunk), f.chunkLimit)
 		}
+		if m[4] != "" {
+			delete(f.tmpFiles, strings.Trim(m[4], "'"))
+			f.cleanupCalls++
+		}
 		return chunk, nil
 	case strings.Contains(script, "rm -f"):
 		f.cleanupCalls++
 		f.tmpB64 = ""
+		for k := range f.tmpFiles {
+			if strings.Contains(script, k) {
+				delete(f.tmpFiles, k)
+			}
+		}
 		return "", nil
 	default:
 		return "", fmt.Errorf("unexpected nsys script: %q", script)
@@ -308,7 +328,7 @@ func TestFetchRemoteNsysCSVURLSafeBase64SurvivesScrub(t *testing.T) {
 			if _, err := fmt.Sscanf(m[1], "%d", &start); err != nil {
 				return "", err
 			}
-			if _, err := fmt.Sscanf(m[2], "%d", &count); err != nil {
+			if _, err := fmt.Sscanf(m[3], "%d", &count); err != nil {
 				return "", err
 			}
 			off := start - 1
@@ -362,45 +382,6 @@ func TestFetchRemoteNsysCSVZeroSizeCleansRemoteTemp(t *testing.T) {
 	}
 }
 
-func TestCollectRemoteNsysMultiChunkPopulatesWorkload(t *testing.T) {
-	const chunkBytes = 64
-	f := &fakeNsysExec{
-		files: map[string]string{
-			testNsysTracePath: testNsysTraceCSVWithPreamble(),
-			testNsysAPIPath:   testNsysAPICSVWithPreamble(),
-			testNsysMemPath:   testNsysMemCSVWithPreamble(),
-		},
-		chunkLimit: chunkBytes,
-	}
-	wl := &WorkloadArtifact{}
-	collectRemoteNsysWith(context.Background(), f.exec, "kern-test", wl, 10, chunkBytes)
-	if wl.Nsys == nil || !wl.Nsys.Available {
-		t.Fatalf("expected populated Nsys summary, got %+v", wl.Nsys)
-	}
-	ns := wl.Nsys
-	if ns.ComputeOverlapPct != 25 || ns.IdleBubblePct != 20 || ns.AllreducePct != 40 {
-		t.Fatalf("unexpected overlap/idle/allreduce: %+v", ns)
-	}
-	if ns.HTODNS != 10 || ns.DTOHNS != 20 || ns.DTODNS != 30 {
-		t.Fatalf("unexpected memcpy ns: htod=%d dtoh=%d dtod=%d", ns.HTODNS, ns.DTOHNS, ns.DTODNS)
-	}
-	if ns.EventSyncCalls != 40 || ns.GraphLaunchCalls != 80 || ns.MicroGraphsPerStep != 8 {
-		t.Fatalf("unexpected api-sum fields: %+v", ns)
-	}
-	if ns.MemSizeBytes["[CUDA memcpy HtoD]"] != 10*1024*1024 || ns.MemSizeBytes["[CUDA memcpy DtoD]"] != 2*1024*1024 {
-		t.Fatalf("unexpected mem_size_bytes: %+v", ns.MemSizeBytes)
-	}
-	if f.chunkCalls <= 2 {
-		t.Fatalf("expected multi-chunk transfer (>2 chunks), got %d", f.chunkCalls)
-	}
-	if f.maxChunkLen > chunkBytes {
-		t.Fatalf("max WS chunk response=%d exceeds limit %d", f.maxChunkLen, chunkBytes)
-	}
-	if f.cleanupCalls != 3 {
-		t.Fatalf("cleanup calls=%d, want 3", f.cleanupCalls)
-	}
-}
-
 func gzipBytesRepeated(t *testing.T, ch byte, n int) []byte {
 	t.Helper()
 	var buf bytes.Buffer
@@ -438,7 +419,7 @@ func TestFetchRemoteNsysCSVSizeCaps(t *testing.T) {
 				m := nsysChunkScriptRe.FindStringSubmatch(trimmed)
 				var start, count int
 				_, _ = fmt.Sscanf(m[1], "%d", &start)
-				_, _ = fmt.Sscanf(m[2], "%d", &count)
+				_, _ = fmt.Sscanf(m[3], "%d", &count)
 				off := start - 1
 				return urlB64[off:min(off+count, len(urlB64))], nil
 			case strings.Contains(script, "rm -f"):

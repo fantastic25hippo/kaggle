@@ -10,8 +10,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"regexp"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -151,10 +149,8 @@ func TestKgrunPR4VerifyFakeE2E(t *testing.T) {
 		"nsys_api_sum.csv":   gzipB64(nsysAPICSV),
 		"nsys_mem_size.csv":  gzipB64(nsysMemCSV),
 	}
-	nsysChunkRe := regexp.MustCompile(`tail -c \+(\d+)`)
 	var nsysMu sync.Mutex
-	var currentNsysB64 string
-	nsysChunks := 0
+	nsysBatches := 0
 	dmonRaw := strings.Join([]string{
 		"# gpu   pwr gtemp mtemp    sm   mem   enc   dec   jpg   ofa  mclk  pclk rxpci txpci",
 		"# Idx     W     C     C     %     %     %     %     %     %   MHz   MHz  MB/s  MB/s",
@@ -179,43 +175,34 @@ func TestKgrunPR4VerifyFakeE2E(t *testing.T) {
 	srv := newFakeJWSServer(t, func(code string) (string, string, time.Duration) {
 		script, marker := decodeExecShellScript(code)
 		switch {
-		case strings.Contains(script, "gzip -c") && strings.Contains(script, ".nsys_chunk.b64"):
-			var b64 string
-			for name, data := range nsysB64 {
-				if strings.Contains(script, "/"+name) {
-					b64 = data
-					break
-				}
-			}
-			if b64 == "" {
-				return "NSYS_EMPTY\n" + marker + "0\n", "", 0
-			}
+		case strings.Contains(script, "__KGRUN_NSYS_"):
+			ni := strings.Index(script, "__KGRUN_NSYS_")
+			pfx := script[ni : ni+strings.Index(script[ni:], "TRACE")]
 			nsysMu.Lock()
-			currentNsysB64 = b64
+			nsysBatches++
 			nsysMu.Unlock()
-			return "NSYS_GZ_B64_SIZE:" + strconv.Itoa(len(b64)) + "\n" + marker + "0\n", "", 0
-		case strings.Contains(script, ".nsys_chunk.b64") && strings.Contains(script, "tail -c +"):
-			m := nsysChunkRe.FindStringSubmatch(script)
-			if len(m) != 2 {
-				return "bad nsys chunk script\n" + marker + "1\n", "", 0
+			out := pfx + "TRACE\nNSYS_GZ_B64_INLINE:" + nsysB64["nsys_gpu_trace.csv"] + "\n" +
+				pfx + "API\nNSYS_GZ_B64_INLINE:" + nsysB64["nsys_api_sum.csv"] + "\n" +
+				pfx + "MEM\nNSYS_GZ_B64_INLINE:" + nsysB64["nsys_mem_size.csv"] + "\n" +
+				pfx + "END\n"
+			return out + marker + "0\n", "", 0
+		case strings.Contains(script, "__KGRUN_POSTBENCH_"):
+			mu.Lock()
+			samplerStops++
+			mu.Unlock()
+			pi := strings.Index(script, "__KGRUN_POSTBENCH_")
+			pfx := script[pi : pi+strings.Index(script[pi:], "VRAM")]
+			out := pfx + "VRAM\n11000,11500\n12500,12400\n12300,12600\n" +
+				pfx + "DMON\n" + dmonRaw + "\n" +
+				pfx + "END\n"
+			return out + marker + "0\n", "", 0
+		case strings.Contains(script, "bench-suite"):
+			if strings.Contains(script, "nohup") && strings.Contains(script, "vram_peak.log") {
+				mu.Lock()
+				samplerStarts++
+				mu.Unlock()
 			}
-			off, _ := strconv.Atoi(m[1])
-			nsysMu.Lock()
-			b64 := currentNsysB64
-			nsysChunks++
-			nsysMu.Unlock()
-			start := off - 1
-			if start < 0 {
-				start = 0
-			}
-			if start > len(b64) {
-				start = len(b64)
-			}
-			end := start + (1 << 20)
-			if end > len(b64) {
-				end = len(b64)
-			}
-			return b64[start:end] + marker + "0\n", "", 0
+			return "__KGRUN_BENCH_SUITE_USED__\n" + string(localBenchJSON) + "\n" + marker + "0\n", "", 0
 		case strings.Contains(script, "cat /tmp/kgrun/state/vram_peak.log"):
 			return "11000,11500\n12500,12400\n12300,12600\n" + marker + "0\n", "", 0
 		case strings.Contains(script, "vram_peak.pid") && strings.Contains(script, "kill"):
@@ -245,8 +232,6 @@ func TestKgrunPR4VerifyFakeE2E(t *testing.T) {
 			return pfx + "BOOT_BEGIN\n" + bootBody + "\n" + pfx + "BOOT_END\n" + pfx + "LOG_BEGIN\n" + logBody + "\n" + pfx + "LOG_END\n" + marker + "0\n", "", 0
 		case strings.Contains(script, "/tmp/kgrun/state/dmon.log"):
 			return dmonRaw + "\n" + marker + "0\n", "", 0
-		case strings.Contains(script, "bench-suite"):
-			return "__KGRUN_BENCH_SUITE_USED__\n" + string(localBenchJSON) + "\n" + marker + "0\n", "", 0
 		default:
 			return marker + "0\n", "", 0
 		}
@@ -304,10 +289,10 @@ func TestKgrunPR4VerifyFakeE2E(t *testing.T) {
 		t.Fatalf("unexpected nsys mem_size_bytes: %+v", wl.Nsys.MemSizeBytes)
 	}
 	nsysMu.Lock()
-	chunks := nsysChunks
+	batches := nsysBatches
 	nsysMu.Unlock()
-	if chunks < 3 {
-		t.Fatalf("expected chunked nsys transfer for trace/api/mem (>=3 chunk calls), got %d", chunks)
+	if batches != 1 {
+		t.Fatalf("expected 1 batched inline nsys transfer for trace/api/mem, got %d", batches)
 	}
 	if wl.Metrics.Cold16KTGTokS != 75.0 {
 		t.Fatalf("cold_16k_tg_tok_s=%v, want 75", wl.Metrics.Cold16KTGTokS)
@@ -387,6 +372,20 @@ func TestKgrunPR4VerifyLiveZeroVRAMSamplesFailsAndStopsSampler(t *testing.T) {
 	srv := newFakeJWSServer(t, func(code string) (string, string, time.Duration) {
 		script, marker := decodeExecShellScript(code)
 		switch {
+		case strings.Contains(script, "__KGRUN_POSTBENCH_"):
+			mu.Lock()
+			samplerStops++
+			mu.Unlock()
+			pi := strings.Index(script, "__KGRUN_POSTBENCH_")
+			pfx := script[pi : pi+strings.Index(script[pi:], "VRAM")]
+			return pfx + "VRAM\n\n" + pfx + "DMON\n\n" + pfx + "END\n" + marker + "0\n", "", 0
+		case strings.Contains(script, "bench-suite"):
+			if strings.Contains(script, "nohup") && strings.Contains(script, "vram_peak.log") {
+				mu.Lock()
+				samplerStarts++
+				mu.Unlock()
+			}
+			return "__KGRUN_BENCH_SUITE_USED__\n" + localBenchJSON + "\n" + marker + "0\n", "", 0
 		case strings.Contains(script, "cat /tmp/kgrun/state/vram_peak.log"):
 			return "\n" + marker + "0\n", "", 0
 		case strings.Contains(script, "vram_peak.pid") && strings.Contains(script, "kill"):

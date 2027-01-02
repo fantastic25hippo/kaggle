@@ -87,6 +87,12 @@ func TestRunWiresSoakOOMAndHangCounts(t *testing.T) {
 	client, kid := newVerifyTestJWS(t, func(code string) (string, string, time.Duration) {
 		script, marker := verifyDecodeShell(code)
 		switch {
+		case strings.Contains(script, "__KGRUN_POSTBENCH_"):
+			pi := strings.Index(script, "__KGRUN_POSTBENCH_")
+			pfx := script[pi : pi+strings.Index(script[pi:], "VRAM")]
+			return pfx + "VRAM\n11000,11500\n" + pfx + "DMON\n" + pfx + "END\n" + marker + "0\n", "", 0
+		case strings.Contains(script, "bench-suite"):
+			return benchSuiteUsedMarker + "\n" + `{"cold":{"ms":1,"timings":{"prompt_per_second":1000,"predicted_per_second":60}},"warm":{"ms":1,"timings":{"predicted_per_second":60}},"tools":[],"soak_ok":105,"soak_oom":1,"soak_hang":2,"soak_http_err":0,"soak_timeout":0}` + "\n" + marker + "0\n", "", 0
 		case strings.Contains(script, "cat /tmp/kgrun/state/vram_peak.log"):
 			return "11000,11500\n" + marker + "0\n", "", 0
 		case strings.Contains(script, "__KGRUN_BOOTLOG_"):

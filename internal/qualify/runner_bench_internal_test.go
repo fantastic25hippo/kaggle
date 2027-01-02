@@ -14,6 +14,7 @@ func TestBenchSuiteScript(t *testing.T) {
 		"bin='/tmp/kgrun/bin/kgrun-vm-abc'",
 		"ls /tmp/kgrun/bin/kgrun-vm-*",
 		benchSuiteUnavailableMarker,
+		vramSamplerStartScript,
 		benchSuiteUsedMarker,
 		`"$bin" bench-suite`,
 		"base64 -d",
@@ -21,6 +22,12 @@ func TestBenchSuiteScript(t *testing.T) {
 		if !strings.Contains(script, want) {
 			t.Fatalf("script missing %q:\n%s", want, script)
 		}
+	}
+	unavailIdx := strings.Index(script, benchSuiteUnavailableMarker)
+	vramIdx := strings.Index(script, vramSamplerStartScript)
+	benchIdx := strings.Index(script, `"$bin" bench-suite`)
+	if !(unavailIdx < vramIdx && vramIdx < benchIdx) {
+		t.Fatalf("expected vramSamplerStartScript after unavailable check and before bench-suite: unavail=%d vram=%d bench=%d", unavailIdx, vramIdx, benchIdx)
 	}
 	m := regexp.MustCompile(`printf '%s' '([^']+)'`).FindStringSubmatch(script)
 	if len(m) != 2 {

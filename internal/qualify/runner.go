@@ -163,10 +163,11 @@ func Run(ctx context.Context, deps RunDeps, opts RunOptions) (*VerifyResult, err
 	}
 
 	// 2. Run direct localhost (127.0.0.1:8080) coding fixture over JWS.
+	// vramSamplerStartScript is folded into benchSuiteScript immediately after
+	// the binary availability check so missing binaries never spawn an orphan.
 	payload, _ := json.Marshal(map[string]any{
 		"cold_prompt": strings.Join(fx.DiffSegments, "\n\n"), "tool_cases": fx.ToolCases, "soak_turns": fx.SoakTurns,
 	})
-	_, _ = deps.JWS.ExecShell(ctx, deps.KernelID, vramSamplerStartScript, 15*time.Second)
 	samplerStopped := false
 	stopSampler := func() {
 		if samplerStopped {
@@ -188,6 +189,7 @@ func Run(ctx context.Context, deps RunDeps, opts RunOptions) (*VerifyResult, err
 		return nil, fmt.Errorf("kgrun-vm bench-suite: %w", berr)
 	}
 	if !usedVM {
+		samplerStopped = true
 		return nil, fmt.Errorf("kgrun-vm bench-suite binary not staged on VM (set RunOptions.VMBinPath or stage kgrun-vm first); refusing Python fallback")
 	}
 	var bench struct {
@@ -212,10 +214,9 @@ func Run(ctx context.Context, deps RunDeps, opts RunOptions) (*VerifyResult, err
 		return nil, fmt.Errorf("parse localhost bench JSON: %w", jerr)
 	}
 
-	stopSampler()
-	vramRaw := ""
-	if vres, verr := deps.JWS.ExecShell(ctx, deps.KernelID, vramSamplerReadScript, 15*time.Second); verr == nil && vres != nil {
-		vramRaw = vres.Stdout
+	vramRaw, dmonRaw, postRan := collectPostBenchTelemetry(ctx, deps.JWS, deps.KernelID, "/tmp/kgrun/state/dmon.log")
+	if postRan {
+		samplerStopped = true
 	}
 	peakVRAM, verr := ParsePeakVRAMPerGPU(vramRaw)
 	if verr != nil {
@@ -224,7 +225,11 @@ func Run(ctx context.Context, deps RunDeps, opts RunOptions) (*VerifyResult, err
 	res.Workload.Metrics.PeakVRAMPerGPUMiB = peakVRAM
 	res.GPU.PrefillSMI = collect.ParseSMIWindow(bench.PrefillSMI)
 	res.GPU.DecodeSMI = collect.ParseSMIWindow(bench.DecodeSMI)
-	refreshDmonAfterBench(ctx, deps.JWS, deps.KernelID, res.GPU, "/tmp/kgrun/state/dmon.log")
+	if res.GPU != nil && strings.TrimSpace(dmonRaw) != "" {
+		if act, ov, perr := collect.ParseDmon(dmonRaw, 0); perr == nil {
+			res.GPU.DmonActive, res.GPU.DmonOverall = act, ov
+		}
+	}
 
 	m := &res.Workload.Metrics
 	m.Cold16KTTFTMS, m.Warm16KTTFTMS = bench.Cold.MS, bench.Warm.MS
@@ -292,9 +297,10 @@ const (
 func benchSuiteScript(payload []byte, vmBinPath string) string {
 	return fmt.Sprintf("bin=%s; if [ -z \"$bin\" ]; then bin=$(ls /tmp/kgrun/bin/kgrun-vm-* 2>/dev/null | head -n1); fi\n"+
 		"if [ -z \"$bin\" ] || [ ! -x \"$bin\" ]; then echo %s; exit 0; fi\n"+
+		"%s\n"+
 		"echo %s\n"+
 		"printf '%%s' %s | base64 -d | \"$bin\" bench-suite\n",
-		shellquote.Quote(vmBinPath), benchSuiteUnavailableMarker, benchSuiteUsedMarker,
+		shellquote.Quote(vmBinPath), benchSuiteUnavailableMarker, vramSamplerStartScript, benchSuiteUsedMarker,
 		shellquote.Quote(base64.StdEncoding.EncodeToString(payload)))
 }
 
@@ -435,17 +441,36 @@ func writeArtifacts(outDir string, res *VerifyResult) error {
 	return nil
 }
 
-func refreshDmonAfterBench(ctx context.Context, client *jws.Client, kernelID string, gpu *collect.GPUArtifact, logPath string) {
-	if client == nil || gpu == nil || logPath == "" {
-		return
+func postBenchTelemetryScript(nonce, dmonLogPath string) string {
+	pfx := "__KGRUN_POSTBENCH_" + nonce + "_"
+	var b strings.Builder
+	b.WriteString(vramSamplerStopScript)
+	b.WriteByte('\n')
+	fmt.Fprintf(&b, "printf '%sVRAM\\n'\n", pfx)
+	b.WriteString(vramSamplerReadScript)
+	b.WriteByte('\n')
+	if dmonLogPath != "" {
+		fmt.Fprintf(&b, "printf '\\n%sDMON\\n'\n", pfx)
+		fmt.Fprintf(&b, "cat %s 2>/dev/null || true\n", shellquote.Quote(dmonLogPath))
 	}
-	res, err := client.ExecShell(ctx, kernelID, fmt.Sprintf("cat '%s' 2>/dev/null || true", strings.ReplaceAll(logPath, "'", "'\\''")), 15*time.Second)
-	if err != nil || res == nil || strings.TrimSpace(res.Stdout) == "" {
-		return
+	fmt.Fprintf(&b, "printf '\\n%sEND\\n'\n", pfx)
+	return b.String()
+}
+
+// collectPostBenchTelemetry stops the VRAM sampler, reads vram_peak.log, and
+// refreshes dmon.log in a single nonce-delimited ExecShell call.
+func collectPostBenchTelemetry(ctx context.Context, client *jws.Client, kernelID, dmonLogPath string) (vramRaw, dmonRaw string, stopped bool) {
+	if client == nil {
+		return "", "", false
 	}
-	if act, ov, perr := collect.ParseDmon(res.Stdout, 0); perr == nil {
-		gpu.DmonActive, gpu.DmonOverall = act, ov
+	nonce := jws.ScriptNonce()
+	pfx := "__KGRUN_POSTBENCH_" + nonce + "_"
+	res, err := client.ExecShell(ctx, kernelID, postBenchTelemetryScript(nonce, dmonLogPath), 15*time.Second)
+	if err != nil || res == nil {
+		return "", "", false
 	}
+	sections := jws.SplitNonceSections(res.Stdout, pfx)
+	return sections["VRAM"], sections["DMON"], true
 }
 
 func lastJSONLine(s string) string {

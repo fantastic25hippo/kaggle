@@ -155,6 +155,18 @@ func TestRunLiveRefreshesDmonAfterBench(t *testing.T) {
 	client, kid := newVerifyTestJWS(t, func(code string) (string, string, time.Duration) {
 		script, marker := verifyDecodeShell(code)
 		switch {
+		case strings.Contains(script, "__KGRUN_POSTBENCH_"):
+			mu.Lock()
+			dmonReads++
+			mu.Unlock()
+			pi := strings.Index(script, "__KGRUN_POSTBENCH_")
+			pfx := script[pi : pi+strings.Index(script[pi:], "VRAM")]
+			out := pfx + "VRAM\n11000,11500\n" +
+				pfx + "DMON\n" + idleDmon + "\n" + activeDmon + "\n" +
+				pfx + "END\n"
+			return out + marker + "0\n", "", 0
+		case strings.Contains(script, "bench-suite"):
+			return benchSuiteUsedMarker + "\n" + `{"cold":{"ms":1,"timings":{"prompt_per_second":1656.8,"predicted_per_second":65.69}},"warm":{"ms":1,"timings":{"predicted_per_second":65.69}},"prefill_smi":"1020, 5000, 69.5, Active\n990, 5000, 70.5, Not Active","decode_smi":"1450, 5000, 52.0, Not Active","tools":[],"soak_ok":0,"soak_http_err":0,"soak_timeout":0}` + "\n" + marker + "0\n", "", 0
 		case strings.Contains(script, "cat /tmp/kgrun/state/vram_peak.log"):
 			return "11000,11500\n" + marker + "0\n", "", 0
 		case strings.Contains(script, "vram_peak.pid") && strings.Contains(script, "kill"):
