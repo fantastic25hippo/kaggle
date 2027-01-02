@@ -2,39 +2,65 @@
 set -eu
 
 staged_go_files="$(git diff --cached --name-only -- '*.go')"
-if [ -z "$staged_go_files" ]; then
+staged_sh_files="$(git diff --cached --name-only --diff-filter=ACMR -- '*.sh' '.githooks/*')"
+if [ -z "$staged_go_files" ] && [ -z "$staged_sh_files" ]; then
   exit 0
 fi
 
-unformatted=""
-old_ifs="$IFS"
-IFS='
+if [ -n "$staged_go_files" ]; then
+  unformatted=""
+  old_ifs="$IFS"
+  IFS='
 '
-set -f
-for f in $staged_go_files; do
-  if [ -f "$f" ]; then
-    out="$(gofmt -l "$f")"
-    if [ -n "$out" ]; then
-      if [ -n "$unformatted" ]; then
-        unformatted="$unformatted
+  set -f
+  for f in $staged_go_files; do
+    if [ -f "$f" ]; then
+      out="$(gofmt -l "$f")"
+      if [ -n "$out" ]; then
+        if [ -n "$unformatted" ]; then
+          unformatted="$unformatted
 $out"
-      else
-        unformatted="$out"
+        else
+          unformatted="$out"
+        fi
       fi
     fi
-  fi
-done
-set +f
-IFS="$old_ifs"
+  done
+  set +f
+  IFS="$old_ifs"
 
-if [ -n "$unformatted" ]; then
-  printf '%s\n' "pre-commit: unformatted staged Go files detected:" >&2
-  printf '%s\n' "$unformatted" >&2
-  printf '%s\n' "Fix with: gofmt -w . (or gofmt -w <files>)" >&2
-  exit 1
+  if [ -n "$unformatted" ]; then
+    printf '%s\n' "pre-commit: unformatted staged Go files detected:" >&2
+    printf '%s\n' "$unformatted" >&2
+    printf '%s\n' "Fix with: gofmt -w . (or gofmt -w <files>)" >&2
+    exit 1
+  fi
+
+  if ! go vet ./...; then
+    printf '%s\n' "pre-commit: go vet ./... failed. Fix the issues above and re-run: go vet ./..." >&2
+    exit 1
+  fi
 fi
 
-if ! go vet ./...; then
-  printf '%s\n' "pre-commit: go vet ./... failed. Fix the issues above and re-run: go vet ./..." >&2
-  exit 1
+if [ -n "$staged_sh_files" ]; then
+  if ! command -v shellcheck >/dev/null 2>&1; then
+    printf '%s\n' "error: shellcheck not found in PATH (install via 'sudo apt-get install shellcheck' or 'brew install shellcheck')" >&2
+    exit 1
+  fi
+
+  printf '%s\n' "$staged_sh_files" | while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    [ -f "$f" ] || continue
+    shebang=""
+    IFS= read -r shebang < "$f" || true
+    case "$shebang" in
+      '#!/bin/sh'|'#!/bin/sh '*|'#!/usr/bin/env sh'|'#!/usr/bin/env sh '*)
+        sh -n "$f"
+        ;;
+      *)
+        bash -n "$f"
+        ;;
+    esac
+    shellcheck "$f"
+  done
 fi

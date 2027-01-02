@@ -29,10 +29,16 @@ test:
 lint-sh:
 	@command -v shellcheck >/dev/null 2>&1 || { echo "error: shellcheck not found in PATH (install via 'sudo apt-get install shellcheck' or 'brew install shellcheck')" >&2; exit 1; }
 	@set -eu; \
-	files="$$(git ls-files '*.sh')"; \
-	if [ -z "$$files" ]; then echo "error: no tracked .sh files found" >&2; exit 1; fi; \
+	files="$$(git ls-files '*.sh' '.githooks/*')"; \
+	if [ -z "$$files" ]; then echo "error: no tracked shell scripts found" >&2; exit 1; fi; \
 	printf '%s\n' "$$files" | while IFS= read -r f; do \
 		[ -n "$$f" ] || continue; \
-		bash -n "$$f"; \
+		[ -f "$$f" ] || continue; \
+		shebang=""; \
+		IFS= read -r shebang < "$$f" || true; \
+		case "$$shebang" in \
+			'#!/bin/sh'|'#!/bin/sh '*|'#!/usr/bin/env sh'|'#!/usr/bin/env sh '*) sh -n "$$f" ;; \
+			*) bash -n "$$f" ;; \
+		esac; \
 		shellcheck "$$f"; \
 	done
