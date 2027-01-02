@@ -261,7 +261,7 @@ func RunE2E(ctx context.Context, o E2EOptions, vm QualifyVMRunner) (map[string]a
 	if err != nil {
 		return receipt, 1, err
 	}
-	mergeReceiptFragment(receipt, frag, o, obsDir, physics, outPath, baseline)
+	mergeReceiptFragment(receipt, frag, o, obsDir, physics, outPath)
 	if _, err := EvaluateReceiptOK(receipt, hwCfg, o.PhaseProfile); err != nil {
 		return receipt, 1, err
 	}
@@ -279,7 +279,7 @@ func RunE2E(ctx context.Context, o E2EOptions, vm QualifyVMRunner) (map[string]a
 	return receipt, 1, nil
 }
 
-func mergeReceiptFragment(receipt, frag map[string]any, o E2EOptions, obsDir string, physics map[string]any, outPath string, baseline map[string]any) {
+func mergeReceiptFragment(receipt, frag map[string]any, o E2EOptions, obsDir string, physics map[string]any, outPath string) {
 	parity := asMap(frag["parity"])
 	if parity == nil {
 		parity = map[string]any{"mode": o.Mode, "max_abs_limit": FnumVal(map[string]any{"x": FullMaxAbsLogP}), "prompts": []any{}, "pass": false, "failures": []any{"not run"}}

@@ -41,7 +41,6 @@ type E2EOptions struct {
 	Host                      string
 	StartupTimeoutSec         float64
 	TimeoutSec                float64
-	BackendArgs               []string
 	VMBinPath                 string // staged kgrun-vm for qualify-vm
 	ConfigsDir                string // configs root (physics lookup)
 	OracleDirs                []string
@@ -156,21 +155,6 @@ func BackendEnv(tpCache int, launchEnv map[string]string, obsSubdir string) map[
 		env["T4X2_TP_CACHE"] = "1"
 	}
 	return env
-}
-
-var daemonForbiddenFlags = []string{"-p", "--prompt", "-n", "--n-predict"}
-
-// ValidateDaemonCmd mirrors BackendDaemon.start's refusal to pass CLI
-// prompt/generation flags to the HTTP daemon.
-func ValidateDaemonCmd(cmd []string) error {
-	for _, forbidden := range daemonForbiddenFlags {
-		for _, a := range cmd {
-			if a == forbidden {
-				return fmt.Errorf("refusing to pass CLI %s to llama-server HTTP daemon", forbidden)
-			}
-		}
-	}
-	return nil
 }
 
 // Launch mirrors engine_plan_launch's return dict.

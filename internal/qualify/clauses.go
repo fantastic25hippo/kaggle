@@ -20,8 +20,6 @@ const (
 	CapMaxAbsLogP  = 0.10
 )
 
-var PhaseProfiles = []string{"phase2", "phase3"}
-
 // DefaultHardwareConfigPath finds configs/hardware/t4x2.json by walking up
 // from the working directory (mirrors verify_e2e.DEFAULT_HW_CONFIG).
 func DefaultHardwareConfigPath() (string, error) {
@@ -263,13 +261,6 @@ func ThroughputBarsFor(phaseProfile string, p2pMatrix any, arCount *int64, mode 
 	return b, nil
 }
 
-// Clause evaluation clause names, in Python insertion order.
-var ClauseNames = []string{
-	"clause1_parity", "clause2_zero_post_boot_io", "clause3_cgroup_safety",
-	"clause4_vram_ledger", "clause5_pinned_ceiling", "clause6_teardown",
-	"clause7_graph_sync", "clause8_counters", "clause9_throughput",
-}
-
 // EvaluateReceiptOK mirrors evaluate_receipt_ok: it mutates receipt with
 // clause_results / failure_reasons / ok and returns the same verdict.
 func EvaluateReceiptOK(receipt map[string]any, hwCfg map[string]any, phaseProfile string) (bool, error) {
@@ -284,9 +275,7 @@ func EvaluateReceiptOK(receipt map[string]any, hwCfg map[string]any, phaseProfil
 	if modeVal == nil {
 		modeVal = "full"
 	}
-	modeStr, _ := modeVal.(string)
 	isFull := modeVal == "full"
-	_ = modeStr
 	results := map[string]bool{}
 	var reasons []string
 	clause := func(name string, ok bool, reason string) {

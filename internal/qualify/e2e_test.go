@@ -10,21 +10,6 @@ import (
 	"github.com/fantastic25hippo/kaggle/internal/qualify"
 )
 
-func TestDaemonRefusesCLIPromptFlags(t *testing.T) {
-	cmd := []string{"/bin/true", "-p", "hello"}
-	if err := qualify.ValidateDaemonCmd(cmd); err == nil {
-		t.Fatal("expected refusal for -p in daemon cmd")
-	}
-	for _, bad := range []string{"--prompt", "-n", "--n-predict"} {
-		if err := qualify.ValidateDaemonCmd([]string{"srv", bad}); err == nil {
-			t.Fatalf("expected refusal for %s", bad)
-		}
-	}
-	if err := qualify.ValidateDaemonCmd([]string{"srv", "--host", "127.0.0.1", "--port", "8080"}); err != nil {
-		t.Fatalf("clean cmd refused: %v", err)
-	}
-}
-
 func TestInterleavedOrderAndBenchPhaseMetrics(t *testing.T) {
 	if got := qualify.InterleavedOrder(3); strings.Join(got, ",") != "A,B,A,A,B,A,A,B,A" {
 		t.Fatalf("order=%v", got)
