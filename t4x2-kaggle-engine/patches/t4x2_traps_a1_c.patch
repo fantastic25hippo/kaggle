@@ -178,7 +178,7 @@ index 71ca337..a3f41a8 100644
 +    bool t4x2_waited = false;
 +#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 +    if (as.t4x2_wait_pending) {
-+        CUresult cr = cuStreamWaitValue32((CUstream) side, (CUdeviceptr) (as.t4x2_db_dev + sizeof(uint32_t)), 1u, CU_STREAM_WAIT_VALUE_EQ);
++        CUresult cr = cuStreamWaitValue32((CUstream) side, (CUdeviceptr) (as.t4x2_db_dev + sizeof(uint32_t)), 1u, CU_STREAM_WAIT_VALUE_GEQ);
 +        if (cr != CUDA_SUCCESS) fprintf(stderr, "[T4X2] fused cuStreamWaitValue32 failed (%d)\n", (int) cr);
 +        as.t4x2_wait_pending = false;
 +        t4x2_waited = true;
@@ -191,7 +191,7 @@ index 71ca337..a3f41a8 100644
      as.fills.push_back(dst);
  
      // the result is the list, in place
-@@ -804,6 +867,165 @@ static void CUDART_CB host_call_gate(void * data) {
+@@ -804,6 +867,179 @@ static void CUDART_CB host_call_gate(void * data) {
      }
  }
  
@@ -234,6 +234,8 @@ index 71ca337..a3f41a8 100644
 +
 +static void t4x2_set_active_mode(const char * m) { (void) setenv("T4X2_HOST_CALL_ACTIVE", m, 1); }
 +
++static constexpr uint32_t T4X2_DB_DONE = 0x40000000u; // monotonic completion sentinel for CU_STREAM_WAIT_VALUE_GEQ
++
 +static void t4x2_memop_worker(ggml_cuda_internal_async * as) {
 +    volatile uint32_t * db = as->t4x2_db_host;
 +    using clk = std::chrono::steady_clock;
@@ -243,10 +245,22 @@ index 71ca337..a3f41a8 100644
 +        if (id != 0) {
 +            __atomic_store_n((uint32_t *) &db[0], 0u, __ATOMIC_RELAXED);
 +            ggml_cuda_internal_async::host_request * req = nullptr;
-+            { std::lock_guard<std::mutex> lk(as->t4x2_mtx); if (id <= as->requests.size()) req = as->requests[id - 1].get(); }
++            char * req_host = nullptr;
++            {
++                std::lock_guard<std::mutex> lk(as->t4x2_mtx);
++                if (id <= as->requests.size()) req = as->requests[id - 1].get();
++                if (id <= as->t4x2_req_hosts.size()) req_host = as->t4x2_req_hosts[id - 1];
++            }
++            if (req_host != nullptr) {
++                ((uint64_t *) req_host)[1] = (uint64_t) (uintptr_t) &db[1];
++                ((uint32_t *) req_host)[4] = 0u;
++            }
 +            if (req != nullptr) { T4X2_NVTX_SCOPE("t4x2_host_call_cb"); host_call_run(req); }
-+            __atomic_thread_fence(__ATOMIC_RELEASE);
-+            __atomic_store_n((uint32_t *) &db[1], 1u, __ATOMIC_RELEASE);
++            const bool done_pub = (req_host != nullptr && ((uint32_t *) req_host)[4] != 0u);
++            if (!done_pub) {
++                __atomic_thread_fence(__ATOMIC_RELEASE);
++                __atomic_store_n((uint32_t *) &db[1], T4X2_DB_DONE, __ATOMIC_RELEASE);
++            }
 +            last = clk::now();
 +            continue;
 +        }
@@ -260,7 +274,7 @@ index 71ca337..a3f41a8 100644
 +    if (as.t4x2_db_host == nullptr) {
 +        void * hp = nullptr;
 +        if (cudaHostAlloc(&hp, 2 * sizeof(uint32_t), cudaHostAllocPortable | cudaHostAllocMapped) != cudaSuccess) { (void) cudaGetLastError(); return false; }
-+        uint32_t * db = (uint32_t *) hp; db[0] = 0u; db[1] = 1u;
++        uint32_t * db = (uint32_t *) hp; db[0] = 0u; db[1] = T4X2_DB_DONE;
 +        void * dp = nullptr;
 +        if (cudaHostGetDevicePointer(&dp, hp, 0) != cudaSuccess) { (void) cudaGetLastError(); (void) cudaFreeHost(hp); return false; }
 +        as.t4x2_db_host = db;
@@ -287,7 +301,7 @@ index 71ca337..a3f41a8 100644
 +        CUDA_CHECK(cudaEventRecord(as.event_call, side));
 +        *evt_recorded = true;
 +    }
-+    CUresult cr = cuStreamWaitValue32((CUstream) side, (CUdeviceptr) (as.t4x2_db_dev + sizeof(uint32_t)), 1u, CU_STREAM_WAIT_VALUE_EQ);
++    CUresult cr = cuStreamWaitValue32((CUstream) side, (CUdeviceptr) (as.t4x2_db_dev + sizeof(uint32_t)), T4X2_DB_DONE, CU_STREAM_WAIT_VALUE_GEQ);
 +    if (cr != CUDA_SUCCESS) { fprintf(stderr, "[T4X2] memop cuStreamWaitValue32 failed (%d)\n", (int) cr); return false; }
 +    return true;
 +#else
@@ -357,7 +371,7 @@ index 71ca337..a3f41a8 100644
  static void * ggml_cuda_internal_address(const ggml_tensor * op, const int i) {
      int64_t addr;
      memcpy(&addr, &op->op_params[GGML_INTERNAL_OP_PARAMS + 2*i], sizeof(addr));
-@@ -828,6 +1050,7 @@ static bool ggml_cuda_internal_host_call_supported(const ggml_tensor * op) {
+@@ -828,6 +1064,7 @@ static bool ggml_cuda_internal_host_call_supported(const ggml_tensor * op) {
  }
  
  static void ggml_cuda_internal_host_call(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -365,7 +379,7 @@ index 71ca337..a3f41a8 100644
      ggml_cuda_internal_async & as = *ctx.internal_async;
  
      host_call_args args = {};
-@@ -836,21 +1059,39 @@ static void ggml_cuda_internal_host_call(ggml_backend_cuda_context & ctx, ggml_t
+@@ -836,21 +1073,43 @@ static void ggml_cuda_internal_host_call(ggml_backend_cuda_context & ctx, ggml_t
          args.size[args.n] = ggml_nbytes(dst->src[args.n]);
          args.n++;
      }
@@ -379,6 +393,7 @@ index 71ca337..a3f41a8 100644
 +    if (direct && t4x2_memop_mode && dst->src[0] != nullptr &&
 +            as.t4x2_bound_assign.find(dst->src[0]) != as.t4x2_bound_assign.end()) {
 +        as.t4x2_wait_pending = true;
++        as.t4x2_fused_role_seq = 0;
 +        t4x2_set_active_mode("memop_fused");
 +        return;
 +    }
@@ -397,6 +412,7 @@ index 71ca337..a3f41a8 100644
          if (r->fn == fn && r->user == user) {
              req = r.get();
 +            req_id = (uint32_t) (i + 1); // T4X2: 1-based slot ID in as.requests
++            { std::lock_guard<std::mutex> lk(as.t4x2_mtx); if (as.t4x2_req_hosts.size() < req_id) as.t4x2_req_hosts.resize(req_id, nullptr); as.t4x2_req_hosts[req_id - 1] = host; }
 +            break;
          }
      }
@@ -405,10 +421,12 @@ index 71ca337..a3f41a8 100644
          as.requests.push_back(std::make_unique<ggml_cuda_internal_async::host_request>());
          req = as.requests.back().get();
 +        req_id = (uint32_t) as.requests.size();
++        if (as.t4x2_req_hosts.size() < req_id) as.t4x2_req_hosts.resize(req_id, nullptr);
++        as.t4x2_req_hosts[req_id - 1] = host;
          req->as   = &as;
          req->fn   = fn;
          req->user = user;
-@@ -869,9 +1110,73 @@ static void ggml_cuda_internal_host_call(ggml_backend_cuda_context & ctx, ggml_t
+@@ -869,9 +1128,73 @@ static void ggml_cuda_internal_host_call(ggml_backend_cuda_context & ctx, ggml_t
              n_served += w.first == req && w.second >= 0;
          }
      }
@@ -483,7 +501,7 @@ index 71ca337..a3f41a8 100644
      // a plain launch: the kernel must not start before the function of the call before it has returned
      host_call_store<<<1, CUDA_CACHE_BLOCK_SIZE, 0, side>>>(args, host, (int32_t *) dst->data);
      CUDA_CHECK(cudaGetLastError());
-@@ -887,10 +1192,15 @@ static void ggml_cuda_internal_host_call(ggml_backend_cuda_context & ctx, ggml_t
+@@ -887,10 +1210,15 @@ static void ggml_cuda_internal_host_call(ggml_backend_cuda_context & ctx, ggml_t
      if (ggml_cuda_info().driver_version >= 13010) {
          // the runtime spins while it waits for the copy, the function starts a few us earlier than with cudaLaunchHostFunc
          CUDA_CHECK(cudaLaunchHostFunc_v2(side, host_call_gate, req, cudaHostTaskSpinWait));
@@ -501,7 +519,7 @@ index 71ca337..a3f41a8 100644
  }
  
  // grid: [rows, chunks of a row]
-@@ -976,13 +1286,84 @@ static bool host_reads_call(const ggml_cuda_internal_async & as, const ggml_tens
+@@ -976,13 +1304,90 @@ static bool host_reads_call(const ggml_cuda_internal_async & as, const ggml_tens
  }
  #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
  
@@ -510,6 +528,7 @@ index 71ca337..a3f41a8 100644
 +    ggml_cuda_internal_async & as = *ctx.internal_async;
 +    as.t4x2_bound_assign.clear();
 +    as.t4x2_wait_pending = false;
++    as.t4x2_fused_role_seq = 0;
 +    const char * em = getenv("T4X2_HOST_CALL_MODE");
 +    if (em != nullptr && strcmp(em, "cond") == 0) {
 +        return;
@@ -549,6 +568,11 @@ index 71ca337..a3f41a8 100644
 +            nr->as = &as; nr->fn = fn; nr->user = user;
 +            req_id = (uint32_t) as.requests.size();
 +        }
++        {
++            std::lock_guard<std::mutex> lk(as.t4x2_mtx);
++            if (as.t4x2_req_hosts.size() < req_id) as.t4x2_req_hosts.resize(req_id, nullptr);
++            as.t4x2_req_hosts[req_id - 1] = host;
++        }
 +        if (!t4x2_memop_alloc(as)) {
 +            continue;
 +        }
@@ -586,7 +610,7 @@ index 71ca337..a3f41a8 100644
      for (cudaStream_t stream : streams) {
          if (stream != nullptr) {
              CUDA_CHECK(cudaStreamDestroy(stream));
-@@ -1001,6 +1382,17 @@ void ggml_cuda_internal_async_join(ggml_backend_cuda_context & ctx, const ggml_t
+@@ -1001,6 +1406,17 @@ void ggml_cuda_internal_async_join(ggml_backend_cuda_context & ctx, const ggml_t
      // the thread that queues the graph calls the functions of its host calls
      host_call_serve(as);
  
@@ -594,7 +618,7 @@ index 71ca337..a3f41a8 100644
 +    if (as.t4x2_wait_pending && (node == nullptr || !cache_is_fill(node))) {
 +#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 +        if (as.t4x2_db_dev != 0) {
-+            CUresult cr = cuStreamWaitValue32((CUstream) ctx.stream(), (CUdeviceptr) (as.t4x2_db_dev + sizeof(uint32_t)), 1u, CU_STREAM_WAIT_VALUE_EQ);
++            CUresult cr = cuStreamWaitValue32((CUstream) ctx.stream(), (CUdeviceptr) (as.t4x2_db_dev + sizeof(uint32_t)), T4X2_DB_DONE, CU_STREAM_WAIT_VALUE_GEQ);
 +            if (cr != CUDA_SUCCESS) fprintf(stderr, "[T4X2] join cuStreamWaitValue32 failed (%d)\n", (int) cr);
 +        }
 +#endif
@@ -604,7 +628,7 @@ index 71ca337..a3f41a8 100644
      // a node that takes or updates a tensor of the state of an open book kernel
      bool join = node == nullptr;
      for (size_t i = 0; i < as.books.size() && !join; ++i) {
-@@ -1062,7 +1454,7 @@ void ggml_cuda_internal_async_join(ggml_backend_cuda_context & ctx, const ggml_t
+@@ -1062,7 +1478,7 @@ void ggml_cuda_internal_async_join(ggml_backend_cuda_context & ctx, const ggml_t
  void ggml_cuda_internal_async_serve(ggml_backend_cuda_context & ctx) {
  #ifdef GGML_CUDA_INTERNAL_CACHE_OPS
      ggml_cuda_internal_async & as = *ctx.internal_async;
@@ -645,7 +669,7 @@ index 43f6bff..57f61b5 100644
  
      std::vector<const ggml_tensor *> fills; // copies that did not join yet, in turn on the first streams
      std::vector<const ggml_tensor *> books; // book ops that did not join yet, on the stream after them
-@@ -34,6 +42,20 @@ struct ggml_cuda_internal_async {
+@@ -34,6 +42,22 @@ struct ggml_cuda_internal_async {
      std::atomic<host_request *>                     pending{nullptr};
      std::vector<std::pair<host_request *, int64_t>> waits;    // of calls: n_served of the request after the call, -1 if the call is captured
  
@@ -655,12 +679,14 @@ index 43f6bff..57f61b5 100644
 +    std::thread t4x2_worker;
 +    std::atomic<bool> t4x2_stop{false};
 +    std::atomic<bool> t4x2_cond_failed{false};
-+    std::mutex t4x2_mtx; // guards requests while the worker indexes them by 1-based slot
++    std::mutex t4x2_mtx; // guards requests and t4x2_req_hosts while the worker indexes them by 1-based slot
++    std::vector<char *> t4x2_req_hosts; // parallel to requests: mapped host args ptr for per-role db_ack handoff
 +
 +    // T4X2 Phase 0.5b Run 1b: assign -> host_call fusion bound once per graph compute
 +    struct t4x2_host_bind { char * host; unsigned long long db_dev; uint32_t req_id; };
 +    std::unordered_map<const ggml_tensor *, t4x2_host_bind> t4x2_bound_assign;
 +    bool t4x2_wait_pending = false;
++    uint32_t t4x2_fused_role_seq = 0;
 +    bool t4x2_has_non_direct = false;
 +
      ~ggml_cuda_internal_async();
