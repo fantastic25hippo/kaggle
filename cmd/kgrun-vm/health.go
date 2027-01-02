@@ -1,30 +1,26 @@
 package main
 
 import (
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strconv"
-	"strings"
 	"time"
 
+	"github.com/fantastic25hippo/kaggle/internal/healthcheck"
 	"github.com/fantastic25hippo/kaggle/internal/httpbody"
 )
 
 // procRoot is injectable for unit tests.
 var procRoot = "/proc"
 
-// pidAlive reports whether /proc/<pid> exists.
+// pidAlive reports whether pid is a live, non-zombie process under procRoot.
 var pidAlive = func(pid int) bool {
-	_, err := os.Stat(filepath.Join(procRoot, strconv.Itoa(pid)))
-	return err == nil
+	return healthcheck.ProcessAlive(procRoot, pid)
 }
 
 // healthCheckOnce passes iff the URL returns HTTP 200 with an
-// application/json content type and a valid JSON body, and pid is
+// application/json content type and a ready JSON health payload, and pid is
 // alive. httpClient is injectable for unit tests.
 var httpClient = &http.Client{Timeout: 5 * time.Second}
 
@@ -37,18 +33,7 @@ func healthCheckOnce(url string, pid int) bool {
 		return false
 	}
 	defer httpbody.DrainAndClose(resp.Body)
-	if resp.StatusCode != http.StatusOK {
-		return false
-	}
-	ct := resp.Header.Get("Content-Type")
-	if !strings.Contains(strings.ToLower(ct), "application/json") {
-		return false
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return false
-	}
-	return json.Valid(body)
+	return healthcheck.ValidateHealthResponse(resp) == nil
 }
 
 func runHealthCheck(args []string, stdout, stderr io.Writer) int {

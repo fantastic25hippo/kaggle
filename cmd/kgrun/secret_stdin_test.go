@@ -247,6 +247,7 @@ func mockPTYCLIServer(t *testing.T) string {
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`[{"id":"kid-pty"}]`))
 		case r.URL.Path == secPath+"/proxy/8080/health":
+			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`{"status":"ok"}`))
 		case strings.HasPrefix(r.URL.Path, secPath+"/api/kernels/kid-pty/channels"):

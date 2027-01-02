@@ -51,6 +51,9 @@ func newFakeJWSServer(t *testing.T, fn func(code string) (string, string, time.D
 			f.mu.Lock()
 			kc, kid, del := f.kernelsCode, f.kernelID, f.kernelDeleted
 			f.mu.Unlock()
+			if kc == http.StatusOK {
+				w.Header().Set("Content-Type", "application/json")
+			}
 			w.WriteHeader(kc)
 			if kc == http.StatusOK {
 				if del {
@@ -88,6 +91,9 @@ func newFakeJWSServer(t *testing.T, fn func(code string) (string, string, time.D
 			f.mu.Lock()
 			hc := f.healthCode
 			f.mu.Unlock()
+			if hc == http.StatusOK {
+				w.Header().Set("Content-Type", "application/json")
+			}
 			w.WriteHeader(hc)
 			if hc == http.StatusOK {
 				_, _ = w.Write([]byte(`{"status":"ok"}`))
