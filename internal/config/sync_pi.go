@@ -7,7 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"sort"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -266,7 +266,7 @@ func t3PiAgentDirs(doc any) []string {
 	for id := range instances {
 		ids = append(ids, id)
 	}
-	sort.Strings(ids)
+	slices.Sort(ids)
 	for _, id := range ids {
 		inst, _ := instances[id].(map[string]any)
 		if inst == nil {

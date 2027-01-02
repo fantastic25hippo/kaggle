@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -83,7 +83,7 @@ func AssembleBoot(p *plan.RunPlan, remoteBootJSON []byte, engineLog, runID strin
 	for k := range p.Env {
 		envKeys = append(envKeys, k)
 	}
-	sort.Strings(envKeys)
+	slices.Sort(envKeys)
 	timings := rb.TimingsMS
 	if timings == nil {
 		timings = map[string]int{}

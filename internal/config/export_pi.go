@@ -2,7 +2,7 @@ package config
 
 import (
 	"fmt"
-	"sort"
+	"slices"
 )
 
 type PiExportOptions struct {
@@ -55,7 +55,7 @@ func ExportPiProvider(bundle *Bundle, opts PiExportOptions) (*PiProviderConfig, 
 		}
 		ids = append(ids, id)
 	}
-	sort.Strings(ids)
+	slices.Sort(ids)
 
 	models := make([]PiModel, 0, len(ids))
 	for _, id := range ids {

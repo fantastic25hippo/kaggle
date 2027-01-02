@@ -7,7 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 	"unicode/utf8"
 )
@@ -56,7 +56,7 @@ func WalkValues(obj any, path string, out *[]WalkedValue) {
 		for k := range x {
 			keys = append(keys, k)
 		}
-		sort.Strings(keys)
+		slices.Sort(keys)
 		for _, k := range keys {
 			WalkValues(x[k], path+"/"+k, out)
 		}
@@ -237,7 +237,7 @@ func LintReceipts(args []string, strictAll bool) (checked []string, errs []strin
 		}
 		if st.IsDir() {
 			matches, _ := filepath.Glob(filepath.Join(p, "*_receipt.json"))
-			sort.Strings(matches)
+			slices.Sort(matches)
 			paths = append(paths, matches...)
 		} else {
 			paths = append(paths, p)
@@ -249,7 +249,7 @@ func LintReceipts(args []string, strictAll bool) (checked []string, errs []strin
 			return nil, nil, "lint_receipts: FAIL: no receipts found"
 		}
 		matches, _ := filepath.Glob(filepath.Join(bench, "*_receipt.json"))
-		sort.Strings(matches)
+		slices.Sort(matches)
 		paths = matches
 	}
 	if len(paths) == 0 {

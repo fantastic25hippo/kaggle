@@ -10,7 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 )
@@ -378,7 +378,7 @@ func runQualifyVMWith(ctx context.Context, cfg qualifyConfig, deps qualifyDeps) 
 		for k := range b.Env {
 			keys = append(keys, k)
 		}
-		sort.Strings(keys)
+		slices.Sort(keys)
 		for _, k := range keys {
 			env = append(env, k+"="+b.Env[k])
 		}

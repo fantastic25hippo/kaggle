@@ -2,12 +2,13 @@ package qualify
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"math"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -206,7 +207,7 @@ func gpuList(v any) []float64 {
 			}
 			items = append(items, kv{n, *f})
 		}
-		sort.Slice(items, func(i, j int) bool { return items[i].k < items[j].k })
+		slices.SortFunc(items, func(a, b kv) int { return cmp.Compare(a.k, b.k) })
 		out := make([]float64, len(items))
 		for i, it := range items {
 			out[i] = it.v

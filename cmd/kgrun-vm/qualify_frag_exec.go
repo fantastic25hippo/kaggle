@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 )
@@ -121,7 +121,7 @@ func vmFullEnv(tpCache int, launchEnv map[string]string, obsSubdir string) []str
 	for k := range env {
 		keys = append(keys, k)
 	}
-	sort.Strings(keys)
+	slices.Sort(keys)
 	out := make([]string, 0, len(keys))
 	for _, k := range keys {
 		out = append(out, k+"="+env[k])
@@ -161,7 +161,7 @@ func vmTeardownCheck(mon *gpuMonitor, post map[int]gpuRow) (map[string]any, []fl
 	for idx := range post {
 		idxs = append(idxs, idx)
 	}
-	sort.Ints(idxs)
+	slices.Sort(idxs)
 	postStr := map[string]any{}
 	peakList := []float64{}
 	postList := []float64{}

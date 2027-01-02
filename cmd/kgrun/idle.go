@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -91,7 +91,7 @@ func buildServeArgs(listen, servedModelID string, aliases map[string]string) []s
 		for k := range aliases {
 			keys = append(keys, k)
 		}
-		sort.Strings(keys)
+		slices.Sort(keys)
 		for _, k := range keys {
 			args = append(args, "--model-alias", k+"="+aliases[k])
 		}
