@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/fantastic25hippo/kaggle/internal/config"
 	"github.com/fantastic25hippo/kaggle/internal/jws"
@@ -232,13 +233,21 @@ func TestStageAndStartChunkedFakeJWS(t *testing.T) {
 		Env:  map[string]string{"FOO": "bar"},
 	}
 
-	// Force small chunk size to exercise multi-chunk staging.
+	// Force small chunk size to exercise multi-chunk staging and verify custom HealthTimeoutSec propagation.
 	var phases []string
-	bs, err := supervisor.StageAndStart(context.Background(), client, kernelID, p, bundle, supervisor.StageConfig{
-		RemoteDir:  stagedRoot,
-		ChunkBytes: 512,
-		OnPhase:    func(phase string) { phases = append(phases, phase) },
-	})
+	stageCfg := supervisor.StageConfig{
+		RemoteDir:        stagedRoot,
+		ChunkBytes:       512,
+		HealthTimeoutSec: 600,
+		OnPhase:          func(phase string) { phases = append(phases, phase) },
+	}
+	if got := stageCfg.StartTimeout(); got != 660*time.Second {
+		t.Fatalf("StartTimeout()=%v, want 660s", got)
+	}
+	if def := (supervisor.StageConfig{}).StartTimeout(); def != 180*time.Second {
+		t.Fatalf("default StartTimeout()=%v, want 180s", def)
+	}
+	bs, err := supervisor.StageAndStart(context.Background(), client, kernelID, p, bundle, stageCfg)
 	if err != nil {
 		t.Fatalf("StageAndStart: %v", err)
 	}
@@ -268,6 +277,9 @@ func TestStageAndStartChunkedFakeJWS(t *testing.T) {
 	}
 	if !strings.Contains(string(gotPlanEnv), "PLAN_SHA256='abc123'") {
 		t.Fatalf("plan.env missing PLAN_SHA256: %s", string(gotPlanEnv))
+	}
+	if !strings.Contains(string(gotPlanEnv), "HEALTH_TIMEOUT_S='600'") {
+		t.Fatalf("plan.env missing HEALTH_TIMEOUT_S='600': %s", string(gotPlanEnv))
 	}
 	if !strings.Contains(string(gotArgv), "__MODEL_PATH__") {
 		t.Fatalf("argv missing __MODEL_PATH__ substitution: %s", string(gotArgv))

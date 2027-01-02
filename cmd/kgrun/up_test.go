@@ -176,6 +176,16 @@ func TestRunUpFlagValidationErrors(t *testing.T) {
 			args:    []string{"--skip-bootstrap", "--reconfigure"},
 			wantSub: "--skip-bootstrap cannot be combined",
 		},
+		{
+			name:    "bootstrap_timeout_zero",
+			args:    []string{"--bootstrap-timeout", "0s"},
+			wantSub: "invalid --bootstrap-timeout: must be > 0",
+		},
+		{
+			name:    "bootstrap_timeout_negative",
+			args:    []string{"--bootstrap-timeout", "-5s"},
+			wantSub: "invalid --bootstrap-timeout: must be > 0",
+		},
 	}
 
 	for _, tc := range tests {

@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -186,6 +187,9 @@ func runUp(args []string) int {
 	if *idleTimeout < 0 {
 		return die(2, "invalid --idle-timeout: must be >= 0")
 	}
+	if *bootTO <= 0 {
+		return die(2, "invalid --bootstrap-timeout: must be > 0")
+	}
 	if (visited["pi-dir"] || visited["agent-dir"]) && strings.TrimSpace(*piDir) == "" {
 		return die(2, "kgrun up: --pi-dir/--agent-dir requires a path")
 	}
@@ -257,7 +261,9 @@ func runUp(args []string) int {
 	resp := upResponse{Listen: *listen}
 	flog.Info("up_start", "event", "up_start", "listen", *listen, "model", modelVal, "ctx", *ctxSize, "kv_type", kvVal, "reconfigure", *force || *reconf, "force", *force || *reconf, "skip_bootstrap", *skipBoot)
 	if !*skipBoot {
-		ctx, cancel := context.WithTimeout(context.Background(), *bootTO)
+		sigCtx, stopSig := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		defer stopSig()
+		ctx, cancel := context.WithTimeout(sigCtx, *bootTO)
 		defer cancel()
 		tPhase := prog.phaseStart("config_load")
 		bundle, err := config.Load(resolvedConfigsDir, config.LoadOptions{})
@@ -317,22 +323,15 @@ func runUp(args []string) int {
 			return false
 		}
 		setPhase, stopHeartbeat := prog.startPhaseHeartbeat(ctx, "")
-		bs, be := supervisor.StageAndStart(ctx, jc, kid, rp, bundle, supervisor.StageConfig{
-			Force:   *force || *reconf,
-			OnPhase: setPhase,
+		bs, be := stageAndStartFn(ctx, jc, kid, rp, bundle, supervisor.StageConfig{
+			Force:            *force || *reconf,
+			HealthTimeoutSec: remainingHealthTimeoutSec(ctx, *bootTO),
+			OnPhase:          setPhase,
 		})
-		stopHeartbeat()
-		if bs != nil && (*saveStderr || bs.State == "FAILED") {
-			if rawLog, le := supervisor.FetchEngineStderrSnippet(ctx, jc, kid, supervisor.DefaultRemoteDir, supervisor.MaxEngineStderrBytes); le == nil {
-				engineLog = sec.Scrub(rawLog)
-			} else {
-				flog.Warn("engine_stderr_fetch_failed", "event", "engine_stderr_fetch_failed", "err", sec.ScrubError(le))
-			}
-		}
+		stopHeartbeat(be)
+		engineLog = fetchBootstrapEngineStderr(ctx, sigCtx, jc, kid, sec, bs, be, *saveStderr, flog)
 		if be != nil {
-			if engineLog != "" {
-				flog.Error("engine_stderr_tail", "event", "engine_stderr_tail", "stderr_tail", engineLog)
-			}
+			reportBootstrapEngineStderr(engineLog, flog, prog)
 			return fail("up_bootstrap_failed", "", sec.ScrubError(be).Error(), be)
 		}
 		resp.UpTimingsMS.StageFilesMS, resp.UpTimingsMS.SupervisorStartMS = bs.StageFilesMS, bs.SupervisorStartMS
