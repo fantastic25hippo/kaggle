@@ -40,6 +40,20 @@ index 096ec80..e0d9f95 100644
  
      std::string kv_offload_dir; // directory for the mapped K/V file of the sparse attention layers, empty = off
  
+diff --git a/ggml/include/ggml-backend.h b/ggml/include/ggml-backend.h
+index 2c8434b..c978590 100644
+--- a/ggml/include/ggml-backend.h
++++ b/ggml/include/ggml-backend.h
+@@ -463,6 +463,9 @@ extern "C" {
+     GGML_API ggml_backend_dev_t ggml_backend_meta_device(
+         ggml_backend_dev_t * devs, size_t n_devs, ggml_backend_meta_get_split_state_t get_split_state, void * get_split_state_ud);
+ 
++    // Read-only accessor for a META tensor's per-device sub-tensor (returns nullptr if not a META tensor or index out of range).
++    GGML_API struct ggml_tensor * ggml_backend_meta_get_simple_tensor(const struct ggml_tensor * tensor, size_t index);
++
+     //
+     // Utils
+     //
 diff --git a/ggml/include/t4x2-fx-desc.h b/ggml/include/t4x2-fx-desc.h
 new file mode 100644
 index 0000000..968c339
@@ -73,10 +87,28 @@ index 0000000..968c339
 +static_assert(std::is_standard_layout<t4x2_fx_desc>::value, "t4x2_fx_desc must be standard layout");
 +static_assert(sizeof(t4x2_fx_desc) % 8 == 0, "t4x2_fx_desc size must be 8-byte aligned");
 diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
-index 478668a..a4b063c 100644
+index 478668a..bea74be 100644
 --- a/ggml/src/ggml-backend-meta.cpp
 +++ b/ggml/src/ggml-backend-meta.cpp
-@@ -1209,7 +1209,10 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+@@ -494,6 +494,17 @@ static struct ggml_tensor * ggml_backend_meta_buffer_simple_tensor(const struct
+     return it->second[index];
+ }
+ 
++struct ggml_tensor * ggml_backend_meta_get_simple_tensor(const struct ggml_tensor * tensor, size_t index) {
++    if (tensor == nullptr || tensor->buffer == nullptr || !ggml_backend_buffer_is_meta(tensor->buffer)) {
++        return nullptr;
++    }
++    ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) tensor->buffer->context;
++    if (index >= buf_ctx->bufs.size()) {
++        return nullptr;
++    }
++    return ggml_backend_meta_buffer_simple_tensor(tensor, index);
++}
++
+ // bytes spanned by all dims except skip_dim
+ static size_t ggml_backend_meta_inner_extent(const struct ggml_tensor * tensor, int skip_dim) {
+     size_t extent = 0;
+@@ -1209,7 +1220,10 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
                  // T4X2 Trap A1: cache_fill's fills list is MIRRORED, while its bank src[1] is SPLIT_AXIS_0/1.
                  // The CUDA internal op addresses each device's bank via ctx.device, so the node itself is MIRRORED.
                  const char * id = ggml_internal_op_id(tensor);
@@ -88,7 +120,7 @@ index 478668a..a4b063c 100644
                      split_state = {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
                  } else {
                      split_state = handle_generic(src_ss, /*scalar_only =*/ true);
-@@ -2416,59 +2419,73 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+@@ -2416,59 +2430,73 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
              };
  
              // AllReduce(a) + AllReduce(b) == AllReduce(a + b) for independent partial branches.
@@ -97,14 +129,14 @@ index 478668a..a4b063c 100644
              auto get_i_delayed = [&](const int i) -> int {
 -                const int i_delayed = get_i_delayed_branch(i);
 -                ggml_tensor * node = cgraph->nodes[i_delayed];
+-
+-                if (ggml_node_get_use_count(cgraph, i_delayed) != 1) {
+-                    return i_delayed;
+-                }
 +                int cur_idx = get_i_delayed_branch(i);
 +                while (true) {
 +                    ggml_tensor * node = cgraph->nodes[cur_idx];
  
--                if (ggml_node_get_use_count(cgraph, i_delayed) != 1) {
--                    return i_delayed;
--                }
--
 -                for (int id = i_delayed + 1; id < cgraph->n_nodes; id++) {
 -                    ggml_tensor * next = cgraph->nodes[id];
 -                    if (next->view_src == node) {
@@ -187,10 +219,10 @@ index 478668a..a4b063c 100644
 +                                same_compute = false;
 +                                break;
 +                            }
-                         }
++                        }
 +                        if (!same_compute) {
 +                            return cur_idx;
-+                        }
+                         }
 +                        cur_idx = get_i_delayed_branch(i_other_delayed + 1);
 +                        fused = true;
 +                        break;
@@ -1168,10 +1200,10 @@ index c10666a..62676e9 100644
  
 diff --git a/src/t4x2-tp-moe-cache.cpp b/src/t4x2-tp-moe-cache.cpp
 new file mode 100644
-index 0000000..4816ee1
+index 0000000..37a8904
 --- /dev/null
 +++ b/src/t4x2-tp-moe-cache.cpp
-@@ -0,0 +1,1740 @@
+@@ -0,0 +1,2066 @@
 +#include "t4x2-tp-moe-cache.h"
 +
 +#include "llama-impl.h"
@@ -1183,12 +1215,15 @@ index 0000000..4816ee1
 +#include "ggml-backend.h"
 +
 +#include <algorithm>
++#include <array>
 +#include <atomic>
 +#include <chrono>
 +#include <cmath>
++#include <condition_variable>
 +#include <cstdio>
 +#include <cstdlib>
 +#include <cstring>
++#include <deque>
 +#include <fcntl.h>
 +#include <map>
 +#include <memory>
@@ -1462,11 +1497,261 @@ index 0000000..4816ee1
 +    }
 +}
 +
++// Bounded staging pool capacity for hot expert boot uploads (<= 8 * 16 MiB = 128 MiB max).
++constexpr size_t T4X2_BOOT_STAGE_SLOTS = 8;
++
++// Shard contiguous full hot experts [0, n_exp) into per-device contiguous buffers matching
++// ggml_backend_meta_buffer_set_tensor layout for SPLIT_AXIS_0 and SPLIT_AXIS_1.
++static void shard_hot_chunk(const t4x2_tensor_info & ti, const uint8_t * src, int32_t n_exp,
++                            uint8_t * dst0, uint8_t * dst1) {
++    if (ti.axis == 1) {
++        const size_t s0 = ti.shard_bytes[0];
++        const size_t s1 = ti.shard_bytes[1];
++        for (int32_t k = 0; k < n_exp; ++k) {
++            const uint8_t * exp_src = src + (size_t) k * ti.full_expert_bytes;
++            std::memcpy(dst0 + (size_t) k * s0, exp_src, s0);
++            std::memcpy(dst1 + (size_t) k * s1, exp_src + s0, s1);
++        }
++    } else if (ti.axis == 0) {
++        const size_t r0 = ti.row_dev[0];
++        const size_t r1 = ti.row_dev[1];
++        const size_t total_rows = (size_t) n_exp * (size_t) ti.ne[1];
++        for (size_t r = 0; r < total_rows; ++r) {
++            const uint8_t * row_src = src + r * ti.row_full;
++            std::memcpy(dst0 + r * r0, row_src, r0);
++            std::memcpy(dst1 + r * r1, row_src + r0, r1);
++        }
++    } else {
++        GGML_ABORT("T4X2 TP cache: unsupported routed expert split axis %d for %s", ti.axis, ti.name.c_str());
++    }
++}
++
++// Proportionally interleave hot-touching and cold-only split jobs so GPU uploaders start
++// immediately on job 0 while readers overlap cold scatters throughout boot.
++static std::vector<split_job> interleave_split_jobs(const std::vector<split_job> & hot_jobs,
++                                                    const std::vector<split_job> & cold_jobs) {
++    std::vector<split_job> out;
++    out.reserve(hot_jobs.size() + cold_jobs.size());
++    size_t hi = 0;
++    size_t ci = 0;
++    while (hi < hot_jobs.size() || ci < cold_jobs.size()) {
++        if (hi < hot_jobs.size() &&
++            (ci >= cold_jobs.size() || hi * cold_jobs.size() <= ci * hot_jobs.size())) {
++            out.push_back(hot_jobs[hi++]);
++        } else {
++            out.push_back(cold_jobs[ci++]);
++        }
++    }
++    return out;
++}
++
++// Fixed-capacity staging pool decoupling 32 disk reader threads from 2 per-GPU H2D uploaders.
++// Queue mutex is held only for O(1) index push/pop, never across pread/sharding/scatter/H2D.
++struct t4x2_hot_upload_queue {
++    struct stage_slot {
++        std::vector<uint8_t> dev_buf[2];
++        int32_t ti = -1;
++        int32_t e_lo = 0;
++        int32_t e_hi = 0;
++        int remaining = 0;
++    };
++
++    std::vector<stage_slot> slots;
++    std::mutex mu;
++    std::condition_variable cv_free;
++    std::condition_variable cv_dev[2];
++    std::deque<size_t> free_slots;
++    std::deque<size_t> dev_queue[2];
++    bool producers_done = false;
++    bool aborted = false;
++
++    explicit t4x2_hot_upload_queue(size_t n_slots) : slots(n_slots) {
++        for (size_t i = 0; i < n_slots; ++i) {
++            free_slots.push_back(i);
++        }
++    }
++
++    bool acquire_slot(size_t & slot_id) {
++        std::unique_lock<std::mutex> lk(mu);
++        cv_free.wait(lk, [&]() { return aborted || !free_slots.empty(); });
++        if (aborted) {
++            return false;
++        }
++        slot_id = free_slots.front();
++        free_slots.pop_front();
++        return true;
++    }
++
++    void release_unused_slot(size_t slot_id) {
++        {
++            std::lock_guard<std::mutex> lk(mu);
++            free_slots.push_back(slot_id);
++        }
++        cv_free.notify_one();
++    }
++
++    void enqueue_slot(size_t slot_id) {
++        {
++            std::lock_guard<std::mutex> lk(mu);
++            if (aborted) {
++                free_slots.push_back(slot_id);
++                return;
++            }
++            slots[slot_id].remaining = 2;
++            dev_queue[0].push_back(slot_id);
++            dev_queue[1].push_back(slot_id);
++        }
++        cv_dev[0].notify_one();
++        cv_dev[1].notify_one();
++    }
++
++    bool pop_dev(int dev, size_t & slot_id) {
++        std::unique_lock<std::mutex> lk(mu);
++        cv_dev[dev].wait(lk, [&]() { return aborted || !dev_queue[dev].empty() || producers_done; });
++        if (aborted || dev_queue[dev].empty()) {
++            return false;
++        }
++        slot_id = dev_queue[dev].front();
++        dev_queue[dev].pop_front();
++        return true;
++    }
++
++    void release_dev(size_t slot_id) {
++        bool freed = false;
++        {
++            std::lock_guard<std::mutex> lk(mu);
++            if (--slots[slot_id].remaining == 0) {
++                free_slots.push_back(slot_id);
++                freed = true;
++            }
++        }
++        if (freed) {
++            cv_free.notify_one();
++        }
++    }
++
++    void mark_producers_done() {
++        {
++            std::lock_guard<std::mutex> lk(mu);
++            producers_done = true;
++        }
++        cv_dev[0].notify_all();
++        cv_dev[1].notify_all();
++    }
++
++    void abort() {
++        {
++            std::lock_guard<std::mutex> lk(mu);
++            aborted = true;
++        }
++        cv_free.notify_all();
++        cv_dev[0].notify_all();
++        cv_dev[1].notify_all();
++    }
++};
++
++// Dedicated per-GPU H2D uploader draining dev's staging queue concurrently on its own CUDA stream.
++static void t4x2_hot_upload_worker(int dev, const t4x2_model_state * st,
++                                   const std::vector<std::array<ggml_tensor *, 2>> & bank_sub,
++                                   t4x2_hot_upload_queue * queue, std::exception_ptr * eptr,
++                                   std::mutex * eptr_mu, std::atomic<bool> * stop) {
++#if defined(GGML_USE_CUDA)
++    cudaStream_t stream = nullptr;
++    int cuda_dev = dev;
++    bool cuda_inited = false;
++    bool cuda_ready = false;
++    struct cuda_stream_cleanup {
++        cudaStream_t * s;
++        int * d;
++        bool * ready;
++        ~cuda_stream_cleanup() {
++            if (*ready && *s != nullptr) {
++                (void) cudaSetDevice(*d);
++                (void) cudaStreamDestroy(*s);
++                *s = nullptr;
++            }
++        }
++    } stream_cleanup{ &stream, &cuda_dev, &cuda_ready };
++#endif
++    try {
++        size_t slot_id = 0;
++        while (queue->pop_dev(dev, slot_id)) {
++            struct slot_releaser {
++                t4x2_hot_upload_queue * q;
++                size_t id;
++                ~slot_releaser() { q->release_dev(id); }
++            } rel{ queue, slot_id };
++
++            const auto & slot = queue->slots[slot_id];
++            const t4x2_tensor_info & ti = st->tensors[slot.ti];
++            ggml_tensor * sub = bank_sub[slot.ti][dev];
++            GGML_ASSERT(sub != nullptr);
++            const size_t dst_off = (size_t) slot.e_lo * ti.shard_bytes[dev];
++            const size_t nbytes = (size_t) (slot.e_hi - slot.e_lo) * ti.shard_bytes[dev];
++            if (nbytes == 0) {
++                continue;
++            }
++#if defined(GGML_USE_CUDA)
++            if (!cuda_inited) {
++                cuda_inited = true;
++                cudaPointerAttributes attr{};
++                if (sub->data != nullptr && cudaPointerGetAttributes(&attr, sub->data) == cudaSuccess &&
++                    attr.type == cudaMemoryTypeDevice) {
++                    cuda_dev = attr.device;
++                    cudaError_t err = cudaSetDevice(cuda_dev);
++                    if (err == cudaSuccess) {
++                        err = cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
++                    }
++                    if (err != cudaSuccess) {
++                        throw std::runtime_error(format("T4X2 TP cache: boot CUDA stream init failed on dev %d: %s",
++                                                        cuda_dev, cudaGetErrorString(err)));
++                    }
++                    cuda_ready = true;
++                } else {
++                    (void) cudaGetLastError();
++                }
++            }
++            if (cuda_ready) {
++                cudaError_t err = cudaMemcpyAsync((uint8_t *) sub->data + dst_off, slot.dev_buf[dev].data(),
++                                                  nbytes, cudaMemcpyHostToDevice, stream);
++                if (err == cudaSuccess) {
++                    err = cudaStreamSynchronize(stream);
++                }
++                if (err != cudaSuccess) {
++                    throw std::runtime_error(format("T4X2 TP cache: boot H2D copy failed on dev %d: %s",
++                                                    cuda_dev, cudaGetErrorString(err)));
++                }
++                continue;
++            }
++#endif
++            ggml_backend_tensor_set(sub, slot.dev_buf[dev].data(), dst_off, nbytes);
++        }
++#if defined(GGML_USE_CUDA)
++        if (cuda_ready && stream != nullptr && !stop->load(std::memory_order_relaxed)) {
++            const cudaError_t err = cudaStreamSynchronize(stream);
++            if (err != cudaSuccess) {
++                throw std::runtime_error(format("T4X2 TP cache: boot stream sync failed on dev %d: %s",
++                                                cuda_dev, cudaGetErrorString(err)));
++            }
++        }
++#endif
++    } catch (...) {
++        {
++            std::lock_guard<std::mutex> lk(*eptr_mu);
++            if (*eptr == nullptr) {
++                *eptr = std::current_exception();
++            }
++        }
++        stop->store(true, std::memory_order_relaxed);
++        queue->abort();
++    }
++}
++
 +// Persistent boot worker (32 for the whole boot_load): private fds opened once,
-+// reusable ~16 MiB buf, hot experts uploaded under mutex straight from buf,
-+// cold experts scattered lock-free, one DONTNEED per job, quarter progress logs.
++// reusable ~16 MiB buf, hot experts sharded into bounded staging queue for concurrent
++// dual-GPU uploaders, cold experts scattered lock-free, one DONTNEED per job, quarter progress logs.
 +static void t4x2_load_worker_global(t4x2_model_state * st, const std::vector<split_job> & jobs,
-+                                    std::atomic<size_t> * next, std::mutex * upload_mu,
++                                    std::atomic<size_t> * next, t4x2_hot_upload_queue * upload_queue,
 +                                    std::atomic<uint64_t> * done_bytes, const uint64_t total_bytes,
 +                                    const std::chrono::steady_clock::time_point * t0,
 +                                    std::atomic<int> * next_pct, std::exception_ptr * eptr,
@@ -1524,11 +1809,31 @@ index 0000000..4816ee1
 +            }
 +            const int32_t hot_hi = std::min(j.e_hi, n_hot);
 +            if (j.e_lo < hot_hi) {
-+                ggml_tensor * bank = st->layers[ti.il].bank[ti.role];
-+                GGML_ASSERT(bank != nullptr);
-+                std::lock_guard<std::mutex> lk(*upload_mu);
-+                ggml_backend_tensor_set(bank, buf.data(), (size_t) j.e_lo * ti.full_expert_bytes,
-+                                        (size_t) (hot_hi - j.e_lo) * ti.full_expert_bytes);
++                GGML_ASSERT(upload_queue != nullptr);
++                size_t slot_id = 0;
++                if (!upload_queue->acquire_slot(slot_id)) {
++                    break;
++                }
++                try {
++                    auto & slot = upload_queue->slots[slot_id];
++                    const int32_t n_hot_exp = hot_hi - j.e_lo;
++                    const size_t need0 = (size_t) n_hot_exp * ti.shard_bytes[0];
++                    const size_t need1 = (size_t) n_hot_exp * ti.shard_bytes[1];
++                    if (slot.dev_buf[0].size() < need0) {
++                        slot.dev_buf[0].resize(need0);
++                    }
++                    if (slot.dev_buf[1].size() < need1) {
++                        slot.dev_buf[1].resize(need1);
++                    }
++                    shard_hot_chunk(ti, buf.data(), n_hot_exp, slot.dev_buf[0].data(), slot.dev_buf[1].data());
++                    slot.ti = j.ti;
++                    slot.e_lo = j.e_lo;
++                    slot.e_hi = hot_hi;
++                } catch (...) {
++                    upload_queue->release_unused_slot(slot_id);
++                    throw;
++                }
++                upload_queue->enqueue_slot(slot_id);
 +            }
 +            const int32_t cold_lo = std::max(j.e_lo, n_hot);
 +            if (cold_lo < j.e_hi) {
@@ -1560,6 +1865,9 @@ index 0000000..4816ee1
 +            }
 +        }
 +        stop->store(true, std::memory_order_relaxed);
++        if (upload_queue != nullptr) {
++            upload_queue->abort();
++        }
 +    }
 +    for (auto & kv : fds) {
 +        ::close(kv.second);
@@ -1968,10 +2276,12 @@ index 0000000..4816ee1
 +            co += 2 * per_dev;
 +        }
 +    }
-+    // Global pipelined boot read: ONE job queue over all MoE tensors, 32 persistent
-+    // workers, hot uploads overlapped with GCS reads (no per-tensor barriers).
++    // Global pipelined boot read: interleaved hot/cold job queue over all MoE tensors,
++    // 32 persistent reader workers decoupled from 2 concurrent per-GPU H2D uploaders
++    // via a bounded staging pool (<= 8 reusable buffers).
 +    try {
-+        std::vector<split_job> jobs;
++        std::vector<split_job> hot_jobs;
++        std::vector<split_job> cold_jobs;
 +        uint64_t total_bytes = 0;
 +        for (int il = 0; il < n_layer; ++il) {
 +            const auto & L = st->layers[il];
@@ -1982,8 +2292,33 @@ index 0000000..4816ee1
 +                const int step = std::max(1, (int) ((16ull * 1024 * 1024) / std::max<size_t>(1, ti.full_expert_bytes)));
 +                for (int32_t e_lo = 0; e_lo < ti.n_expert; e_lo += step) {
 +                    const int32_t e_hi = std::min<int32_t>(e_lo + step, (int32_t) ti.n_expert);
-+                    jobs.push_back({ L.ti_role[r], e_lo, e_hi });
++                    const split_job job{ L.ti_role[r], e_lo, e_hi };
++                    if (e_lo < n_hot) {
++                        hot_jobs.push_back(job);
++                    } else {
++                        cold_jobs.push_back(job);
++                    }
 +                    total_bytes += (uint64_t) (e_hi - e_lo) * ti.full_expert_bytes;
++                }
++            }
++        }
++        const std::vector<split_job> jobs = interleave_split_jobs(hot_jobs, cold_jobs);
++        const bool has_hot = !hot_jobs.empty();
++        std::vector<std::array<ggml_tensor *, 2>> bank_sub(st->tensors.size(), { nullptr, nullptr });
++        if (has_hot) {
++            for (size_t idx = 0; idx < st->tensors.size(); ++idx) {
++                const auto & ti = st->tensors[idx];
++                ggml_tensor * bank = st->layers[ti.il].bank[ti.role];
++                if (bank == nullptr) {
++                    throw std::runtime_error(format("T4X2 TP cache: missing hot bank for %s", ti.name.c_str()));
++                }
++                for (int dev = 0; dev < 2; ++dev) {
++                    ggml_tensor * sub = ggml_backend_meta_get_simple_tensor(bank, (size_t) dev);
++                    if (sub == nullptr) {
++                        throw std::runtime_error(format("T4X2 TP cache: missing META sub-tensor dev %d for %s", dev, ti.name.c_str()));
++                    }
++                    GGML_ASSERT(sub->nb[2] == ti.shard_bytes[dev]);
++                    bank_sub[idx][dev] = sub;
 +                }
 +            }
 +        }
@@ -1992,17 +2327,40 @@ index 0000000..4816ee1
 +        std::atomic<uint64_t> done_bytes{0};
 +        std::atomic<int> next_pct{25};
 +        std::atomic<bool> stop{false};
-+        std::mutex upload_mu;
 +        std::mutex eptr_mu;
 +        std::exception_ptr eptr;
++        t4x2_hot_upload_queue upload_queue(has_hot ? T4X2_BOOT_STAGE_SLOTS : 0);
 +        const auto boot_t0 = std::chrono::steady_clock::now();
++        std::vector<std::thread> uploaders;
 +        std::vector<std::thread> workers;
-+        workers.reserve(N_WORKERS);
-+        for (int i = 0; i < N_WORKERS; ++i) {
-+            workers.emplace_back(t4x2_load_worker_global, st.get(), std::cref(jobs), &next, &upload_mu,
-+                                 &done_bytes, total_bytes, &boot_t0, &next_pct, &eptr, &eptr_mu, &stop);
++        try {
++            if (has_hot) {
++                uploaders.reserve(2);
++                for (int dev = 0; dev < 2; ++dev) {
++                    uploaders.emplace_back(t4x2_hot_upload_worker, dev, st.get(), std::cref(bank_sub),
++                                           &upload_queue, &eptr, &eptr_mu, &stop);
++                }
++            }
++            workers.reserve(N_WORKERS);
++            for (int i = 0; i < N_WORKERS; ++i) {
++                workers.emplace_back(t4x2_load_worker_global, st.get(), std::cref(jobs), &next,
++                                     has_hot ? &upload_queue : nullptr, &done_bytes, total_bytes,
++                                     &boot_t0, &next_pct, &eptr, &eptr_mu, &stop);
++            }
++        } catch (...) {
++            stop.store(true, std::memory_order_relaxed);
++            upload_queue.abort();
++            for (auto & t : workers) {
++                if (t.joinable()) t.join();
++            }
++            for (auto & t : uploaders) {
++                if (t.joinable()) t.join();
++            }
++            throw;
 +        }
 +        for (auto & t : workers) t.join();
++        upload_queue.mark_producers_done();
++        for (auto & t : uploaders) t.join();
 +        if (eptr != nullptr) {
 +            std::rethrow_exception(eptr);
 +        }

@@ -80,3 +80,8 @@ else()
     target_link_libraries(test_runtime PRIVATE t4x2_runtime)
 endif()
 add_test(NAME test_runtime COMMAND test_runtime)
+
+add_executable(test_boot_pipeline tests/test_boot_pipeline.cpp)
+target_link_libraries(test_boot_pipeline PRIVATE Threads::Threads)
+target_compile_options(test_boot_pipeline PRIVATE -Wall -Wextra)
+add_test(NAME test_boot_pipeline COMMAND test_boot_pipeline)
