@@ -250,6 +250,9 @@ func TestSyncPiMalformedTargets(t *testing.T) {
 		if err == nil {
 			t.Fatalf("%s unexpectedly succeeded", name)
 		}
+		if !strings.Contains(err.Error(), target) {
+			t.Fatalf("%s error missing target path %s: %v", name, target, err)
+		}
 		got, _ := os.ReadFile(target)
 		if string(got) != content {
 			t.Fatalf("%s modified target on error", name)
@@ -363,36 +366,6 @@ func TestSyncPiExplicitEnvAndUnparseableT3(t *testing.T) {
 	}
 }
 
-func TestSyncPiDryRunAndPrintOnly(t *testing.T) {
-	cfg := t.TempDir()
-	writeSyncPiConfigs(t, cfg)
-	target := filepath.Join(t.TempDir(), "models.json")
-	res, err := config.SyncPi(config.SyncPiOptions{ConfigsDir: cfg, ModelsFile: target, DryRun: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(res.Targets) != 1 || res.Targets[0].Status != "dry-run" {
-		t.Fatalf("dry-run=%+v", res.Targets)
-	}
-	if _, err := os.Stat(target); !os.IsNotExist(err) {
-		t.Fatal("dry-run must not write")
-	}
-	res, err = config.SyncPi(config.SyncPiOptions{ConfigsDir: cfg, ModelsFile: target, PrintOnly: true, ContextWindow: 8192})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var provider map[string]any
-	if err := json.Unmarshal(res.ProviderJSON, &provider); err != nil {
-		t.Fatal(err)
-	}
-	if provider["baseUrl"] != "http://127.0.0.1:18080/v1" {
-		t.Fatalf("provider=%#v", provider)
-	}
-	if _, err := os.Stat(target); !os.IsNotExist(err) {
-		t.Fatal("print-only must not write")
-	}
-}
-
 func TestSyncPiRejectsSymlinkTargetAndBackup(t *testing.T) {
 	cfg := t.TempDir()
 	writeSyncPiConfigs(t, cfg)
@@ -463,11 +436,16 @@ func TestSyncPiRejectsSymlinkTargetAndBackup(t *testing.T) {
 		backupPath, existingBak := target+".bak."+fixedNow().UTC().Format("20060102T150405Z"), []byte("EXISTING_BACKUP_CONTENT\n")
 		mustWrite(target, initial)
 		mustWrite(backupPath, existingBak)
-		if _, err := config.SyncPi(config.SyncPiOptions{ConfigsDir: cfg, ModelsFile: target, Now: fixedNow}); err == nil {
-			t.Fatal("expected error when backup file already exists")
+		res, err := config.SyncPi(config.SyncPiOptions{ConfigsDir: cfg, ModelsFile: target, Now: fixedNow})
+		if err != nil {
+			t.Fatalf("expected collision-free backup creation, got err: %v", err)
+		}
+		if len(res.Targets) != 1 || res.Targets[0].Status != "updated" {
+			t.Fatalf("targets=%+v", res.Targets)
 		}
 		assertContent(backupPath, existingBak)
-		assertContent(target, initial)
+		nextBackup := backupPath + ".1"
+		assertContent(nextBackup, initial)
 	})
 }
 

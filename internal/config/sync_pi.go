@@ -2,16 +2,17 @@ package config
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
-	"reflect"
 	"sort"
 	"strings"
-	"syscall"
 	"time"
 )
+
+// DefaultMaxPiBackups is the default per-target retention limit for .bak.* files.
+const DefaultMaxPiBackups = 10
 
 // SyncPiOptions controls merging the exported Pi provider into models.json
 // files. Empty fields fall back to the environment, mirroring the retired
@@ -29,7 +30,8 @@ type SyncPiOptions struct {
 	// $HOME/.t3/userdata/settings.json.
 	T3SettingsFile string
 	// ModelID selects the model for ContextWindow/MaxTokens overrides;
-	// empty selects the first exported model.
+	// empty resolves to defaults.json default_model first, falling back to
+	// the first exported model only when default_model is empty.
 	ModelID string
 	// ContextWindow (0 = unset) overrides contextWindow; must be >= 512.
 	ContextWindow int
@@ -39,33 +41,36 @@ type SyncPiOptions struct {
 	// KVType, when set, must be "f16".
 	KVType          string
 	IncludeArchived bool
-	// DryRun validates and resolves targets without writing any file.
+	// DryRun runs the prepare phase and reports exact planned statuses without writing any file.
 	DryRun bool
 	// PrintOnly returns the exported provider JSON in the result
 	// (SyncPiResult.ProviderJSON) without writing any file.
 	PrintOnly bool
+	// MaxBackups limits retained .bak.* files per target (<= 0 uses DefaultMaxPiBackups).
+	MaxBackups int
 	// Now supplies the backup timestamp clock (nil = time.Now).
 	Now func() time.Time
 }
 
 type SyncPiTargetResult struct {
 	Path   string
-	Status string // "created", "updated", or "up-to-date"
+	Status string // "created", "updated", "up-to-date", "would-create", "would-update", or "error"
+	Error  string `json:",omitempty"`
 }
 
 type SyncPiResult struct {
-	ProviderID string
-	Targets    []SyncPiTargetResult
-	Warnings   []string
+	ProviderID      string
+	OverrideModelID string
+	Targets         []SyncPiTargetResult
+	Warnings        []string
 	// ProviderJSON is set only when SyncPiOptions.PrintOnly is true.
 	ProviderJSON []byte
 }
 
 // SyncPi loads the v2 bundle, exports the Pi provider, applies optional
-// per-model overrides, resolves target models.json files, and merges the
-// provider into each (preserving all other providers/keys). Validation
-// happens before any file is touched, so rejections never modify targets
-// or create backups.
+// per-model overrides, resolves target models.json files, prepares and
+// validates every target before any disk write, and commits updates while
+// preserving all other providers/keys.
 func SyncPi(opts SyncPiOptions) (*SyncPiResult, error) {
 	if opts.KVType != "" && opts.KVType != "f16" {
 		return nil, fmt.Errorf("--kv-type must be f16 on T4 sm_75 (got: %s)", opts.KVType)
@@ -85,7 +90,12 @@ func SyncPi(opts SyncPiOptions) (*SyncPiResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := ApplyPiOverrides(provider, opts.ModelID, opts.ContextWindow, opts.MaxTokens); err != nil {
+	defaultModel := ""
+	if bundle.Defaults.DefaultModel != nil {
+		defaultModel = *bundle.Defaults.DefaultModel
+	}
+	overrideModelID, err := ApplyPiOverrides(provider, defaultModel, opts.ModelID, opts.ContextWindow, opts.MaxTokens)
+	if err != nil {
 		return nil, err
 	}
 	providerID := bundle.Defaults.ProviderID
@@ -94,7 +104,11 @@ func SyncPi(opts SyncPiOptions) (*SyncPiResult, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &SyncPiResult{ProviderID: providerID, ProviderJSON: b}, nil
+		return &SyncPiResult{
+			ProviderID:      providerID,
+			OverrideModelID: overrideModelID,
+			ProviderJSON:    b,
+		}, nil
 	}
 
 	explicit := opts.ModelsFile
@@ -127,38 +141,90 @@ func SyncPi(opts SyncPiOptions) (*SyncPiResult, error) {
 		return nil, fmt.Errorf("no Pi models.json targets resolved")
 	}
 
+	providerAny, err := marshalProviderAny(provider)
+	if err != nil {
+		return nil, err
+	}
+
+	res := &SyncPiResult{
+		ProviderID:      providerID,
+		OverrideModelID: overrideModelID,
+		Warnings:        warnings,
+	}
+
+	prepared := make([]*preparedPiTarget, 0, len(targets))
+	prepResults := make([]SyncPiTargetResult, 0, len(targets))
+	var prepareErrs []error
+	for _, target := range targets {
+		p, err := preparePiProviderFile(target, providerID, providerAny)
+		if err != nil {
+			prepareErrs = append(prepareErrs, err)
+			prepResults = append(prepResults, SyncPiTargetResult{
+				Path:   target,
+				Status: "error",
+				Error:  err.Error(),
+			})
+			continue
+		}
+		prepared = append(prepared, p)
+		prepResults = append(prepResults, SyncPiTargetResult{
+			Path:   target,
+			Status: p.status,
+		})
+	}
+	if len(prepareErrs) > 0 {
+		res.Targets = prepResults
+		return res, errors.Join(prepareErrs...)
+	}
+	if opts.DryRun {
+		res.Targets = prepResults
+		return res, nil
+	}
+
 	now := time.Now
 	if opts.Now != nil {
 		now = opts.Now
 	}
-	res := &SyncPiResult{ProviderID: providerID, Warnings: warnings}
-	if opts.DryRun {
-		for _, target := range targets {
-			res.Targets = append(res.Targets, SyncPiTargetResult{Path: target, Status: "dry-run"})
-		}
-		return res, nil
+	maxBackups := opts.MaxBackups
+	if maxBackups <= 0 {
+		maxBackups = DefaultMaxPiBackups
 	}
-	for _, target := range targets {
-		status, err := MergePiProviderFile(target, providerID, provider, now().UTC())
+	for _, p := range prepared {
+		status, commitWarnings, err := commitPiProviderFile(p, now().UTC(), maxBackups)
+		if len(commitWarnings) > 0 {
+			res.Warnings = append(res.Warnings, commitWarnings...)
+		}
 		if err != nil {
+			res.Targets = append(res.Targets, SyncPiTargetResult{
+				Path:   p.path,
+				Status: "error",
+				Error:  err.Error(),
+			})
 			return res, err
 		}
-		res.Targets = append(res.Targets, SyncPiTargetResult{Path: target, Status: status})
+		res.Targets = append(res.Targets, SyncPiTargetResult{Path: p.path, Status: status})
 	}
 	return res, nil
 }
 
 // ApplyPiOverrides applies --model/--ctx/--max-tokens overrides to an
-// exported provider in place, mirroring the configs path of the retired
-// shell script: target is modelID or the first model; a ctx override
-// clamps maxTokens unless maxTokens is explicitly set.
-func ApplyPiOverrides(provider *PiProviderConfig, modelID string, ctx, maxTokens int) error {
+// exported provider in place and returns the resolved target model ID when
+// ctx or maxTokens is non-zero. When modelID is empty, it resolves to
+// defaultModel first, falling back to the first exported model only when
+// defaultModel is empty.
+func ApplyPiOverrides(provider *PiProviderConfig, defaultModel, modelID string, ctx, maxTokens int) (string, error) {
 	if provider == nil || len(provider.Models) == 0 {
-		return fmt.Errorf("exported provider has no models")
+		return "", fmt.Errorf("exported provider has no models")
 	}
-	targetID := modelID
+	targetID := strings.TrimSpace(modelID)
+	usedDefault := false
 	if targetID == "" {
-		targetID = provider.Models[0].ID
+		if dm := strings.TrimSpace(defaultModel); dm != "" {
+			targetID = dm
+			usedDefault = true
+		} else {
+			targetID = provider.Models[0].ID
+		}
 	}
 	idx := -1
 	for i := range provider.Models {
@@ -168,12 +234,15 @@ func ApplyPiOverrides(provider *PiProviderConfig, modelID string, ctx, maxTokens
 		}
 	}
 	if idx < 0 {
-		return fmt.Errorf("unknown model id: %s", targetID)
+		if usedDefault {
+			return "", fmt.Errorf("default model %q is not in exported models (it may be archived or missing; pass --include-archived or --model)", targetID)
+		}
+		return "", fmt.Errorf("unknown model id: %s", targetID)
 	}
 	m := &provider.Models[idx]
 	if ctx != 0 {
 		if ctx < 512 {
-			return fmt.Errorf("--ctx must be an integer >= 512 (got: %d)", ctx)
+			return "", fmt.Errorf("--ctx must be an integer >= 512 (got: %d)", ctx)
 		}
 		m.ContextWindow = ctx
 		if maxTokens == 0 && m.MaxTokens > ctx {
@@ -182,18 +251,21 @@ func ApplyPiOverrides(provider *PiProviderConfig, modelID string, ctx, maxTokens
 	}
 	if maxTokens != 0 {
 		if maxTokens < 1 || maxTokens > m.ContextWindow {
-			return fmt.Errorf("--max-tokens (%d) must be an integer between 1 and %d", maxTokens, m.ContextWindow)
+			return "", fmt.Errorf("--max-tokens (%d) must be an integer between 1 and %d", maxTokens, m.ContextWindow)
 		}
 		m.MaxTokens = maxTokens
 	}
-	return nil
+	if ctx != 0 || maxTokens != 0 {
+		return targetID, nil
+	}
+	return "", nil
 }
 
 // ResolveSyncPiTargets returns the default Pi models.json plus any T3 Pi
 // profile models.json files referenced by PI_CODING_AGENT_DIR entries in
 // the T3 settings providerInstances (pi driver or instance id "pi").
-// Unparseable T3 settings yield a warning and only the default target,
-// matching the shell script. T3 settings are only read, never written.
+// Unreadable (other than os.ErrNotExist) or unparseable T3 settings yield a
+// warning and only the default target. T3 settings are only read, never written.
 func ResolveSyncPiTargets(homeDir, t3SettingsFile string) ([]string, []string) {
 	primaryDir := strings.TrimSpace(os.Getenv("PI_CODING_AGENT_DIR"))
 	if primaryDir == "" {
@@ -207,11 +279,14 @@ func ResolveSyncPiTargets(homeDir, t3SettingsFile string) ([]string, []string) {
 	}
 	raw, err := os.ReadFile(t3SettingsFile)
 	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			warnings = append(warnings, fmt.Sprintf("could not read T3 settings %s: %v; skipping Pi profile auto-registration", t3SettingsFile, err))
+		}
 		return targets, warnings
 	}
 	var doc any
 	if err := json.Unmarshal(raw, &doc); err != nil {
-		warnings = append(warnings, "could not parse T3 settings; skipping Pi profile auto-registration")
+		warnings = append(warnings, fmt.Sprintf("could not parse T3 settings %s; skipping Pi profile auto-registration", t3SettingsFile))
 		return targets, warnings
 	}
 	seen := map[string]bool{filepath.Clean(primary): true}
@@ -279,149 +354,4 @@ func t3PiAgentDirs(doc any) []string {
 		scan(inst["env"])
 	}
 	return dirs
-}
-
-// MergePiProviderFile merges provider under providers[providerID] in the
-// models.json at path, preserving every other key/provider. It returns
-// "created", "updated", or "up-to-date" (deep-equal provider already
-// present: no write, no backup). Updates write a .bak.<UTC> backup and
-// preserve the existing file mode; fresh files are created with 0600.
-func MergePiProviderFile(path, providerID string, provider *PiProviderConfig, now time.Time) (string, error) {
-	providerJSON, err := json.Marshal(provider)
-	if err != nil {
-		return "", err
-	}
-	var providerAny any
-	if err := json.Unmarshal(providerJSON, &providerAny); err != nil {
-		return "", fmt.Errorf("failed to read generated provider schema: %w", err)
-	}
-
-	info, statErr := os.Lstat(path)
-	exists := statErr == nil
-	if statErr != nil && !os.IsNotExist(statErr) {
-		return "", statErr
-	}
-	var raw []byte
-	var doc map[string]any
-	perm := os.FileMode(0o600)
-	if exists {
-		if info.Mode()&os.ModeSymlink != 0 {
-			return "", fmt.Errorf("refusing symlink target: %s", path)
-		}
-		if !info.Mode().IsRegular() {
-			return "", fmt.Errorf("target path is not a regular file: %s", path)
-		}
-		f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
-		if err != nil {
-			return "", fmt.Errorf("failed to open models.json: %w", err)
-		}
-		fInfo, statErr := f.Stat()
-		if statErr != nil {
-			_ = f.Close()
-			return "", fmt.Errorf("failed to stat models.json: %w", statErr)
-		}
-		if !fInfo.Mode().IsRegular() {
-			_ = f.Close()
-			return "", fmt.Errorf("target path is not a regular file: %s", path)
-		}
-		perm = fInfo.Mode().Perm()
-		raw, err = io.ReadAll(f)
-		closeErr := f.Close()
-		if err != nil {
-			return "", fmt.Errorf("failed to read models.json: %w", err)
-		}
-		if closeErr != nil {
-			return "", fmt.Errorf("failed to close models.json: %w", closeErr)
-		}
-		var rootAny any
-		if err := json.Unmarshal(raw, &rootAny); err != nil {
-			return "", fmt.Errorf("existing models.json is not valid JSON: %w", err)
-		}
-		doc, _ = rootAny.(map[string]any)
-		if doc == nil {
-			return "", fmt.Errorf("existing models.json root must be a JSON object")
-		}
-		if rawProviders, ok := doc["providers"]; ok && rawProviders != nil {
-			if _, ok := rawProviders.(map[string]any); !ok {
-				return "", fmt.Errorf("existing models.json providers field must be a JSON object")
-			}
-		}
-		if providers, _ := doc["providers"].(map[string]any); providers != nil {
-			if cur, ok := providers[providerID]; ok && reflect.DeepEqual(cur, providerAny) {
-				return "up-to-date", nil
-			}
-		}
-	} else {
-		doc = map[string]any{}
-	}
-
-	providers, _ := doc["providers"].(map[string]any)
-	if providers == nil {
-		providers = map[string]any{}
-	}
-	providers[providerID] = providerAny
-	doc["providers"] = providers
-
-	out, err := json.MarshalIndent(doc, "", "  ")
-	if err != nil {
-		return "", err
-	}
-	out = append(out, '\n')
-
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return "", err
-	}
-	tmp, err := os.CreateTemp(dir, ".models.json.tmp.*")
-	if err != nil {
-		return "", err
-	}
-	tmpName := tmp.Name()
-	defer os.Remove(tmpName)
-	if err := tmp.Chmod(perm); err != nil {
-		tmp.Close()
-		return "", err
-	}
-	if _, err := tmp.Write(out); err != nil {
-		tmp.Close()
-		return "", err
-	}
-	if err := tmp.Close(); err != nil {
-		return "", err
-	}
-	if exists {
-		backup := path + ".bak." + now.UTC().Format("20060102T150405Z")
-		if err := writeExclusiveNoFollow(backup, raw, perm); err != nil {
-			return "", err
-		}
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		return "", err
-	}
-	if exists {
-		return "updated", nil
-	}
-	return "created", nil
-}
-
-func writeExclusiveNoFollow(path string, data []byte, perm os.FileMode) error {
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, perm)
-	if err != nil {
-		return fmt.Errorf("failed to create backup %s: %w", path, err)
-	}
-	if err := f.Chmod(perm); err != nil {
-		_ = f.Close()
-		_ = os.Remove(path)
-		return err
-	}
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		_ = os.Remove(path)
-		return err
-	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(path)
-		return err
-	}
-	return nil
 }
