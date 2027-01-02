@@ -40,7 +40,7 @@ func buildModelsListFlagSet() (*flag.FlagSet, modelsListFlags) {
 }
 
 func runModelsList(args []string) int {
-	return runModelsListTo(cliStdout, args)
+	return runModelsListTo(stdoutWriter(), args)
 }
 
 func runModelsListTo(w io.Writer, args []string) int {

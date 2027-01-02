@@ -328,15 +328,21 @@ func rejectVerifyArgs(args []string) error {
 	filtered := make([]string, 0, len(args))
 	for i := 0; i < len(args); i++ {
 		a := args[i]
-		if a == "--proxy-url" && i+1 < len(args) {
+		if (a == "--proxy-url" || a == "-proxy-url") && i+1 < len(args) {
 			if err := validateLoopbackURL(args[i+1]); err != nil {
 				return err
 			}
 			i++
 			continue
 		}
-		if strings.HasPrefix(a, "--proxy-url=") {
-			if err := validateLoopbackURL(strings.TrimPrefix(a, "--proxy-url=")); err != nil {
+		if val, ok := strings.CutPrefix(a, "--proxy-url="); ok {
+			if err := validateLoopbackURL(val); err != nil {
+				return err
+			}
+			continue
+		}
+		if val, ok := strings.CutPrefix(a, "-proxy-url="); ok {
+			if err := validateLoopbackURL(val); err != nil {
 				return err
 			}
 			continue
@@ -346,28 +352,36 @@ func rejectVerifyArgs(args []string) error {
 	return secreturl.RejectArgs(filtered)
 }
 
-// hasProfileFlag pre-scans raw args for --profile (both forms) so
-// qualify-only flags can delegate before verify's FlagSet rejects them.
-func hasProfileFlag(args []string) bool {
-	for i, a := range args {
-		if a == "--profile" && i+1 < len(args) {
-			return true
+// hasProfileArg reports whether args contain --profile or -profile (either space or = form) before --.
+func hasProfileArg(args []string) bool {
+	for _, a := range args {
+		if a == "--" {
+			break
 		}
-		if strings.HasPrefix(a, "--profile=") {
+		if a == "--profile" || a == "-profile" ||
+			strings.HasPrefix(a, "--profile=") || strings.HasPrefix(a, "-profile=") {
 			return true
 		}
 	}
 	return false
 }
 
-type verifyFlags struct {
-	suiteID, modelID, engineID, hwID, configsDir, nsysMode, outDir, proxyURL, vmBin, profile *string
-	dryRun, asJSON                                                                           *bool
+const qualifySuiteUsage = "usage: kgrun qualify suite [--suite id] [--model id] [--engine id] [--hardware id] [--configs-dir configs] [--nsys auto|on|off] [--dry-run] [--out-dir dir] [--remote-vm-bin path] [--proxy-url http://127.0.0.1:18080] [--json]"
+
+type qualifySuiteFlags struct {
+	suiteID, modelID, engineID, hwID, configsDir, nsysMode, outDir, proxyURL, vmBin *string
+	dryRun, asJSON                                                                  *bool
 }
 
-func buildVerifyFlagSet() (*flag.FlagSet, verifyFlags) {
-	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
-	return fs, verifyFlags{
+func buildQualifySuiteFlagSet() (*flag.FlagSet, qualifySuiteFlags) {
+	fs := flag.NewFlagSet("qualify suite", flag.ContinueOnError)
+	var outDir string
+	fs.StringVar(&outDir, "out-dir", "", "directory to write boot.json, gpu.json, and workload.json")
+	fs.StringVar(&outDir, "out", "", "alias for --out-dir")
+	var remoteVMBin string
+	fs.StringVar(&remoteVMBin, "remote-vm-bin", "", "remote staged kgrun-vm path for bench-suite (empty discovers /tmp/kgrun/bin/kgrun-vm-*)")
+	fs.StringVar(&remoteVMBin, "vm-bin", "", "alias for --remote-vm-bin")
+	return fs, qualifySuiteFlags{
 		suiteID:    fs.String("suite", "", "verification suite id (defaults to configs/defaults.json)"),
 		modelID:    fs.String("model", "", "model cartridge id"),
 		engineID:   fs.String("engine", "", "engine config id"),
@@ -375,42 +389,46 @@ func buildVerifyFlagSet() (*flag.FlagSet, verifyFlags) {
 		configsDir: fs.String("configs-dir", "", "path to configs directory (default $KGRUN_CONFIGS_DIR or discovered configs)"),
 		nsysMode:   fs.String("nsys", "auto", "nsys profiling mode (auto|on|off)"),
 		dryRun:     fs.Bool("dry-run", false, "validate configs and fixture with zero GPU/network spend"),
-		outDir:     fs.String("out", "", "directory to write boot.json, gpu.json, workload.json"),
+		outDir:     &outDir,
 		proxyURL:   fs.String("proxy-url", "http://127.0.0.1:18080", "loopback proxy base URL for Pi E2E"),
-		vmBin:      fs.String("vm-bin", "", "remote staged kgrun-vm path for bench-suite (empty discovers /tmp/kgrun/bin/kgrun-vm-*)"),
-		profile:    fs.String("profile", "", "9-clause qualification profile (phase2|phase3); delegates to cmd_qualify laptop orchestrator"),
+		vmBin:      &remoteVMBin,
 		asJSON:     fs.Bool("json", true, jsonOnlyFlagUsage),
 	}
 }
 
-func runVerify(fullArgs, args []string) int {
-	if hasProfileFlag(args) {
-		return runQualifyProfile(args)
+func runDeprecatedVerify(fullArgs, args []string) int {
+	if hasProfileArg(args) {
+		return die(2, "kgrun verify no longer accepts --profile/-profile; use 'kgrun qualify profile' instead")
 	}
-	fs, f := buildVerifyFlagSet()
-	helped, err := parseKgrunFlags(fs, args, "kgrun verify [flags]", "Run verification suite and collect qualification artifacts")
+	stderrLog.Warn("kgrun verify is deprecated; use 'kgrun qualify suite' instead", "event", "deprecated_command", "command", "verify", "replacement", "kgrun qualify suite")
+	return runQualifySuite(fullArgs, args)
+}
+
+func runQualifySuite(fullArgs, args []string) int {
+	if hasProfileArg(args) {
+		return die(2, "kgrun qualify suite does not accept --profile/-profile; use 'kgrun qualify profile' instead")
+	}
+	fs, f := buildQualifySuiteFlagSet()
+	helped, err := parseKgrunFlags(fs, args, "kgrun qualify suite [flags]", "Run remote verification suite and collect qualification artifacts")
 	if helped {
 		return 0
 	}
-	if err != nil || fs.NArg() > 0 {
-		return die(2, "usage: kgrun verify [--suite id] [--model id] [--engine id] [--hardware id] [--configs-dir configs] [--nsys auto|on|off] [--dry-run] [--out dir] [--proxy-url http://127.0.0.1:18080] [--profile phase2|phase3] [--json]")
+	if err != nil {
+		return die(2, fmt.Sprintf("%v\n%s", err, qualifySuiteUsage))
+	}
+	if fs.NArg() > 0 {
+		return die(2, qualifySuiteUsage)
 	}
 	if code := requireJSONOnly(*f.asJSON); code != 0 {
 		return code
 	}
 	suiteID, modelID, engineID, hwID, configsDir := f.suiteID, f.modelID, f.engineID, f.hwID, f.configsDir
-	nsysMode, dryRun, outDir, proxyURL, vmBin, profile := f.nsysMode, f.dryRun, f.outDir, f.proxyURL, f.vmBin, f.profile
+	nsysMode, dryRun, outDir, proxyURL, vmBin := f.nsysMode, f.dryRun, f.outDir, f.proxyURL, f.vmBin
 	if err := validateLoopbackURL(*proxyURL); err != nil {
 		return die(2, err)
 	}
 	if *nsysMode != "auto" && *nsysMode != "on" && *nsysMode != "off" {
 		return die(2, "invalid --nsys mode (expected auto|on|off)")
-	}
-	if *profile != "" {
-		if *profile != "phase2" && *profile != "phase3" {
-			return die(2, "invalid --profile (expected phase2|phase3)")
-		}
-		return runQualifyProfile(args)
 	}
 	opts := qualify.RunOptions{
 		SuiteID: *suiteID, HardwareID: *hwID, EngineID: *engineID, ModelID: *modelID,
