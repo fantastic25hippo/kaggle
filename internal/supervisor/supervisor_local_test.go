@@ -442,3 +442,17 @@ func TestSupervisorFailBootReapsChildren(t *testing.T) {
 		}
 	})
 }
+
+func TestSupervisorSignalDuringHealthPollingCleansUp(t *testing.T) {
+	for _, sig := range []struct {
+		name string
+		sig  syscall.Signal
+	}{
+		{name: "SIGTERM", sig: syscall.SIGTERM},
+		{name: "SIGINT", sig: syscall.SIGINT},
+	} {
+		t.Run(sig.name, func(t *testing.T) {
+			runSignalDuringHealthPollingCase(t, sig.name, sig.sig)
+		})
+	}
+}

@@ -14,29 +14,22 @@ DMON_PID_FILE="${STATE_DIR}/dmon.pid"
 mkdir -p "$STATE_DIR" "$CACHE_DIR/engine" "$CACHE_DIR/models"
 CMD="${1:-start}"
 if [[ "$CMD" == "status" ]]; then
-  if [[ -f "$BOOT_JSON" ]]; then
-    cat "$BOOT_JSON"
-    exit 0
-  fi
-  printf '{"state":"IDLE","stderr_sink":"file"}\n'
-  exit 0
+  [[ -f "$BOOT_JSON" ]] && { cat "$BOOT_JSON"; exit 0; }
+  printf '{"state":"IDLE","stderr_sink":"file"}\n'; exit 0
 fi
+exec 9>"$LOCK_FILE"; flock -x 9
 if [[ ! -f "$PLAN_ENV" || ! -f "$ARGV_FILE" ]]; then
   printf 'missing plan.env or argv in %s\n' "$BASE_DIR" >&2
   exit 2
 fi
 # shellcheck disable=SC1090
 source "$PLAN_ENV"
-HEALTH_PATH="${HEALTH_PATH:-/health}"
-HEALTH_TIMEOUT_S="${HEALTH_TIMEOUT_S:-120}"
-ENGINE_PORT="${ENGINE_PORT:-8080}"
-MODEL_VERIFY_MODE="${MODEL_VERIFY_MODE:-sha256}"
-MODEL_SIZE_BYTES="${MODEL_SIZE_BYTES:-0}"
-BOOT_ID="$(date -u +%Y%m%dT%H%M%SZ)-$$"
-START_MS="$(date +%s%3N)"
+HEALTH_PATH="${HEALTH_PATH:-/health}"; HEALTH_TIMEOUT_S="${HEALTH_TIMEOUT_S:-120}"; ENGINE_PORT="${ENGINE_PORT:-8080}"
+MODEL_VERIFY_MODE="${MODEL_VERIFY_MODE:-sha256}"; MODEL_SIZE_BYTES="${MODEL_SIZE_BYTES:-0}"
+BOOT_ID="$(date -u +%Y%m%dT%H%M%SZ)-$$"; START_MS="$(date +%s%3N)"
 T_PROBE_MS=0; T_STAGE_MS=0; T_PREWARM_MS=0; T_START_MS=0
 ENGINE_SOURCE="unknown"; MODEL_SOURCE="unknown"; VRAM_PRE="[]"; VRAM_POST="[]"
-PID=0; PGID=0; PID_STARTTIME=""; CMDLINE_MATCH=""; DMON_PID=0; DMON_STARTTIME=""; DMON_CMDLINE_MATCH=""; LAST_ERR=""
+PID=0; PGID=0; PID_STARTTIME=""; CMDLINE_MATCH=""; DMON_PID=0; DMON_STARTTIME=""; DMON_CMDLINE_MATCH=""; LAST_ERR=""; FAILING=0
 now_ms() { date +%s%3N; }
 json_esc() {
   local s="${1-}"; s="${s//\\/\\\\}"; s="${s//\"/\\\"}"; s="${s//$'\n'/\\n}"; s="${s//$'\r'/\\r}"; s="${s//$'\t'/\\t}"
@@ -67,43 +60,49 @@ write_boot_json() {
   local state="$1" err_tail="${2:-}"
   local total_ms; total_ms=$(( $(now_ms) - START_MS ))
   [[ -z "$err_tail" && ( "$state" == "READY" || "$state" == "FAILED" ) && -f "$ENGINE_ERR" ]] && err_tail="$(collect_stderr_tail)"
-  (
-    exec 9>"$LOCK_FILE"
-    flock -x 9
-    local tmp
-    tmp="$(mktemp "${STATE_DIR}/.boot.json.XXXXXX")"
-    printf '{"state":"%s","plan_sha256":"%s","hardware_id":"%s","engine_id":"%s","engine_version":"%s","model_id":"%s","engine_source":"%s","model_source":"%s","verify_mode":"%s","model_size_bytes":%d,"stderr_sink":"file","boot_id":"%s","pid":%d,"pgid":%d,"pid_starttime":"%s","cmdline_match":"%s","dmon_pid":%d,"dmon_starttime":"%s","dmon_cmdline_match":"%s","vram_pre_mib":%s,"vram_post_mib":%s,"timings_ms":{"probe":%d,"stage":%d,"prewarm":%d,"launch_to_ready":%d,"total":%d},"error":"%s","stderr_tail":"%s"}\n' \
-      "$(json_esc "$state")" "$(json_esc "${PLAN_SHA256:-}")" "$(json_esc "${HARDWARE_ID:-}")" \
-      "$(json_esc "${ENGINE_ID:-}")" "$(json_esc "${ENGINE_VERSION:-}")" "$(json_esc "${MODEL_ID:-}")" \
-      "$(json_esc "$ENGINE_SOURCE")" "$(json_esc "$MODEL_SOURCE")" "$(json_esc "$MODEL_VERIFY_MODE")" \
-      "${MODEL_SIZE_BYTES:-0}" "$(json_esc "$BOOT_ID")" "$PID" "$PGID" "$(json_esc "$PID_STARTTIME")" "$(json_esc "$CMDLINE_MATCH")" \
-      "$DMON_PID" "$(json_esc "$DMON_STARTTIME")" "$(json_esc "$DMON_CMDLINE_MATCH")" "$VRAM_PRE" "$VRAM_POST" \
-      "$T_PROBE_MS" "$T_STAGE_MS" "$T_PREWARM_MS" "$T_START_MS" "$total_ms" \
-      "$(json_esc "$LAST_ERR")" "$(json_esc "$err_tail")" > "$tmp"
-    chmod 0600 "$tmp"
-    mv -f "$tmp" "$BOOT_JSON"
-  )
+  local tmp
+  tmp="$(mktemp "${STATE_DIR}/.boot.json.XXXXXX")"
+  printf '{"state":"%s","plan_sha256":"%s","hardware_id":"%s","engine_id":"%s","engine_version":"%s","model_id":"%s","engine_source":"%s","model_source":"%s","verify_mode":"%s","model_size_bytes":%d,"stderr_sink":"file","boot_id":"%s","pid":%d,"pgid":%d,"pid_starttime":"%s","cmdline_match":"%s","dmon_pid":%d,"dmon_starttime":"%s","dmon_cmdline_match":"%s","vram_pre_mib":%s,"vram_post_mib":%s,"timings_ms":{"probe":%d,"stage":%d,"prewarm":%d,"launch_to_ready":%d,"total":%d},"error":"%s","stderr_tail":"%s"}\n' \
+    "$(json_esc "$state")" "$(json_esc "${PLAN_SHA256:-}")" "$(json_esc "${HARDWARE_ID:-}")" \
+    "$(json_esc "${ENGINE_ID:-}")" "$(json_esc "${ENGINE_VERSION:-}")" "$(json_esc "${MODEL_ID:-}")" \
+    "$(json_esc "$ENGINE_SOURCE")" "$(json_esc "$MODEL_SOURCE")" "$(json_esc "$MODEL_VERIFY_MODE")" \
+    "${MODEL_SIZE_BYTES:-0}" "$(json_esc "$BOOT_ID")" "$PID" "$PGID" "$(json_esc "$PID_STARTTIME")" "$(json_esc "$CMDLINE_MATCH")" \
+    "$DMON_PID" "$(json_esc "$DMON_STARTTIME")" "$(json_esc "$DMON_CMDLINE_MATCH")" "$VRAM_PRE" "$VRAM_POST" \
+    "$T_PROBE_MS" "$T_STAGE_MS" "$T_PREWARM_MS" "$T_START_MS" "$total_ms" \
+    "$(json_esc "$LAST_ERR")" "$(json_esc "$err_tail")" > "$tmp"
+  chmod 0600 "$tmp"
+  mv -f "$tmp" "$BOOT_JSON"
 }
 stop_guarded() {
-  local p="$1" pg="$2" st="$3" grp="${4:-0}"
-  [[ "$p" =~ ^[0-9]+$ && "$p" -gt 1 && -n "$st" && "$(read_pid_starttime "$p")" == "$st" ]] || return 0
-  local tgt="$p"; if [[ "$grp" == "1" ]]; then [[ "$pg" =~ ^[0-9]+$ && "$pg" -gt 1 ]] || pg="$p"; tgt="-$pg"; fi
+  local p="$1" pg="$2" st="$3" cmd="$4" grp="${5:-0}" rest cur_cmd tgt
+  local -a flds=()
+  [[ "$p" =~ ^[0-9]+$ && "$p" -gt 1 && -n "$st" && -n "$cmd" && -r "/proc/${p}/stat" ]] || return 0
+  rest="$(sed 's/.*) //' "/proc/${p}/stat" 2>/dev/null || true)"
+  read -r -a flds <<< "$rest" || true
+  if (( ${#flds[@]} < 20 )) || [[ "${flds[19]}" != "$st" ]]; then return 0; fi
+  if [[ "$grp" == "1" ]]; then [[ "$pg" =~ ^[0-9]+$ && "$pg" -gt 1 && "${flds[2]}" == "$pg" ]] || return 0; fi
+  cur_cmd="$(tr '\0' ' ' < "/proc/${p}/cmdline" 2>/dev/null || true)"
+  [[ "$cur_cmd" == *"$cmd"* ]] || return 0
+  tgt="$p"; [[ "$grp" == "1" ]] && tgt="-$pg"
   kill -TERM "$tgt" 2>/dev/null || kill -TERM "$p" 2>/dev/null || true
   for _ in 1 2 3 4 5; do kill -0 "$p" 2>/dev/null || break; sleep 0.1; done
   if kill -0 "$p" 2>/dev/null; then kill -KILL "$tgt" 2>/dev/null || kill -KILL "$p" 2>/dev/null || true; sleep 0.05; fi
 }
 fail_boot() {
+  (( FAILING )) && return 0; FAILING=1; trap '' TERM INT
   LAST_ERR="$1"
   local err_tail=""; [[ -f "$ENGINE_ERR" ]] && err_tail="$(collect_stderr_tail)"
-  stop_guarded "$PID" "$PGID" "$PID_STARTTIME" 1
-  if [[ "$DMON_PID" =~ ^[0-9]+$ && "$DMON_PID" -gt 1 && -n "$DMON_STARTTIME" && "$(read_pid_starttime "$DMON_PID")" == "$DMON_STARTTIME" ]]; then
-    stop_guarded "$DMON_PID" 0 "$DMON_STARTTIME" 0; rm -f "$DMON_PID_FILE"
+  stop_guarded "$PID" "$PGID" "$PID_STARTTIME" "$CMDLINE_MATCH" 1
+  if [[ "$DMON_PID" =~ ^[0-9]+$ && "$DMON_PID" -gt 1 ]]; then
+    stop_guarded "$DMON_PID" 0 "$DMON_STARTTIME" "$DMON_CMDLINE_MATCH" 0; rm -f "$DMON_PID_FILE"
   fi
   VRAM_POST="$(query_vram_json)"
   write_boot_json "FAILED" "$err_tail"
   cat "$BOOT_JSON"
   exit 1
 }
+on_signal() { (( FAILING )) && return 0; fail_boot "supervisor interrupted by $1"; }
+trap 'on_signal SIGTERM' TERM; trap 'on_signal SIGINT' INT
 read_pid_starttime() {
   local p="$1" rest
   if [[ -r "/proc/${p}/stat" ]]; then
@@ -157,7 +156,7 @@ resolve_engine() {
   if [[ -n "${ENGINE_INPUT_ARCHIVE:-}" && -r "$in_arc" ]]; then
     ENGINE_SOURCE="kaggle_input"
     verify_sha256 "$in_arc" "${ENGINE_ARCHIVE_SHA256:-}" || fail_boot "engine archive sha256 mismatch"
-    tar -xzf "$in_arc" -C "${CACHE_DIR}/engine"
+    tar -xzf "$in_arc" -C "${CACHE_DIR}/engine" || fail_boot "engine archive extract failed"
     ENGINE_BIN="$cached_bin"
     [[ -x "$ENGINE_BIN" ]] || ENGINE_BIN="$(find "${CACHE_DIR}/engine" -maxdepth 3 -type f -name "$bin_name" | head -n 1 || true)"
     [[ -x "$ENGINE_BIN" ]] || fail_boot "engine binary missing after extract"
@@ -173,7 +172,7 @@ resolve_engine() {
     ENGINE_SOURCE="hf"
     curl -fsSL --retry 2 -o "$cached_arc" "$ENGINE_HF_URL" || fail_boot "engine download failed"
     verify_sha256 "$cached_arc" "${ENGINE_ARCHIVE_SHA256:-}" || fail_boot "downloaded engine archive sha256 mismatch"
-    tar -xzf "$cached_arc" -C "${CACHE_DIR}/engine"
+    tar -xzf "$cached_arc" -C "${CACHE_DIR}/engine" || fail_boot "downloaded engine archive extract failed"
     ENGINE_BIN="$cached_bin"
     [[ -x "$ENGINE_BIN" ]] || ENGINE_BIN="$(find "${CACHE_DIR}/engine" -maxdepth 3 -type f -name "$bin_name" | head -n 1 || true)"
     [[ -x "$ENGINE_BIN" ]] || fail_boot "engine binary missing after download"
@@ -207,8 +206,11 @@ resolve_model() {
   fail_boot "no model artifact source available"
 }
 if [[ -f "$BOOT_JSON" ]]; then
-  old_pid="$(sed -n 's/.*"pid":\([0-9]*\).*/\1/p' "$BOOT_JSON" | head -n1)"; old_pgid="$(sed -n 's/.*"pgid":\([0-9]*\).*/\1/p' "$BOOT_JSON" | head -n1)"; old_st="$(sed -n 's/.*"pid_starttime":"\([^"]*\)".*/\1/p' "$BOOT_JSON" | head -n1)"
-  stop_guarded "$old_pid" "$old_pgid" "$old_st" 1
+  old_pid="$(sed -n 's/.*"pid":\([0-9]*\).*/\1/p' "$BOOT_JSON" | head -n1)"; old_pgid="$(sed -n 's/.*"pgid":\([0-9]*\).*/\1/p' "$BOOT_JSON" | head -n1)"
+  old_st="$(sed -n 's/.*"pid_starttime":"\([^"]*\)".*/\1/p' "$BOOT_JSON" | head -n1)"; old_cmd="$(sed -n 's/.*"cmdline_match":"\([^"]*\)".*/\1/p' "$BOOT_JSON" | head -n1)"
+  old_dpid="$(sed -n 's/.*"dmon_pid":\([0-9]*\).*/\1/p' "$BOOT_JSON" | head -n1)"; old_dst="$(sed -n 's/.*"dmon_starttime":"\([^"]*\)".*/\1/p' "$BOOT_JSON" | head -n1)"; old_dcmd="$(sed -n 's/.*"dmon_cmdline_match":"\([^"]*\)".*/\1/p' "$BOOT_JSON" | head -n1)"
+  stop_guarded "$old_pid" "$old_pgid" "$old_st" "$old_cmd" 1
+  stop_guarded "$old_dpid" 0 "$old_dst" "$old_dcmd" 0
 fi
 write_boot_json "PROBING"
 t0="$(now_ms)"
@@ -234,23 +236,16 @@ for a in "${RAW_ARGV[@]}"; do
 done
 : > "$ENGINE_OUT"
 : > "$ENGINE_ERR"
-if [[ -f "$DMON_PID_FILE" ]]; then
-  old_dmon="$(cat "$DMON_PID_FILE" 2>/dev/null || true)"
-  if [[ "$old_dmon" =~ ^[0-9]+$ ]] && kill -0 "$old_dmon" 2>/dev/null && [[ "$(tr '\0' ' ' < "/proc/$old_dmon/cmdline" 2>/dev/null || true)" == *nvidia-smi* ]]; then
-    kill -TERM "$old_dmon" 2>/dev/null || true
-    for _ in 1 2 3 4 5; do kill -0 "$old_dmon" 2>/dev/null || break; sleep 0.1; done
-    if kill -0 "$old_dmon" 2>/dev/null; then kill -KILL "$old_dmon" 2>/dev/null || true; fi
-  fi
-fi
+rm -f "$DMON_PID_FILE"
 : > "$DMON_LOG"
 if command -v nvidia-smi >/dev/null 2>&1; then
-  nohup nvidia-smi dmon -s puctm -d 1 </dev/null >>"$DMON_LOG" 2>&1 &
+  nohup nvidia-smi dmon -s puctm -d 1 </dev/null >>"$DMON_LOG" 2>&1 9>&- &
   DMON_PID=$!
   echo "$DMON_PID" > "$DMON_PID_FILE"
 fi
 case ":${LD_LIBRARY_PATH:-}:" in *:/usr/local/nvidia/lib64:*) ;; *) export LD_LIBRARY_PATH="/usr/local/nvidia/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ;; esac
 # File-backed stderr invariant: NEVER attach engine stderr to a PIPE.
-setsid "$ENGINE_BIN" "${ENGINE_ARGV[@]}" </dev/null >>"$ENGINE_OUT" 2>>"$ENGINE_ERR" &
+setsid "$ENGINE_BIN" "${ENGINE_ARGV[@]}" </dev/null >>"$ENGINE_OUT" 2>>"$ENGINE_ERR" 9>&- &
 PID=$!
 sleep 0.05
 PGID="$(ps -o pgid= -p "$PID" 2>/dev/null | tr -d '[:space:]' || echo "$PID")"
