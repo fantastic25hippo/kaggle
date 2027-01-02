@@ -202,3 +202,19 @@ func vmBenchMedian(bench map[string]any, cid string) any {
 	}
 	return b["median_tok_s"]
 }
+
+func vmResolveLedger(launch *vmLaunch, lastMoe map[string]any) any {
+	if launch != nil && launch.Capacity != nil {
+		for _, k := range []string{"ledger_mib", "per_gpu_ledger_mib", "vram_ledger_mib"} {
+			if v, ok := launch.Capacity[k]; ok && v != nil {
+				return v
+			}
+		}
+	}
+	if lastMoe != nil {
+		if v, ok := lastMoe["ledger_mib"]; ok && v != nil {
+			return v
+		}
+	}
+	return nil
+}
