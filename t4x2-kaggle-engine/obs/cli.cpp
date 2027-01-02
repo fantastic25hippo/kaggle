@@ -2,6 +2,7 @@
 
 #include <cerrno>
 #include <cstdlib>
+#include <limits>
 #include <set>
 #include <sstream>
 
@@ -21,6 +22,7 @@ const char* kUsage =
     "  --cap-vram-mib <n>        total VRAM cap in MiB, 1..30720 (T4X2_VRAM_CAP_MIB)\n"
     "  --t4x2-tp-cache 0|1       v1 TP=2 cache on/off, default 1 (T4X2_TP_CACHE)\n"
     "  --ring-mib <n>            pinned staging ring MiB, 1..3072 hard cap (T4X2_RING_MIB)\n"
+    "  --ctx-size <n>            context size in tokens, >= 512, default 4096 (T4X2_CTX_SIZE)\n"
     "  --p2p auto|on|off         P2P transport mode (default: auto; T4X2_P2P_MODE)\n"
     "  --parity-oracle <path>    parity oracle JSON path (T4X2_PARITY_ORACLE)\n"
     "  --model-path <path>       GGUF model file for size/magic/SHA-256 preflight (T4X2_MODEL_PATH)\n"
@@ -35,7 +37,7 @@ const char* kUsage =
 const std::set<std::string>& known_env_keys() {
   static const std::set<std::string> keys = {
       "T4X2_OBS_DIR",    "T4X2_OBS_JSONL", "T4X2_DUMP_LAYER", "T4X2_OBS_LEVEL",
-      "T4X2_MODEL",      "T4X2_VRAM_CAP_MIB", "T4X2_TP_CACHE", "T4X2_RING_MIB", "T4X2_P2P_MODE",
+      "T4X2_MODEL",      "T4X2_VRAM_CAP_MIB", "T4X2_TP_CACHE", "T4X2_RING_MIB", "T4X2_CTX_SIZE", "T4X2_P2P_MODE",
       "T4X2_PARITY_ORACLE", "T4X2_MODEL_PATH", "T4X2_ORACLE_DIR",
       "T4X2_VERIFY_SHA256", "T4X2_PLAN_ONLY", "T4X2_EXEC_BACKEND",
       "T4X2_BACKEND_ARG"};
@@ -77,6 +79,11 @@ bool validate_and_finalize(ObsConfig* cfg, CliResult* r) {
   if (cfg->ring_mib <= 0 || cfg->ring_mib > kObsRingHardCapMib) {
     *r = fail("invalid --ring-mib " + std::to_string(cfg->ring_mib) + ": must be in 1.." +
               std::to_string(kObsRingHardCapMib) + " (hard cap below 4096 MiB)");
+    return false;
+  }
+  if (cfg->ctx_size < kObsCtxSizeMin) {
+    *r = fail("invalid --ctx-size " + std::to_string(cfg->ctx_size) + ": must be >= " +
+              std::to_string(kObsCtxSizeMin));
     return false;
   }
   if (cfg->cap_vram_mib < 0 || cfg->cap_vram_mib > kObsMaxTotalVramMib) {
@@ -154,6 +161,20 @@ CliResult parse_impl(const std::vector<std::string>& args,
     cfg.cap_vram_mib = static_cast<int>(v);
     return true;
   };
+  auto set_ctx_size = [&](const std::string& val, const std::string& src, CliResult* r) -> bool {
+    long long v = 0;
+    if (!parse_int_strict(val, &v)) {
+      *r = fail("invalid " + src + " '" + val + "': ctx-size is not an integer");
+      return false;
+    }
+    if (v < kObsCtxSizeMin || v > std::numeric_limits<int>::max()) {
+      *r = fail("invalid " + src + " " + val + ": ctx_size must be >= " +
+                std::to_string(kObsCtxSizeMin));
+      return false;
+    }
+    cfg.ctx_size = static_cast<int>(v);
+    return true;
+  };
 
   // Environment first (CLI overrides).
   for (const auto& kv : env) {
@@ -182,6 +203,8 @@ CliResult parse_impl(const std::vector<std::string>& args,
       if (!set_tp_cache(val, key, &tmp)) return tmp;
     } else if (key == "T4X2_RING_MIB") {
       if (!set_ring(val, key, &tmp)) return tmp;
+    } else if (key == "T4X2_CTX_SIZE") {
+      if (!set_ctx_size(val, key, &tmp)) return tmp;
     } else if (key == "T4X2_P2P_MODE") {
       cfg.p2p_mode = val;
     } else if (key == "T4X2_PARITY_ORACLE") {
@@ -260,6 +283,10 @@ CliResult parse_impl(const std::vector<std::string>& args,
       std::string v;
       if (!need_value(&v)) return fail("missing value for --ring-mib");
       if (!set_ring(v, "--ring-mib", &tmp)) return tmp;
+    } else if (name == "--ctx-size") {
+      std::string v;
+      if (!need_value(&v)) return fail("missing value for --ctx-size");
+      if (!set_ctx_size(v, "--ctx-size", &tmp)) return tmp;
     } else if (name == "--p2p") {
       std::string v;
       if (!need_value(&v)) return fail("missing value for --p2p");

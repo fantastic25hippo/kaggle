@@ -12,6 +12,8 @@ constexpr int kObsRingDefaultMib = 1280;
 constexpr int kObsRingRecommendedMinMib = 1024;
 constexpr int kObsRingRecommendedMaxMib = 1536;
 constexpr int kObsMaxTotalVramMib = 30720;  // 2 x 15,360 MiB T4
+constexpr int kObsCtxSizeDefault = 4096;
+constexpr int kObsCtxSizeMin = 512;
 constexpr uint64_t kObsMiB = 1024ull * 1024ull;
 
 struct ObsConfig {
@@ -23,6 +25,7 @@ struct ObsConfig {
   int cap_vram_mib = 0;  // 0 = unset, otherwise 1..30720
   int t4x2_tp_cache = 1;  // 1 = v1 TP=2 cache (-sm tensor), 0 = clean v0 -sm layer rollback
   int ring_mib = kObsRingDefaultMib;
+  int ctx_size = kObsCtxSizeDefault;  // >= 512 (default 4096)
   std::string p2p_mode = "auto";  // auto | on | off
   std::string parity_oracle;
   bool plan_only = false;

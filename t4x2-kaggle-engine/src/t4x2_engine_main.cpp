@@ -358,6 +358,7 @@ struct EnginePlan {
   TransportPlan transport_pp;
   bool effective_p2p = false;
   bool has_spill = false;
+  int ctx_size = kObsCtxSizeDefault;
   int t4x2_tp_cache = 1;
   int64_t vram_guard_mib = 0;
   std::string split_mode;
@@ -439,6 +440,32 @@ int prepare_plan(const ObsConfig& cfg, TelemetryLogger* logger, EnginePlan* ep) 
     return log_engine_error(logger, "capacity_plan", ep->desc->arch, e.what());
   }
 
+  if (cfg.ctx_size < kObsCtxSizeMin) {
+    return log_engine_error(logger, "ctx_size_budget", ep->desc->arch,
+                            "requested --ctx-size " + std::to_string(cfg.ctx_size) +
+                            " is below minimum " + std::to_string(kObsCtxSizeMin));
+  }
+  if (ep->desc->state.n_kv_bytes_per_token > 0) {
+    const double kv_copies = ep->desc->tp_ep.mirror_dsa_mqa_kv_indexer ? 2.0 : 1.0;
+    const double kv_gib = (static_cast<double>(cfg.ctx_size) *
+                           static_cast<double>(ep->desc->state.n_kv_bytes_per_token) *
+                           kv_copies) /
+                          (1024.0 * 1024.0 * 1024.0);
+    const double guard_total_gib = (static_cast<double>(ep->cell.guard_mib_per_gpu) * 2.0) / 1024.0;
+    const double available_kv_gib = std::min(ep->desc->memory.runtime_fixed_gib,
+                                             std::max(0.0, guard_total_gib - ep->cell.trunk_vram_gib));
+    if (kv_gib > available_kv_gib) {
+      std::ostringstream ss;
+      ss << std::fixed << std::setprecision(3)
+         << "requested --ctx-size " << cfg.ctx_size << " requires " << kv_gib
+         << " GiB KV cache, exceeding cell KV budget " << available_kv_gib
+         << " GiB (runtime_fixed_gib=" << ep->desc->memory.runtime_fixed_gib
+         << ", guard_total_gib=" << guard_total_gib << ")";
+      return log_engine_error(logger, "ctx_size_budget", ep->desc->arch, ss.str());
+    }
+  }
+  ep->ctx_size = cfg.ctx_size;
+
   if (cfg.p2p_mode == "on") {
     ep->effective_p2p = true;
   } else if (cfg.p2p_mode == "off") {
@@ -472,7 +499,8 @@ int prepare_plan(const ObsConfig& cfg, TelemetryLogger* logger, EnginePlan* ep) 
   const std::string model_ref = cfg.model_path.empty() ? ep->oracle.model_filename : cfg.model_path;
   // Proven sm_75 runtime flags common to both regimes. -lv 4 maps GGML_LOG_LEVEL_INFO
   // so llama_moe_cache T4X2_OBS_MOE lines are emitted (fork default is 3).
-  const std::vector<std::string> sm75_flags = {"-t", "4", "-fa", "on", "-ctk", "f16", "-ctv", "f16",
+  const std::vector<std::string> sm75_flags = {"-c", std::to_string(ep->ctx_size),
+                                               "-t", "4", "-fa", "on", "-ctk", "f16", "-ctv", "f16",
                                                "-ub", "1024", "-b", "2048", "-lv", "4"};
   ep->t4x2_tp_cache = cfg.t4x2_tp_cache;
   ep->vram_guard_mib = ep->cell.guard_mib_per_gpu;
@@ -572,6 +600,7 @@ int prepare_plan(const ObsConfig& cfg, TelemetryLogger* logger, EnginePlan* ep) 
       .boolean("cap_mode", ep->cell.cap_mode)
       .i64("cap_vram_mib", cfg.cap_vram_mib)
       .i64("ring_mib", cfg.ring_mib)
+      .i32("ctx_size", ep->ctx_size)
       .boolean("spill_set_ok", true)
       .boolean("has_spill", ep->has_spill)
       .dbl("spilled_routed_gib", ep->cell.spilled_routed_gib)
