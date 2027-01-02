@@ -38,3 +38,54 @@ if ! go vet ./...; then
   printf '%s\n' "pre-commit: go vet ./... failed. Fix the issues above and re-run: go vet ./..." >&2
   exit 1
 fi
+
+staged_go_pkgs=""
+old_ifs="$IFS"
+IFS='
+'
+set -f
+for f in $staged_go_files; do
+  if [ -f "$f" ]; then
+    d="./$(dirname "$f")"
+    case "
+$staged_go_pkgs
+" in
+      *"
+$d
+"*) ;;
+      *)
+        if [ -n "$staged_go_pkgs" ]; then
+          staged_go_pkgs="$staged_go_pkgs
+$d"
+        else
+          staged_go_pkgs="$d"
+        fi
+        ;;
+    esac
+  fi
+done
+set +f
+IFS="$old_ifs"
+
+if [ -n "$staged_go_pkgs" ]; then
+  if command -v golangci-lint >/dev/null 2>&1; then
+    old_ifs="$IFS"
+    IFS='
+'
+    set -f
+    # shellcheck disable=SC2086
+    if ! golangci-lint run $staged_go_pkgs; then
+      set +f
+      IFS="$old_ifs"
+      printf '%s\n' "pre-commit: golangci-lint failed on staged Go packages. Fix the issues above or run: make lint-go" >&2
+      exit 1
+    fi
+    set +f
+    IFS="$old_ifs"
+  elif [ "${KGRUN_STRICT_HOOKS:-0}" = "1" ] || [ "${KGRUN_STRICT_HOOKS:-0}" = "true" ]; then
+    printf '%s\n' "pre-commit: golangci-lint not found in PATH (KGRUN_STRICT_HOOKS is enabled). Install from https://golangci-lint.run/docs/welcome/install/ and re-run: make lint-go" >&2
+    exit 1
+  else
+    printf '%s\n' "pre-commit: golangci-lint not found in PATH; skipping Go lint (install from https://golangci-lint.run/docs/welcome/install/ or set KGRUN_STRICT_HOOKS=1 to require it)" >&2
+  fi
+fi

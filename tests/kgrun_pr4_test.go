@@ -81,7 +81,7 @@ func TestKgrunPR4VerifyDryRun(t *testing.T) {
 	}
 
 	// Reject non-loopback --proxy-url.
-	_, errOut, ec = runKgrunCmd(bin, "", "", "verify", "--dry-run", "--proxy-url", "https://example.invalid")
+	_, _, ec = runKgrunCmd(bin, "", "", "verify", "--dry-run", "--proxy-url", "https://example.invalid")
 	if ec == 0 {
 		t.Fatalf("expected non-loopback --proxy-url rejected, got ec=0")
 	}

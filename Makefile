@@ -1,4 +1,4 @@
-.PHONY: install install-pi-provider test kgrun-vm lint-sh
+.PHONY: install install-pi-provider test kgrun-vm lint-sh lint-go
 
 PREFIX ?= $(HOME)/.local
 BIN_DIR ?= $(PREFIX)/bin
@@ -36,3 +36,8 @@ lint-sh:
 		bash -n "$$f"; \
 		shellcheck "$$f"; \
 	done
+
+lint-go:
+	@command -v golangci-lint >/dev/null 2>&1 || { echo "error: golangci-lint not found in PATH (install from https://golangci-lint.run/docs/welcome/install/)" >&2; exit 1; }
+	golangci-lint config verify
+	golangci-lint run ./...

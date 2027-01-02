@@ -397,7 +397,7 @@ func normalizeParams(m map[string]any) {
 }
 
 func decodeFile(path string, dst any) error {
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(path) //nolint:gosec // reads repository/user config JSON file
 	if err != nil {
 		return err
 	}

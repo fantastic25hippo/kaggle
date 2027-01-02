@@ -158,11 +158,16 @@ func TestHTTPCompletionPayloadAndParse(t *testing.T) {
 
 func TestReadCgroupFixture(t *testing.T) {
 	dir := t.TempDir()
-	os.WriteFile(filepath.Join(dir, "memory.current"), []byte("1073741824\n"), 0o644)
-	os.WriteFile(filepath.Join(dir, "memory.peak"), []byte("2147483648\n"), 0o644)
-	os.WriteFile(filepath.Join(dir, "memory.max"), []byte("max\n"), 0o644)
-	os.WriteFile(filepath.Join(dir, "memory.stat"), []byte("anon 1024\nfile 2048\njunk\n"), 0o644)
-	os.WriteFile(filepath.Join(dir, "memory.events"), []byte("oom_kill 0\nmax 3\n"), 0o644)
+	mustOK := func(err error) {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustOK(os.WriteFile(filepath.Join(dir, "memory.current"), []byte("1073741824\n"), 0o644))
+	mustOK(os.WriteFile(filepath.Join(dir, "memory.peak"), []byte("2147483648\n"), 0o644))
+	mustOK(os.WriteFile(filepath.Join(dir, "memory.max"), []byte("max\n"), 0o644))
+	mustOK(os.WriteFile(filepath.Join(dir, "memory.stat"), []byte("anon 1024\nfile 2048\njunk\n"), 0o644))
+	mustOK(os.WriteFile(filepath.Join(dir, "memory.events"), []byte("oom_kill 0\nmax 3\n"), 0o644))
 	res := readCgroup(dir, filepath.Join(dir, "absent-self-cgroup"))
 	if !res.Available || res.MemoryCurrent == nil || *res.MemoryCurrent != 1073741824 || res.MemoryMax != nil {
 		t.Fatalf("cgroup scalars wrong: %+v", res)
@@ -176,16 +181,16 @@ func TestReadCgroupFixture(t *testing.T) {
 	// Subdir resolution via /proc/self/cgroup walk-up.
 	root := t.TempDir()
 	sub := filepath.Join(root, "a", "b")
-	os.MkdirAll(sub, 0o755)
-	os.WriteFile(filepath.Join(root, "memory.current"), []byte("5\n"), 0o644)
+	mustOK(os.MkdirAll(sub, 0o755))
+	mustOK(os.WriteFile(filepath.Join(root, "memory.current"), []byte("5\n"), 0o644))
 	selfFile := filepath.Join(t.TempDir(), "self-cgroup")
-	os.WriteFile(selfFile, []byte("0::/a/b/c\n"), 0o644)
+	mustOK(os.WriteFile(selfFile, []byte("0::/a/b/c\n"), 0o644))
 	if got := resolveCgroupDir(root, selfFile); got != root {
 		t.Fatalf("walk-up resolve = %q, want %q", got, root)
 	}
 	// Non-zero oom_kill and unavailable cgroup dir.
 	oomDir := t.TempDir()
-	os.WriteFile(filepath.Join(oomDir, "memory.events"), []byte("oom_kill 1\n"), 0o644)
+	mustOK(os.WriteFile(filepath.Join(oomDir, "memory.events"), []byte("oom_kill 1\n"), 0o644))
 	oomRes := readCgroup(oomDir, filepath.Join(oomDir, "absent"))
 	if !oomRes.Available || oomRes.OOMKill == nil || *oomRes.OOMKill != 1 {
 		t.Fatalf("oom_kill=1 wrong: %+v", oomRes)
@@ -198,12 +203,17 @@ func TestReadCgroupFixture(t *testing.T) {
 
 func TestProcIOAndGGUFFDsFixture(t *testing.T) {
 	root := t.TempDir()
+	mustOK := func(err error) {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	pidDir := filepath.Join(root, "4242")
-	os.MkdirAll(filepath.Join(pidDir, "fd"), 0o755)
-	os.WriteFile(filepath.Join(pidDir, "io"), []byte("rchar: 12345\nwchar: 100\nsyscr: 9\nread_bytes: 4096\n"), 0o644)
-	os.Symlink("/kaggle/input/model.gguf", filepath.Join(pidDir, "fd", "3"))
-	os.Symlink("/dev/null", filepath.Join(pidDir, "fd", "4"))
-	os.Symlink("/other/x.gguf", filepath.Join(pidDir, "fd", "5"))
+	mustOK(os.MkdirAll(filepath.Join(pidDir, "fd"), 0o755))
+	mustOK(os.WriteFile(filepath.Join(pidDir, "io"), []byte("rchar: 12345\nwchar: 100\nsyscr: 9\nread_bytes: 4096\n"), 0o644))
+	mustOK(os.Symlink("/kaggle/input/model.gguf", filepath.Join(pidDir, "fd", "3")))
+	mustOK(os.Symlink("/dev/null", filepath.Join(pidDir, "fd", "4")))
+	mustOK(os.Symlink("/other/x.gguf", filepath.Join(pidDir, "fd", "5")))
 	io := readProcIO(root, 4242)
 	if io.Rchar != 12345 || io.ReadBytes != 4096 || io.Syscr != 9 {
 		t.Fatalf("proc io wrong: %+v", io)
@@ -214,8 +224,8 @@ func TestProcIOAndGGUFFDsFixture(t *testing.T) {
 	// Missing or non-numeric rchar returns nil from vmReadRchar and 0 from readProcIO.
 	for pid, content := range map[int]string{5001: "wchar: 1\n", 5002: "rchar: nope\n"} {
 		d := filepath.Join(root, fmt.Sprint(pid))
-		os.MkdirAll(filepath.Join(d, "fd"), 0o755)
-		os.WriteFile(filepath.Join(d, "io"), []byte(content), 0o644)
+		mustOK(os.MkdirAll(filepath.Join(d, "fd"), 0o755))
+		mustOK(os.WriteFile(filepath.Join(d, "io"), []byte(content), 0o644))
 		if r := vmReadRchar(root, pid); r != nil {
 			t.Fatalf("pid %d vmReadRchar=%v want nil", pid, *r)
 		}

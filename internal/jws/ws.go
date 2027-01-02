@@ -5,7 +5,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/rand"
-	"crypto/sha1"
+	"crypto/sha1" //nolint:gosec // RFC 6455 mandates SHA-1 for Sec-WebSocket-Accept handshake
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/binary"
@@ -68,7 +68,7 @@ func dialWSConn(ctx context.Context, scheme, host, reqURI, wsKey string) (net.Co
 		}
 		return nil, nil, fmt.Errorf("websocket upgrade failed: %d", resp.StatusCode)
 	}
-	sum := sha1.Sum([]byte(wsKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+	sum := sha1.Sum([]byte(wsKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")) //nolint:gosec // RFC 6455 Sec-WebSocket-Accept
 	wantAccept := base64.StdEncoding.EncodeToString(sum[:])
 	if !strings.EqualFold(resp.Header.Get("Upgrade"), "websocket") || resp.Header.Get("Sec-WebSocket-Accept") != wantAccept {
 		_ = conn.Close()
@@ -83,10 +83,10 @@ func writeMaskedFrame(w io.Writer, op byte, p []byte) error {
 	hl := 2
 	switch {
 	case len(p) < 126:
-		h[1] = 0x80 | byte(len(p))
+		h[1] = 0x80 | byte(len(p)) //nolint:gosec // len(p) < 126 fits in byte
 	case len(p) <= 0xffff:
 		h[1] = 0x80 | 126
-		binary.BigEndian.PutUint16(h[2:4], uint16(len(p)))
+		binary.BigEndian.PutUint16(h[2:4], uint16(len(p))) //nolint:gosec // len(p) <= 0xffff fits in uint16
 		hl = 4
 	default:
 		h[1] = 0x80 | 127

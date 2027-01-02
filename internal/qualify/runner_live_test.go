@@ -323,13 +323,14 @@ func readVerifyTestClientFrame(br *bufio.Reader) ([]byte, error) {
 	op := h[0] & 0x0f
 	masked := h[1]&0x80 != 0
 	ln := uint64(h[1] & 0x7f)
-	if ln == 126 {
+	switch ln {
+	case 126:
 		var ext [2]byte
 		if _, err := io.ReadFull(br, ext[:]); err != nil {
 			return nil, err
 		}
 		ln = uint64(binary.BigEndian.Uint16(ext[:]))
-	} else if ln == 127 {
+	case 127:
 		var ext [8]byte
 		if _, err := io.ReadFull(br, ext[:]); err != nil {
 			return nil, err
@@ -409,7 +410,7 @@ func newVerifyTestJWS(t *testing.T, fn func(code string) (string, string, time.D
 		if err != nil {
 			return
 		}
-		defer conn.Close()
+		defer func() { _ = conn.Close() }()
 		_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + verifyTestWSAccept(r.Header.Get("Sec-WebSocket-Key")) + "\r\n\r\n")
 		_ = rw.Flush()
 		for {

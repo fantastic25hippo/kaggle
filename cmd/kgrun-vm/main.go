@@ -87,7 +87,7 @@ func loadJSONConfigCLI[T any](subcmd, usageText string, args []string, stdin io.
 	var raw []byte
 	var err error
 	if configPath != "" {
-		raw, err = os.ReadFile(configPath)
+		raw, err = os.ReadFile(configPath) //nolint:gosec // user-specified CLI config file path
 	} else {
 		raw, err = io.ReadAll(stdin)
 	}

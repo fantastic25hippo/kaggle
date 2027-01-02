@@ -69,11 +69,10 @@ func TestPrewarmHeadroomSkip(t *testing.T) {
 }
 
 func TestPrewarmResidentSkip(t *testing.T) {
-	p := writeSizedFile(t, 64<<10)
 	cfg := testPrewarmConfig(t, 0)
 	// available = min(cgroup 1024, meminfo huge) = 1024 < size+0?
 	// Use headroom 0 and a small file below 1024 to pass the gate.
-	p = writeSizedFile(t, 512)
+	p := writeSizedFile(t, 512)
 	cfg.residentFn = warmResident
 	sum := prewarmFile(p, cfg)
 	if sum.Skipped != "resident" {

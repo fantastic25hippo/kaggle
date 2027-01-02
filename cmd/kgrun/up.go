@@ -42,7 +42,7 @@ func openNoFollow(path string, flags int, perm os.FileMode) (*os.File, error) {
 	} else if err != nil && !os.IsNotExist(err) {
 		return nil, err
 	}
-	return os.OpenFile(path, flags|syscall.O_NOFOLLOW, perm)
+	return os.OpenFile(path, flags|syscall.O_NOFOLLOW, perm) //nolint:gosec // caller-validated local state/log path with O_NOFOLLOW
 }
 
 func writeFileNoFollow(path string, data []byte, perm os.FileMode) error {
@@ -50,7 +50,7 @@ func writeFileNoFollow(path string, data []byte, perm os.FileMode) error {
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	if _, err := f.Write(data); err != nil {
 		return err
 	}
@@ -66,7 +66,7 @@ func clipIO(clearTool string) (string, string, bool, error) {
 	}
 	for _, c := range map[bool][][]string{false: {{"xclip", "-o", "-selection", "clipboard"}, {"xsel", "-ob"}, {"wl-paste", "--no-newline"}}, true: {{"wl-paste", "--no-newline"}, {"xclip", "-o", "-selection", "clipboard"}, {"xsel", "-ob"}}}[os.Getenv("WAYLAND_DISPLAY") != ""] {
 		if _, e := exec.LookPath(c[0]); e == nil {
-			out, oe := exec.Command(c[0], c[1:]...).Output()
+			out, oe := exec.Command(c[0], c[1:]...).Output() //nolint:gosec // invokes fixed allowlisted clipboard utility (xclip/xsel/wl-paste)
 			return string(out), c[0], true, oe
 		}
 	}
@@ -240,7 +240,7 @@ func runUp(args []string) int {
 	if e2 != nil {
 		return die(1, fmt.Sprintf("cannot open log file: %v", e2))
 	}
-	defer lf.Close()
+	defer func() { _ = lf.Close() }()
 	if fi, err := os.Lstat(*pidPath); err == nil && (fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular()) {
 		return die(1, fmt.Sprintf("refusing non-regular or symlink pidfile: %s", *pidPath))
 	}
@@ -309,7 +309,7 @@ func runUp(args []string) int {
 		}
 		checkUpstreamHealth := func() bool {
 			if hreq, he := sec.NewRequest(ctx, http.MethodGet, "/proxy/8080/health", "", nil); he == nil {
-				if hresp, he := hc.Do(hreq); he == nil {
+				if hresp, he := hc.Do(hreq); he == nil { //nolint:bodyclose // closed by httpbody.DrainAndClose
 					httpbody.DrainAndClose(hresp.Body)
 					return hresp.StatusCode == http.StatusOK
 				}
@@ -351,14 +351,14 @@ func runUp(args []string) int {
 	if le != nil {
 		return fail("up_lock_failed", "", fmt.Sprintf("cannot open lockfile: %v", le), le)
 	}
-	defer lockFile.Close()
+	defer func() { _ = lockFile.Close() }()
 	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		return fail("up_lock_busy", "", "another kgrun up holds the lock", err)
 	}
 	defer func() { _ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN) }()
 	_, _ = stopLocalProxy(*pidPath)
 	env := slices.DeleteFunc(os.Environ(), func(kv string) bool { return strings.HasPrefix(kv, secreturl.EnvVar+"=") })
-	useSD := os.Getenv("KGRUN_NO_SYSTEMD") != "1" && func() bool { _, e := exec.LookPath("systemd-run"); return e == nil }() && (os.Getenv("DBUS_SESSION_BUS_ADDRESS") != "" || (os.Getenv("XDG_RUNTIME_DIR") != "" && func() bool { _, e := os.Stat(filepath.Join(os.Getenv("XDG_RUNTIME_DIR"), "bus")); return e == nil }()))
+	useSD := os.Getenv("KGRUN_NO_SYSTEMD") != "1" && func() bool { _, e := exec.LookPath("systemd-run"); return e == nil }() && (os.Getenv("DBUS_SESSION_BUS_ADDRESS") != "" || (os.Getenv("XDG_RUNTIME_DIR") != "" && func() bool { _, e := os.Stat(filepath.Join(os.Getenv("XDG_RUNTIME_DIR"), "bus")); return e == nil }())) //nolint:gosec // checks local systemd user bus socket under XDG_RUNTIME_DIR
 	effIdleTimeout, ie := resolveUpIdleTimeout(*idleTimeout, visited["idle-timeout"], defaultIdleTimeout)
 	if ie != nil {
 		return die(2, ie)
@@ -367,7 +367,7 @@ func runUp(args []string) int {
 	for _, sd := range map[bool][]bool{true: {true, false}, false: {false}}[useSD] {
 		launcher := map[bool]string{true: "systemd", false: "setsid"}[sd]
 		sdArgs := append([]string{"--user", "--scope", "--unit=kgrun-serve-" + strconv.Itoa(os.Getpid()), "--collect", "--", exe}, serveArgs...)
-		cmd := map[bool]*exec.Cmd{true: exec.Command("systemd-run", sdArgs...), false: exec.Command(exe, serveArgs...)}[sd]
+		cmd := map[bool]*exec.Cmd{true: exec.Command("systemd-run", sdArgs...), false: exec.Command(exe, serveArgs...)}[sd] //nolint:gosec // launches own kgrun binary directly or via systemd-run
 		if !sd {
 			cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 		}

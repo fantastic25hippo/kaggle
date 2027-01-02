@@ -159,7 +159,7 @@ func realResidency(path string, size int64) (resident, sampled int, err error) {
 	if err != nil {
 		return 0, 0, err
 	}
-	defer syscall.Close(fd) //nolint:errcheck
+	defer syscall.Close(fd) //nolint:errcheck // best-effort close of read-only prewarm fd
 	var vec [1]byte
 	for i := int64(0); i < n; i++ {
 		var off int64
@@ -172,8 +172,8 @@ func realResidency(path string, size int64) (resident, sampled int, err error) {
 		}
 		sampled++
 		_, _, errno := syscall.Syscall(syscall.SYS_MINCORE,
-			uintptr(unsafe.Pointer(&addr[0])), uintptr(page),
-			uintptr(unsafe.Pointer(&vec)))
+			uintptr(unsafe.Pointer(&addr[0])), uintptr(page), //nolint:gosec // required by Linux mincore(2) syscall
+			uintptr(unsafe.Pointer(&vec))) //nolint:gosec // required by Linux mincore(2) syscall
 		if errno == 0 && vec[0]&1 != 0 {
 			resident++
 		}
@@ -187,7 +187,7 @@ func realResidency(path string, size int64) (resident, sampled int, err error) {
 // mirroring the Python `except Exception: pass`.
 func prewarmFile(path string, cfg prewarmConfig) prewarmSummary {
 	sum := prewarmSummary{Path: path, HeadroomBytes: cfg.headroom}
-	fi, err := os.Stat(path)
+	fi, err := os.Stat(path) //nolint:gosec // operator-specified model file path for page-cache prewarm
 	if err != nil {
 		sum.Error = err.Error()
 		return sum
@@ -245,11 +245,11 @@ func prewarmFile(path string, cfg prewarmConfig) prewarmSummary {
 		wg.Add(1)
 		go func(w int) {
 			defer wg.Done()
-			f, err := os.Open(path) // separate fd per worker, like Python
+			f, err := os.Open(path) //nolint:gosec // separate fd per worker for operator-specified model file
 			if err != nil {
 				return
 			}
-			defer f.Close() //nolint:errcheck
+			defer f.Close() //nolint:errcheck // best-effort close of read-only prewarm file
 			fdMu.Lock()
 			fds[f.Fd()] = true
 			fdMu.Unlock()
@@ -303,7 +303,7 @@ func writePrewarmState(path string, data []byte) {
 		return
 	}
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return
 	}
 	tmp, err := os.CreateTemp(dir, ".prewarm-*.tmp")

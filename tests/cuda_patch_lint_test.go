@@ -56,7 +56,7 @@ func lintCUDAPatchFile(path string) []string {
 	if err != nil {
 		return []string{fmt.Sprintf("%s:0:unreadable: %v", path, err)}
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	var findings []string
 	// bufio.Reader (not Scanner): arbitrarily long lines must never truncate

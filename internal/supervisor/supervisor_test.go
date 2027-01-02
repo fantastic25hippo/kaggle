@@ -155,7 +155,7 @@ func TestFetchEngineStderrSnippetFakeJWS(t *testing.T) {
 		if err != nil {
 			return
 		}
-		defer conn.Close()
+		defer func() { _ = conn.Close() }()
 		_, _ = brw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + base64.StdEncoding.EncodeToString(sum[:]) + "\r\n\r\n")
 		_ = brw.Flush()
 
@@ -164,11 +164,12 @@ func TestFetchEngineStderrSnippetFakeJWS(t *testing.T) {
 			return
 		}
 		ln := uint64(hdr[1] & 0x7f)
-		if ln == 126 {
+		switch ln {
+		case 126:
 			var b [2]byte
 			_, _ = io.ReadFull(brw, b[:])
 			ln = uint64(binary.BigEndian.Uint16(b[:]))
-		} else if ln == 127 {
+		case 127:
 			var b [8]byte
 			_, _ = io.ReadFull(brw, b[:])
 			ln = binary.BigEndian.Uint64(b[:])

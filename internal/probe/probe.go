@@ -53,7 +53,7 @@ func Run(ctx context.Context, s *secreturl.SecretURL, c *http.Client) Report {
 		req, err := s.NewRequest(ctx, http.MethodGet, p, "", nil)
 		var resp *http.Response
 		if err == nil {
-			resp, err = c.Do(req)
+			resp, err = c.Do(req) //nolint:bodyclose // closed by httpbody.DrainAndClose
 		}
 		if err != nil {
 			return CheckResult{

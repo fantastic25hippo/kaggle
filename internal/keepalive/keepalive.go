@@ -85,7 +85,7 @@ func (k *Keeper) ping(ctx context.Context) (int, error) {
 	if c == nil {
 		c = k.s.HTTPClient(nil, 15*time.Second)
 	}
-	resp, re := c.Do(req)
+	resp, re := c.Do(req) //nolint:bodyclose // closed by httpbody.DrainAndClose
 	if resp == nil {
 		return 0, k.s.ScrubError(re)
 	}

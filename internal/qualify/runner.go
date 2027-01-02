@@ -351,7 +351,7 @@ func runProxyE2E(ctx context.Context, hc *http.Client, baseURL string, localhost
 		if err != nil {
 			return 0, false
 		}
-		defer resp.Body.Close()
+		defer func() { _ = resp.Body.Close() }()
 		raw, rerr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		elapsed := float64(time.Since(t0).Milliseconds())
 		if rerr != nil || resp.StatusCode != http.StatusOK {
@@ -420,7 +420,7 @@ func validProxyChatChunk(raw []byte) bool {
 }
 
 func writeArtifacts(outDir string, res *VerifyResult) error {
-	if err := os.MkdirAll(outDir, 0755); err != nil {
+	if err := os.MkdirAll(outDir, 0o750); err != nil {
 		return err
 	}
 	for name, v := range map[string]any{"boot.json": res.Boot, "gpu.json": res.GPU, "workload.json": res.Workload} {
@@ -428,7 +428,7 @@ func writeArtifacts(outDir string, res *VerifyResult) error {
 		if err != nil {
 			return err
 		}
-		if err := os.WriteFile(filepath.Join(outDir, name), append(b, '\n'), 0644); err != nil {
+		if err := os.WriteFile(filepath.Join(outDir, name), append(b, '\n'), 0o600); err != nil {
 			return err
 		}
 	}
@@ -457,5 +457,3 @@ func lastJSONLine(s string) string {
 	}
 	return ""
 }
-
-func quotePythonString(s string) string { b, _ := json.Marshal(s); return string(b) }

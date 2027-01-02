@@ -193,18 +193,18 @@ func (r *benchRunner) postStream(ctx context.Context, payload map[string]any) (*
 		reqCtx, cancel = context.WithTimeout(ctx, r.timeout)
 		defer cancel()
 	}
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, r.baseURL+"/v1/chat/completions", bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, r.baseURL+"/v1/chat/completions", bytes.NewReader(body)) //nolint:gosec // targets operator-configured local inference server
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
 	start := time.Now()
-	resp, err := r.client.Do(req)
+	resp, err := r.client.Do(req) //nolint:gosec // targets operator-configured local inference server
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close() //nolint:errcheck
+	defer resp.Body.Close() //nolint:errcheck // best-effort response body close
 	if resp.StatusCode != http.StatusOK {
 		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		return nil, fmt.Errorf("chat completions HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(snippet)))

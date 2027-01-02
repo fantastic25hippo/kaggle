@@ -35,7 +35,7 @@ func isKgrunPID(pid int) bool {
 }
 
 func stopLocalProxy(pidPath string) (bool, error) {
-	b, err := os.ReadFile(pidPath)
+	b, err := os.ReadFile(pidPath) //nolint:gosec // reads user-configured local proxy pidfile
 	if err != nil {
 		if os.IsNotExist(err) {
 			return false, nil

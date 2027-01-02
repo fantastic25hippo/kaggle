@@ -90,7 +90,7 @@ func SyncPi(opts SyncPiOptions) (*SyncPiResult, error) {
 	}
 	providerID := bundle.Defaults.ProviderID
 	if opts.PrintOnly {
-		b, err := json.Marshal(provider)
+		b, err := json.Marshal(provider) //nolint:gosec // apiKey field holds non-secret local placeholder string for pi provider config
 		if err != nil {
 			return nil, err
 		}
@@ -205,7 +205,7 @@ func ResolveSyncPiTargets(homeDir, t3SettingsFile string) ([]string, []string) {
 	if t3SettingsFile == "" {
 		return targets, warnings
 	}
-	raw, err := os.ReadFile(t3SettingsFile)
+	raw, err := os.ReadFile(t3SettingsFile) //nolint:gosec // reads user-configured local T3 settings JSON
 	if err != nil {
 		return targets, warnings
 	}
@@ -242,8 +242,7 @@ func t3PiAgentDirs(doc any) []string {
 			dirs = append(dirs, s)
 		}
 	}
-	var scan func(env any)
-	scan = func(env any) {
+	scan := func(env any) {
 		switch e := env.(type) {
 		case []any:
 			for _, item := range e {
@@ -287,7 +286,7 @@ func t3PiAgentDirs(doc any) []string {
 // present: no write, no backup). Updates write a .bak.<UTC> backup and
 // preserve the existing file mode; fresh files are created with 0600.
 func MergePiProviderFile(path, providerID string, provider *PiProviderConfig, now time.Time) (string, error) {
-	providerJSON, err := json.Marshal(provider)
+	providerJSON, err := json.Marshal(provider) //nolint:gosec // apiKey field holds non-secret local placeholder string for pi provider config
 	if err != nil {
 		return "", err
 	}
@@ -296,7 +295,7 @@ func MergePiProviderFile(path, providerID string, provider *PiProviderConfig, no
 		return "", fmt.Errorf("failed to read generated provider schema: %w", err)
 	}
 
-	info, statErr := os.Lstat(path)
+	info, statErr := os.Lstat(path) //nolint:gosec // checks symlink/type of user-configured pi models.json path
 	exists := statErr == nil
 	if statErr != nil && !os.IsNotExist(statErr) {
 		return "", statErr
@@ -311,7 +310,7 @@ func MergePiProviderFile(path, providerID string, provider *PiProviderConfig, no
 		if !info.Mode().IsRegular() {
 			return "", fmt.Errorf("target path is not a regular file: %s", path)
 		}
-		f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+		f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0) //nolint:gosec // opens verified regular models.json with O_NOFOLLOW
 		if err != nil {
 			return "", fmt.Errorf("failed to open models.json: %w", err)
 		}
@@ -369,7 +368,7 @@ func MergePiProviderFile(path, providerID string, provider *PiProviderConfig, no
 	out = append(out, '\n')
 
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o750); err != nil { //nolint:gosec // creates parent directory for user-configured pi models.json
 		return "", err
 	}
 	tmp, err := os.CreateTemp(dir, ".models.json.tmp.*")
@@ -377,13 +376,13 @@ func MergePiProviderFile(path, providerID string, provider *PiProviderConfig, no
 		return "", err
 	}
 	tmpName := tmp.Name()
-	defer os.Remove(tmpName)
+	defer func() { _ = os.Remove(tmpName) }() //nolint:gosec // cleanup of temp file created in dir above
 	if err := tmp.Chmod(perm); err != nil {
-		tmp.Close()
+		_ = tmp.Close()
 		return "", err
 	}
 	if _, err := tmp.Write(out); err != nil {
-		tmp.Close()
+		_ = tmp.Close()
 		return "", err
 	}
 	if err := tmp.Close(); err != nil {
@@ -395,7 +394,7 @@ func MergePiProviderFile(path, providerID string, provider *PiProviderConfig, no
 			return "", err
 		}
 	}
-	if err := os.Rename(tmpName, path); err != nil {
+	if err := os.Rename(tmpName, path); err != nil { //nolint:gosec // atomic replace of user-configured pi models.json
 		return "", err
 	}
 	if exists {
@@ -405,22 +404,22 @@ func MergePiProviderFile(path, providerID string, provider *PiProviderConfig, no
 }
 
 func writeExclusiveNoFollow(path string, data []byte, perm os.FileMode) error {
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, perm)
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, perm) //nolint:gosec // backup file path derived from validated config path with O_EXCL|O_NOFOLLOW
 	if err != nil {
 		return fmt.Errorf("failed to create backup %s: %w", path, err)
 	}
 	if err := f.Chmod(perm); err != nil {
 		_ = f.Close()
-		_ = os.Remove(path)
+		_ = os.Remove(path) //nolint:gosec // cleanup of backup file just created above
 		return err
 	}
 	if _, err := f.Write(data); err != nil {
 		_ = f.Close()
-		_ = os.Remove(path)
+		_ = os.Remove(path) //nolint:gosec // cleanup of backup file just created above
 		return err
 	}
 	if err := f.Close(); err != nil {
-		_ = os.Remove(path)
+		_ = os.Remove(path) //nolint:gosec // cleanup of backup file just created above
 		return err
 	}
 	return nil

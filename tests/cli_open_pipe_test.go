@@ -44,10 +44,10 @@ func TestCLIOperationalCommandsDoNotBlockOnOpenStdinPipe(t *testing.T) {
 			if err != nil {
 				t.Fatalf("os.Pipe: %v", err)
 			}
-			defer pr.Close()
+			defer func() { _ = pr.Close() }()
 			// Intentionally keep pw open until after cmd.Wait() to simulate an
 			// unclosed non-TTY stdin pipe in an agent harness.
-			defer pw.Close()
+			defer func() { _ = pw.Close() }()
 
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
@@ -106,8 +106,8 @@ func TestCLIServeReadsSavedRuntimeFileWithOpenStdinPipe(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer pr.Close()
-	defer pw.Close()
+	defer func() { _ = pr.Close() }()
+	defer func() { _ = pw.Close() }()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

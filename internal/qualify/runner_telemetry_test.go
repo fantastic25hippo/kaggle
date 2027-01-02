@@ -423,7 +423,7 @@ func gzipBytesRepeated(t *testing.T, ch byte, n int) []byte {
 }
 
 func TestFetchRemoteNsysCSVSizeCaps(t *testing.T) {
-	runMock := func(declared int64, urlB64, fixedChunk string, chunkBytes int) (string, error, int, int) {
+	runMock := func(declared int64, urlB64, fixedChunk string, chunkBytes int) (string, int, int, error) {
 		chunkCalls, cleanupCalls := 0, 0
 		exec := func(_ context.Context, _ string, script string, _ time.Duration) (string, error) {
 			trimmed := strings.TrimSpace(script)
@@ -449,19 +449,19 @@ func TestFetchRemoteNsysCSVSizeCaps(t *testing.T) {
 			}
 		}
 		got, err := fetchRemoteNsysCSVWith(context.Background(), exec, "kern-test", testNsysTracePath, chunkBytes)
-		return got, err, chunkCalls, cleanupCalls
+		return got, chunkCalls, cleanupCalls, err
 	}
 
 	// 1. Oversized NSYS_GZ_B64_SIZE header fails before fetching chunks and still cleans up.
 	for _, declared := range []int64{maxNsysB64Bytes + 1, 1 << 30} {
-		if _, err, chunks, cleanups := runMock(declared, "", "", nsysChunkBytes); err == nil || chunks != 0 || cleanups != 1 {
+		if _, chunks, cleanups, err := runMock(declared, "", "", nsysChunkBytes); err == nil || chunks != 0 || cleanups != 1 {
 			t.Fatalf("declared=%d: err=%v chunks=%d cleanups=%d, want err!=nil chunks=0 cleanups=1", declared, err, chunks, cleanups)
 		}
 	}
 
 	// 2. Chunk stream exceeding maxNsysB64Bytes fails before unbounded accumulation.
 	oversizedChunk := strings.Repeat("A", maxNsysB64Bytes/2+1)
-	if _, err, chunks, cleanups := runMock(1024, "", oversizedChunk, 512); err == nil || chunks != 2 || cleanups != 1 {
+	if _, chunks, cleanups, err := runMock(1024, "", oversizedChunk, 512); err == nil || chunks != 2 || cleanups != 1 {
 		t.Fatalf("oversized chunks: err=%v chunks=%d cleanups=%d, want err!=nil chunks=2 cleanups=1", err, chunks, cleanups)
 	}
 
@@ -469,12 +469,12 @@ func TestFetchRemoteNsysCSVSizeCaps(t *testing.T) {
 	gz16, gz1 := gzipBytesRepeated(t, 'A', 16<<20), gzipBytesRepeated(t, 'A', 1)
 	gz64 := bytes.Repeat(gz16, 4)
 	exactB64 := base64.URLEncoding.EncodeToString(gz64)
-	if got, err, _, cleanups := runMock(int64(len(exactB64)), exactB64, "", nsysChunkBytes); err != nil || len(got) != maxNsysCSVBytes || cleanups != 1 {
+	if got, _, cleanups, err := runMock(int64(len(exactB64)), exactB64, "", nsysChunkBytes); err != nil || len(got) != maxNsysCSVBytes || cleanups != 1 {
 		t.Fatalf("exact boundary: err=%v len=%d cleanups=%d, want err=nil len=%d cleanups=1", err, len(got), cleanups, maxNsysCSVBytes)
 	}
 	for _, gz := range [][]byte{append(append([]byte(nil), gz64...), gz1...), bytes.Repeat(gz16, 8)} {
 		b64 := base64.URLEncoding.EncodeToString(gz)
-		if _, err, _, cleanups := runMock(int64(len(b64)), b64, "", nsysChunkBytes); err == nil || cleanups != 1 {
+		if _, _, cleanups, err := runMock(int64(len(b64)), b64, "", nsysChunkBytes); err == nil || cleanups != 1 {
 			t.Fatalf("oversized gzip: err=%v cleanups=%d, want err!=nil cleanups=1", err, cleanups)
 		}
 	}

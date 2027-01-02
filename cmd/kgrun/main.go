@@ -173,7 +173,7 @@ func runServe(fullArgs, args []string) int {
 		_ = ln.Close()
 		return die(1, secret.ScrubError(err))
 	}
-	srv, kaDone, idleDone := &http.Server{Handler: h}, make(chan struct{}), make(chan struct{})
+	srv, kaDone, idleDone := &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second}, make(chan struct{}), make(chan struct{})
 	go func() { defer close(kaDone); keeper.Run(ctx) }()
 	go func() { defer close(idleDone); idleWatcher.Run(ctx) }()
 	go func() {

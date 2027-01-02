@@ -39,7 +39,7 @@ func memlockLimit() int64 {
 	if err := syscall.Getrlimit(rlimitMemlock, &rlim); err != nil {
 		return 0
 	}
-	return int64(rlim.Cur)
+	return int64(rlim.Cur) //nolint:gosec // rlimit uint64 maps to signed JSON field (RLIM_INFINITY -> -1)
 }
 
 func round2(x float64) float64 { return math.Round(x*100) / 100 }
@@ -55,7 +55,7 @@ func mibPerSec(nbytes int64, elapsed time.Duration) float64 {
 // findProbeTarget mirrors the Python os.walk first-file >= 16 MiB.
 func findProbeTarget(root string) string {
 	var target string
-	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error { //nolint:gosec // walks operator-configured Kaggle input directory
 		if err != nil || target != "" {
 			return nil
 		}
@@ -78,11 +78,11 @@ func probeSys(inputRoot string) probeSysResult {
 	if target == "" {
 		return res
 	}
-	f, err := os.Open(target)
+	f, err := os.Open(target) //nolint:gosec // opens discovered input file for sequential read benchmark
 	if err != nil {
 		return res
 	}
-	defer f.Close() //nolint:errcheck
+	defer f.Close() //nolint:errcheck // best-effort close of read-only sysfs file
 	res.InputFile = target
 	buf := make([]byte, probeWindowBytes)
 	start := time.Now()

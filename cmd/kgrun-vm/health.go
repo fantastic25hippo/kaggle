@@ -32,7 +32,7 @@ func healthCheckOnce(url string, pid int) bool {
 	if !pidAlive(pid) {
 		return false
 	}
-	resp, err := httpClient.Get(url) //nolint:bodyclose
+	resp, err := httpClient.Get(url) //nolint:bodyclose,gosec // closed by httpbody.DrainAndClose; health-check URL is operator-configured local endpoint
 	if err != nil {
 		return false
 	}

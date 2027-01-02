@@ -136,7 +136,7 @@ func TestGPUMonitorStreamInterruptThenKillAndSingleProcess(t *testing.T) {
 		streamStart: func() (*gpuStream, error) {
 			starts.Add(1)
 			go func() {
-				defer pw2.Close()
+				defer func() { _ = pw2.Close() }()
 				tick := time.NewTicker(25 * time.Millisecond)
 				defer tick.Stop()
 				for i := 1; ; i++ {

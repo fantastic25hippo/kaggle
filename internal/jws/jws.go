@@ -71,7 +71,7 @@ func (c *Client) apiCall(ctx context.Context, method, path, body string) ([]byte
 	if err != nil {
 		return nil, 0, c.Base.ScrubError(err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, maxAPIBodyBytes))
 	if secreturl.IsSessionExpired(resp) {
 		return data, resp.StatusCode, ErrSessionExpired
@@ -234,7 +234,7 @@ func (c *Client) ExecPython(ctx context.Context, kernelID, code string, timeout 
 			}
 			return err
 		}
-		defer conn.Close()
+		defer func() { _ = conn.Close() }()
 		stopClose := context.AfterFunc(ctx, func() { _ = conn.Close() })
 		defer stopClose()
 

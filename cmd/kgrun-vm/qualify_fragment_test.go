@@ -63,8 +63,12 @@ func fragTestDeps(t *testing.T) qualifyDeps {
 	// Fake GPU0 reads 100 MiB used throughout (peak + teardown).
 	deps.psRun = func() (string, error) { return " 101 bash x\n", nil }
 	cg := t.TempDir()
-	os.WriteFile(filepath.Join(cg, "memory.events"), []byte("oom_kill 0\n"), 0o644)
-	os.WriteFile(filepath.Join(cg, "memory.current"), []byte("1048576\n"), 0o644)
+	if err := os.WriteFile(filepath.Join(cg, "memory.events"), []byte("oom_kill 0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cg, "memory.current"), []byte("1048576\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	deps.cgroupRoot = cg
 	deps.procSelf = filepath.Join(t.TempDir(), "absent")
 	return deps

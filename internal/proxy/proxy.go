@@ -196,12 +196,12 @@ func (h *Handler) doUpstream(r *http.Request, body []byte) (st int, ct string, d
 	if err == nil {
 		req.Header.Set("Content-Type", r.Header.Get("Content-Type"))
 		req.Header.Set("Accept", r.Header.Get("Accept"))
-		resp, err = h.c.Do(req)
+		resp, err = h.c.Do(req) //nolint:gosec // request targets validated Kaggle proxy SecretURL
 	}
 	if err != nil {
 		return 0, "", nil, false, time.Since(start), h.s.ScrubError(err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	data, re := io.ReadAll(io.LimitReader(resp.Body, MaxBodyBytes+1))
 	dur = time.Since(start)
 	if len(data) > MaxBodyBytes {
@@ -318,7 +318,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", ct)
 	wrote = true
 	w.WriteHeader(st)
-	_, _ = io.WriteString(w, h.s.Scrub(string(b)))
+	_, _ = io.WriteString(w, h.s.Scrub(string(b))) //nolint:gosec // forwards scrubbed JSON/text API response from upstream inference server
 }
 
 func buildChunks(raw []byte) ([]byte, []byte, error) {
