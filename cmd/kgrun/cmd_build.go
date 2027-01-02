@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -17,8 +18,6 @@ import (
 	"github.com/fantastic25hippo/kaggle/internal/jws"
 	"github.com/fantastic25hippo/kaggle/internal/secreturl"
 )
-
-const buildUsage = "usage: kgrun build [--engine id] [--compile-only] [--require-cache] [--remote-timeout 30m] [--patch-path path] [--allow-unpatched] [--configs-dir configs] [--json]"
 
 // jwsDetachedRunner adapts the Jupyter WS client to build.DetachedRunner at
 // integration time; build.Run only depends on the small interface.
@@ -118,13 +117,20 @@ func runBuildWith(args []string, runner build.DetachedRunner, stdout io.Writer) 
 }
 
 func runBuildWithIO(args []string, runner build.DetachedRunner, stdout, stderr io.Writer) int {
+	const (
+		usage   = "kgrun build [flags]"
+		summary = "Build or restore remote engine binaries"
+	)
 	fs, f := buildBuildFlagSet()
-	helped, err := parseKgrunFlagsTo(stdout, fs, args, "kgrun build [flags]", "Build or restore remote engine binaries")
+	helped, err := parseKgrunFlagsTo(stdout, fs, args, usage, summary)
 	if helped {
 		return 0
 	}
-	if err != nil || fs.NArg() > 0 {
-		return die(2, buildUsage)
+	if err != nil {
+		return failCommandUsage(fs, usage, summary, err)
+	}
+	if fs.NArg() > 0 {
+		return failCommandUsage(fs, usage, summary, errors.New("unexpected positional arguments"))
 	}
 	engineID, configsDir, compileOnly, requireCache := f.engineID, f.configsDir, f.compileOnly, f.requireCache
 	remoteTimeout, patchPath, allowUnpatched, jsonOut := f.remoteTimeout, f.patchPath, f.allowUnpatched, f.asJSON

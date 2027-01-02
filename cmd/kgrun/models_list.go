@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -11,8 +12,6 @@ import (
 
 	"github.com/fantastic25hippo/kaggle/internal/config"
 )
-
-const modelsListUsage = "usage: kgrun models list [--configs-dir configs] [--include-archived] [--engine id] [--json]"
 
 type modelListRow struct {
 	ID                string   `json:"id"`
@@ -44,13 +43,20 @@ func runModelsList(args []string) int {
 }
 
 func runModelsListTo(w io.Writer, args []string) int {
+	const (
+		usage   = "kgrun models list [flags]"
+		summary = "List configured models (alias: ls)"
+	)
 	fs, f := buildModelsListFlagSet()
-	helped, err := parseKgrunFlagsTo(w, fs, args, "kgrun models list [flags]", "List configured models (alias: ls)")
+	helped, err := parseKgrunFlagsTo(w, fs, args, usage, summary)
 	if helped {
 		return 0
 	}
-	if err != nil || fs.NArg() > 0 {
-		return die(2, modelsListUsage)
+	if err != nil {
+		return failCommandUsage(fs, usage, summary, err)
+	}
+	if fs.NArg() > 0 {
+		return failCommandUsage(fs, usage, summary, errors.New("unexpected positional arguments"))
 	}
 	configsDir, includeArchived, engineFilter, asJSON := f.configsDir, f.includeArchived, f.engineFilter, f.asJSON
 	cfgDir := config.ResolveConfigsDir(*configsDir)

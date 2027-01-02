@@ -122,7 +122,7 @@ func executeStop(parent context.Context, secret *secreturl.SecretURL, opts stopO
 		}
 	}
 	fail := func(err error) stopResult {
-		out.Error = secret.ScrubError(err).Error()
+		out.Error = formatCLIErrorInline(secret, err)
 		stopProxy()
 		return out
 	}
@@ -180,12 +180,12 @@ func executeStop(parent context.Context, secret *secreturl.SecretURL, opts stopO
 func teardownJupyter(ctx context.Context, jc *jws.Client, secret *secreturl.SecretURL, out *stopResult) bool {
 	kernels, err := jc.ListKernels(ctx)
 	if err != nil {
-		out.Error = secret.ScrubError(err).Error()
+		out.Error = formatCLIErrorInline(secret, err)
 		return false
 	}
 	for _, k := range kernels {
 		if err := jc.DeleteKernel(ctx, k.ID); err != nil {
-			out.Error = secret.ScrubError(err).Error()
+			out.Error = formatCLIErrorInline(secret, err)
 			return false
 		}
 		out.KernelsDeleted++
@@ -201,7 +201,7 @@ func teardownJupyter(ctx context.Context, jc *jws.Client, secret *secreturl.Secr
 			out.ServerShutdown = true
 			return true
 		}
-		out.Error = secret.ScrubError(err).Error()
+		out.Error = formatCLIErrorInline(secret, err)
 		return false
 	}
 	out.KernelsRemaining = len(remaining)
@@ -222,7 +222,7 @@ func teardownJupyter(ctx context.Context, jc *jws.Client, secret *secreturl.Secr
 				return true
 			}
 		}
-		out.Error = secret.ScrubError(err).Error()
+		out.Error = formatCLIErrorInline(secret, err)
 		return false
 	}
 	out.ServerShutdown = true
@@ -276,13 +276,29 @@ func buildStopFlagSet() (*flag.FlagSet, stopFlags) {
 }
 
 func runStop(fullArgs, args []string) int {
+	const (
+		usage   = "kgrun stop [flags]"
+		summary = "Stop remote engine, local proxy, and Jupyter server"
+	)
 	fs, f := buildStopFlagSet()
-	helped, err := parseKgrunFlags(fs, args, "kgrun stop [flags]", "Stop remote engine, local proxy, and Jupyter server")
+	helped, err := parseKgrunFlags(fs, args, usage, summary)
 	if helped {
 		return 0
 	}
-	if err != nil || fs.NArg() > 0 || *f.timeout <= 0 || *f.vramTO <= 0 || *f.baseline < 0 {
-		return die(2, "usage: kgrun stop [--keep-proxy] [--keep-kernel] [--timeout 30s] [--vram-timeout 15s] [--vram-baseline-mib 256] [--allow-empty-vram] [--json]")
+	if err != nil {
+		return failCommandUsage(fs, usage, summary, err)
+	}
+	if fs.NArg() > 0 {
+		return failCommandUsage(fs, usage, summary, errors.New("unexpected positional arguments"))
+	}
+	if *f.timeout <= 0 {
+		return failCommandUsage(fs, usage, summary, errors.New("invalid --timeout: must be > 0"))
+	}
+	if *f.vramTO <= 0 {
+		return failCommandUsage(fs, usage, summary, errors.New("invalid --vram-timeout: must be > 0"))
+	}
+	if *f.baseline < 0 {
+		return failCommandUsage(fs, usage, summary, errors.New("invalid --vram-baseline-mib: must be >= 0"))
 	}
 	if code := requireJSONOnly(*f.asJSON); code != 0 {
 		return code
@@ -387,13 +403,20 @@ func runVerify(fullArgs, args []string) int {
 	if hasProfileFlag(args) {
 		return runQualifyProfile(args)
 	}
+	const (
+		usage   = "kgrun verify [flags]"
+		summary = "Run verification suite and collect qualification artifacts"
+	)
 	fs, f := buildVerifyFlagSet()
-	helped, err := parseKgrunFlags(fs, args, "kgrun verify [flags]", "Run verification suite and collect qualification artifacts")
+	helped, err := parseKgrunFlags(fs, args, usage, summary)
 	if helped {
 		return 0
 	}
-	if err != nil || fs.NArg() > 0 {
-		return die(2, "usage: kgrun verify [--suite id] [--model id] [--engine id] [--hardware id] [--configs-dir configs] [--nsys auto|on|off] [--dry-run] [--out dir] [--proxy-url http://127.0.0.1:18080] [--profile phase2|phase3] [--json]")
+	if err != nil {
+		return failCommandUsage(fs, usage, summary, err)
+	}
+	if fs.NArg() > 0 {
+		return failCommandUsage(fs, usage, summary, errors.New("unexpected positional arguments"))
 	}
 	if code := requireJSONOnly(*f.asJSON); code != 0 {
 		return code
@@ -436,14 +459,14 @@ func runVerify(fullArgs, args []string) int {
 	jc := jws.New(secret, hc)
 	kid, err := jc.EnsureKernel(ctx)
 	if err != nil {
-		return die(1, secret.ScrubError(err))
+		return die(1, scrubCLIError(secret, err))
 	}
 	res, err := qualify.Run(ctx, qualify.RunDeps{JWS: jc, KernelID: kid, HTTPClient: &http.Client{Timeout: 2 * time.Minute}}, opts)
 	if err != nil {
-		return die(1, secret.ScrubError(err))
+		return die(1, scrubCLIError(secret, err))
 	}
 	if err := writeJSON(res); err != nil {
-		return die(1, secret.ScrubError(err))
+		return die(1, scrubCLIError(secret, err))
 	}
 	if res.Workload == nil || !res.Workload.Gates.OverallPass {
 		return 1

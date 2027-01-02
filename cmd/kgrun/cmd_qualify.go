@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -15,7 +16,6 @@ import (
 // qualification profile, --dry-run validates config/oracle and emits
 // the receipt skeleton without spawning anything. Live runs delegate
 // backend execution to the staged on-VM `kgrun-vm qualify-vm`.
-const qualifyUsage = "usage: kgrun qualify [--profile phase2|phase3] [--dry-run] [--model id] [--mode full|cap] [--out path] [--obs-dir dir] [--vm-bin path]"
 
 type qualifyFlags struct {
 	profile, model, mode, out, obsDir, oracle, oracleDir, hwCfg *string
@@ -57,13 +57,20 @@ func buildQualifyFlagSet() (*flag.FlagSet, qualifyFlags) {
 }
 
 func runQualify(fullArgs, args []string) int {
+	const (
+		usage   = "kgrun qualify [flags]"
+		summary = "Run qualification profiles or verification suites"
+	)
 	fs, f := buildQualifyFlagSet()
-	helped, err := parseKgrunFlags(fs, args, "kgrun qualify [flags]", "Run qualification profiles or verification suites")
+	helped, err := parseKgrunFlags(fs, args, usage, summary)
 	if helped {
 		return 0
 	}
-	if err != nil || fs.NArg() > 0 {
-		return die(2, qualifyUsage)
+	if err != nil {
+		return failCommandUsage(fs, usage, summary, err)
+	}
+	if fs.NArg() > 0 {
+		return failCommandUsage(fs, usage, summary, errors.New("unexpected positional arguments"))
 	}
 	if *f.profile == "" {
 		return runVerify(fullArgs, args)
@@ -72,13 +79,20 @@ func runQualify(fullArgs, args []string) int {
 }
 
 func runQualifyProfile(args []string) int {
+	const (
+		usage   = "kgrun qualify [flags]"
+		summary = "Run qualification profiles or verification suites"
+	)
 	fs, f := buildQualifyFlagSet()
-	helped, err := parseKgrunFlags(fs, args, "kgrun qualify [flags]", "Run qualification profiles or verification suites")
+	helped, err := parseKgrunFlags(fs, args, usage, summary)
 	if helped {
 		return 0
 	}
-	if err != nil || fs.NArg() > 0 {
-		return die(2, qualifyUsage)
+	if err != nil {
+		return failCommandUsage(fs, usage, summary, err)
+	}
+	if fs.NArg() > 0 {
+		return failCommandUsage(fs, usage, summary, errors.New("unexpected positional arguments"))
 	}
 	return runQualifyWithFlags(f)
 }

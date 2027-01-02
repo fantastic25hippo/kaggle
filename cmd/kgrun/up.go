@@ -74,13 +74,20 @@ func clipIO(clearTool string) (string, string, bool, error) {
 }
 
 func runSaveURL(args []string) int {
+	const (
+		usage   = "kgrun save-url"
+		summary = "Save Kaggle proxy URL from stdin or clipboard to runtime file"
+	)
 	fs := buildSaveURLFlagSet()
-	helped, err := parseKgrunFlags(fs, args, "kgrun save-url", "Save Kaggle proxy URL from stdin or clipboard to runtime file")
+	helped, err := parseKgrunFlags(fs, args, usage, summary)
 	if helped {
 		return 0
 	}
-	if err != nil || fs.NArg() != 0 {
-		return die(2, "usage: kgrun save-url")
+	if err != nil {
+		return failCommandUsage(fs, usage, summary, err)
+	}
+	if fs.NArg() != 0 {
+		return failCommandUsage(fs, usage, summary, errors.New("unexpected positional arguments"))
 	}
 	urlPath := secreturl.RuntimeURLPath()
 	if urlPath == "" {
@@ -161,13 +168,17 @@ func populateModelLoadStats(ba *collect.BootArtifact, bundle *config.Bundle, mod
 }
 
 func runUp(args []string) int {
+	const (
+		usage   = "kgrun up [flags]"
+		summary = "Bootstrap remote engine and start local proxy"
+	)
 	fs, f := buildUpFlagSet()
-	helped, err := parseKgrunFlags(fs, args, "kgrun up [flags]", "Bootstrap remote engine and start local proxy")
+	helped, err := parseKgrunFlags(fs, args, usage, summary)
 	if helped {
 		return 0
 	}
 	if err != nil {
-		return die(2, err)
+		return failCommandUsage(fs, usage, summary, err)
 	}
 	if code := requireJSONOnly(*f.json); code != 0 {
 		return code
@@ -252,6 +263,9 @@ func runUp(args []string) int {
 	prog := newProgressReporter(os.Stderr, sec, "kgrun up")
 	fail := func(ev, launcher, msg string, e error) int {
 		flog.Error(ev, "event", ev, "listen", *listen, "model", modelVal, "launcher", launcher, "duration_ms", time.Since(started).Milliseconds(), "err", sec.ScrubError(e))
+		if errors.Is(e, jws.ErrSessionExpired) {
+			return die(1, scrubCLIError(sec, e))
+		}
 		return die(1, msg)
 	}
 	resp := upResponse{Listen: *listen}
