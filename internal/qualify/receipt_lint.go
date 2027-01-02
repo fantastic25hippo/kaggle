@@ -363,7 +363,7 @@ func CheckReceiptBytes(name string, raw []byte, strictAll bool, hw map[string]an
 		committedRaw, present := data["machine_predicate_evaluation"]
 		committed, isMap := committedRaw.(map[string]any)
 		if !present || !isMap {
-			errors = append(errors, fmt.Sprintf("%s: missing machine_predicate_evaluation (run verify_e2e.evaluate_receipt_ok)", name))
+			errors = append(errors, fmt.Sprintf("%s: missing machine_predicate_evaluation (run kgrun qualify / internal/qualify.MachinePredicateEvaluation)", name))
 		} else {
 			expMap := map[string]any{
 				"ok":             expected.OK,

@@ -19,7 +19,7 @@ func runQualifyProfile(args []string) int {
 	fs := flag.NewFlagSet("qualify", flag.ContinueOnError)
 	profile := fs.String("profile", "", "qualification profile (phase2|phase3)")
 	dryRun := fs.Bool("dry-run", false, "validate config/oracle and emit receipt without spawning")
-	model := fs.String("model", "nemochonk", "model arch or oracle model name")
+	model := fs.String("model", "", "model id, arch, or oracle model name (default: configs/defaults.json)")
 	mode := fs.String("mode", "full", "parity reference tier (full|cap)")
 	out := fs.String("out", "", "JSON receipt output path (default: <obs-dir>/receipt.json)")
 	obsDir := fs.String("obs-dir", "", "telemetry/receipt directory (default: temp dir)")
@@ -44,15 +44,23 @@ func runQualifyProfile(args []string) int {
 	_ = fs.String("proxy-url", "http://127.0.0.1:18080", "")
 	_ = fs.Bool("json", true, "")
 	if err := fs.Parse(args); err != nil || fs.NArg() > 0 {
-		return die(2, "usage: kgrun qualify --profile phase2|phase3 [--dry-run] [--model nemochonk|qwen36] [--mode full|cap] [--out path] [--obs-dir dir] [--vm-bin path]")
+		return die(2, "usage: kgrun qualify --profile phase2|phase3 [--dry-run] [--model id] [--mode full|cap] [--out path] [--obs-dir dir] [--vm-bin path]")
 	}
 	if *profile != "phase2" && *profile != "phase3" {
 		return die(2, "invalid --profile (expected phase2|phase3)")
 	}
+	resolvedModel := *model
+	if resolvedModel == "" {
+		var err error
+		resolvedModel, err = qualify.ResolveDefaultModel(*configsDir)
+		if err != nil {
+			return die(2, fmt.Sprintf("missing --model (and could not resolve default_model from %s/defaults.json: %v)", *configsDir, err))
+		}
+	}
 	opts := qualify.DefaultE2EOptions()
 	opts.PhaseProfile = *profile
 	opts.DryRun = *dryRun
-	opts.Model = *model
+	opts.Model = resolvedModel
 	opts.Mode = *mode
 	opts.Out = *out
 	opts.ObsDir = *obsDir

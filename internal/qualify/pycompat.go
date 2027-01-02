@@ -3,10 +3,13 @@ package qualify
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
 )
+
+func finiteVal(f float64) bool { return !math.IsNaN(f) && !math.IsInf(f, 0) }
 
 // pyTruthy mirrors Python truthiness for JSON-decoded values.
 func pyTruthy(v any) bool {

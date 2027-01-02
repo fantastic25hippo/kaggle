@@ -65,13 +65,13 @@ func TestExportPiProviderSynthetic(t *testing.T) {
 		"capabilities":  map[string]bool{"tensor_split": true, "spec_decode": false, "parallel_slots": true},
 	})
 	writeJSON(t, filepath.Join(dir, "suites", "suite-a.json"), map[string]any{
-		"schema_version":           2,
-		"id":                       "suite-a",
-		"fixture_id":               "fix-1",
-		"fixture_sha256":           nil,
-		"tool_call_max_tokens":     512,
-		"min_tool_parity":          "10/10",
-		"min_soak_turns":           20,
+		"schema_version":            2,
+		"id":                        "suite-a",
+		"fixture_id":                "fix-1",
+		"fixture_sha256":            nil,
+		"tool_call_max_tokens":      512,
+		"min_tool_parity":           "10/10",
+		"min_soak_turns":            20,
 		"experimental_vram_bar_mib": 13887,
 	})
 	mkModel := func(id, name, status string, ctx, maxTok int) map[string]any {

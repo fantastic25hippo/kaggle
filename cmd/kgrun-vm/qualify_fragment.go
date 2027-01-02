@@ -133,9 +133,8 @@ func vmNullableFloat(v any) any {
 
 type vmCompleter func(prompt string, nPredict int) (*completionResult, error)
 
-// vmRunParity mirrors internal/qualify.RunParity's output map:
-// greedy token-id exactness + chosen-logprob bound, fail-closed
-// when the baseline carries no expected logprobs.
+// vmRunParity evaluates greedy token-id exactness + chosen-logprob
+// bound, failing closed when the baseline carries no expected logprobs.
 func vmRunParity(mode string, prompts []map[string]any, complete vmCompleter) map[string]any {
 	limit := 0.02
 	if mode != "full" {
