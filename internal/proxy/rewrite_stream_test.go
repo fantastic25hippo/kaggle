@@ -46,7 +46,7 @@ func TestRewriteStreamingNonStreamingAndNestedPreservation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	t.Run("streaming_chat_rewrites_stream_strips_stream_options_and_preserves_nested_messages", func(t *testing.T) {
+	t.Run("streaming_chat_preserves_stream_and_stream_options_and_nested_messages", func(t *testing.T) {
 		nestedMessages := `[{"role":"system","content":"You are helpful."},{"role":"user","content":"Check big int and unicode: 日本語 🚀","metadata":{"seq":1,"nested":[1,2,3],"flag":true}},{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{\"id\":9007199254740993}"}}]}]`
 		nestedTools := `[{"type":"function","function":{"name":"lookup","parameters":{"type":"object","properties":{"id":{"type":"integer"}}}}}]`
 		payload := fmt.Sprintf(`{"model":"alias-a","stream":true,"stream_options":{"include_usage":true},"id_slot":4,"tools":%s,"messages":%s}`, nestedTools, nestedMessages)
@@ -73,11 +73,11 @@ func TestRewriteStreamingNonStreamingAndNestedPreservation(t *testing.T) {
 		if string(got["cache_prompt"]) != "true" {
 			t.Fatalf("expected cache_prompt true, got %s", got["cache_prompt"])
 		}
-		if string(got["stream"]) != "false" {
-			t.Fatalf("expected stream false upstream, got %s", got["stream"])
+		if string(got["stream"]) != "true" {
+			t.Fatalf("expected stream true upstream, got %s", got["stream"])
 		}
-		if _, has := got["stream_options"]; has {
-			t.Fatalf("expected stream_options deleted upstream, got %s", got["stream_options"])
+		if string(got["stream_options"]) != `{"include_usage":true}` {
+			t.Fatalf("expected stream_options preserved upstream, got %s", got["stream_options"])
 		}
 		if string(got["id_slot"]) != "4" {
 			t.Fatalf("expected id_slot 4 preserved, got %s", got["id_slot"])
@@ -241,6 +241,60 @@ func (t noopUpstreamTransport) RoundTrip(req *http.Request) (*http.Response, err
 	}, nil
 }
 
+type sizedResponseTransport struct {
+	jsonResp []byte
+	sseResp  []byte
+}
+
+func (t sizedResponseTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	body, _ := io.ReadAll(req.Body)
+	_ = req.Body.Close()
+	if bytes.Contains(body, []byte(`"stream":true`)) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			Body:       io.NopCloser(bytes.NewReader(t.sseResp)),
+			Request:    req,
+		}, nil
+	}
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(bytes.NewReader(t.jsonResp)),
+		Request:    req,
+	}, nil
+}
+
+func buildJSONCompletionResponse(targetBytes int) []byte {
+	const prefix = `{"id":"chatcmpl-bench","object":"chat.completion","created":1700000000,"model":"mapped-a","choices":[{"index":0,"message":{"role":"assistant","content":"`
+	const suffix = `"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":1000,"total_tokens":1010}}`
+	pad := targetBytes - len(prefix) - len(suffix)
+	if pad < 0 {
+		pad = 0
+	}
+	var buf bytes.Buffer
+	buf.Grow(len(prefix) + pad + len(suffix))
+	buf.WriteString(prefix)
+	buf.Write(bytes.Repeat([]byte("a"), pad))
+	buf.WriteString(suffix)
+	return buf.Bytes()
+}
+
+func buildSSECompletionResponse(targetBytes int) []byte {
+	const framePrefix = `data: {"id":"chatcmpl-bench","object":"chat.completion.chunk","created":1700000000,"model":"mapped-a","choices":[{"index":0,"delta":{"content":"`
+	const frameSuffix = `"},"finish_reason":null}]}` + "\n\n"
+	const doneFrame = "data: [DONE]\n\n"
+	chunkText := strings.Repeat("a", 512)
+	frame := framePrefix + chunkText + frameSuffix
+	var buf bytes.Buffer
+	buf.Grow(targetBytes + len(frame))
+	for buf.Len()+len(doneFrame) < targetBytes {
+		buf.WriteString(frame)
+	}
+	buf.WriteString(doneFrame)
+	return buf.Bytes()
+}
+
 func TestMetricProxyRequestOverhead(t *testing.T) {
 	const payloadSize = 504075
 	payload := buildStreamingChatPayload(payloadSize)
@@ -330,6 +384,56 @@ func BenchmarkServeHTTP(b *testing.B) {
 				req := jsonPostReq("/v1/chat/completions", bytes.NewReader(payload))
 				rec := httptest.NewRecorder()
 				h.ServeHTTP(rec, req)
+				if rec.Code != http.StatusOK {
+					b.Fatalf("unexpected status %d", rec.Code)
+				}
+			}
+		})
+	}
+
+	smallStreamReq := []byte(`{"model":"served-default","cache_prompt":true,"stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+	smallNonStreamReq := []byte(`{"model":"served-default","cache_prompt":true,"stream":false,"messages":[{"role":"user","content":"hi"}]}`)
+	for _, tc := range []struct {
+		name   string
+		size   int
+		stream bool
+	}{
+		{"1MB_streaming_response", 1 << 20, true},
+		{"8MB_streaming_response", 8 << 20, true},
+		{"1MB_non_streaming_response", 1 << 20, false},
+		{"8MB_non_streaming_response", 8 << 20, false},
+	} {
+		jsonResp := buildJSONCompletionResponse(tc.size)
+		sseResp := buildSSECompletionResponse(tc.size)
+		sizedClient := &http.Client{
+			Transport: sizedResponseTransport{
+				jsonResp: jsonResp,
+				sseResp:  sseResp,
+			},
+		}
+		sizedH, err := proxy.New(proxy.Config{
+			Secret:                   sec,
+			Client:                   sizedClient,
+			Logger:                   slog.New(slog.NewTextHandler(io.Discard, nil)),
+			KeepAliveCommentInterval: time.Second,
+			ServedModelID:            "served-default",
+			ModelAliasMap:            map[string]string{"alias-a": "mapped-a"},
+		})
+		if err != nil {
+			b.Fatal(err)
+		}
+		reqPayload := smallNonStreamReq
+		if tc.stream {
+			reqPayload = smallStreamReq
+		}
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(tc.size))
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				req := jsonPostReq("/v1/chat/completions", bytes.NewReader(reqPayload))
+				rec := httptest.NewRecorder()
+				sizedH.ServeHTTP(rec, req)
 				if rec.Code != http.StatusOK {
 					b.Fatalf("unexpected status %d", rec.Code)
 				}

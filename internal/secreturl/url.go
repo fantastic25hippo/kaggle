@@ -2,6 +2,7 @@ package secreturl
 
 import (
 	"bufio"
+	"bytes"
 	"cmp"
 	"context"
 	"errors"
@@ -30,16 +31,19 @@ const (
 )
 
 var (
-	jwePathRe    = regexp.MustCompile(`/k/[^/\s"'?#]+/[^/\s"'?#]+`)
-	badArgRe     = regexp.MustCompile(`://|/k/|/proxy|kaggle\.net|kaggle\.com|` + EnvVar + `|(?:^|[^a-zA-Z0-9])--?url|--jupyter-url|--token|-token`)
-	badExecArgRe = regexp.MustCompile(`/k/|/proxy|kaggle\.net|kaggle\.com|` + EnvVar + `|(?:^|[^a-zA-Z0-9])--?url|--jupyter-url|--token|-token`)
+	jwePathRe     = regexp.MustCompile(`/k/[^/\s"'?#]+/[^/\s"'?#]+`)
+	badArgRe      = regexp.MustCompile(`://|/k/|/proxy|kaggle\.net|kaggle\.com|` + EnvVar + `|(?:^|[^a-zA-Z0-9])--?url|--jupyter-url|--token|-token`)
+	badExecArgRe  = regexp.MustCompile(`/k/|/proxy|kaggle\.net|kaggle\.com|` + EnvVar + `|(?:^|[^a-zA-Z0-9])--?url|--jupyter-url|--token|-token`)
+	redactedBytes = []byte(Redacted)
+	slashKBytes   = []byte("/k/")
 )
 
 type SecretURL struct {
-	base, jwe, path string
-	replacer        *strings.Replacer
-	baseHasJWE      bool
-	parsed          url.URL
+	base, jwe, path    string
+	baseB, jweB, pathB []byte
+	replacer           *strings.Replacer
+	baseHasJWE         bool
+	parsed             url.URL
 }
 type scrubbedErr struct {
 	msg   string
@@ -70,6 +74,9 @@ func Parse(raw string) (*SecretURL, error) {
 		base:       cleaned,
 		jwe:        p[2],
 		path:       u.Path,
+		baseB:      []byte(cleaned),
+		jweB:       []byte(p[2]),
+		pathB:      []byte(u.Path),
 		replacer:   strings.NewReplacer(cleaned, Redacted, p[2], Redacted, u.Path, Redacted),
 		baseHasJWE: strings.Contains(cleaned, p[2]),
 		parsed:     *u,
@@ -368,6 +375,16 @@ func ScrubJWEPath(s string) string {
 	return jwePathRe.ReplaceAllString(s, Redacted)
 }
 
+// ScrubJWEPathBytes redacts Kaggle /k/<id>/<jwe> path segments in b without
+// converting b to a string. When no /k/ prefix is present, b is returned
+// untouched with zero allocations.
+func ScrubJWEPathBytes(b []byte) []byte {
+	if !bytes.Contains(b, slashKBytes) {
+		return b
+	}
+	return jwePathRe.ReplaceAll(b, redactedBytes)
+}
+
 func (u *SecretURL) Scrub(s string) string {
 	if s == "" {
 		return ""
@@ -376,6 +393,28 @@ func (u *SecretURL) Scrub(s string) string {
 		s = u.replacer.Replace(s)
 	}
 	return ScrubJWEPath(s)
+}
+
+// ScrubBytes redacts the secret URL, path, bare JWE token, and any foreign
+// /k/<id>/<jwe> paths directly on a byte slice without allocating a string copy.
+// On clean inputs (no secret patterns present), it returns b untouched with
+// zero allocations.
+func (u *SecretURL) ScrubBytes(b []byte) []byte {
+	if len(b) == 0 {
+		return b
+	}
+	if u != nil && len(u.jweB) > 0 && (bytes.Contains(b, u.jweB) || (!u.baseHasJWE && len(u.baseB) > 0 && bytes.Contains(b, u.baseB))) {
+		if len(u.baseB) > 0 && bytes.Contains(b, u.baseB) {
+			b = bytes.ReplaceAll(b, u.baseB, redactedBytes)
+		}
+		if len(u.pathB) > 0 && bytes.Contains(b, u.pathB) {
+			b = bytes.ReplaceAll(b, u.pathB, redactedBytes)
+		}
+		if bytes.Contains(b, u.jweB) {
+			b = bytes.ReplaceAll(b, u.jweB, redactedBytes)
+		}
+	}
+	return ScrubJWEPathBytes(b)
 }
 func (u *SecretURL) ScrubError(err error) error {
 	if err == nil {

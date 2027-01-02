@@ -114,11 +114,11 @@ func TestSyntheticSSEPathB(t *testing.T) {
 	if gotAuth != "" || gotUA != secreturl.UserAgent || gotAccept != "text/event-stream" || gotCT != "application/json" {
 		t.Fatalf("bad forwarded headers: auth=%q ua=%q accept=%q ct=%q", gotAuth, gotUA, gotAccept, gotCT)
 	}
-	if gotBody["stream"] != false {
-		t.Fatalf("expected stream=false upstream, got %v", gotBody["stream"])
+	if gotBody["stream"] != true {
+		t.Fatalf("expected stream=true upstream, got %v", gotBody["stream"])
 	}
-	if _, has := gotBody["stream_options"]; has {
-		t.Fatalf("expected stream_options stripped upstream")
+	if _, has := gotBody["stream_options"]; !has {
+		t.Fatalf("expected stream_options preserved upstream")
 	}
 
 	raw := rec.Body.String()
