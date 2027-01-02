@@ -50,6 +50,8 @@ type VerifyResult struct {
 	Workload *WorkloadArtifact     `json:"workload"`
 }
 
+var collectGPUFn = collect.CollectGPU
+
 // Run executes the verification suite in dry-run (0 GPU/network spend) or live mode.
 func Run(ctx context.Context, deps RunDeps, opts RunOptions) (*VerifyResult, error) {
 	bundle, err := config.Load(cmp.Or(opts.ConfigsDir, "configs"), config.LoadOptions{})
@@ -122,12 +124,16 @@ func Run(ctx context.Context, deps RunDeps, opts RunOptions) (*VerifyResult, err
 	}
 
 	// 1. Collect GPU/host telemetry via JWS.
-	var gpuArt *collect.GPUArtifact
-	if art, gerr := collect.CollectGPU(ctx, deps.JWS, deps.KernelID, collect.GPUCollectOptions{
+	gpuArt, gerr := collectGPUFn(ctx, deps.JWS, deps.KernelID, collect.GPUCollectOptions{
 		RunID: runID, PlanSHA256: planSHA, DmonLogPath: "/tmp/kgrun/state/dmon.log",
-	}); gerr == nil && art != nil {
-		gpuArt, res.GPU = art, art
+	})
+	if gerr != nil {
+		return nil, fmt.Errorf("collect GPU telemetry: %w", gerr)
 	}
+	if gpuArt == nil {
+		return nil, fmt.Errorf("collect GPU telemetry: nil artifact")
+	}
+	res.GPU = gpuArt
 
 	// 1b. Assemble live boot artifact from remote state when a model plan is effective.
 	effectiveModelID := opts.ModelID
@@ -201,6 +207,8 @@ func Run(ctx context.Context, deps RunDeps, opts RunOptions) (*VerifyResult, err
 		DecodeSMI   string         `json:"decode_smi"`
 		Tools       []ToolResponse `json:"tools"`
 		SoakOK      int            `json:"soak_ok"`
+		SoakOOM     int            `json:"soak_oom"`
+		SoakHang    int            `json:"soak_hang"`
 		SoakHTTPErr int            `json:"soak_http_err"`
 		SoakTimeout int            `json:"soak_timeout"`
 	}
@@ -251,7 +259,14 @@ func Run(ctx context.Context, deps RunDeps, opts RunOptions) (*VerifyResult, err
 	p := &res.Workload.Gates.ToolCallParity
 	p.Passed, p.Total, p.SchemaFailures, p.ArgFailures, p.FinishReasonFailures, p.Failures = ev.Passed, ev.Total, ev.SchemaFailures, ev.ArgFailures, ev.FinishReasonFailures, ev.Failures
 	soak := &res.Workload.Gates.MultiTurnSoak
-	soak.Passed, soak.Target, soak.StderrSink, soak.HTTPErrors, soak.TimeoutCount = bench.SoakOK, len(fx.SoakTurns), config.StderrFile, bench.SoakHTTPErr, bench.SoakTimeout
+	oomCount := bench.SoakOOM
+	if res.GPU != nil {
+		if cgOOM := int(res.GPU.Host.CgroupMemoryEvents["oom_kill"]); cgOOM > oomCount {
+			oomCount = cgOOM
+		}
+	}
+	soak.Passed, soak.Target, soak.StderrSink = bench.SoakOK, len(fx.SoakTurns), config.StderrFile
+	soak.OOMCount, soak.HangCount, soak.HTTPErrors, soak.TimeoutCount = oomCount, bench.SoakHang, bench.SoakHTTPErr, bench.SoakTimeout
 
 	if nsysMode := strings.ToLower(strings.TrimSpace(opts.NsysMode)); nsysMode == "on" || nsysMode == "auto" {
 		collectRemoteNsys(ctx, deps.JWS, deps.KernelID, res.Workload, 32)
@@ -341,12 +356,71 @@ func runProxyE2E(ctx context.Context, hc *http.Client, baseURL string, localhost
 			return 0, false
 		}
 		defer resp.Body.Close()
-		_, _ = io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		return float64(time.Since(t0).Milliseconds()), resp.StatusCode == http.StatusOK
+		raw, rerr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		elapsed := float64(time.Since(t0).Milliseconds())
+		if rerr != nil || resp.StatusCode != http.StatusOK {
+			return elapsed, false
+		}
+		return elapsed, validProxyChatResponse(raw)
 	}
 	coldMS, ok1 := call()
 	warmMS, ok2 := call()
 	return PiE2EGate{OK: ok1 && ok2, ColdMS: coldMS, WarmMS: warmMS, ProxyTTFTDeltaMS: round2(warmMS - localhostTTFTMS), ToolCallsOK: ok1 && ok2}
+}
+
+func validProxyChatResponse(raw []byte) bool {
+	if validProxyChatChunk(raw) {
+		return true
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if data == "" || data == "[DONE]" {
+			continue
+		}
+		if validProxyChatChunk([]byte(data)) {
+			return true
+		}
+	}
+	return false
+}
+
+func validProxyChatChunk(raw []byte) bool {
+	type toolCall struct {
+		Function struct {
+			Name      string `json:"name"`
+			Arguments string `json:"arguments"`
+		} `json:"function"`
+	}
+	type msgShape struct {
+		Content   string     `json:"content"`
+		ToolCalls []toolCall `json:"tool_calls"`
+	}
+	var parsed struct {
+		Choices []struct {
+			Message msgShape `json:"message"`
+			Delta   msgShape `json:"delta"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil || len(parsed.Choices) == 0 {
+		return false
+	}
+	for _, ch := range parsed.Choices {
+		for _, m := range []msgShape{ch.Message, ch.Delta} {
+			if strings.TrimSpace(m.Content) != "" {
+				return true
+			}
+			for _, tc := range m.ToolCalls {
+				if strings.TrimSpace(tc.Function.Name) != "" {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func writeArtifacts(outDir string, res *VerifyResult) error {

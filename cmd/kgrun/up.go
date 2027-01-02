@@ -8,6 +8,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -156,6 +157,7 @@ func populateModelLoadStats(ba *collect.BootArtifact, bundle *config.Bundle, mod
 
 func runUp(args []string) int {
 	fs := flag.NewFlagSet("up", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
 	listen, configsDir := fs.String("listen", "127.0.0.1:18080", "loopback listen address"), fs.String("configs-dir", "configs", "path to configs directory")
 	logPath, pidPath := fs.String("log", defaultRuntimeFile("kgrun.log", "/tmp/kgrun.log"), "local proxy log path"), fs.String("pidfile", defaultRuntimeFile("kgrun.pid", "/tmp/kgrun.pid"), "local proxy pidfile path")
 	fromClip, skipBoot := fs.Bool("from-clipboard", false, "read Kaggle URL from clipboard"), fs.Bool("skip-bootstrap", false, "skip remote probe/bootstrap")
@@ -167,8 +169,22 @@ func runUp(args []string) int {
 	force, reconf := fs.Bool("force", false, "force restart even if plan_sha256 matches"), fs.Bool("reconfigure", false, "legacy alias for --force")
 	collectGPU, saveStderr := fs.Bool("collect-gpu", false, "collect remote GPU/host telemetry during up"), fs.Bool("save-stderr", false, "fetch engine stderr snippet even on clean READY")
 	_ = fs.Bool("json", true, "output JSON")
-	if fs.Parse(args) != nil || fs.NArg() > 0 || secreturl.ValidateLoopbackListen(*listen) != nil || !validUp(*model, *ctxSize, *kvType, *skipBoot, *reconf || *force) {
-		return die(2, "invalid flags or arguments")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			fs.SetOutput(os.Stderr)
+			fs.Usage()
+			return 0
+		}
+		return die(2, err)
+	}
+	if fs.NArg() > 0 {
+		return die(2, "unexpected positional arguments")
+	}
+	if err := secreturl.ValidateLoopbackListen(*listen); err != nil {
+		return die(2, err)
+	}
+	if err := validateUpFlags(*model, *ctxSize, *kvType, *skipBoot, *reconf || *force); err != nil {
+		return die(2, err)
 	}
 	var clipTool string
 	var clipFn func() (*secreturl.SecretURL, error)
@@ -439,8 +455,20 @@ func buildServeArgs(listen, servedModelID string, aliases map[string]string) []s
 	return args
 }
 
-func validUp(model string, ctxSize int, kvType string, skipBoot, reconf bool) bool {
-	return (model == "" || strings.IndexFunc(model, func(r rune) bool {
+func validateUpFlags(model string, ctxSize int, kvType string, skipBoot, reconf bool) error {
+	if model != "" && strings.IndexFunc(model, func(r rune) bool {
 		return !strings.ContainsRune("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-", r)
-	}) < 0) && !(ctxSize < 0 || ctxSize > 0 && ctxSize < 512) && !(kvType != "" && kvType != "f16") && !(skipBoot && (reconf || model != "" || ctxSize > 0 || kvType != ""))
+	}) >= 0 {
+		return errors.New("invalid --model: must contain only [A-Za-z0-9._-]")
+	}
+	if ctxSize < 0 || (ctxSize > 0 && ctxSize < 512) {
+		return errors.New("invalid --ctx: must be 0 or >= 512")
+	}
+	if kvType != "" && kvType != "f16" {
+		return errors.New("invalid --kv-type: only f16 is supported")
+	}
+	if skipBoot && (reconf || model != "" || ctxSize > 0 || kvType != "") {
+		return errors.New("--skip-bootstrap cannot be combined with --model, --ctx, --kv-type, --force, or --reconfigure")
+	}
+	return nil
 }

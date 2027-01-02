@@ -357,6 +357,17 @@ func (u *SecretURL) NewRequest(ctx context.Context, method, relPath, rawQuery st
 	}
 	return req, u.ScrubError(err)
 }
+
+// ScrubJWEPath redacts Kaggle /k/<id>/<jwe> path segments in s. It is the
+// single shared JWE-path scrubber reused by secreturl.Scrub, the CLI log
+// scrubber, runlog persistence, and collect boot artifacts.
+func ScrubJWEPath(s string) string {
+	if !strings.Contains(s, "/k/") {
+		return s
+	}
+	return jwePathRe.ReplaceAllString(s, Redacted)
+}
+
 func (u *SecretURL) Scrub(s string) string {
 	if s == "" {
 		return ""
@@ -364,10 +375,7 @@ func (u *SecretURL) Scrub(s string) string {
 	if u.replacer != nil && (strings.Contains(s, u.jwe) || (!u.baseHasJWE && strings.Contains(s, u.base))) {
 		s = u.replacer.Replace(s)
 	}
-	if strings.Contains(s, "/k/") {
-		s = jwePathRe.ReplaceAllString(s, Redacted)
-	}
-	return s
+	return ScrubJWEPath(s)
 }
 func (u *SecretURL) ScrubError(err error) error {
 	if err == nil {

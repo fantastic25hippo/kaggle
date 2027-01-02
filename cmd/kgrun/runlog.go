@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 	"syscall"
@@ -18,8 +17,6 @@ import (
 )
 
 const maxSavedRuns = 20
-
-var runLogJWERe = regexp.MustCompile(`/k/[^/\s"'?#]+/[^/\s"'?#]+`)
 
 type upTimingsMS struct {
 	EnsureKernelMS    int64 `json:"ensure_kernel_ms"`
@@ -151,7 +148,7 @@ func saveRunArtifacts(runsDir, runID string, sec *secreturl.SecretURL, resp upRe
 		if sec != nil {
 			return sec.Scrub(s)
 		}
-		return runLogJWERe.ReplaceAllString(s, secreturl.Redacted)
+		return secreturl.ScrubJWEPath(s)
 	}
 
 	rawJSON, err := json.MarshalIndent(resp, "", "  ")
