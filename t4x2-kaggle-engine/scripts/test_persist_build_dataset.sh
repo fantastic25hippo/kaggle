@@ -266,7 +266,31 @@ SHA256SUMS.txt  99" \
     run_case "special_dir" 2>&1
 )" || RC=$?
 [ "$RC" -eq 0 ] || fail "special_dir: expected exit 0, got $RC (out=$OUT)"
-tar -tzf "$TMP_ROOT/stage-special_dir/${SLUG}.tar.gz" | grep -qx "bin/llama-server" || fail "special_dir: archive missing bin/llama-server"
+ARCHIVE_LISTING="$(tar -tzf "$TMP_ROOT/stage-special_dir/${SLUG}.tar.gz")"
+grep -qx "bin/llama-server" <<< "$ARCHIVE_LISTING" || fail "special_dir: archive missing bin/llama-server"
 grep -Fq "\"id\": \"$DATASET\"" "$TMP_ROOT/stage-special_dir/dataset-metadata.json" || fail "special_dir: dataset-metadata.json missing id"
 
-echo "test_persist_build_dataset: PASS (9/9 cases)"
+# Case 10: Large archive listing exceeding the pipe buffer must not fail with SIGPIPE under set -euo pipefail.
+LARGE_BUILD_DIR="$TMP_ROOT/build-large"
+mkdir -p "$LARGE_BUILD_DIR/bin" "$LARGE_BUILD_DIR/CMakeFiles"
+printf '#!/usr/bin/env bash\necho ok\n' > "$LARGE_BUILD_DIR/bin/llama-server"
+chmod +x "$LARGE_BUILD_DIR/bin/llama-server"
+touch "$LARGE_BUILD_DIR"/z_sigpipe_padding_file_{0001..3000}.o
+OUT=""
+RC=0
+OUT="$(
+    BUILD_DIR="$LARGE_BUILD_DIR" \
+    KAGGLE_STUB_INITIAL_STATUS_OUT="404 - Not Found" \
+    KAGGLE_STUB_INITIAL_STATUS_RC=1 \
+    KAGGLE_STUB_POLL_OUT="ready" \
+    KAGGLE_STUB_FILES_OUT="${SLUG}.tar.gz  1234
+SHA256SUMS.txt  99" \
+    KAGGLE_STUB_META_JSON='{"id":"'"$DATASET"'","isPrivate":true}' \
+    run_case "large_archive" 2>&1
+)" || RC=$?
+[ "$RC" -eq 0 ] || fail "large_archive: expected exit 0, got $RC (out=$OUT)"
+ARCHIVE_LISTING="$(tar -tzf "$TMP_ROOT/stage-large_archive/${SLUG}.tar.gz")"
+grep -qx "bin/llama-server" <<< "$ARCHIVE_LISTING" || fail "large_archive: archive missing bin/llama-server"
+grep -qx "z_sigpipe_padding_file_3000.o" <<< "$ARCHIVE_LISTING" || fail "large_archive: archive missing trailing padding entry"
+
+echo "test_persist_build_dataset: PASS (10/10 cases)"
