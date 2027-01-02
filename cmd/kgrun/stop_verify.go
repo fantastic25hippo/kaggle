@@ -253,19 +253,40 @@ func isShutdownDrop(err error) bool {
 		strings.Contains(msg, "connection refused") || strings.Contains(msg, "broken pipe")
 }
 
-func runStop(fullArgs, args []string) int {
+type stopFlags struct {
+	keepProxy, keepKernel, allowEmptyVRAM, asJSON *bool
+	timeout, vramTO                               *time.Duration
+	baseline                                      *int
+	pidPath                                       *string
+}
+
+func buildStopFlagSet() (*flag.FlagSet, stopFlags) {
 	fs := flag.NewFlagSet("stop", flag.ContinueOnError)
-	keepProxy := fs.Bool("keep-proxy", false, "keep local proxy running")
-	keepKernel := fs.Bool("keep-kernel", false, "keep Kaggle Jupyter kernel and server running")
-	timeout := fs.Duration("timeout", stopHardTimeoutCap, "overall stop timeout (capped at 30s)")
-	vramTO := fs.Duration("vram-timeout", 15*time.Second, "timeout waiting for VRAM baseline")
-	baseline := fs.Int("vram-baseline-mib", 256, "per-GPU VRAM baseline MiB")
-	pidPath := fs.String("pidfile", defaultRuntimeFile("kgrun.pid", "/tmp/kgrun.pid"), "local proxy pidfile")
-	allowEmptyVRAM := fs.Bool("allow-empty-vram", false, "allow empty nvidia-smi output (CPU/mock runs)")
-	_ = fs.Bool("json", true, "output JSON")
-	if err := fs.Parse(args); err != nil || fs.NArg() > 0 || *timeout <= 0 || *vramTO <= 0 || *baseline < 0 {
+	return fs, stopFlags{
+		keepProxy:      fs.Bool("keep-proxy", false, "keep local proxy running"),
+		keepKernel:     fs.Bool("keep-kernel", false, "keep Kaggle Jupyter kernel and server running"),
+		timeout:        fs.Duration("timeout", stopHardTimeoutCap, "overall stop timeout (capped at 30s)"),
+		vramTO:         fs.Duration("vram-timeout", 15*time.Second, "timeout waiting for VRAM baseline"),
+		baseline:       fs.Int("vram-baseline-mib", 256, "per-GPU VRAM baseline MiB"),
+		pidPath:        fs.String("pidfile", defaultRuntimeFile("kgrun.pid", "/tmp/kgrun.pid"), "local proxy pidfile"),
+		allowEmptyVRAM: fs.Bool("allow-empty-vram", false, "allow empty nvidia-smi output (CPU/mock runs)"),
+		asJSON:         fs.Bool("json", true, jsonOnlyFlagUsage),
+	}
+}
+
+func runStop(fullArgs, args []string) int {
+	fs, f := buildStopFlagSet()
+	helped, err := parseKgrunFlags(fs, args, "kgrun stop [flags]", "Stop remote engine, local proxy, and Jupyter server")
+	if helped {
+		return 0
+	}
+	if err != nil || fs.NArg() > 0 || *f.timeout <= 0 || *f.vramTO <= 0 || *f.baseline < 0 {
 		return die(2, "usage: kgrun stop [--keep-proxy] [--keep-kernel] [--timeout 30s] [--vram-timeout 15s] [--vram-baseline-mib 256] [--allow-empty-vram] [--json]")
 	}
+	if code := requireJSONOnly(*f.asJSON); code != 0 {
+		return code
+	}
+	keepProxy, keepKernel, timeout, vramTO, baseline, pidPath, allowEmptyVRAM := f.keepProxy, f.keepKernel, f.timeout, f.vramTO, f.baseline, f.pidPath, f.allowEmptyVRAM
 	*timeout = min(*timeout, stopHardTimeoutCap)
 	*vramTO = min(*vramTO, *timeout)
 	secret, err := secreturl.Resolve(secreturl.ResolveOptions{Args: fullArgs})
@@ -338,26 +359,46 @@ func hasProfileFlag(args []string) bool {
 	return false
 }
 
+type verifyFlags struct {
+	suiteID, modelID, engineID, hwID, configsDir, nsysMode, outDir, proxyURL, vmBin, profile *string
+	dryRun, asJSON                                                                           *bool
+}
+
+func buildVerifyFlagSet() (*flag.FlagSet, verifyFlags) {
+	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
+	return fs, verifyFlags{
+		suiteID:    fs.String("suite", "", "verification suite id (defaults to configs/defaults.json)"),
+		modelID:    fs.String("model", "", "model cartridge id"),
+		engineID:   fs.String("engine", "", "engine config id"),
+		hwID:       fs.String("hardware", "", "hardware config id"),
+		configsDir: fs.String("configs-dir", "configs", "path to configs directory"),
+		nsysMode:   fs.String("nsys", "auto", "nsys profiling mode (auto|on|off)"),
+		dryRun:     fs.Bool("dry-run", false, "validate configs and fixture with zero GPU/network spend"),
+		outDir:     fs.String("out", "", "directory to write boot.json, gpu.json, workload.json"),
+		proxyURL:   fs.String("proxy-url", "http://127.0.0.1:18080", "loopback proxy base URL for Pi E2E"),
+		vmBin:      fs.String("vm-bin", "", "remote staged kgrun-vm path for bench-suite (empty discovers /tmp/kgrun/bin/kgrun-vm-*)"),
+		profile:    fs.String("profile", "", "9-clause qualification profile (phase2|phase3); delegates to cmd_qualify laptop orchestrator"),
+		asJSON:     fs.Bool("json", true, jsonOnlyFlagUsage),
+	}
+}
+
 func runVerify(fullArgs, args []string) int {
 	if hasProfileFlag(args) {
 		return runQualifyProfile(args)
 	}
-	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
-	suiteID := fs.String("suite", "", "verification suite id (defaults to configs/defaults.json)")
-	modelID := fs.String("model", "", "model cartridge id")
-	engineID := fs.String("engine", "", "engine config id")
-	hwID := fs.String("hardware", "", "hardware config id")
-	configsDir := fs.String("configs-dir", "configs", "path to configs directory")
-	nsysMode := fs.String("nsys", "auto", "nsys profiling mode (auto|on|off)")
-	dryRun := fs.Bool("dry-run", false, "validate configs and fixture with zero GPU/network spend")
-	outDir := fs.String("out", "", "directory to write boot.json, gpu.json, workload.json")
-	proxyURL := fs.String("proxy-url", "http://127.0.0.1:18080", "loopback proxy base URL for Pi E2E")
-	vmBin := fs.String("vm-bin", "", "remote staged kgrun-vm path for bench-suite (empty discovers /tmp/kgrun/bin/kgrun-vm-*)")
-	profile := fs.String("profile", "", "9-clause qualification profile (phase2|phase3); delegates to cmd_qualify laptop orchestrator")
-	_ = fs.Bool("json", true, "output JSON")
-	if err := fs.Parse(args); err != nil || fs.NArg() > 0 {
+	fs, f := buildVerifyFlagSet()
+	helped, err := parseKgrunFlags(fs, args, "kgrun verify [flags]", "Run verification suite and collect qualification artifacts")
+	if helped {
+		return 0
+	}
+	if err != nil || fs.NArg() > 0 {
 		return die(2, "usage: kgrun verify [--suite id] [--model id] [--engine id] [--hardware id] [--configs-dir configs] [--nsys auto|on|off] [--dry-run] [--out dir] [--proxy-url http://127.0.0.1:18080] [--profile phase2|phase3] [--json]")
 	}
+	if code := requireJSONOnly(*f.asJSON); code != 0 {
+		return code
+	}
+	suiteID, modelID, engineID, hwID, configsDir := f.suiteID, f.modelID, f.engineID, f.hwID, f.configsDir
+	nsysMode, dryRun, outDir, proxyURL, vmBin, profile := f.nsysMode, f.dryRun, f.outDir, f.proxyURL, f.vmBin, f.profile
 	if err := validateLoopbackURL(*proxyURL); err != nil {
 		return die(2, err)
 	}

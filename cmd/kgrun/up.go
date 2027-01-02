@@ -6,9 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"os"
@@ -76,7 +74,12 @@ func clipIO(clearTool string) (string, string, bool, error) {
 }
 
 func runSaveURL(args []string) int {
-	if len(args) != 0 {
+	fs := buildSaveURLFlagSet()
+	helped, err := parseKgrunFlags(fs, args, "kgrun save-url", "Save Kaggle proxy URL from stdin or clipboard to runtime file")
+	if helped {
+		return 0
+	}
+	if err != nil || fs.NArg() != 0 {
 		return die(2, "usage: kgrun save-url")
 	}
 	urlPath := secreturl.RuntimeURLPath()
@@ -157,27 +160,22 @@ func populateModelLoadStats(ba *collect.BootArtifact, bundle *config.Bundle, mod
 }
 
 func runUp(args []string) int {
-	fs := flag.NewFlagSet("up", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	listen, configsDir := fs.String("listen", "127.0.0.1:18080", "loopback listen address"), fs.String("configs-dir", "configs", "path to configs directory")
-	logPath, pidPath := fs.String("log", defaultRuntimeFile("kgrun.log", "/tmp/kgrun.log"), "local proxy log path"), fs.String("pidfile", defaultRuntimeFile("kgrun.pid", "/tmp/kgrun.pid"), "local proxy pidfile path")
-	fromClip, skipBoot := fs.Bool("from-clipboard", false, "read Kaggle URL from clipboard"), fs.Bool("skip-bootstrap", false, "skip remote probe/bootstrap")
-	readStdin := fs.Bool("read-stdin", false, "read Kaggle URL from stdin")
-	bootTO := fs.Duration("bootstrap-timeout", 3*time.Minute, "remote bootstrap timeout")
-	model, engine := fs.String("model", "", "model cartridge id"), fs.String("engine", "", "engine config id")
-	hardware, suite := fs.String("hardware", "", "hardware config id"), fs.String("suite", "", "suite config id")
-	kvType, ctxSize := fs.String("kv-type", "", "KV cache dtype override"), fs.Int("ctx", 0, "context size override")
-	force, reconf := fs.Bool("force", false, "force restart even if plan_sha256 matches"), fs.Bool("reconfigure", false, "legacy alias for --force")
-	collectGPU, saveStderr := fs.Bool("collect-gpu", false, "collect remote GPU/host telemetry during up"), fs.Bool("save-stderr", false, "fetch engine stderr snippet even on clean READY")
-	_ = fs.Bool("json", true, "output JSON")
-	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			fs.SetOutput(os.Stderr)
-			fs.Usage()
-			return 0
-		}
+	fs, f := buildUpFlagSet()
+	helped, err := parseKgrunFlags(fs, args, "kgrun up [flags]", "Bootstrap remote engine and start local proxy")
+	if helped {
+		return 0
+	}
+	if err != nil {
 		return die(2, err)
 	}
+	if code := requireJSONOnly(*f.json); code != 0 {
+		return code
+	}
+	listen, configsDir, logPath, pidPath := f.listen, f.configsDir, f.logPath, f.pidPath
+	fromClip, skipBoot, readStdin, bootTO := f.fromClip, f.skipBoot, f.readStdin, f.bootTO
+	model, engine, hardware, suite := f.model, f.engine, f.hardware, f.suite
+	kvType, ctxSize, force, reconf := f.kvType, f.ctxSize, f.force, f.reconf
+	collectGPU, saveStderr := f.collectGPU, f.saveStderr
 	if fs.NArg() > 0 {
 		return die(2, "unexpected positional arguments")
 	}

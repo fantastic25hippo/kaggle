@@ -188,15 +188,21 @@ func TestRunUpFlagValidationErrors(t *testing.T) {
 func TestRunUpHelp(t *testing.T) {
 	for _, helpFlag := range []string{"-h", "--help"} {
 		t.Run(helpFlag, func(t *testing.T) {
+			var outBuf bytes.Buffer
+			origStdout := cliStdout
+			cliStdout = &outBuf
+			t.Cleanup(func() { cliStdout = origStdout })
+
 			code, logOut, rawStderr := captureRunUp(t, []string{helpFlag})
 			if code != 0 {
 				t.Fatalf("%s: exit=%d, want 0 (log=%q rawStderr=%q)", helpFlag, code, logOut, rawStderr)
 			}
-			if logOut != "" {
-				t.Fatalf("%s: unexpected error log %q", helpFlag, logOut)
+			if logOut != "" || rawStderr != "" {
+				t.Fatalf("%s: unexpected stderr output log=%q rawStderr=%q", helpFlag, logOut, rawStderr)
 			}
-			if !strings.Contains(rawStderr, "Usage of up:") || !strings.Contains(rawStderr, "-listen") || !strings.Contains(rawStderr, "-ctx") {
-				t.Fatalf("%s: expected usage text on stderr, got %q", helpFlag, rawStderr)
+			got := outBuf.String()
+			if !strings.Contains(got, "Usage: kgrun up") || !strings.Contains(got, "-listen") || !strings.Contains(got, "-ctx") {
+				t.Fatalf("%s: expected usage text on stdout, got %q", helpFlag, got)
 			}
 		})
 	}

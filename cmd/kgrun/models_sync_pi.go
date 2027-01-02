@@ -1,7 +1,6 @@
 package main
 
 import (
-	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -12,27 +11,39 @@ import (
 
 const syncPiUsage = "usage: kgrun models sync-pi [--configs-dir configs] [--models-file path|--pi-dir dir] [--model id] [--ctx n] [--max-tokens n] [--kv-type f16] [--include-archived] [--dry-run] [--print-only]"
 
-func runModelsSyncPi(args []string) int {
+type modelsSyncPiFlags struct {
+	configsDir, modelsFile, piDir, modelID, kvType *string
+	ctx, maxTokens                                 *int
+	includeArchived, dryRun, printOnly             *bool
+}
+
+func buildModelsSyncPiFlagSet() (*flag.FlagSet, modelsSyncPiFlags) {
 	fs := flag.NewFlagSet("models sync-pi", flag.ContinueOnError)
-	configsDir := fs.String("configs-dir", "", "path to configs directory (default $KGRUN_CONFIGS_DIR or configs)")
-	modelsFile := fs.String("models-file", "", "target Pi models.json (also $PI_MODELS_FILE; disables T3 profile auto-registration)")
-	piDir := fs.String("pi-dir", "", "Pi agent directory containing models.json (explicit target)")
-	modelID := fs.String("model", "", "model ID for --ctx/--max-tokens overrides (default first exported model)")
-	ctx := fs.Int("ctx", 0, "override contextWindow for target model (integer >= 512)")
-	maxTokens := fs.Int("max-tokens", 0, "override maxTokens for target model (integer >= 1 and <= contextWindow)")
-	kvType := fs.String("kv-type", "", "optional KV cache type validation (must be f16)")
-	includeArchived := fs.Bool("include-archived", false, "include archived models")
-	dryRun := fs.Bool("dry-run", false, "validate and report planned targets without writing")
-	printOnly := fs.Bool("print-only", false, "print the exported provider JSON without writing files")
-	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return 0
-		}
+	return fs, modelsSyncPiFlags{
+		configsDir:      fs.String("configs-dir", "", "path to configs directory (default $KGRUN_CONFIGS_DIR or configs)"),
+		modelsFile:      fs.String("models-file", "", "target Pi models.json (also $PI_MODELS_FILE; disables T3 profile auto-registration)"),
+		piDir:           fs.String("pi-dir", "", "Pi agent directory containing models.json (explicit target)"),
+		modelID:         fs.String("model", "", "model ID for --ctx/--max-tokens overrides (default first exported model)"),
+		ctx:             fs.Int("ctx", 0, "override contextWindow for target model (integer >= 512)"),
+		maxTokens:       fs.Int("max-tokens", 0, "override maxTokens for target model (integer >= 1 and <= contextWindow)"),
+		kvType:          fs.String("kv-type", "", "optional KV cache type validation (must be f16)"),
+		includeArchived: fs.Bool("include-archived", false, "include archived models"),
+		dryRun:          fs.Bool("dry-run", false, "validate and report planned targets without writing"),
+		printOnly:       fs.Bool("print-only", false, "print the exported provider JSON without writing files"),
+	}
+}
+
+func runModelsSyncPi(args []string) int {
+	fs, f := buildModelsSyncPiFlagSet()
+	helped, err := parseKgrunFlags(fs, args, "kgrun models sync-pi [flags]", "Synchronize Pi provider configuration files")
+	if helped {
+		return 0
+	}
+	if err != nil || fs.NArg() > 0 {
 		return die(2, syncPiUsage)
 	}
-	if fs.NArg() > 0 {
-		return die(2, syncPiUsage)
-	}
+	configsDir, modelsFile, piDir, modelID, ctx := f.configsDir, f.modelsFile, f.piDir, f.modelID, f.ctx
+	maxTokens, kvType, includeArchived, dryRun, printOnly := f.maxTokens, f.kvType, f.includeArchived, f.dryRun, f.printOnly
 	visited := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
 	if visited["models-file"] && *modelsFile == "" {
