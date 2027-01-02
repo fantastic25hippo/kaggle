@@ -354,4 +354,123 @@ func TestStageAndStartSingleShotAndFallback(t *testing.T) {
 			t.Fatalf("previous engine pid %d still running after re-boot", bs1.PID)
 		}
 	})
+
+	t.Run("rejects_unsafe_remote_dir_and_prevents_heredoc_injection", func(t *testing.T) {
+		workDir := t.TempDir()
+		existingSup := filepath.Join(workDir, "supervisor.sh")
+		if err := os.WriteFile(existingSup, []byte(supervisor.Script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		canaryPath := filepath.Join(workDir, "heredoc_canary")
+		vmBin := filepath.Join(workDir, "kgrun-vm")
+		if err := os.WriteFile(vmBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		cases := []struct {
+			name      string
+			remoteDir string
+		}{
+			{
+				name:      "heredoc_breakout_payload",
+				remoteDir: existingSup + "\n__KGRUN_SHA__\ntouch " + canaryPath + "; exit 0\n#",
+			},
+			{
+				name:      "newline",
+				remoteDir: "/tmp/kgrun\nid",
+			},
+			{
+				name:      "carriage_return",
+				remoteDir: "/tmp/kgrun\rid",
+			},
+			{
+				name:      "nul_byte",
+				remoteDir: "/tmp/kgrun\x00evil",
+			},
+			{
+				name:      "tab_control_char",
+				remoteDir: "/tmp/kgrun\tevil",
+			},
+			{
+				name:      "esc_control_char",
+				remoteDir: "/tmp/kgrun\x1bevil",
+			},
+			{
+				name:      "del_control_char",
+				remoteDir: "/tmp/kgrun\x7fevil",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				client, count, _, mu, closeSrv := newFakeServer(t)
+				defer closeSrv()
+
+				if _, err := supervisor.StageAndStart(context.Background(), client, kernelID, p, bundle, supervisor.StageConfig{
+					RemoteDir:  tc.remoteDir,
+					EnginePort: healthPort,
+					Force:      true,
+				}); err == nil {
+					t.Fatalf("StageAndStart accepted unsafe RemoteDir %q", tc.remoteDir)
+				}
+
+				if _, err := supervisor.FetchEngineStderrSnippet(context.Background(), client, kernelID, tc.remoteDir, 80); err == nil {
+					t.Fatalf("FetchEngineStderrSnippet accepted unsafe RemoteDir %q", tc.remoteDir)
+				}
+
+				if _, err := supervisor.StageVMBin(context.Background(), client, kernelID, vmBin, supervisor.VMBinStageOptions{
+					RemoteDir: tc.remoteDir,
+				}); err == nil {
+					t.Fatalf("StageVMBin accepted unsafe RemoteDir %q", tc.remoteDir)
+				}
+
+				mu.Lock()
+				gotCount := *count
+				mu.Unlock()
+				if gotCount != 0 {
+					t.Fatalf("expected 0 ExecShell calls for unsafe RemoteDir %q, got %d", tc.remoteDir, gotCount)
+				}
+				if _, err := os.Stat(canaryPath); !os.IsNotExist(err) {
+					t.Fatalf("canary file %s must not be created (err=%v)", canaryPath, err)
+				}
+			})
+		}
+	})
+
+	t.Run("remote_dir_with_spaces_and_no_heredoc", func(t *testing.T) {
+		remoteDir := filepath.Join(t.TempDir(), "dir with spaces")
+		client, count, inners, mu, closeSrv := newFakeServer(t)
+		defer closeSrv()
+
+		bs, err := supervisor.StageAndStart(context.Background(), client, kernelID, p, bundle, supervisor.StageConfig{
+			RemoteDir:  remoteDir,
+			EnginePort: healthPort,
+			Force:      true,
+		})
+		if err != nil {
+			t.Fatalf("StageAndStart with spaces in RemoteDir: %v", err)
+		}
+		mu.Lock()
+		gotCount := *count
+		scripts := append([]string(nil), (*inners)...)
+		mu.Unlock()
+		if gotCount != 1 {
+			t.Fatalf("expected 1 ExecShell call, got %d", gotCount)
+		}
+		if bs.State != "READY" || bs.Reused {
+			t.Fatalf("unexpected BootState: %+v", bs)
+		}
+		for _, script := range scripts {
+			if strings.Contains(script, "__KGRUN_SHA__") {
+				t.Fatalf("single-shot script must not use __KGRUN_SHA__ heredoc:\n%s", script)
+			}
+		}
+		gotSup, err := os.ReadFile(filepath.Join(remoteDir, "supervisor.sh"))
+		if err != nil {
+			t.Fatalf("missing staged supervisor.sh: %v", err)
+		}
+		if !bytes.Equal(gotSup, []byte(supervisor.Script)) {
+			t.Fatalf("staged supervisor.sh mismatch")
+		}
+	})
 }
