@@ -111,8 +111,9 @@ func (p *progressReporter) phaseFail(phase string, started time.Time, err error)
 
 // startPhaseHeartbeat emits periodic elapsed-time heartbeats while a blocking
 // multi-phase operation (such as supervisor.StageAndStart) runs. The returned
-// setPhase callback logs phase transitions and updates the active phase label.
-func (p *progressReporter) startPhaseHeartbeat(ctx context.Context, initialPhase string) (setPhase func(string), stop func()) {
+// setPhase callback logs phase transitions and updates the active phase label,
+// and stop logs either phaseDone (err == nil) or phaseFail (err != nil).
+func (p *progressReporter) startPhaseHeartbeat(ctx context.Context, initialPhase string) (setPhase func(string), stop func(error)) {
 	started := time.Now()
 	var (
 		pmu       sync.Mutex
@@ -169,7 +170,7 @@ func (p *progressReporter) startPhaseHeartbeat(ctx context.Context, initialPhase
 	}()
 
 	var once sync.Once
-	stop = func() {
+	stop = func(err error) {
 		once.Do(func() {
 			close(stopCh)
 			<-doneCh
@@ -178,7 +179,13 @@ func (p *progressReporter) startPhaseHeartbeat(ctx context.Context, initialPhase
 			havePhase = false
 			pmu.Unlock()
 			if had {
-				p.phaseDone(prev, prevStart, "")
+				if err != nil {
+					p.phaseFail(prev, prevStart, err)
+				} else {
+					p.phaseDone(prev, prevStart, "")
+				}
+			} else if err != nil {
+				p.phaseFail("bootstrap", started, err)
 			}
 		})
 	}

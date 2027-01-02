@@ -76,6 +76,13 @@ func (c StageConfig) withDefaults() StageConfig {
 	return c
 }
 
+// StartTimeout returns the ExecShell timeout for supervisor.sh start,
+// scaling with HealthTimeoutSec plus 60s of staging/launch headroom.
+func (c StageConfig) StartTimeout() time.Duration {
+	c = c.withDefaults()
+	return time.Duration(c.HealthTimeoutSec+60) * time.Second
+}
+
 // TimingsMS mirrors timings_ms inside remote boot.json.
 type TimingsMS struct {
 	Probe         int64 `json:"probe"`
@@ -171,7 +178,7 @@ func StageAndStart(ctx context.Context, client *jws.Client, kernelID string, p *
 		totalB64 += len(b64)
 	}
 	startCmd := fmt.Sprintf("KGRUN_REMOTE_DIR=%s bash %s start", shellquote.Quote(cfg.RemoteDir), shellquote.Quote(path.Join(cfg.RemoteDir, "supervisor.sh")))
-	startTimeout, preamble := time.Duration(cfg.HealthTimeoutSec+60)*time.Second, preambleScript(cfg, p, eng)
+	startTimeout, preamble := cfg.StartTimeout(), preambleScript(cfg, p, eng)
 	if totalB64 <= cfg.ChunkBytes {
 		cfg.reportPhase("stage_files")
 		var sb strings.Builder

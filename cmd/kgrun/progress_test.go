@@ -35,9 +35,9 @@ func TestProgressReporterScrubbingAndHeartbeats(t *testing.T) {
 	setPhase("stage_files")
 	setPhase("supervisor_start")
 	time.Sleep(50 * time.Millisecond)
-	stop()
+	stop(nil)
 	// Idempotent stop.
-	stop()
+	stop(nil)
 
 	out := buf.String()
 	if strings.Contains(out, testProgressJWE) || strings.Contains(out, testProgressURL) {
@@ -60,6 +60,42 @@ func TestProgressReporterScrubbingAndHeartbeats(t *testing.T) {
 	// Heartbeat/log line after partial chunk without newline must start on a fresh line.
 	if strings.Contains(out, "partial-no-newline [REDACTED]20") {
 		t.Fatalf("missing newline separator after partial chunk:\n%s", out)
+	}
+}
+
+func TestProgressReporterHeartbeatFailure(t *testing.T) {
+	sec, err := secreturl.Parse(testProgressURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	p := newProgressReporter(&buf, sec, "kgrun up")
+	p.heartbeatInterval = 15 * time.Millisecond
+
+	setPhase, stop := p.startPhaseHeartbeat(context.Background(), "")
+	setPhase("stage_files")
+	setPhase("supervisor_start")
+	stop(fmt.Errorf("exec failed for %s: context deadline exceeded", testProgressURL))
+	// Idempotent stop.
+	stop(nil)
+
+	out := buf.String()
+	if strings.Contains(out, testProgressJWE) || strings.Contains(out, testProgressURL) {
+		t.Fatalf("secret leaked in failure progress output:\n%s", out)
+	}
+	if strings.Contains(out, "phase=supervisor_start status=done") {
+		t.Fatalf("failed phase must never log status=done:\n%s", out)
+	}
+	for _, want := range []string{
+		"phase=stage_files status=done",
+		"phase=supervisor_start status=start",
+		"phase=supervisor_start status=failed",
+		"[REDACTED]",
+		"context deadline exceeded",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("failure progress output missing %q:\n%s", want, out)
+		}
 	}
 }
 
