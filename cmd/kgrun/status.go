@@ -52,15 +52,17 @@ type statusOptions struct {
 
 func probeLocalProxy(ctx context.Context, pidPath, listen string, timeout time.Duration) localProxyStatus {
 	st := localProxyStatus{PIDFile: pidPath, Listen: listen}
-	if idleSt, ok := readIdleState(pidPath); ok {
-		st.IdleTimeout = idleSt.IdleTimeout
-		st.LastActivity = idleSt.LastActivity
-	}
 	if b, err := os.ReadFile(pidPath); err == nil {
 		if pid, pe := strconv.Atoi(strings.TrimSpace(string(b))); pe == nil && isKgrunPID(pid) {
 			st.PID = pid
 			p, _ := os.FindProcess(pid)
 			st.Alive = p.Signal(syscall.Signal(0)) == nil
+		}
+	}
+	if st.Alive {
+		if idleSt, ok := readIdleState(pidPath); ok {
+			st.IdleTimeout = idleSt.IdleTimeout
+			st.LastActivity = idleSt.LastActivity
 		}
 	}
 	probeTO := min(timeout, statusHealthProbeTimeout)
@@ -121,7 +123,11 @@ func executeStatus(parent context.Context, fullArgs []string, opts statusOptions
 		if dl, ok := ctx.Deadline(); ok {
 			remTO = max(time.Until(dl), time.Millisecond)
 		}
-		rep.RemoteBoot, rep.RemoteGPU = fetchRemoteStatus(ctx, jc, kid, remTO)
+		var fetchErr error
+		rep.RemoteBoot, rep.RemoteGPU, fetchErr = fetchRemoteStatus(ctx, jc, kid, remTO)
+		if fetchErr != nil {
+			rep.RemoteErr = secret.ScrubError(fetchErr).Error()
+		}
 	}
 	if rep.RemoteErr != "" || !rep.LocalProxy.healthy() {
 		return rep, 1

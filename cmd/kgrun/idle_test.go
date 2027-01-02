@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -49,6 +50,12 @@ func TestResolveUpIdleTimeoutAndAppendServeArgs(t *testing.T) {
 	if !reflect.DeepEqual(withIdle, want) {
 		t.Fatalf("appendIdleServeArgs = %q, want %q", withIdle, want)
 	}
+	// --pidfile must still be passed when idleTimeout is 0 and pidPath is non-empty.
+	withoutIdle := appendIdleServeArgs(base, 0, "/tmp/custom.pid")
+	wantZero := []string{"serve", "--read-stdin", "--listen", "127.0.0.1:18080", "--served-model", "served-1", "--pidfile", "/tmp/custom.pid"}
+	if !reflect.DeepEqual(withoutIdle, wantZero) {
+		t.Fatalf("appendIdleServeArgs(0) = %q, want %q", withoutIdle, wantZero)
+	}
 }
 
 func TestServeIdleAutostopCallsExecuteStopAndExitsCleanly(t *testing.T) {
@@ -73,7 +80,8 @@ func TestServeIdleAutostopCallsExecuteStopAndExitsCleanly(t *testing.T) {
 
 	tmpDir := t.TempDir()
 	pidPath := filepath.Join(tmpDir, "kgrun.pid")
-	if err := os.WriteFile(pidPath, []byte("99999\n"), 0o600); err != nil {
+	livePID := startFakeKgrunProc(t)
+	if err := os.WriteFile(pidPath, []byte(fmt.Sprintf("%d\n", livePID)), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("KAGGLE_JUPYTER_URL", up.URL+basePath)
@@ -135,4 +143,68 @@ func TestServeIdleAutostopCallsExecuteStopAndExitsCleanly(t *testing.T) {
 	if _, err := os.Stat(pidPath); !os.IsNotExist(err) {
 		t.Fatalf("expected pidfile %s to be removed on idle autostop, err=%v", pidPath, err)
 	}
+	if _, err := os.Stat(idleStatePath(pidPath)); !os.IsNotExist(err) {
+		t.Fatalf("expected idle state %s to be removed on idle autostop/exit, err=%v", idleStatePath(pidPath), err)
+	}
+}
+
+func TestIdleStateCleanupOnStopLocalProxyAndTriggerIdleStop(t *testing.T) {
+	t.Run("stopLocalProxy_live_pid", func(t *testing.T) {
+		dir := t.TempDir()
+		pidPath := filepath.Join(dir, "kgrun.pid")
+		pid := startFakeKgrunProc(t)
+		if err := os.WriteFile(pidPath, []byte(fmt.Sprintf("%d\n", pid)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		writeIdleState(pidPath, 15*time.Minute, time.Now())
+		stopped, err := stopLocalProxy(pidPath)
+		if err != nil || !stopped {
+			t.Fatalf("stopLocalProxy stopped=%v err=%v", stopped, err)
+		}
+		if _, err := os.Stat(idleStatePath(pidPath)); !os.IsNotExist(err) {
+			t.Fatalf("expected %s removed by stopLocalProxy, err=%v", idleStatePath(pidPath), err)
+		}
+	})
+
+	t.Run("stopLocalProxy_stale_pid", func(t *testing.T) {
+		dir := t.TempDir()
+		pidPath := filepath.Join(dir, "kgrun.pid")
+		if err := os.WriteFile(pidPath, []byte("999999\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		writeIdleState(pidPath, 15*time.Minute, time.Now())
+		if _, err := stopLocalProxy(pidPath); err != nil {
+			t.Fatalf("stopLocalProxy stale err=%v", err)
+		}
+		if _, err := os.Stat(idleStatePath(pidPath)); !os.IsNotExist(err) {
+			t.Fatalf("expected %s removed for stale pid, err=%v", idleStatePath(pidPath), err)
+		}
+	})
+
+	t.Run("triggerIdleStop_removes_idle_file", func(t *testing.T) {
+		dir := t.TempDir()
+		pidPath := filepath.Join(dir, "kgrun.pid")
+		if err := os.WriteFile(pidPath, []byte("999999\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		writeIdleState(pidPath, 10*time.Minute, time.Now())
+		sec, err := secreturl.Parse("https://example.invalid/k/123/a.b.c.d/proxy")
+		if err != nil {
+			t.Fatal(err)
+		}
+		origExecStop := idleExecuteStop
+		idleExecuteStop = func(_ context.Context, _ *secreturl.SecretURL, _ stopOptions) stopResult {
+			return stopResult{Stopped: true, HealthDown: true}
+		}
+		defer func() { idleExecuteStop = origExecStop }()
+
+		canceled := false
+		triggerIdleStop(sec, pidPath, 10*time.Minute, time.Now(), nil, func() { canceled = true })
+		if !canceled {
+			t.Fatal("expected cancelServe to be called")
+		}
+		if _, err := os.Stat(idleStatePath(pidPath)); !os.IsNotExist(err) {
+			t.Fatalf("expected %s removed by triggerIdleStop, err=%v", idleStatePath(pidPath), err)
+		}
+	})
 }

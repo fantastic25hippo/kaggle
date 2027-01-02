@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/fantastic25hippo/kaggle/internal/build"
+	"github.com/fantastic25hippo/kaggle/internal/jws"
+	"github.com/fantastic25hippo/kaggle/internal/secreturl"
 )
 
 type fakeBuildRunner struct {
@@ -134,5 +136,39 @@ func TestRunBuildPatchFlags(t *testing.T) {
 	}
 	if !strings.Contains(fr.script, "PATCH_PATH='/tmp/x.patch'") {
 		t.Fatalf("patch path not in script:\n%s", fr.script)
+	}
+}
+
+func TestJWSDetachedRunnerLogsJobIDAndRemoteDirOnFailure(t *testing.T) {
+	jwe := "eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2R0NNIn0..BLD_IV.BLD_CT.BLD_TAG"
+	secPath := "/k/66666666/" + jwe + "/proxy"
+	sec, err := secreturl.Parse("https://example.invalid" + secPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var errBuf bytes.Buffer
+	runner := &jwsDetachedRunner{
+		client:   jws.New(sec, nil),
+		progress: newProgressReporter(&errBuf, sec, "kgrun build"),
+		kernelID: "kid-build",
+		execFn: func(ctx context.Context, kernelID, script string, timeout time.Duration) (*jws.ExecResult, error) {
+			if strings.Contains(script, "setsid") {
+				return &jws.ExecResult{Stdout: "KGRUN_PID:4242\nKGRUN_START:555\n"}, nil
+			}
+			return &jws.ExecResult{Stdout: "KGRUN_SIZE:bad " + secPath + "\n"}, nil
+		},
+	}
+	_, err = runner.RunDetached(context.Background(), "echo build", time.Minute)
+	if err == nil {
+		t.Fatal("expected error from detached build poll failure")
+	}
+	logged := errBuf.String()
+	if !strings.Contains(logged, "phase=detached_build status=failed") ||
+		!strings.Contains(logged, "job_id=") ||
+		!strings.Contains(logged, "remote_dir=/tmp/kgrun/jobs/") {
+		t.Fatalf("expected detached_build failure log with job_id and remote_dir, got:\n%s", logged)
+	}
+	if strings.Contains(logged, jwe) || strings.Contains(logged, secPath) {
+		t.Fatalf("secret leaked in build failure log:\n%s", logged)
 	}
 }

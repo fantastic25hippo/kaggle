@@ -38,6 +38,7 @@ func stopLocalProxy(pidPath string) (bool, error) {
 	b, err := os.ReadFile(pidPath)
 	if err != nil {
 		if os.IsNotExist(err) {
+			removeIdleState(pidPath)
 			return false, nil
 		}
 		return false, err
@@ -45,6 +46,7 @@ func stopLocalProxy(pidPath string) (bool, error) {
 	pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
 	if err != nil || pid <= 0 || pid == os.Getpid() || !isKgrunPID(pid) {
 		_ = os.Remove(pidPath)
+		removeIdleState(pidPath)
 		return false, nil
 	}
 	p, _ := os.FindProcess(pid)
@@ -55,6 +57,7 @@ func stopLocalProxy(pidPath string) (bool, error) {
 		_ = p.Signal(syscall.SIGKILL)
 	}
 	_ = os.Remove(pidPath)
+	removeIdleState(pidPath)
 	return true, nil
 }
 

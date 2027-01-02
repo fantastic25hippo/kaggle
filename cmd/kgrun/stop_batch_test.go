@@ -74,7 +74,10 @@ func TestFetchRemoteStatusSingleDial(t *testing.T) {
 		t.Fatal(err)
 	}
 	jc := jws.New(sec, sec.HTTPClient(nil, 2*time.Second))
-	boot, gpu := fetchRemoteStatus(context.Background(), jc, "kid-st", 2*time.Second)
+	boot, gpu, err := fetchRemoteStatus(context.Background(), jc, "kid-st", 2*time.Second)
+	if err != nil {
+		t.Fatalf("fetchRemoteStatus unexpected error: %v", err)
+	}
 	if wsDials.Load() != 1 {
 		t.Fatalf("expected exactly 1 WS dial for fetchRemoteStatus, got %d", wsDials.Load())
 	}

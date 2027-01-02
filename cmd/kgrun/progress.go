@@ -101,12 +101,21 @@ func (p *progressReporter) phaseDone(phase string, started time.Time, detail str
 }
 
 func (p *progressReporter) phaseFail(phase string, started time.Time, err error) {
+	p.phaseFailDetail(phase, started, "", err)
+}
+
+func (p *progressReporter) phaseFailDetail(phase string, started time.Time, detail string, err error) {
 	ms := time.Since(started).Milliseconds()
-	if err != nil {
+	switch {
+	case detail != "" && err != nil:
+		p.logf("phase=%s status=failed duration_ms=%d %s err=%s", phase, ms, detail, err.Error())
+	case detail != "":
+		p.logf("phase=%s status=failed duration_ms=%d %s", phase, ms, detail)
+	case err != nil:
 		p.logf("phase=%s status=failed duration_ms=%d err=%s", phase, ms, err.Error())
-		return
+	default:
+		p.logf("phase=%s status=failed duration_ms=%d", phase, ms)
 	}
-	p.logf("phase=%s status=failed duration_ms=%d", phase, ms)
 }
 
 // startPhaseHeartbeat emits periodic elapsed-time heartbeats while a blocking
