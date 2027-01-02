@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/fantastic25hippo/kaggle/internal/shellquote"
 )
 
 const (
@@ -17,11 +19,11 @@ const (
 
 func detachedLaunchScript(job *detachedJob, script string, remoteTimeout time.Duration) string {
 	encoded := base64.StdEncoding.EncodeToString([]byte(script))
-	dir := shellQuotePath(job.dir)
+	dir := shellquote.Quote(job.dir)
 	return fmt.Sprintf(`mkdir -p %[1]s
 printf %%s '%[2]s' | base64 -d > %[1]s/job.sh
 rm -f %[1]s/job.log %[1]s/job.rc %[1]s/job.rc.tmp %[1]s/job.pid
-setsid bash -c 'timeout --foreground --kill-after=10s %[3]s bash %[1]s/job.sh >> %[1]s/job.log 2>&1; echo $? > %[1]s/job.rc.tmp; mv %[1]s/job.rc.tmp %[1]s/job.rc' >/dev/null 2>&1 &
+setsid bash -c 'timeout --foreground --kill-after=10s %[3]s bash "$1/job.sh" >> "$1/job.log" 2>&1; echo $? > "$1/job.rc.tmp"; mv "$1/job.rc.tmp" "$1/job.rc"' _ %[1]s >/dev/null 2>&1 &
 pid=$!
 echo $pid > %[1]s/job.pid
 printf 'KGRUN_PID:%%s\n' "$pid"
@@ -32,7 +34,7 @@ fi
 }
 
 func detachedPollScript(dir string) string {
-	q := shellQuotePath(dir)
+	q := shellquote.Quote(dir)
 	return fmt.Sprintf(`if [ -f %[1]s/job.rc ]; then printf 'KGRUN_RC:%%s\n' "$(cat %[1]s/job.rc)"; fi
 if [ -f %[1]s/job.log ]; then printf 'KGRUN_SIZE:%%s\n' "$(wc -c < %[1]s/job.log | tr -d ' ')"; else printf 'KGRUN_SIZE:0\n'; fi
 `, q)
@@ -40,7 +42,7 @@ if [ -f %[1]s/job.log ]; then printf 'KGRUN_SIZE:%%s\n' "$(wc -c < %[1]s/job.log
 
 func detachedChunkScript(dir string, offset int64, chunkBytes int) string {
 	return fmt.Sprintf("tail -c +%d %s/job.log | head -c %d | base64 -w 0 | tr '+/' '-_'",
-		offset+1, shellQuotePath(dir), chunkBytes)
+		offset+1, shellquote.Quote(dir), chunkBytes)
 }
 
 // detachedKillScript collapses pidfile + /proc/<pid>/stat verification,
@@ -95,13 +97,7 @@ done
 verify_proc || exit 0
 kill -KILL -%[2]d 2>/dev/null || true
 printf 'KGRUN_KILL:KILLED\n'
-`, shellQuotePath(job.dir), job.pid, job.expectedStart, steps)
-}
-
-// shellQuotePath single-quotes a validated remote path (no embedded quotes
-// possible: RemoteDir is operator config, job ids are charset-validated).
-func shellQuotePath(p string) string {
-	return "'" + strings.ReplaceAll(p, "'", `'\''`) + "'"
+`, shellquote.Quote(job.dir), job.pid, job.expectedStart, steps)
 }
 
 func parseLaunchedPID(out string) (int, bool) {

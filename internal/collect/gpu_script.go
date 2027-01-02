@@ -5,6 +5,8 @@ import (
 	"encoding/hex"
 	"fmt"
 	"strings"
+
+	"github.com/fantastic25hippo/kaggle/internal/shellquote"
 )
 
 const gpuHostScriptBody = `echo "[cpu_cores]"; nproc
@@ -46,7 +48,7 @@ func buildCollectGPUScript(opts GPUCollectOptions, nonce string) string {
 	fmt.Fprintf(&sb, "printf '\\n%sTOPO\\n'\n", pfx)
 	sb.WriteString("nvidia-smi topo -m 2>/dev/null || true\n")
 	fmt.Fprintf(&sb, "printf '\\n%sPROBESYS\\n'\n", pfx)
-	sb.WriteString("bin=" + shellQuoteCollect(opts.VMBinPath) + "; if [ -z \"$bin\" ]; then bin=$(ls /tmp/kgrun/bin/kgrun-vm-* 2>/dev/null | head -n1); fi; if [ -n \"$bin\" ] && [ -x \"$bin\" ]; then \"$bin\" probe-sys 2>/dev/null || true; fi\n")
+	sb.WriteString("bin=" + shellquote.Quote(opts.VMBinPath) + "; if [ -z \"$bin\" ]; then bin=$(ls /tmp/kgrun/bin/kgrun-vm-* 2>/dev/null | head -n1); fi; if [ -n \"$bin\" ] && [ -x \"$bin\" ]; then \"$bin\" probe-sys 2>/dev/null || true; fi\n")
 	fmt.Fprintf(&sb, "printf '\\n%sCUDA\\n'\n", pfx)
 	fmt.Fprintf(&sb, "python3 - <<'%s' 2>/dev/null || true\n", pyEOF)
 	sb.WriteString(inlineProbePython)
@@ -56,7 +58,7 @@ func buildCollectGPUScript(opts GPUCollectOptions, nonce string) string {
 	sb.WriteString(pyEOF + "\n")
 	if opts.DmonLogPath != "" {
 		fmt.Fprintf(&sb, "printf '\\n%sDMON\\n'\n", pfx)
-		sb.WriteString("cat " + shellQuoteCollect(opts.DmonLogPath) + " 2>/dev/null || true\n")
+		sb.WriteString("cat " + shellquote.Quote(opts.DmonLogPath) + " 2>/dev/null || true\n")
 	}
 	fmt.Fprintf(&sb, "printf '\\n%sEND\\n'\n", pfx)
 	return sb.String()

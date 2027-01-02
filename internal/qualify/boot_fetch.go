@@ -13,9 +13,9 @@ import (
 
 const remoteBootJSONCommand = "cat /tmp/kgrun/state/boot.json 2>/dev/null || true"
 
-type bootShellExec func(ctx context.Context, kernelID, script string, timeout time.Duration) (string, error)
+type qualifyShellExec func(ctx context.Context, kernelID, script string, timeout time.Duration) (string, error)
 
-func jwsBootExec(c *jws.Client) bootShellExec {
+func jwsQualifyExec(c *jws.Client, label string) qualifyShellExec {
 	return func(ctx context.Context, kernelID, script string, timeout time.Duration) (string, error) {
 		if c == nil {
 			return "", fmt.Errorf("nil jws client")
@@ -28,7 +28,7 @@ func jwsBootExec(c *jws.Client) bootShellExec {
 			return "", fmt.Errorf("nil jws exec result")
 		}
 		if res.ExitCode != 0 {
-			return res.Stdout, fmt.Errorf("boot.json shell command exited %d", res.ExitCode)
+			return res.Stdout, fmt.Errorf("%s shell command exited %d", label, res.ExitCode)
 		}
 		return res.Stdout, nil
 	}
@@ -37,10 +37,10 @@ func jwsBootExec(c *jws.Client) bootShellExec {
 // fetchRemoteBootJSON reads the remote supervisor boot.json, retrying once on
 // transient JWS failure or empty output so live verify never silently keeps a placeholder state.
 func fetchRemoteBootJSON(ctx context.Context, jwsClient *jws.Client, kernelID string) (string, error) {
-	return fetchRemoteBootJSONWith(ctx, jwsBootExec(jwsClient), kernelID)
+	return fetchRemoteBootJSONWith(ctx, jwsQualifyExec(jwsClient, "boot.json"), kernelID)
 }
 
-func fetchRemoteBootJSONWith(ctx context.Context, exec bootShellExec, kernelID string) (string, error) {
+func fetchRemoteBootJSONWith(ctx context.Context, exec qualifyShellExec, kernelID string) (string, error) {
 	if exec == nil {
 		return "", fmt.Errorf("nil boot shell exec")
 	}
@@ -93,10 +93,10 @@ func extractBootLogSection(raw, beginMarker, endMarker string) string {
 // fetchRemoteBootAndLog batches remote boot.json and engine.stdout.log tail
 // into 1 nonce-delimited JWS call, retrying once on transient failure or empty boot.json.
 func fetchRemoteBootAndLog(ctx context.Context, jwsClient *jws.Client, kernelID string) (string, string, error) {
-	return fetchRemoteBootAndLogWith(ctx, jwsBootExec(jwsClient), kernelID)
+	return fetchRemoteBootAndLogWith(ctx, jwsQualifyExec(jwsClient, "boot.json"), kernelID)
 }
 
-func fetchRemoteBootAndLogWith(ctx context.Context, exec bootShellExec, kernelID string) (string, string, error) {
+func fetchRemoteBootAndLogWith(ctx context.Context, exec qualifyShellExec, kernelID string) (string, string, error) {
 	if exec == nil {
 		return "", "", fmt.Errorf("nil boot shell exec")
 	}

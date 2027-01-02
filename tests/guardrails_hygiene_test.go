@@ -3,6 +3,7 @@ package tests
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -202,7 +203,7 @@ func TestRepoHygiene(t *testing.T) {
 	}
 
 	// README.md <= 25 lines, 1:1 cmd/* & internal/* parity
-	// (local-link resolution lives in TestReadmeLocalLinks).
+	// (local-link resolution and doc index live in TestAllMarkdownLocalLinksAndIndex).
 	readmeBytes, err := os.ReadFile(filepath.Join(root, "README.md"))
 	if err != nil {
 		t.Fatalf("read README.md: %v", err)
@@ -242,31 +243,91 @@ func TestRepoHygiene(t *testing.T) {
 	}
 }
 
-func TestReadmeLocalLinks(t *testing.T) {
+var mdLocalLinkRe = regexp.MustCompile(`\[[^\]]+\]\(([^)]+)\)`)
+
+func checkMarkdownLocalLinksAndIndex(root string, mdRelPaths []string) []string {
+	var errs []string
+	readmeLinked := map[string]bool{}
+
+	for _, rel := range mdRelPaths {
+		normRel := filepath.ToSlash(filepath.Clean(filepath.FromSlash(rel)))
+		absFile := filepath.Join(root, filepath.FromSlash(normRel))
+		data, err := os.ReadFile(absFile)
+		if err != nil {
+			errs = append(errs, fmt.Sprintf("read %s: %v", normRel, err))
+			continue
+		}
+		fileDir := filepath.Dir(absFile)
+		for _, m := range mdLocalLinkRe.FindAllStringSubmatch(string(data), -1) {
+			target := strings.TrimSpace(m[1])
+			if target == "" || strings.HasPrefix(target, "http://") || strings.HasPrefix(target, "https://") ||
+				strings.HasPrefix(target, "#") || strings.HasPrefix(target, "mailto:") {
+				continue
+			}
+			if idx := strings.IndexByte(target, '#'); idx >= 0 {
+				target = target[:idx]
+			}
+			if idx := strings.IndexByte(target, '?'); idx >= 0 {
+				target = target[:idx]
+			}
+			if target == "" {
+				continue
+			}
+			resolved := filepath.Join(fileDir, filepath.FromSlash(target))
+			if _, err := os.Stat(resolved); err != nil {
+				errs = append(errs, fmt.Sprintf("%s broken local link %q: %v", normRel, m[1], err))
+				continue
+			}
+			if normRel == "README.md" {
+				if relTarget, err := filepath.Rel(root, resolved); err == nil {
+					readmeLinked[filepath.ToSlash(filepath.Clean(relTarget))] = true
+				}
+			}
+		}
+	}
+
+	for _, rel := range mdRelPaths {
+		normRel := filepath.ToSlash(filepath.Clean(filepath.FromSlash(rel)))
+		if normRel == "README.md" {
+			continue
+		}
+		if !readmeLinked[normRel] {
+			errs = append(errs, fmt.Sprintf("README.md missing index link for %s", normRel))
+		}
+	}
+	return errs
+}
+
+func TestAllMarkdownLocalLinksAndIndex(t *testing.T) {
 	t.Parallel()
 	root := repoRoot(t)
-	readmeBytes, err := os.ReadFile(filepath.Join(root, "README.md"))
-	if err != nil {
-		t.Fatalf("read README.md: %v", err)
+	mdFiles := trackedMarkdownFiles(t, root)
+	if errs := checkMarkdownLocalLinksAndIndex(root, mdFiles); len(errs) != 0 {
+		t.Fatalf("markdown link/index check failed:\n%s", strings.Join(errs, "\n"))
 	}
-	mdLinkRe := regexp.MustCompile(`\[[^\]]+\]\(([^)]+)\)`)
-	for _, m := range mdLinkRe.FindAllStringSubmatch(string(readmeBytes), -1) {
-		target := strings.TrimSpace(m[1])
-		if target == "" || strings.HasPrefix(target, "http://") || strings.HasPrefix(target, "https://") ||
-			strings.HasPrefix(target, "#") || strings.HasPrefix(target, "mailto:") {
-			continue
-		}
-		if idx := strings.IndexByte(target, '#'); idx >= 0 {
-			target = target[:idx]
-		}
-		if idx := strings.IndexByte(target, '?'); idx >= 0 {
-			target = target[:idx]
-		}
-		if target == "" {
-			continue
-		}
-		if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(target))); err != nil {
-			t.Errorf("README.md broken local link %q: %v", m[1], err)
-		}
+
+	// Negative fixture 1: broken relative link in a nested Markdown file.
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "docs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	docLintWrite(t, dir, "README.md", "[guide](docs/guide.md)\n")
+	docLintWrite(t, filepath.Join(dir, "docs"), "guide.md", "[missing](../nope.md#sec)\n")
+	errs := checkMarkdownLocalLinksAndIndex(dir, []string{"README.md", "docs/guide.md"})
+	if !strings.Contains(strings.Join(errs, "\n"), "docs/guide.md broken local link \"../nope.md#sec\"") {
+		t.Fatalf("broken nested link: expected failure, got %v", errs)
+	}
+
+	// Negative fixture 2: unindexed Markdown file.
+	docLintWrite(t, filepath.Join(dir, "docs"), "guide.md", "[ext](https://example.com) [mail](mailto:a@b.c) [top](#top) [root](../README.md?v=1#top)\n")
+	docLintWrite(t, filepath.Join(dir, "docs"), "orphan.md", "# Orphan\n")
+	errs = checkMarkdownLocalLinksAndIndex(dir, []string{"README.md", "docs/guide.md", "docs/orphan.md"})
+	if !strings.Contains(strings.Join(errs, "\n"), "README.md missing index link for docs/orphan.md") {
+		t.Fatalf("unindexed doc: expected failure, got %v", errs)
+	}
+
+	// Positive control: all docs indexed and all links valid (including external/anchor/query/fragment).
+	if errs := checkMarkdownLocalLinksAndIndex(dir, []string{"README.md", "docs/guide.md"}); len(errs) != 0 {
+		t.Fatalf("valid fixture failed: %v", errs)
 	}
 }

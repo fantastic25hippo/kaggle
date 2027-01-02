@@ -102,6 +102,8 @@ func normalizeDetachedOptions(opts DetachedOptions) (DetachedOptions, error) {
 	}
 	if opts.RemoteDir == "" {
 		opts.RemoteDir = "/tmp/kgrun/jobs/" + opts.JobID
+	} else if err := ValidateRemoteDir(opts.RemoteDir); err != nil {
+		return opts, err
 	}
 	if opts.PollInterval <= 0 {
 		opts.PollInterval = defaultDetachedPollInterval
@@ -125,6 +127,29 @@ func normalizeDetachedOptions(opts DetachedOptions) (DetachedOptions, error) {
 		opts.MaxOutputBytes = defaultDetachedMaxOutput
 	}
 	return opts, nil
+}
+
+// ValidateRemoteDir rejects empty/whitespace-only, relative, control-char,
+// and ".."-segment remote directories. It is the single strict validator
+// shared by jws detached jobs and the supervisor staging paths.
+func ValidateRemoteDir(dir string) error {
+	if strings.TrimSpace(dir) == "" {
+		return fmt.Errorf("invalid detached RemoteDir %q: must not be whitespace-only", dir)
+	}
+	if !strings.HasPrefix(dir, "/") {
+		return fmt.Errorf("invalid detached RemoteDir %q: must be an absolute path", dir)
+	}
+	for i := 0; i < len(dir); i++ {
+		if dir[i] < 0x20 || dir[i] == 0x7f {
+			return fmt.Errorf("invalid detached RemoteDir %q: contains control character", dir)
+		}
+	}
+	for _, seg := range strings.Split(dir, "/") {
+		if seg == ".." {
+			return fmt.Errorf("invalid detached RemoteDir %q: must not contain '..' segment", dir)
+		}
+	}
+	return nil
 }
 
 func remoteTimeoutString(d time.Duration) string {

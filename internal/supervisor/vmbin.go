@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/fantastic25hippo/kaggle/internal/jws"
+	"github.com/fantastic25hippo/kaggle/internal/shellquote"
 )
 
 const (
@@ -144,6 +145,9 @@ func StageVMBin(ctx context.Context, exec ShellExecutor, kernelID, localPath str
 		return "", errors.New("stage kgrun-vm: nil shell executor")
 	}
 	opts = opts.withDefaults()
+	if err := jws.ValidateRemoteDir(opts.RemoteDir); err != nil {
+		return "", fmt.Errorf("stage kgrun-vm: %w", err)
+	}
 	if _, err := checkExecutable(localPath); err != nil {
 		return "", err
 	}
@@ -155,7 +159,7 @@ func StageVMBin(ctx context.Context, exec ShellExecutor, kernelID, localPath str
 	binDir := path.Dir(remotePath)
 	// Combined mkdir + cached-stage check: 1 dial on cache hit.
 	check := fmt.Sprintf("mkdir -p %s && if [ -x %s ] && [ \"$(sha256sum %s | cut -d' ' -f1)\" = %s ]; then printf '%%s\\n' %s; fi",
-		shellQuote(binDir), shellQuote(remotePath), shellQuote(remotePath), shellQuote(sha), vmCachedMarker)
+		shellquote.Quote(binDir), shellquote.Quote(remotePath), shellquote.Quote(remotePath), shellquote.Quote(sha), vmCachedMarker)
 	res, err := execShellOK(ctx, exec, kernelID, check, opts.Timeout, "mkdir and check cached kgrun-vm")
 	if err != nil {
 		return "", err
@@ -184,7 +188,7 @@ func StageVMBin(ctx context.Context, exec ShellExecutor, kernelID, localPath str
 		return remotePath, nil
 	}
 	// Remote verify (probe & chunked fallback paths): executable + SHA match.
-	verify := fmt.Sprintf("test -x %s && sha256sum %s | cut -d' ' -f1", shellQuote(remotePath), shellQuote(remotePath))
+	verify := fmt.Sprintf("test -x %s && sha256sum %s | cut -d' ' -f1", shellquote.Quote(remotePath), shellquote.Quote(remotePath))
 	res, err = execShellOK(ctx, exec, kernelID, verify, opts.Timeout, "verify staged kgrun-vm")
 	if err != nil {
 		return "", err
@@ -211,20 +215,20 @@ func uploadVMBinChunked(ctx context.Context, exec ShellExecutor, kernelID, local
 	b64 := base64.StdEncoding.EncodeToString(gz.Bytes())
 	b64Path := remotePath + ".b64"
 	tmpPath := remotePath + ".tmp"
-	if _, err := execShellOK(ctx, exec, kernelID, ": > "+shellQuote(b64Path), opts.Timeout, "truncate vm bin upload"); err != nil {
+	if _, err := execShellOK(ctx, exec, kernelID, ": > "+shellquote.Quote(b64Path), opts.Timeout, "truncate vm bin upload"); err != nil {
 		return err
 	}
 	for off := 0; off < len(b64); off += opts.ChunkBytes {
 		chunk := b64[off:min(off+opts.ChunkBytes, len(b64))]
-		if _, err := execShellOK(ctx, exec, kernelID, fmt.Sprintf("printf '%%s' %s >> %s", shellQuote(chunk), shellQuote(b64Path)), opts.Timeout, "write vm bin chunk"); err != nil {
+		if _, err := execShellOK(ctx, exec, kernelID, fmt.Sprintf("printf '%%s' %s >> %s", shellquote.Quote(chunk), shellquote.Quote(b64Path)), opts.Timeout, "write vm bin chunk"); err != nil {
 			return err
 		}
 	}
 	finalize := fmt.Sprintf("base64 -d %s | gzip -d > %s && mv %s %s && chmod +x %s && rm -f %s",
-		shellQuote(b64Path), shellQuote(tmpPath), shellQuote(tmpPath), shellQuote(remotePath), shellQuote(remotePath), shellQuote(b64Path))
+		shellquote.Quote(b64Path), shellquote.Quote(tmpPath), shellquote.Quote(tmpPath), shellquote.Quote(remotePath), shellquote.Quote(remotePath), shellquote.Quote(b64Path))
 	if _, err := execShellOK(ctx, exec, kernelID, finalize, opts.Timeout, "finalize vm bin"); err != nil {
 		// Best-effort cleanup of partial artifacts.
-		_, _ = execShellOK(ctx, exec, kernelID, "rm -f "+shellQuote(b64Path)+" "+shellQuote(tmpPath), opts.Timeout, "cleanup vm bin upload")
+		_, _ = execShellOK(ctx, exec, kernelID, "rm -f "+shellquote.Quote(b64Path)+" "+shellquote.Quote(tmpPath), opts.Timeout, "cleanup vm bin upload")
 		return err
 	}
 	return nil
@@ -255,7 +259,7 @@ func uploadVMBinREST(ctx context.Context, exec ShellExecutor, kernelID string, p
 	}
 	tmpPath := remotePath + ".tmp"
 	finalize := fmt.Sprintf("gz=\"$PWD\"/%s && gunzip -c \"$gz\" > %s && mv %s %s && chmod +x %s && rm -f \"$gz\" && test -x %s && sha256sum %s | cut -d' ' -f1",
-		shellQuote(name), shellQuote(tmpPath), shellQuote(tmpPath), shellQuote(remotePath), shellQuote(remotePath), shellQuote(remotePath), shellQuote(remotePath))
+		shellquote.Quote(name), shellquote.Quote(tmpPath), shellquote.Quote(tmpPath), shellquote.Quote(remotePath), shellquote.Quote(remotePath), shellquote.Quote(remotePath), shellquote.Quote(remotePath))
 	res, err := execShellOK(ctx, exec, kernelID, finalize, opts.Timeout, "finalize and verify vm bin (REST)")
 	if err != nil {
 		return "", err

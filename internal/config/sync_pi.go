@@ -3,10 +3,12 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -288,20 +290,42 @@ func MergePiProviderFile(path, providerID string, provider *PiProviderConfig, no
 		return "", fmt.Errorf("failed to read generated provider schema: %w", err)
 	}
 
-	info, statErr := os.Stat(path)
+	info, statErr := os.Lstat(path)
 	exists := statErr == nil
 	if statErr != nil && !os.IsNotExist(statErr) {
 		return "", statErr
 	}
 	var raw []byte
 	var doc map[string]any
+	perm := os.FileMode(0o600)
 	if exists {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("refusing symlink target: %s", path)
+		}
 		if !info.Mode().IsRegular() {
 			return "", fmt.Errorf("target path is not a regular file: %s", path)
 		}
-		raw, err = os.ReadFile(path)
+		f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+		if err != nil {
+			return "", fmt.Errorf("failed to open models.json: %w", err)
+		}
+		fInfo, statErr := f.Stat()
+		if statErr != nil {
+			_ = f.Close()
+			return "", fmt.Errorf("failed to stat models.json: %w", statErr)
+		}
+		if !fInfo.Mode().IsRegular() {
+			_ = f.Close()
+			return "", fmt.Errorf("target path is not a regular file: %s", path)
+		}
+		perm = fInfo.Mode().Perm()
+		raw, err = io.ReadAll(f)
+		closeErr := f.Close()
 		if err != nil {
 			return "", fmt.Errorf("failed to read models.json: %w", err)
+		}
+		if closeErr != nil {
+			return "", fmt.Errorf("failed to close models.json: %w", closeErr)
 		}
 		var rootAny any
 		if err := json.Unmarshal(raw, &rootAny); err != nil {
@@ -348,10 +372,6 @@ func MergePiProviderFile(path, providerID string, provider *PiProviderConfig, no
 	}
 	tmpName := tmp.Name()
 	defer os.Remove(tmpName)
-	perm := os.FileMode(0o600)
-	if exists {
-		perm = info.Mode().Perm()
-	}
 	if err := tmp.Chmod(perm); err != nil {
 		tmp.Close()
 		return "", err
@@ -365,7 +385,7 @@ func MergePiProviderFile(path, providerID string, provider *PiProviderConfig, no
 	}
 	if exists {
 		backup := path + ".bak." + now.UTC().Format("20060102T150405Z")
-		if err := os.WriteFile(backup, raw, perm); err != nil {
+		if err := writeExclusiveNoFollow(backup, raw, perm); err != nil {
 			return "", err
 		}
 	}
@@ -376,4 +396,26 @@ func MergePiProviderFile(path, providerID string, provider *PiProviderConfig, no
 		return "updated", nil
 	}
 	return "created", nil
+}
+
+func writeExclusiveNoFollow(path string, data []byte, perm os.FileMode) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, perm)
+	if err != nil {
+		return fmt.Errorf("failed to create backup %s: %w", path, err)
+	}
+	if err := f.Chmod(perm); err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(path)
+		return err
+	}
+	return nil
 }
