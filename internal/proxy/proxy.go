@@ -168,7 +168,7 @@ func (h *Handler) rewriteRequest(method, path string, body []byte) ([]byte, bool
 		}
 	}
 	stream := false
-	if method == http.MethodPost && path == "/v1/chat/completions" {
+	if method == http.MethodPost {
 		if raw, ok := p["stream"]; ok {
 			var isStream bool
 			if json.Unmarshal(raw, &isStream) == nil && isStream {
@@ -326,7 +326,17 @@ func buildChunks(raw []byte) ([]byte, []byte, error) {
 	if err := json.Unmarshal(raw, &c); err != nil {
 		return nil, nil, err
 	}
-	choices, _ := c["choices"].([]any)
+	if c == nil {
+		return nil, nil, errors.New("malformed upstream JSON object")
+	}
+	var choices []any
+	if rawChoices, hasChoices := c["choices"]; hasChoices && rawChoices != nil {
+		var ok bool
+		choices, ok = rawChoices.([]any)
+		if !ok {
+			return nil, nil, errors.New("malformed choices array")
+		}
+	}
 	dcs := make([]any, 0, len(choices))
 	fcs := make([]any, 0, len(choices))
 	for _, rc := range choices {
@@ -366,6 +376,59 @@ func buildChunks(raw []byte) ([]byte, []byte, error) {
 		fcs = append(fcs, map[string]any{"index": ch["index"], "delta": map[string]any{}, "finish_reason": ch["finish_reason"]})
 	}
 	c["object"] = "chat.completion.chunk"
+	c["choices"] = dcs
+	usage := c["usage"]
+	delete(c, "usage")
+	db, e1 := json.Marshal(c)
+	c["choices"] = fcs
+	if usage != nil {
+		c["usage"] = usage
+	}
+	fb, e2 := json.Marshal(c)
+	return db, fb, cmp.Or(e1, e2)
+}
+
+func buildCompletionChunks(raw []byte) ([]byte, []byte, error) {
+	var c map[string]any
+	if err := json.Unmarshal(raw, &c); err != nil {
+		return nil, nil, err
+	}
+	if c == nil {
+		return nil, nil, errors.New("malformed upstream JSON object")
+	}
+	var choices []any
+	if rawChoices, hasChoices := c["choices"]; hasChoices && rawChoices != nil {
+		var ok bool
+		choices, ok = rawChoices.([]any)
+		if !ok {
+			return nil, nil, errors.New("malformed choices array")
+		}
+	}
+	dcs := make([]any, 0, len(choices))
+	fcs := make([]any, 0, len(choices))
+	for _, rc := range choices {
+		ch, ok := rc.(map[string]any)
+		if !ok {
+			return nil, nil, errors.New("malformed choice entry")
+		}
+		text := ch["text"]
+		if text == nil {
+			text = ""
+		}
+		dcs = append(dcs, map[string]any{
+			"index":         ch["index"],
+			"text":          text,
+			"logprobs":      ch["logprobs"],
+			"finish_reason": nil,
+		})
+		fcs = append(fcs, map[string]any{
+			"index":         ch["index"],
+			"text":          "",
+			"logprobs":      nil,
+			"finish_reason": ch["finish_reason"],
+		})
+	}
+	c["object"] = "text_completion"
 	c["choices"] = dcs
 	usage := c["usage"]
 	delete(c, "usage")
