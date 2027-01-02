@@ -128,7 +128,7 @@ func runServe(fullArgs, args []string) int {
 	if helped {
 		return 0
 	}
-	if err != nil || fs.NArg() > 0 || secreturl.ValidateLoopbackListen(*f.listen) != nil {
+	if err != nil || fs.NArg() > 0 || *f.idleTimeout < 0 || secreturl.ValidateLoopbackListen(*f.listen) != nil {
 		return die(2, "invalid flags or arguments")
 	}
 	secret, err := secreturl.Resolve(secreturl.ResolveOptions{
@@ -147,10 +147,23 @@ func runServe(fullArgs, args []string) int {
 		return die(1, "bind failed")
 	}
 	keeper := keepalive.New(secret, nil, *f.kaInt, newKeepAliveCallback(secret, stderrLog))
+	var idleWatcher *keepalive.IdleWatcher
+	idleWatcher = keepalive.NewIdleWatcher(
+		*f.idleTimeout,
+		func(context.Context) {
+			triggerIdleStop(secret, *f.pidfile, *f.idleTimeout, idleWatcher.LastActivity(), stderrLog, stop)
+		},
+		keepalive.WithIdleOnTouch(func(t time.Time) {
+			writeIdleState(*f.pidfile, *f.idleTimeout, t)
+		}),
+	)
+	writeIdleState(*f.pidfile, *f.idleTimeout, idleWatcher.LastActivity())
 	h, err := proxy.New(proxy.Config{
 		Secret:                   secret,
 		KeepAliveCommentInterval: *f.cInt,
 		OnActivity:               keeper.Touch,
+		OnInferenceStart:         idleWatcher.BeginInference,
+		OnInferenceEnd:           idleWatcher.EndInference,
 		Logger:                   stderrLog,
 		ServedModelID:            strings.TrimSpace(*f.servedModel),
 		ModelAliasMap:            *f.aliases,
@@ -160,18 +173,20 @@ func runServe(fullArgs, args []string) int {
 		_ = ln.Close()
 		return die(1, secret.ScrubError(err))
 	}
-	srv, kaDone := &http.Server{Handler: h}, make(chan struct{})
+	srv, kaDone, idleDone := &http.Server{Handler: h}, make(chan struct{}), make(chan struct{})
 	go func() { defer close(kaDone); keeper.Run(ctx) }()
+	go func() { defer close(idleDone); idleWatcher.Run(ctx) }()
 	go func() {
 		<-ctx.Done()
 		sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(sctx)
 	}()
-	stderrLog.Info("kgrun listening on "+ln.Addr().String(), "event", "serve_listen", "listen", ln.Addr().String())
+	stderrLog.Info("kgrun listening on "+ln.Addr().String(), "event", "serve_listen", "listen", ln.Addr().String(), "idle_timeout", f.idleTimeout.String())
 	err = srv.Serve(ln)
 	stop()
 	<-kaDone
+	<-idleDone
 	if err != nil && err != http.ErrServerClosed {
 		return die(1, secret.ScrubError(err))
 	}

@@ -226,10 +226,10 @@ func requireJSONOnly(asJSON bool) int {
 }
 
 type serveFlags struct {
-	listen, servedModel *string
-	kaInt, cInt         *time.Duration
-	readStdin           *bool
-	aliases             *modelAliasFlag
+	listen, servedModel, pidfile *string
+	kaInt, cInt, idleTimeout     *time.Duration
+	readStdin                    *bool
+	aliases                      *modelAliasFlag
 }
 
 func buildServeFlagSet() (*flag.FlagSet, serveFlags) {
@@ -239,6 +239,8 @@ func buildServeFlagSet() (*flag.FlagSet, serveFlags) {
 		listen:      fs.String("listen", "127.0.0.1:18080", "loopback listen address"),
 		kaInt:       fs.Duration("keepalive-interval", keepalive.DefaultInterval, "keep-alive interval"),
 		cInt:        fs.Duration("keepalive-comment-interval", proxy.DefaultKeepAliveCommentInterval, "SSE comment interval"),
+		idleTimeout: fs.Duration("idle-timeout", 0, "stop remote engine and exit after this duration of inference inactivity (0 disables)"),
+		pidfile:     fs.String("pidfile", defaultRuntimeFile("kgrun.pid", "/tmp/kgrun.pid"), "local proxy pidfile path"),
 		readStdin:   fs.Bool("read-stdin", false, "read Kaggle URL from stdin"),
 		servedModel: fs.String("served-model", "", "active served model ID for request rewriting"),
 		aliases:     &aliases,
@@ -260,6 +262,7 @@ type upFlags struct {
 	force, reconf, collectGPU, saveStderr, json *bool
 	installPi                                   *bool
 	piDir                                       *string
+	idleTimeout                                 *time.Duration
 }
 
 func buildUpFlagSet() (*flag.FlagSet, upFlags) {
@@ -271,27 +274,28 @@ func buildUpFlagSet() (*flag.FlagSet, upFlags) {
 	fs.StringVar(&piDir, "pi-dir", "", "Pi agent directory containing models.json (explicit target for --install-pi)")
 	fs.StringVar(&piDir, "agent-dir", "", "alias for --pi-dir")
 	return fs, upFlags{
-		listen:     fs.String("listen", "127.0.0.1:18080", "loopback listen address"),
-		configsDir: fs.String("configs-dir", "", "path to configs directory (default $KGRUN_CONFIGS_DIR or discovered configs)"),
-		logPath:    fs.String("log", defaultRuntimeFile("kgrun.log", "/tmp/kgrun.log"), "local proxy log path"),
-		pidPath:    fs.String("pidfile", defaultRuntimeFile("kgrun.pid", "/tmp/kgrun.pid"), "local proxy pidfile path"),
-		fromClip:   fs.Bool("from-clipboard", false, "read Kaggle URL from clipboard"),
-		skipBoot:   fs.Bool("skip-bootstrap", false, "skip remote probe/bootstrap"),
-		readStdin:  fs.Bool("read-stdin", false, "read Kaggle URL from stdin"),
-		bootTO:     fs.Duration("bootstrap-timeout", 3*time.Minute, "remote bootstrap timeout"),
-		model:      fs.String("model", "", "model cartridge id"),
-		engine:     fs.String("engine", "", "engine config id"),
-		hardware:   fs.String("hardware", "", "hardware config id"),
-		suite:      fs.String("suite", "", "suite config id"),
-		kvType:     fs.String("kv-type", "", "KV cache dtype override"),
-		ctxSize:    &ctxSize,
-		installPi:  fs.Bool("install-pi", false, "sync Pi and T3 models.json during bring-up"),
-		piDir:      &piDir,
-		force:      fs.Bool("force", false, "force restart even if plan_sha256 matches"),
-		reconf:     fs.Bool("reconfigure", false, "legacy alias for --force"),
-		collectGPU: fs.Bool("collect-gpu", false, "collect remote GPU/host telemetry during up"),
-		saveStderr: fs.Bool("save-stderr", false, "fetch engine stderr snippet even on clean READY"),
-		json:       fs.Bool("json", true, jsonOnlyFlagUsage),
+		listen:      fs.String("listen", "127.0.0.1:18080", "loopback listen address"),
+		configsDir:  fs.String("configs-dir", "", "path to configs directory (default $KGRUN_CONFIGS_DIR or discovered configs)"),
+		logPath:     fs.String("log", defaultRuntimeFile("kgrun.log", "/tmp/kgrun.log"), "local proxy log path"),
+		pidPath:     fs.String("pidfile", defaultRuntimeFile("kgrun.pid", "/tmp/kgrun.pid"), "local proxy pidfile path"),
+		fromClip:    fs.Bool("from-clipboard", false, "read Kaggle URL from clipboard"),
+		skipBoot:    fs.Bool("skip-bootstrap", false, "skip remote probe/bootstrap"),
+		readStdin:   fs.Bool("read-stdin", false, "read Kaggle URL from stdin"),
+		bootTO:      fs.Duration("bootstrap-timeout", 3*time.Minute, "remote bootstrap timeout"),
+		model:       fs.String("model", "", "model cartridge id"),
+		engine:      fs.String("engine", "", "engine config id"),
+		hardware:    fs.String("hardware", "", "hardware config id"),
+		suite:       fs.String("suite", "", "suite config id"),
+		kvType:      fs.String("kv-type", "", "KV cache dtype override"),
+		ctxSize:     &ctxSize,
+		installPi:   fs.Bool("install-pi", false, "sync Pi and T3 models.json during bring-up"),
+		piDir:       &piDir,
+		force:       fs.Bool("force", false, "force restart even if plan_sha256 matches"),
+		reconf:      fs.Bool("reconfigure", false, "legacy alias for --force"),
+		collectGPU:  fs.Bool("collect-gpu", false, "collect remote GPU/host telemetry during up"),
+		saveStderr:  fs.Bool("save-stderr", false, "fetch engine stderr snippet even on clean READY"),
+		json:        fs.Bool("json", true, jsonOnlyFlagUsage),
+		idleTimeout: fs.Duration("idle-timeout", 0, "stop remote engine and exit after this duration of inference inactivity (0 disables)"),
 	}
 }
 

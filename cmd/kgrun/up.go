@@ -14,7 +14,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -178,12 +177,15 @@ func runUp(args []string) int {
 	model, engine, hardware, suite := f.model, f.engine, f.hardware, f.suite
 	kvType, ctxSize, force, reconf := f.kvType, f.ctxSize, f.force, f.reconf
 	collectGPU, saveStderr := f.collectGPU, f.saveStderr
-	installPi, piDir := f.installPi, f.piDir
+	installPi, piDir, idleTimeout := f.installPi, f.piDir, f.idleTimeout
 	if fs.NArg() > 0 {
 		return die(2, "unexpected positional arguments")
 	}
 	visited := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
+	if *idleTimeout < 0 {
+		return die(2, "invalid --idle-timeout: must be >= 0")
+	}
 	if (visited["pi-dir"] || visited["agent-dir"]) && strings.TrimSpace(*piDir) == "" {
 		return die(2, "kgrun up: --pi-dir/--agent-dir requires a path")
 	}
@@ -227,7 +229,7 @@ func runUp(args []string) int {
 		_, _, _, _ = clipIO(clipTool)
 	}
 	started, runID := time.Now(), time.Now().UTC().Format("20060102T150405.000000Z")
-	var engineLog, expectedModelID string
+	var engineLog, expectedModelID, defaultIdleTimeout string
 	var modelAliases map[string]string
 	for _, p := range []string{*logPath, *pidPath} {
 		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
@@ -265,6 +267,7 @@ func runUp(args []string) int {
 			return fail("up_config_failed", "", sec.ScrubError(err).Error(), err)
 		}
 		prog.phaseDone("config_load", tPhase, "")
+		defaultIdleTimeout = bundle.Defaults.IdleTimeout
 		eng, engOK := bundle.Engines[cmp.Or(*engine, bundle.Defaults.DefaultEngine)]
 		hc := sec.HTTPClient(nil, 30*time.Second)
 		jc := jws.New(sec, hc)
@@ -356,7 +359,11 @@ func runUp(args []string) int {
 	_, _ = stopLocalProxy(*pidPath)
 	env := slices.DeleteFunc(os.Environ(), func(kv string) bool { return strings.HasPrefix(kv, secreturl.EnvVar+"=") })
 	useSD := os.Getenv("KGRUN_NO_SYSTEMD") != "1" && func() bool { _, e := exec.LookPath("systemd-run"); return e == nil }() && (os.Getenv("DBUS_SESSION_BUS_ADDRESS") != "" || (os.Getenv("XDG_RUNTIME_DIR") != "" && func() bool { _, e := os.Stat(filepath.Join(os.Getenv("XDG_RUNTIME_DIR"), "bus")); return e == nil }()))
-	serveArgs := buildServeArgs(*listen, expectedModelID, modelAliases)
+	effIdleTimeout, ie := resolveUpIdleTimeout(*idleTimeout, visited["idle-timeout"], defaultIdleTimeout)
+	if ie != nil {
+		return die(2, ie)
+	}
+	serveArgs := appendIdleServeArgs(buildServeArgs(*listen, expectedModelID, modelAliases), effIdleTimeout, *pidPath)
 	for _, sd := range map[bool][]bool{true: {true, false}, false: {false}}[useSD] {
 		launcher := map[bool]string{true: "systemd", false: "setsid"}[sd]
 		sdArgs := append([]string{"--user", "--scope", "--unit=kgrun-serve-" + strconv.Itoa(os.Getpid()), "--collect", "--", exe}, serveArgs...)
@@ -468,20 +475,4 @@ func deriveModelAliases(bundle *config.Bundle, rp *plan.RunPlan) (string, map[st
 	return served, aliases
 }
 
-func buildServeArgs(listen, servedModelID string, aliases map[string]string) []string {
-	args := []string{"serve", "--read-stdin", "--listen", listen}
-	if servedModelID != "" {
-		args = append(args, "--served-model", servedModelID)
-	}
-	if len(aliases) > 0 {
-		keys := make([]string, 0, len(aliases))
-		for k := range aliases {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		for _, k := range keys {
-			args = append(args, "--model-alias", k+"="+aliases[k])
-		}
-	}
-	return args
-}
+// buildServeArgs and the idle-autostop helpers live in idle.go.
