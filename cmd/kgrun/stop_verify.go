@@ -116,9 +116,14 @@ func executeStop(parent context.Context, secret *secreturl.SecretURL, opts stopO
 	hc := secret.HTTPClient(nil, opts.timeout)
 	jc := jws.New(secret, hc)
 	out := stopResult{KeptProxy: opts.keepProxy, KernelKept: opts.keepKernel}
+	var proxyErr error
 	stopProxy := func() {
 		if !opts.keepProxy {
-			out.StoppedProxy, _ = stopLocalProxy(opts.pidPath)
+			var err error
+			out.StoppedProxy, err = stopLocalProxy(opts.pidPath)
+			if err != nil {
+				proxyErr = err
+			}
 		}
 	}
 	fail := func(err error) stopResult {
@@ -152,7 +157,7 @@ func executeStop(parent context.Context, secret *secreturl.SecretURL, opts stopO
 		}
 		for {
 			out.HealthDown = checkHealthDown(ctx, secret, hc)
-			if (vramOK && out.HealthDown) || ctx.Err() != nil || !sleepForPoll(dl, stopVRAMPollInterval) {
+			if out.HealthDown || ctx.Err() != nil || !sleepForPoll(dl, stopVRAMPollInterval) {
 				break
 			}
 		}
@@ -166,12 +171,14 @@ func executeStop(parent context.Context, secret *secreturl.SecretURL, opts stopO
 			kernelTeardownOK = false
 		}
 	}
-	out.Stopped = vramOK && out.HealthDown && !out.RefusedMismatch && kernelTeardownOK
+	out.Stopped = vramOK && out.HealthDown && !out.RefusedMismatch && kernelTeardownOK && proxyErr == nil
 	if !out.Stopped && out.Error == "" {
 		if out.RefusedMismatch {
 			out.Error = "refused to kill mismatched pid/starttime/cmdline"
-		} else {
+		} else if !vramOK || !out.HealthDown {
 			out.Error = "timed out waiting for VRAM baseline or health down"
+		} else if proxyErr != nil {
+			out.Error = secret.ScrubError(proxyErr).Error()
 		}
 	}
 	return out

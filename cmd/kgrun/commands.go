@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -22,6 +23,11 @@ import (
 
 const tightPollInterval = 10 * time.Millisecond
 
+var (
+	localProxyTermGrace = 6 * time.Second
+	signalProcess       = func(pid int, sig syscall.Signal) error { return syscall.Kill(pid, sig) }
+)
+
 func isKgrunName(name string) bool { return name == "kgrun" || strings.HasPrefix(name, "kgrun-") }
 
 func isKgrunPID(pid int) bool {
@@ -34,10 +40,33 @@ func isKgrunPID(pid int) bool {
 		isKgrunName(strings.TrimSpace(string(cm)))
 }
 
+func isProcessAlive(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	if err := signalProcess(pid, syscall.Signal(0)); err != nil {
+		return false
+	}
+	stat, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return false
+	}
+	idx := bytes.LastIndex(stat, []byte(") "))
+	if idx < 0 || idx+2 >= len(stat) {
+		return false
+	}
+	switch stat[idx+2] {
+	case 'Z', 'X', 'x':
+		return false
+	}
+	return true
+}
+
 func stopLocalProxy(pidPath string) (bool, error) {
 	b, err := os.ReadFile(pidPath)
 	if err != nil {
 		if os.IsNotExist(err) {
+			removeIdleState(pidPath)
 			return false, nil
 		}
 		return false, err
@@ -45,16 +74,31 @@ func stopLocalProxy(pidPath string) (bool, error) {
 	pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
 	if err != nil || pid <= 0 || pid == os.Getpid() || !isKgrunPID(pid) {
 		_ = os.Remove(pidPath)
+		removeIdleState(pidPath)
 		return false, nil
 	}
-	p, _ := os.FindProcess(pid)
-	_ = p.Signal(syscall.SIGTERM)
-	for dl := time.Now().Add(2 * time.Second); time.Now().Before(dl) && p.Signal(syscall.Signal(0)) == nil; time.Sleep(tightPollInterval) {
+	if err := signalProcess(pid, syscall.SIGTERM); err != nil {
+		if errors.Is(err, os.ErrProcessDone) || errors.Is(err, syscall.ESRCH) {
+			_ = os.Remove(pidPath)
+			removeIdleState(pidPath)
+			return false, nil
+		}
+		return false, fmt.Errorf("signal SIGTERM pid %d: %w", pid, err)
 	}
-	if p.Signal(syscall.Signal(0)) == nil && isKgrunPID(pid) {
-		_ = p.Signal(syscall.SIGKILL)
+	for dl := time.Now().Add(localProxyTermGrace); time.Now().Before(dl) && isProcessAlive(pid); time.Sleep(tightPollInterval) {
+	}
+	if isProcessAlive(pid) && isKgrunPID(pid) {
+		if err := signalProcess(pid, syscall.SIGKILL); err != nil {
+			if !errors.Is(err, os.ErrProcessDone) && !errors.Is(err, syscall.ESRCH) {
+				return false, fmt.Errorf("signal SIGKILL pid %d: %w", pid, err)
+			}
+		} else {
+			for dl := time.Now().Add(500 * time.Millisecond); time.Now().Before(dl) && isProcessAlive(pid); time.Sleep(tightPollInterval) {
+			}
+		}
 	}
 	_ = os.Remove(pidPath)
+	removeIdleState(pidPath)
 	return true, nil
 }
 

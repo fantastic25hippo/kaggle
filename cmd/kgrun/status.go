@@ -52,15 +52,16 @@ type statusOptions struct {
 
 func probeLocalProxy(ctx context.Context, pidPath, listen string, timeout time.Duration) localProxyStatus {
 	st := localProxyStatus{PIDFile: pidPath, Listen: listen}
-	if idleSt, ok := readIdleState(pidPath); ok {
-		st.IdleTimeout = idleSt.IdleTimeout
-		st.LastActivity = idleSt.LastActivity
-	}
 	if b, err := os.ReadFile(pidPath); err == nil {
 		if pid, pe := strconv.Atoi(strings.TrimSpace(string(b))); pe == nil && isKgrunPID(pid) {
 			st.PID = pid
-			p, _ := os.FindProcess(pid)
-			st.Alive = p.Signal(syscall.Signal(0)) == nil
+			st.Alive = isProcessAlive(pid)
+		}
+	}
+	if st.Alive {
+		if idleSt, ok := readIdleState(pidPath); ok {
+			st.IdleTimeout = idleSt.IdleTimeout
+			st.LastActivity = idleSt.LastActivity
 		}
 	}
 	probeTO := min(timeout, statusHealthProbeTimeout)
