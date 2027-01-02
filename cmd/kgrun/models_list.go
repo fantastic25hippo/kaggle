@@ -2,11 +2,9 @@ package main
 
 import (
 	"encoding/json"
-	"errors"
 	"flag"
 	"fmt"
 	"io"
-	"os"
 	"slices"
 	"strings"
 	"text/tabwriter"
@@ -26,32 +24,36 @@ type modelListRow struct {
 	Default           bool     `json:"default"`
 }
 
+type modelsListFlags struct {
+	configsDir, engineFilter *string
+	includeArchived, asJSON  *bool
+}
+
+func buildModelsListFlagSet() (*flag.FlagSet, modelsListFlags) {
+	fs := flag.NewFlagSet("models list", flag.ContinueOnError)
+	return fs, modelsListFlags{
+		configsDir:      fs.String("configs-dir", "", "path to configs directory (default $KGRUN_CONFIGS_DIR or discovered configs)"),
+		includeArchived: fs.Bool("include-archived", false, "include archived models from configs/models/archive/"),
+		engineFilter:    fs.String("engine", "", "filter models compatible with this engine ID"),
+		asJSON:          fs.Bool("json", false, "output JSON array"),
+	}
+}
+
 func runModelsList(args []string) int {
-	return runModelsListTo(os.Stdout, args)
+	return runModelsListTo(cliStdout, args)
 }
 
 func runModelsListTo(w io.Writer, args []string) int {
-	fs := flag.NewFlagSet("models list", flag.ContinueOnError)
-	configsDir := fs.String("configs-dir", "", "path to configs directory (default $KGRUN_CONFIGS_DIR or configs)")
-	includeArchived := fs.Bool("include-archived", false, "include archived models from configs/models/archive/")
-	engineFilter := fs.String("engine", "", "filter models compatible with this engine ID")
-	asJSON := fs.Bool("json", false, "output JSON array")
-	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return 0
-		}
+	fs, f := buildModelsListFlagSet()
+	helped, err := parseKgrunFlagsTo(w, fs, args, "kgrun models list [flags]", "List configured models (alias: ls)")
+	if helped {
+		return 0
+	}
+	if err != nil || fs.NArg() > 0 {
 		return die(2, modelsListUsage)
 	}
-	if fs.NArg() > 0 {
-		return die(2, modelsListUsage)
-	}
-	cfgDir := strings.TrimSpace(*configsDir)
-	if cfgDir == "" {
-		cfgDir = strings.TrimSpace(os.Getenv("KGRUN_CONFIGS_DIR"))
-	}
-	if cfgDir == "" {
-		cfgDir = "configs"
-	}
+	configsDir, includeArchived, engineFilter, asJSON := f.configsDir, f.includeArchived, f.engineFilter, f.asJSON
+	cfgDir := config.ResolveConfigsDir(*configsDir)
 	bundle, err := config.Load(cfgDir, config.LoadOptions{IncludeArchived: *includeArchived})
 	if err != nil {
 		return die(1, err)

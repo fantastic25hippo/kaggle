@@ -89,8 +89,28 @@ type buildJSONOut struct {
 	Error string `json:"error,omitempty"`
 }
 
+type buildFlags struct {
+	engineID, configsDir, patchPath                   *string
+	compileOnly, requireCache, allowUnpatched, asJSON *bool
+	remoteTimeout                                     *time.Duration
+}
+
+func buildBuildFlagSet() (*flag.FlagSet, buildFlags) {
+	fs := flag.NewFlagSet("build", flag.ContinueOnError)
+	return fs, buildFlags{
+		engineID:       fs.String("engine", "", "engine config id (default: configs default_engine)"),
+		configsDir:     fs.String("configs-dir", "", "path to configs directory (default $KGRUN_CONFIGS_DIR or discovered configs)"),
+		compileOnly:    fs.Bool("compile-only", false, "compile (or restore) only; no deploy step"),
+		requireCache:   fs.Bool("require-cache", false, "fail closed unless the build-cache archive is present and its SHA-256 verifies"),
+		remoteTimeout:  fs.Duration("remote-timeout", build.DefaultRemoteTimeout, "timeout for the remote build script"),
+		patchPath:      fs.String("patch-path", "", "remote VM path to the TP MoE cache patch (required for cold compile unless --allow-unpatched)"),
+		allowUnpatched: fs.Bool("allow-unpatched", false, "permit a cold compile without the TP MoE cache patch"),
+		asJSON:         fs.Bool("json", false, "emit JSON result"),
+	}
+}
+
 func runBuild(args []string) int {
-	return runBuildWithIO(args, nil, os.Stdout, os.Stderr)
+	return runBuildWithIO(args, nil, cliStdout, os.Stderr)
 }
 
 func runBuildWith(args []string, runner build.DetachedRunner, stdout io.Writer) int {
@@ -98,19 +118,17 @@ func runBuildWith(args []string, runner build.DetachedRunner, stdout io.Writer) 
 }
 
 func runBuildWithIO(args []string, runner build.DetachedRunner, stdout, stderr io.Writer) int {
-	fs := flag.NewFlagSet("build", flag.ContinueOnError)
-	engineID := fs.String("engine", "", "engine config id (default: configs default_engine)")
-	configsDir := fs.String("configs-dir", "configs", "path to configs directory")
-	compileOnly := fs.Bool("compile-only", false, "compile (or restore) only; no deploy step")
-	requireCache := fs.Bool("require-cache", false, "fail closed unless the build-cache archive is present and its SHA-256 verifies")
-	remoteTimeout := fs.Duration("remote-timeout", build.DefaultRemoteTimeout, "timeout for the remote build script")
-	patchPath := fs.String("patch-path", "", "remote VM path to the TP MoE cache patch (required for cold compile unless --allow-unpatched)")
-	allowUnpatched := fs.Bool("allow-unpatched", false, "permit a cold compile without the TP MoE cache patch")
-	jsonOut := fs.Bool("json", false, "emit JSON result")
-	if err := fs.Parse(args); err != nil || fs.NArg() > 0 {
+	fs, f := buildBuildFlagSet()
+	helped, err := parseKgrunFlagsTo(stdout, fs, args, "kgrun build [flags]", "Build or restore remote engine binaries")
+	if helped {
+		return 0
+	}
+	if err != nil || fs.NArg() > 0 {
 		return die(2, buildUsage)
 	}
-	bundle, err := config.Load(*configsDir, config.LoadOptions{})
+	engineID, configsDir, compileOnly, requireCache := f.engineID, f.configsDir, f.compileOnly, f.requireCache
+	remoteTimeout, patchPath, allowUnpatched, jsonOut := f.remoteTimeout, f.patchPath, f.allowUnpatched, f.asJSON
+	bundle, err := config.Load(config.ResolveConfigsDir(*configsDir), config.LoadOptions{})
 	if err != nil {
 		return die(1, err)
 	}

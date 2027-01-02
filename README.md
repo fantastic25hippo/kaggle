@@ -8,13 +8,17 @@ Packages: cmd/kgrun · cmd/kgrun-vm · internal/build · internal/collect · int
 
 ## Install & sync Pi
 
-`make install` builds `kgrun` into `$(PREFIX)/bin` (default `~/.local/bin`); `make install-pi-provider` builds it and runs `kgrun models sync-pi`.
+`make install` builds `kgrun` into `$(PREFIX)/bin` (default `~/.local/bin`) with embedded config-root discovery metadata; `make install-pi-provider` builds it and runs `kgrun models sync-pi`.
 
-`kgrun models sync-pi` merges the opt-in provider exported from [configs/](configs/) into Pi's `models.json` without changing Pi defaults: by default `~/.pi/agent/models.json` plus every Pi profile (`PI_CODING_AGENT_DIR/models.json`) referenced by the read-only T3 settings file (`${T3_SETTINGS_FILE:-~/.t3/userdata/settings.json}`), preserving all other providers/keys, with a `models.json.bak.<UTC>` backup only when a file changes (repeat runs are no-ops). Flags: `--models-file <path>`/`$PI_MODELS_FILE` (single explicit target, disables T3 auto-registration), `--pi-dir <dir>`, `--model <id>`, `--ctx <n>`, `--max-tokens <n>`, `--kv-type f16`, `--include-archived`, `--configs-dir <dir>`, `--dry-run`, `--print-only`. `kgrun models export-pi` prints the provider JSON to stdout.
+All config-reading commands (`up`, `verify`, `build`, `qualify`, `models list`, `models export-pi`, `models sync-pi`) resolve the configs directory via `--configs-dir`, then `$KGRUN_CONFIGS_DIR`, then an upward search for `configs/defaults.json` from the working directory and binary install metadata, and finally relative `configs`.
+
+One-step bring-up and Pi/T3 registration from any directory: `kgrun up --from-clipboard --model <id> --ctx <n> --install-pi` (aliases: `--context-length` for `--ctx`, `--agent-dir` for `--pi-dir`).
+
+`kgrun models sync-pi` (and `kgrun up --install-pi`) merges the opt-in provider exported from [configs/](configs/) into Pi's `models.json` without changing Pi defaults: by default `${PI_CODING_AGENT_DIR:-~/.pi/agent}/models.json` plus every Pi profile (`PI_CODING_AGENT_DIR/models.json`) referenced by the read-only T3 settings file (`${T3_SETTINGS_FILE:-~/.t3/userdata/settings.json}`), preserving all other providers/keys, with a `models.json.bak.<UTC>` backup only when a file changes (repeat runs are no-ops). Flags: `--models-file <path>`/`$PI_MODELS_FILE` (single explicit target, disables T3 auto-registration), `--pi-dir`/`--agent-dir <dir>`, `--model <id>`, `--ctx`/`--context-length <n>`, `--max-tokens <n>`, `--kv-type f16`, `--include-archived`, `--configs-dir <dir>`, `--dry-run`, `--print-only`. `kgrun models export-pi` prints the provider JSON to stdout.
 
 ## Kaggle GPU AGENTS rule (opt-in, manual)
 
 No installer script: paste the sentinel-fenced block (`<!-- kgrun-kaggle-rule:start -->` … `<!-- kgrun-kaggle-rule:end -->`) into `${XDG_CONFIG_HOME:-~/.config}/opencode/AGENTS.md`:
 
 > Trigger only on a pasted Kaggle Jupyter proxy URL, "Kaggle GPU is up", or an explicit `kaggle/<model-id>` request; never change default models/providers, and never put Kaggle URLs/tokens in argv, files, logs, or commits.
-> Sync Pi first (`make install-pi-provider` or `kgrun models sync-pi --model <id> --ctx <n>`), then boot with `kgrun up --from-clipboard --model <id>` and refresh T3 discovery. All hardware/engine/model parameters come from [configs/](configs/); never hardcode model IDs, split modes, or context sizes.
+> Boot and sync Pi/T3 in one step with `kgrun up --from-clipboard --model <id> --ctx <n> --install-pi` (or run `kgrun models sync-pi` separately) and refresh T3 discovery. All hardware/engine/model parameters come from [configs/](configs/); never hardcode model IDs, split modes, or context sizes.

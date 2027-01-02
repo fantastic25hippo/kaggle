@@ -122,7 +122,7 @@ func forensicsOpenError(path string, err error) error {
 // runForensics is the kgrun forensics subcommand (wired in main.go by the
 // integrator). It mirrors analyze_forensics.py's CLI contract.
 func runForensics(args []string) int {
-	return runForensicsIO(args, os.Stdin, os.Stdout, os.Stderr)
+	return runForensicsIO(args, os.Stdin, cliStdout, os.Stderr)
 }
 
 func runForensicsIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {

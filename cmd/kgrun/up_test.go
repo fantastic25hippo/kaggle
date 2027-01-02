@@ -134,6 +134,21 @@ func TestRunUpFlagValidationErrors(t *testing.T) {
 			wantSub: "invalid --ctx: must be 0 or >= 512",
 		},
 		{
+			name:    "context_length_alias_below_min",
+			args:    []string{"--context-length", "256"},
+			wantSub: "invalid --ctx: must be 0 or >= 512",
+		},
+		{
+			name:    "empty_pi_dir",
+			args:    []string{"--pi-dir="},
+			wantSub: "--pi-dir/--agent-dir requires a path",
+		},
+		{
+			name:    "empty_agent_dir",
+			args:    []string{"--agent-dir="},
+			wantSub: "--pi-dir/--agent-dir requires a path",
+		},
+		{
 			name:      "kv_type_unsupported",
 			args:      []string{"--kv-type", "q8_0"},
 			wantSub:   "invalid --kv-type: only f16 is supported",
@@ -188,15 +203,21 @@ func TestRunUpFlagValidationErrors(t *testing.T) {
 func TestRunUpHelp(t *testing.T) {
 	for _, helpFlag := range []string{"-h", "--help"} {
 		t.Run(helpFlag, func(t *testing.T) {
+			var outBuf bytes.Buffer
+			origStdout := cliStdout
+			cliStdout = &outBuf
+			t.Cleanup(func() { cliStdout = origStdout })
+
 			code, logOut, rawStderr := captureRunUp(t, []string{helpFlag})
 			if code != 0 {
 				t.Fatalf("%s: exit=%d, want 0 (log=%q rawStderr=%q)", helpFlag, code, logOut, rawStderr)
 			}
-			if logOut != "" {
-				t.Fatalf("%s: unexpected error log %q", helpFlag, logOut)
+			if logOut != "" || rawStderr != "" {
+				t.Fatalf("%s: unexpected stderr output log=%q rawStderr=%q", helpFlag, logOut, rawStderr)
 			}
-			if !strings.Contains(rawStderr, "Usage of up:") || !strings.Contains(rawStderr, "-listen") || !strings.Contains(rawStderr, "-ctx") {
-				t.Fatalf("%s: expected usage text on stderr, got %q", helpFlag, rawStderr)
+			got := outBuf.String()
+			if !strings.Contains(got, "Usage: kgrun up") || !strings.Contains(got, "-listen") || !strings.Contains(got, "-ctx") {
+				t.Fatalf("%s: expected usage text on stdout, got %q", helpFlag, got)
 			}
 		})
 	}
