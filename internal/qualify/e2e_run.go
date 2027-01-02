@@ -402,9 +402,7 @@ func benchThroughput(o E2EOptions, bench map[string]any) map[string]any {
 	if len(o.TGTokens) > 0 {
 		mx := o.TGTokens[0]
 		for _, n := range o.TGTokens {
-			if n > mx {
-				mx = n
-			}
+			mx = max(mx, n)
 		}
 		tgCase = fmt.Sprintf("tg_n%d", mx)
 	}

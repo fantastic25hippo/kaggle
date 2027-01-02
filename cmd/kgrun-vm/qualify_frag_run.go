@@ -21,10 +21,7 @@ func vmBuildCases(cfg qualifyConfig) []vmBenchCase {
 	var cases []vmBenchCase
 	base := "The quick brown fox jumps over the lazy dog. "
 	for _, m := range cfg.PPLengths {
-		reps := int(math.Ceil(float64(m) / 9.0))
-		if reps < 1 {
-			reps = 1
-		}
+		reps := max(int(math.Ceil(float64(m)/9.0)), 1)
 		cases = append(cases, vmBenchCase{
 			ID: fmt.Sprintf("pp_m%d", m), Kind: "pp",
 			Prompt: strings.Repeat(base, reps), NPredict: 1, TargetM: float64(m),
@@ -145,12 +142,8 @@ func vmRunBench(cfg qualifyConfig, daemons map[string]vmCompleter) map[string]an
 			if len(vals) > 0 {
 				mn, mx := vals[0], vals[0]
 				for _, v := range vals {
-					if v < mn {
-						mn = v
-					}
-					if v > mx {
-						mx = v
-					}
+					mn = min(mn, v)
+					mx = max(mx, v)
 				}
 				summary[label] = map[string]any{
 					"median_tok_s": vmMedianOf(vals), "min_tok_s": mn, "max_tok_s": mx, "n": len(vals),

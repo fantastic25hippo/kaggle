@@ -380,9 +380,7 @@ func runQualifyFragment(ctx context.Context, cfg qualifyConfig, deps qualifyDeps
 	if len(peaks) > 0 {
 		mx := peaks[0]
 		for _, v := range peaks {
-			if v > mx {
-				mx = v
-			}
+			mx = max(mx, v)
 		}
 		peakMax = mx
 		peakMaxMiB = float64(mx) / 1048576.0
@@ -427,9 +425,7 @@ func runQualifyFragment(ctx context.Context, cfg qualifyConfig, deps qualifyDeps
 	if len(cfg.TGTokens) > 0 {
 		mx := cfg.TGTokens[0]
 		for _, n := range cfg.TGTokens {
-			if n > mx {
-				mx = n
-			}
+			mx = max(mx, n)
 		}
 		tgCase = fmt.Sprintf("tg_n%d", mx)
 	}

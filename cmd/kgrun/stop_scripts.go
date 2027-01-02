@@ -40,10 +40,7 @@ func statusSectionPrefix(nonce string) string {
 func stopAtomicScript(opts stopOptions, nonce string) string {
 	pfx := stopSectionPrefix(nonce)
 	pyEOF := "__KGRUN_BOOTPY_" + nonce + "__"
-	steps := int((opts.vramTimeout + stopVRAMPollInterval - 1) / stopVRAMPollInterval)
-	if steps < 1 {
-		steps = 1
-	}
+	steps := max(int((opts.vramTimeout+stopVRAMPollInterval-1)/stopVRAMPollInterval), 1)
 	allowEmpty := 0
 	if opts.allowEmptyVRAM {
 		allowEmpty = 1

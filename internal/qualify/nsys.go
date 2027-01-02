@@ -79,12 +79,8 @@ func ParseNsysGPUTraceCSV(raw string, decodeSteps int) (*NsysSummary, error) {
 				return
 			}
 			end := st + dur
-			if st < winStart {
-				winStart = st
-			}
-			if end > winEnd {
-				winEnd = end
-			}
+			winStart = min(winStart, st)
+			winEnd = max(winEnd, end)
 			dev := 0
 			if devCol >= 0 {
 				if dv, ok := parseRowInt64(row, devCol); ok {
@@ -289,9 +285,7 @@ func mergeIntervals(in []interval) []interval {
 	for _, cur := range cp[1:] {
 		last := &out[len(out)-1]
 		if cur.start <= last.end {
-			if cur.end > last.end {
-				last.end = cur.end
-			}
+			last.end = max(last.end, cur.end)
 		} else {
 			out = append(out, cur)
 		}
