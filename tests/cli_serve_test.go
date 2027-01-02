@@ -182,8 +182,8 @@ func TestCLIServeEndToEndPathBSSE(t *testing.T) {
 	reqMu.Lock()
 	streamVal, hasStreamOpts := gotStream, gotHasStreamOpts
 	reqMu.Unlock()
-	if streamVal != false || hasStreamOpts {
-		t.Fatalf("upstream request not rewritten: stream=%v has_stream_options=%v", streamVal, hasStreamOpts)
+	if streamVal != true || !hasStreamOpts {
+		t.Fatalf("upstream request did not preserve streaming fields: stream=%v has_stream_options=%v", streamVal, hasStreamOpts)
 	}
 	for _, want := range []string{": keep-alive", `"reasoning_content":"think"`, `"content":"hi"`, `"index":0`, `"finish_reason":"tool_calls"`, `"usage":`, "data: [DONE]"} {
 		if !strings.Contains(body, want) {

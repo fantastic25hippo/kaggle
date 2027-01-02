@@ -173,9 +173,6 @@ func (h *Handler) rewriteRequest(method, path string, body []byte) ([]byte, bool
 			var isStream bool
 			if json.Unmarshal(raw, &isStream) == nil && isStream {
 				stream = true
-				p["stream"] = json.RawMessage("false")
-				delete(p, "stream_options")
-				changed = true
 			}
 		}
 	}
@@ -189,17 +186,25 @@ func (h *Handler) rewriteRequest(method, path string, body []byte) ([]byte, bool
 	return out, stream
 }
 
+func (h *Handler) openUpstream(r *http.Request, body []byte) (*http.Response, error) {
+	req, err := h.s.NewRequest(r.Context(), r.Method, "/proxy/8080"+r.URL.Path, r.URL.RawQuery, bytes.NewReader(body))
+	if err != nil {
+		return nil, h.s.ScrubError(err)
+	}
+	req.Header.Set("Content-Type", r.Header.Get("Content-Type"))
+	req.Header.Set("Accept", r.Header.Get("Accept"))
+	resp, err := h.c.Do(req)
+	if err != nil {
+		return nil, h.s.ScrubError(err)
+	}
+	return resp, nil
+}
+
 func (h *Handler) doUpstream(r *http.Request, body []byte) (st int, ct string, data []byte, exp bool, dur time.Duration, err error) {
 	start := time.Now()
-	req, err := h.s.NewRequest(r.Context(), r.Method, "/proxy/8080"+r.URL.Path, r.URL.RawQuery, bytes.NewReader(body))
-	var resp *http.Response
-	if err == nil {
-		req.Header.Set("Content-Type", r.Header.Get("Content-Type"))
-		req.Header.Set("Accept", r.Header.Get("Accept"))
-		resp, err = h.c.Do(req)
-	}
+	resp, err := h.openUpstream(r, body)
 	if err != nil {
-		return 0, "", nil, false, time.Since(start), h.s.ScrubError(err)
+		return 0, "", nil, false, time.Since(start), err
 	}
 	defer resp.Body.Close()
 	data, re := io.ReadAll(io.LimitReader(resp.Body, MaxBodyBytes+1))
@@ -318,7 +323,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", ct)
 	wrote = true
 	w.WriteHeader(st)
-	_, _ = io.WriteString(w, h.s.Scrub(string(b)))
+	_, _ = w.Write(h.s.ScrubBytes(b))
 }
 
 func buildChunks(raw []byte) ([]byte, []byte, error) {

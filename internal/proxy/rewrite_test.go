@@ -34,8 +34,8 @@ func TestRewriteRequestNestedMessagesConstantAllocs(t *testing.T) {
 	}
 	if !bytes.Contains(out, []byte(`"cache_prompt":true`)) ||
 		!bytes.Contains(out, []byte(`"model":"mapped-a"`)) ||
-		!bytes.Contains(out, []byte(`"stream":false`)) ||
-		bytes.Contains(out, []byte(`"stream_options"`)) {
+		!bytes.Contains(out, []byte(`"stream":true`)) ||
+		!bytes.Contains(out, []byte(`"stream_options":{"include_usage":true}`)) {
 		t.Fatalf("unexpected rewritten payload header: %s", out[:min(len(out), 256)])
 	}
 
