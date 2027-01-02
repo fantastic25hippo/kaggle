@@ -9,16 +9,24 @@ import (
 
 func runKgrunCaptured(t *testing.T, args []string) (int, string, string) {
 	t.Helper()
-	var outBuf, logBuf bytes.Buffer
-	origStdout, origLog := cliStdout, stderrLog
+	code, out, _, logOut := runKgrunCapturedStreams(t, args)
+	return code, out, logOut
+}
+
+func runKgrunCapturedStreams(t *testing.T, args []string) (int, string, string, string) {
+	t.Helper()
+	var outBuf, errBuf, logBuf bytes.Buffer
+	origStdout, origStderr, origLog := cliStdout, cliStderr, stderrLog
 	cliStdout = &outBuf
+	cliStderr = &errBuf
 	stderrLog = newLogger(&logBuf)
 	t.Cleanup(func() {
 		cliStdout = origStdout
+		cliStderr = origStderr
 		stderrLog = origLog
 	})
 	code := run(args)
-	return code, outBuf.String(), logBuf.String()
+	return code, outBuf.String(), errBuf.String(), logBuf.String()
 }
 
 func TestKgrunTopLevelHelp(t *testing.T) {
@@ -165,11 +173,133 @@ func TestKgrunUnifiedAliasFlagsRegistered(t *testing.T) {
 }
 
 func TestKgrunSecretURLRejectedBeforeHelp(t *testing.T) {
-	code, out, errLog := runKgrunCaptured(t, []string{"kgrun", "--help", "https://kkb.kaggle.net/k/1/jwe/proxy"})
+	for _, args := range [][]string{
+		{"kgrun", "--help", "https://kkb.kaggle.net/k/1/jwe/proxy"},
+		{"kgrun", "help", "https://kkb.kaggle.net/k/1/jwe/proxy"},
+		{"kgrun", "version", "https://kkb.kaggle.net/k/1/jwe/proxy"},
+	} {
+		code, out, errOut, errLog := runKgrunCapturedStreams(t, args)
+		if code != 2 {
+			t.Fatalf("args=%v: expected exit 2 when secret URL is in argv, got %d (out=%q err=%q log=%q)", args, code, out, errOut, errLog)
+		}
+		if out != "" || errOut != "" {
+			t.Fatalf("args=%v: expected no help/version output when secret URL is rejected, got out=%q err=%q", args, out, errOut)
+		}
+	}
+}
+
+func TestKgrunBareInvocationPrintsUsageToStderrWithoutSlogError(t *testing.T) {
+	code, out, errOut, logOut := runKgrunCapturedStreams(t, []string{"kgrun"})
 	if code != 2 {
-		t.Fatalf("expected exit 2 when secret URL is in argv alongside --help, got %d (out=%q err=%q)", code, out, errLog)
+		t.Fatalf("bare kgrun exited %d, want 2", code)
 	}
 	if out != "" {
-		t.Fatalf("expected no help output when secret URL is rejected, got %q", out)
+		t.Fatalf("bare kgrun wrote unexpected stdout: %q", out)
 	}
+	if logOut != "" {
+		t.Fatalf("bare kgrun emitted unexpected slog error: %q", logOut)
+	}
+	if !strings.Contains(errOut, "Usage: kgrun") {
+		t.Fatalf("bare kgrun stderr missing Usage header:\n%s", errOut)
+	}
+	for _, cmd := range kgrunCommands() {
+		if !strings.Contains(errOut, cmd.name) {
+			t.Fatalf("bare kgrun stderr missing command %q:\n%s", cmd.name, errOut)
+		}
+	}
+}
+
+func TestKgrunBareSubcommandGroupsPrintUsageToStderr(t *testing.T) {
+	t.Run("models", func(t *testing.T) {
+		code, out, errOut, logOut := runKgrunCapturedStreams(t, []string{"kgrun", "models"})
+		if code != 2 || out != "" || logOut != "" {
+			t.Fatalf("bare kgrun models: code=%d out=%q log=%q", code, out, logOut)
+		}
+		for _, want := range []string{"Usage: kgrun models", "list", "export-pi", "sync-pi"} {
+			if !strings.Contains(errOut, want) {
+				t.Fatalf("bare kgrun models stderr missing %q:\n%s", want, errOut)
+			}
+		}
+	})
+
+	t.Run("agents", func(t *testing.T) {
+		code, out, errOut, logOut := runKgrunCapturedStreams(t, []string{"kgrun", "agents"})
+		if code != 2 || out != "" || logOut != "" {
+			t.Fatalf("bare kgrun agents: code=%d out=%q log=%q", code, out, logOut)
+		}
+		for _, want := range []string{"Usage: kgrun agents", "sync"} {
+			if !strings.Contains(errOut, want) {
+				t.Fatalf("bare kgrun agents stderr missing %q:\n%s", want, errOut)
+			}
+		}
+	})
+}
+
+func TestKgrunHelpAndVersionSubcommands(t *testing.T) {
+	t.Run("help_top_level", func(t *testing.T) {
+		code, out, errOut, logOut := runKgrunCapturedStreams(t, []string{"kgrun", "help"})
+		if code != 0 || errOut != "" || logOut != "" {
+			t.Fatalf("kgrun help: code=%d err=%q log=%q", code, errOut, logOut)
+		}
+		for _, want := range []string{"Usage: kgrun", "up", "models", "agents", "help", "version"} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("kgrun help missing %q:\n%s", want, out)
+			}
+		}
+	})
+
+	t.Run("help_up", func(t *testing.T) {
+		code, out, errOut, logOut := runKgrunCapturedStreams(t, []string{"kgrun", "help", "up"})
+		if code != 0 || errOut != "" || logOut != "" {
+			t.Fatalf("kgrun help up: code=%d err=%q log=%q", code, errOut, logOut)
+		}
+		for _, want := range []string{"Usage: kgrun up", "-from-clipboard", "-read-stdin"} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("kgrun help up missing %q:\n%s", want, out)
+			}
+		}
+	})
+
+	t.Run("help_nested_subcommands", func(t *testing.T) {
+		cases := []struct {
+			args []string
+			want string
+		}{
+			{[]string{"kgrun", "help", "models"}, "Usage: kgrun models"},
+			{[]string{"kgrun", "help", "models", "list"}, "Usage: kgrun models list"},
+			{[]string{"kgrun", "help", "models", "ls"}, "Usage: kgrun models list"},
+			{[]string{"kgrun", "help", "agents"}, "Usage: kgrun agents"},
+			{[]string{"kgrun", "help", "agents", "sync"}, "Usage: kgrun agents sync"},
+		}
+		for _, tc := range cases {
+			code, out, errOut, logOut := runKgrunCapturedStreams(t, tc.args)
+			if code != 0 || errOut != "" || logOut != "" || !strings.Contains(out, tc.want) {
+				t.Fatalf("args=%v: code=%d out=%q err=%q log=%q", tc.args, code, out, errOut, logOut)
+			}
+		}
+	})
+
+	t.Run("help_unknown", func(t *testing.T) {
+		code, out, _, logOut := runKgrunCapturedStreams(t, []string{"kgrun", "help", "does-not-exist"})
+		if code != 2 || out != "" || !strings.Contains(logOut, "unknown command") {
+			t.Fatalf("kgrun help unknown: code=%d out=%q log=%q", code, out, logOut)
+		}
+	})
+
+	t.Run("version", func(t *testing.T) {
+		code, out, errOut, logOut := runKgrunCapturedStreams(t, []string{"kgrun", "version"})
+		if code != 0 || errOut != "" || logOut != "" {
+			t.Fatalf("kgrun version: code=%d err=%q log=%q", code, errOut, logOut)
+		}
+		if strings.TrimSpace(out) != "kgrun "+version {
+			t.Fatalf("kgrun version output=%q, want %q", strings.TrimSpace(out), "kgrun "+version)
+		}
+	})
+
+	t.Run("version_rejects_extra_args", func(t *testing.T) {
+		code, _, _, _ := runKgrunCapturedStreams(t, []string{"kgrun", "version", "extra"})
+		if code != 2 {
+			t.Fatalf("kgrun version extra exited %d, want 2", code)
+		}
+	})
 }

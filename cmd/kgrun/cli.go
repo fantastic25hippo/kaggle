@@ -13,7 +13,11 @@ import (
 	"github.com/fantastic25hippo/kaggle/internal/proxy"
 )
 
-var cliStdout io.Writer = os.Stdout
+var (
+	cliStdout io.Writer = os.Stdout
+	cliStderr io.Writer = os.Stderr
+	version             = "dev"
+)
 
 const jsonOnlyFlagUsage = "output JSON (JSON-only; --json=false is unsupported)"
 
@@ -141,6 +145,35 @@ func kgrunCommands() []cliCommand {
 			newFlagSet: func() *flag.FlagSet { fs, _ := buildVerifyFlagSet(); return fs },
 			run:        runVerify,
 		},
+		{
+			name:    "agents",
+			summary: "Manage opt-in agent rules (AGENTS.md)",
+			usage:   "kgrun agents <sync> [flags]",
+			subcommands: []cliCommand{
+				{
+					name:       "sync",
+					summary:    "Merge opt-in Kaggle GPU rule block into AGENTS.md",
+					usage:      "kgrun agents sync [flags]",
+					newFlagSet: func() *flag.FlagSet { fs, _ := buildAgentsSyncFlagSet(); return fs },
+					run:        func(_, args []string) int { return runAgentsSync(args) },
+				},
+			},
+			run: func(_, args []string) int { return runAgents(args) },
+		},
+		{
+			name:       "help",
+			summary:    "Show top-level or command-specific help",
+			usage:      "kgrun help [command]",
+			newFlagSet: buildHelpFlagSet,
+			run:        runHelp,
+		},
+		{
+			name:       "version",
+			summary:    "Print kgrun version",
+			usage:      "kgrun version",
+			newFlagSet: buildVersionFlagSet,
+			run:        runVersion,
+		},
 	}
 }
 
@@ -184,6 +217,70 @@ func printModelsUsage(w io.Writer) {
 		}
 	}
 	fmt.Fprintln(w, "\nRun 'kgrun models <subcommand> --help' for subcommand-specific flags.")
+}
+
+func printAgentsUsage(w io.Writer) {
+	fmt.Fprintln(w, "Usage: kgrun agents <sync> [flags]")
+	fmt.Fprintln(w, "\nManage opt-in agent rules (AGENTS.md).")
+	fmt.Fprintln(w, "\nSubcommands:")
+	if cmd, ok := lookupKgrunCommand("agents"); ok {
+		for _, sub := range cmd.subcommands {
+			fmt.Fprintf(w, "  %-11s %s\n", sub.name, sub.summary)
+		}
+	}
+	fmt.Fprintln(w, "\nRun 'kgrun agents <subcommand> --help' for subcommand-specific flags.")
+}
+
+func buildHelpFlagSet() *flag.FlagSet {
+	return flag.NewFlagSet("help", flag.ContinueOnError)
+}
+
+func buildVersionFlagSet() *flag.FlagSet {
+	return flag.NewFlagSet("version", flag.ContinueOnError)
+}
+
+func runHelp(fullArgs, args []string) int {
+	fs := buildHelpFlagSet()
+	helped, err := parseKgrunFlags(fs, args, "kgrun help [command]", "Show top-level or command-specific help")
+	if helped {
+		return 0
+	}
+	if err != nil {
+		return die(2, "usage: kgrun help [command]")
+	}
+	pos := fs.Args()
+	if len(pos) == 0 {
+		printTopLevelUsage(cliStdout)
+		return 0
+	}
+	cmd, ok := lookupKgrunCommand(pos[0])
+	if !ok {
+		return die(2, fmt.Sprintf("unknown command %q; %s", pos[0], topLevelUsageLine()))
+	}
+	if len(pos) == 1 {
+		return cmd.run(fullArgs, []string{"--help"})
+	}
+	if len(pos) == 2 && len(cmd.subcommands) > 0 {
+		for _, sub := range cmd.subcommands {
+			if sub.name == pos[1] || (cmd.name == "models" && sub.name == "list" && pos[1] == "ls") {
+				return cmd.run(fullArgs, []string{pos[1], "--help"})
+			}
+		}
+	}
+	return die(2, "usage: kgrun help [command]")
+}
+
+func runVersion(_, args []string) int {
+	fs := buildVersionFlagSet()
+	helped, err := parseKgrunFlags(fs, args, "kgrun version", "Print kgrun version")
+	if helped {
+		return 0
+	}
+	if err != nil || fs.NArg() > 0 {
+		return die(2, "usage: kgrun version")
+	}
+	fmt.Fprintf(cliStdout, "kgrun %s\n", version)
+	return 0
 }
 
 func printCommandUsage(w io.Writer, usage, summary string, fs *flag.FlagSet) {

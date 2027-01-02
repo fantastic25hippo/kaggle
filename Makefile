@@ -10,7 +10,7 @@ install:
 	go build -ldflags="-X 'github.com/fantastic25hippo/kaggle/internal/config.InstalledConfigsDir=$(CURDIR)/configs'" -o "$(KGRUN_BIN)" ./cmd/kgrun
 	chmod 0755 "$(KGRUN_BIN)"
 	test -x "$(KGRUN_BIN)"
-	("$(KGRUN_BIN)" 2>&1 || true) | grep -q "kgrun"
+	"$(KGRUN_BIN)" version | grep -q "kgrun"
 	$(MAKE) kgrun-vm
 	test -x "$(KGRUN_VM_BIN)"
 	"$(KGRUN_VM_BIN)" version | grep -q "kgrun-vm"

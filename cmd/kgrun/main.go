@@ -109,7 +109,8 @@ func run(args []string) int {
 		return die(2, err)
 	}
 	if len(args) < 2 {
-		return die(2, topLevelUsageLine())
+		printTopLevelUsage(cliStderr)
+		return 2
 	}
 	if isHelpArg(args[1]) {
 		printTopLevelUsage(cliStdout)
