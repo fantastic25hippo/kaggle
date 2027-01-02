@@ -69,11 +69,11 @@ func makeBundleDir(t *testing.T) string {
 		"disallowed_dtypes_by_arch": map[string][]string{"sm_75": {"bf16"}},
 		"artifacts": map[string]any{
 			"kaggle_dataset":     "owner/eng",
-			"kaggle_input_path":  "/kaggle/input/eng/eng.tar.gz",
+			"kaggle_input_path":  "eng/eng.tar.gz",
 			"kaggle_binary_path": "bin/server",
 			"hf_url":             "https://example.invalid/eng.tar.gz",
 			"archive_sha256":     shaE,
-			"binary_sha256":      "",
+			"binary_sha256":      shaE,
 		},
 		"runtime": map[string]any{
 			"health_path":  "/health",
@@ -118,7 +118,7 @@ func makeBundleDir(t *testing.T) string {
 		"artifacts": map[string]any{
 			"kaggle_dataset":     "",
 			"kaggle_input_path":  "",
-			"kaggle_binary_path": "bin/serve",
+			"kaggle_binary_path": "",
 			"hf_url":             "",
 			"archive_sha256":     "",
 			"binary_sha256":      "",
@@ -165,7 +165,7 @@ func makeBundleDir(t *testing.T) string {
 			"url":               "https://example.invalid/m1.gguf",
 			"files":             []map[string]any{{"path": "m1.gguf", "sha256": shaA, "size_bytes": 1000, "magic_hex": "47475546"}},
 			"kaggle_dataset":    "",
-			"kaggle_input_path": "/kaggle/input/m1/m1.gguf",
+			"kaggle_input_path": "m1/m1.gguf",
 			"verify_mode":       "fast_size_magic",
 		},
 		"memory_budget": map[string]any{
@@ -230,7 +230,7 @@ func makeBundleDir(t *testing.T) string {
 				{"path": "shard-1.safetensors", "sha256": shaB, "size_bytes": 300},
 			},
 			"kaggle_dataset":    "",
-			"kaggle_input_path": "/kaggle/input/m-safe",
+			"kaggle_input_path": "m-safe",
 			"verify_mode":       "sha256",
 		},
 		"memory_budget": map[string]any{
@@ -354,6 +354,11 @@ func TestCompileValidationErrors(t *testing.T) {
 		{"bf16 kv on sm_75", plan.Request{ModelID: "m1", ParamOverrides: map[string]any{"kv_type": "bf16"}}, "kv_type"},
 		{"bf16 dtype on sm_75", plan.Request{ModelID: "m1", ParamOverrides: map[string]any{"compute_dtype": "bf16"}}, "bf16"},
 		{"tos arg", plan.Request{ModelID: "m1", ExtraArgs: []string{"cloudflared"}}, "ToS"},
+		{"newline extra arg", plan.Request{ModelID: "m1", ExtraArgs: []string{"--flag\n--injected"}}, "newline"},
+		{"cr extra arg", plan.Request{ModelID: "m1", ExtraArgs: []string{"--flag\r--injected"}}, "newline"},
+		{"nul extra arg", plan.Request{ModelID: "m1", ExtraArgs: []string{"--flag\x00--injected"}}, "newline"},
+		{"newline param override", plan.Request{ModelID: "m1", ParamOverrides: map[string]any{"alias": "m1\n--injected"}}, "newline"},
+		{"newline env override", plan.Request{ModelID: "m1", EnvOverrides: map[string]string{"NCCL_P2P_LEVEL": "1\nEVIL=1"}}, "newline"},
 		{"incompatible engine", plan.Request{EngineID: "eng-safe", ModelID: "m1"}, "compatible"},
 		{"missing model", plan.Request{}, "model"},
 	}

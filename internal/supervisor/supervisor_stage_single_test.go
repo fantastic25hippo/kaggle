@@ -190,7 +190,7 @@ func TestStageAndStartSingleShotAndFallback(t *testing.T) {
 		Hardware: map[string]config.Hardware{"t4x2": {ID: "t4x2", Arch: "sm_75", GPUCount: 2, VRAMPerGPUMiB: 14911, VRAMSafetyHeadroomMiB: 1024}},
 		Engines: map[string]config.Engine{"eng-a": {
 			ID: "eng-a", Kind: "llamacpp", Version: "v1",
-			Artifacts: config.EngineArtifacts{KaggleInputPath: "eng/eng.tar.gz", KaggleBinaryPath: "eng/srv"},
+			Artifacts: config.EngineArtifacts{KaggleInputPath: "eng/eng.tar.gz", KaggleBinaryPath: "eng/srv", ArchiveSHA256: strings.Repeat("b", 64), BinarySHA256: strings.Repeat("c", 64)},
 			Runtime:   config.EngineRuntime{HealthPath: "/health", StderrSink: "file"},
 		}},
 		Models: map[string]config.Model{"m-a": {
