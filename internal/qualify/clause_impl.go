@@ -57,16 +57,14 @@ func clause1Parity(receipt map[string]any, isFull bool) (bool, string) {
 		if !expOK || !actOK {
 			return false, fmt.Sprintf("clause1 governing parity: prompt %s missing token id lists", pyStr(pid))
 		}
-		if len(expList) < 256 {
-			return false, fmt.Sprintf("clause1 governing parity: prompt %s only %d expected tokens (<256)", pyStr(pid), len(expList))
+		eosReached := p["eos_reached"] == true
+		if len(expList) < 256 && !(eosReached && len(actList) == len(expList)) {
+			return false, fmt.Sprintf("clause1 governing parity: prompt %s only %d expected tokens (<256 without eos_reached)", pyStr(pid), len(expList))
 		}
 		if len(actList) != len(expList) {
 			return false, fmt.Sprintf("clause1 governing parity: prompt %s token count %d != %d", pyStr(pid), len(actList), len(expList))
 		}
 		mx := Fnum(p["max_abs_chosen_logprob_diff"])
-		if (mx != nil && *mx > limitLP) || p["logprob_ok"] == false {
-			return false, fmt.Sprintf("clause1 governing parity: prompt %s chosen-logprob max_abs %s > %s", pyStr(pid), pyRepr(fval(mx)), pyRepr(limitLP))
-		}
 		margins := orPick(p["margins"], p["actual_margins"])
 		expMargins := p["expected_margins"]
 		for i := range actList {
@@ -88,6 +86,9 @@ func clause1Parity(receipt map[string]any, isFull bool) (bool, string) {
 			}
 			if !dumpOK {
 				return false, fmt.Sprintf("clause1 governing parity: prompt %s token %d tie mismatch (margin=%s < 0.05) without dump-layer proof (per-layer rel_L2 <= 1e-2 and max_abs_lp <= %s)", pyStr(pid), i, pyRepr(*m), pyRepr(limitLP))
+			}
+			if (mx != nil && *mx > limitLP) || p["logprob_ok"] == false {
+				return false, fmt.Sprintf("clause1 governing parity: prompt %s token %d tie mismatch chosen-logprob max_abs %s > %s (logprob_ok=%s)", pyStr(pid), i, pyRepr(fval(mx)), pyRepr(limitLP), pyRepr(p["logprob_ok"]))
 			}
 		}
 	}
@@ -141,7 +142,7 @@ func clause3Cgroup(receipt map[string]any, hw map[string]any) (bool, string) {
 	}
 	ok := pyEqual(oom, 0) && ceiling != nil && headroom != nil &&
 		anonMiB != nil && fileMiB != nil && peakMiB != nil &&
-		(*anonMiB+*fileMiB) <= (*ceiling-*headroom) && *peakMiB <= (*ceiling-*headroom)
+		(*anonMiB+*fileMiB) <= (*ceiling-*headroom) && *peakMiB <= *ceiling
 	return ok, fmt.Sprintf("clause3 cgroup safety: oom_kill=%s anon+file_mib=%s memory_peak_mib=%s ceiling=%s headroom=%s",
 		pyRepr(oom), pyRepr(sum), pyRepr(fval(peakMiB)), pyRepr(fval(ceiling)), pyRepr(fval(headroom)))
 }

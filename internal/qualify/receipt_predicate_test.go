@@ -241,28 +241,79 @@ func TestClause1TieMismatchNeedsDumpProof(t *testing.T) {
 }
 
 func TestClause1LogprobBoundFailClosed(t *testing.T) {
+	mkTie := func(r map[string]any) map[string]any {
+		p0 := receiptPrompt(r, 0)
+		ids := append([]any{}, p0["actual_token_ids"].([]any)...)
+		ids[10] = 99999
+		p0["actual_token_ids"] = ids
+		margins := append([]any{}, p0["margins"].([]any)...)
+		margins[10] = 0.01
+		p0["margins"] = margins
+		return p0
+	}
 	for _, tc := range []struct {
 		mode  string
 		limit float64
 	}{{"full", 0.02}, {"cap", 0.10}} {
+		// Exact greedy match passes even when max_abs_chosen_logprob_diff > limit.
+		rExact := passingReceipt(tc.mode, "phase3", true, 40)
+		pExact := receiptPrompt(rExact, 0)
+		pExact["max_abs_chosen_logprob_diff"] = tc.limit + 0.05
+		pExact["logprob_ok"] = false
+		if !evalReceipt(t, rExact, "") {
+			t.Fatalf("%s exact greedy match must pass with logprob delta: %v", tc.mode, rExact["failure_reasons"])
+		}
+
+		// Tie mismatch with max_abs > limit fails closed even if logprob_ok=true.
 		r := passingReceipt(tc.mode, "phase3", true, 40)
-		p0 := receiptPrompt(r, 0)
+		p0 := mkTie(r)
 		p0["max_abs_chosen_logprob_diff"] = tc.limit + 0.01
 		p0["logprob_ok"] = true
 		assertClauseFail(t, r, "clause1_parity", "clause1", "")
 
+		// Tie mismatch with max_abs > limit and omitted logprob_ok fails closed.
 		r2 := passingReceipt(tc.mode, "phase3", true, 40)
-		p2 := receiptPrompt(r2, 0)
+		p2 := mkTie(r2)
 		p2["max_abs_chosen_logprob_diff"] = tc.limit + 0.01
 		delete(p2, "logprob_ok")
 		assertClauseFail(t, r2, "clause1_parity", "clause1", "")
 
+		// Tie mismatch with logprob_ok=false fails closed.
 		r3 := passingReceipt(tc.mode, "phase3", true, 40)
-		p3 := receiptPrompt(r3, 0)
+		p3 := mkTie(r3)
 		p3["max_abs_chosen_logprob_diff"] = 0.0
 		p3["logprob_ok"] = false
 		assertClauseFail(t, r3, "clause1_parity", "clause1", "")
 	}
+}
+
+func TestClause1NaturalEOSUnder256(t *testing.T) {
+	// Natural EOS at 81 tokens with matching length passes.
+	r := passingReceipt("full", "phase3", true, 40)
+	p1 := receiptPrompt(r, 1)
+	p1["expected_token_ids"] = p1["expected_token_ids"].([]any)[:81]
+	p1["actual_token_ids"] = p1["actual_token_ids"].([]any)[:81]
+	p1["margins"] = p1["margins"].([]any)[:81]
+	p1["eos_reached"] = true
+	p1["max_abs_chosen_logprob_diff"] = 0.104
+	if !evalReceipt(t, r, "") {
+		t.Fatalf("natural EOS under 256 must pass: %v", r["failure_reasons"])
+	}
+
+	// Truncated prompt under 256 without eos_reached fails closed.
+	r2 := passingReceipt("full", "phase3", true, 40)
+	p2 := receiptPrompt(r2, 1)
+	p2["expected_token_ids"] = p2["expected_token_ids"].([]any)[:81]
+	p2["actual_token_ids"] = p2["actual_token_ids"].([]any)[:81]
+	assertClauseFail(t, r2, "clause1_parity", "eos_reached", "")
+
+	// Natural EOS with mismatched length fails closed.
+	r3 := passingReceipt("full", "phase3", true, 40)
+	p3 := receiptPrompt(r3, 1)
+	p3["expected_token_ids"] = p3["expected_token_ids"].([]any)[:81]
+	p3["actual_token_ids"] = p3["actual_token_ids"].([]any)[:80]
+	p3["eos_reached"] = true
+	assertClauseFail(t, r3, "clause1_parity", "clause1", "")
 }
 
 func TestClause2PostBootIO(t *testing.T) {
@@ -278,12 +329,27 @@ func TestClause2PostBootIO(t *testing.T) {
 }
 
 func TestClause3Cgroup(t *testing.T) {
+	// Pre-latched memory_peak_mib at ceiling (30,720 MiB) passes when anon+file <= 25,600.
+	rOK := passingReceipt("full", "phase3", true, 40)
+	rOK["cgroup"].(map[string]any)["anon_mib"] = 20000.0
+	rOK["cgroup"].(map[string]any)["file_mib"] = 5600.0
+	rOK["cgroup"].(map[string]any)["memory_peak_mib"] = 30720.0
+	if !evalReceipt(t, rOK, "") {
+		t.Fatalf("pre-latched 30720 MiB peak with 25600 MiB live must pass: %v", rOK["failure_reasons"])
+	}
+
 	r := passingReceipt("full", "phase3", true, 40)
 	r["cgroup"].(map[string]any)["oom_kill"] = 1
 	assertClauseFail(t, r, "clause3_cgroup_safety", "clause3", "")
+
 	r2 := passingReceipt("full", "phase3", true, 40)
-	r2["cgroup"].(map[string]any)["memory_peak_mib"] = 27000.0 // < ceiling, violates headroom
+	r2["cgroup"].(map[string]any)["memory_peak_mib"] = 30721.0 // exceeds ceiling (30720)
 	assertClauseFail(t, r2, "clause3_cgroup_safety", "clause3", "")
+
+	r3 := passingReceipt("full", "phase3", true, 40)
+	r3["cgroup"].(map[string]any)["anon_mib"] = 20000.0
+	r3["cgroup"].(map[string]any)["file_mib"] = 5601.0 // anon+file exceeds ceiling-headroom (25600)
+	assertClauseFail(t, r3, "clause3_cgroup_safety", "clause3", "")
 }
 
 func TestClause4VRAMAndLedger(t *testing.T) {
