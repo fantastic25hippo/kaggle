@@ -65,21 +65,20 @@ func run(args []string, stdout, stderr io.Writer) int {
 func loadJSONConfigCLI[T any](subcmd, usageText string, args []string, stdin io.Reader, stdout, stderr io.Writer) (cfg T, baseURL string, exitCode int, ok bool) {
 	var configPath string
 	for i := 0; i < len(args); i++ {
-		switch {
-		case args[i] == "-h" || args[i] == "--help":
+		if args[i] == "-h" || args[i] == "--help" {
 			fmt.Fprint(stdout, usageText)
 			return cfg, "", 0, false
-		case args[i] == "--config" && i+1 < len(args):
+		} else if args[i] == "--config" && i+1 < len(args) {
 			configPath = args[i+1]
 			i++
-		case args[i] == "--base-url" && i+1 < len(args):
+		} else if args[i] == "--base-url" && i+1 < len(args) {
 			baseURL = args[i+1]
 			i++
-		case strings.HasPrefix(args[i], "--config="):
-			configPath = strings.TrimPrefix(args[i], "--config=")
-		case strings.HasPrefix(args[i], "--base-url="):
-			baseURL = strings.TrimPrefix(args[i], "--base-url=")
-		default:
+		} else if v, found := strings.CutPrefix(args[i], "--config="); found {
+			configPath = v
+		} else if v, found := strings.CutPrefix(args[i], "--base-url="); found {
+			baseURL = v
+		} else {
 			fmt.Fprintf(stderr, "kgrun-vm %s: unknown arg %q\n", subcmd, args[i])
 			return cfg, "", 2, false
 		}

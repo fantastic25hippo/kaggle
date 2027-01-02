@@ -21,18 +21,15 @@ func ScriptNonce() string {
 // It returns "" when beginMarker is absent and the rest of raw (after
 // the begin line) when endMarker is absent.
 func ExtractDelimitedBlock(raw, beginMarker, endMarker string) string {
-	start := strings.Index(raw, beginMarker)
-	if start < 0 {
+	_, rest, ok := strings.Cut(raw, beginMarker)
+	if !ok {
 		return ""
 	}
-	rest := raw[start+len(beginMarker):]
-	if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
-		rest = rest[nl+1:]
+	if _, afterNL, ok := strings.Cut(rest, "\n"); ok {
+		rest = afterNL
 	}
-	if end := strings.Index(rest, endMarker); end >= 0 {
-		return rest[:end]
-	}
-	return rest
+	block, _, _ := strings.Cut(rest, endMarker)
+	return block
 }
 
 // SplitNonceSections splits raw output into sections introduced by lines
@@ -51,9 +48,8 @@ func SplitNonceSections(raw, prefix string) map[string]string {
 	}
 	for _, line := range strings.Split(raw, "\n") {
 		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, prefix) {
+		if name, ok := strings.CutPrefix(trimmed, prefix); ok {
 			flush()
-			name := strings.TrimPrefix(trimmed, prefix)
 			if name == "END" {
 				cur = ""
 			} else {

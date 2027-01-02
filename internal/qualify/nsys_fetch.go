@@ -73,10 +73,11 @@ func parseNsysPrepareOutput(out string) (total int64, empty bool, found bool) {
 	}
 	for _, line := range strings.Split(out, "\n") {
 		line = strings.TrimSpace(line)
-		if !strings.HasPrefix(line, nsysSizeMarker) {
+		rest, ok := strings.CutPrefix(line, nsysSizeMarker)
+		if !ok {
 			continue
 		}
-		val := strings.TrimSpace(strings.TrimPrefix(line, nsysSizeMarker))
+		val := strings.TrimSpace(rest)
 		if idx := strings.IndexAny(val, " \t\r"); idx >= 0 {
 			val = val[:idx]
 		}

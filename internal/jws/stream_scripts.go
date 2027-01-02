@@ -46,13 +46,12 @@ func detachedChunkScript(dir string, offset int64, chunkBytes int) string {
 func parseLaunchOutput(out string) (pid int, start uint64, haveStart, ok bool) {
 	for _, line := range strings.Split(out, "\n") {
 		line = strings.TrimSpace(line)
-		switch {
-		case strings.HasPrefix(line, detachedPIDMarker):
-			if n, err := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(line, detachedPIDMarker))); err == nil && n > 0 {
+		if rest, found := strings.CutPrefix(line, detachedPIDMarker); found {
+			if n, err := strconv.Atoi(strings.TrimSpace(rest)); err == nil && n > 0 {
 				pid, ok = n, true
 			}
-		case strings.HasPrefix(line, detachedStartMarker):
-			if v, err := strconv.ParseUint(strings.TrimSpace(strings.TrimPrefix(line, detachedStartMarker)), 10, 64); err == nil {
+		} else if rest, found := strings.CutPrefix(line, detachedStartMarker); found {
+			if v, err := strconv.ParseUint(strings.TrimSpace(rest), 10, 64); err == nil {
 				start, haveStart = v, true
 			}
 		}
@@ -117,10 +116,11 @@ printf 'KGRUN_KILL:KILLED\n'
 func parseDetachedKillOutput(out string) error {
 	for _, line := range strings.Split(out, "\n") {
 		line = strings.TrimSpace(line)
-		if !strings.HasPrefix(line, detachedKillMarker) {
+		rest, ok := strings.CutPrefix(line, detachedKillMarker)
+		if !ok {
 			continue
 		}
-		switch strings.TrimSpace(strings.TrimPrefix(line, detachedKillMarker)) {
+		switch strings.TrimSpace(rest) {
 		case "GONE", "TERMED", "KILLED":
 			return nil
 		case "UNVERIFIED":

@@ -59,8 +59,8 @@ func ParseDmon(raw string, activeSMThreshold float64) (active, overall DmonSumma
 		if line == "" {
 			continue
 		}
-		if strings.HasPrefix(line, "#") {
-			fields := strings.Fields(strings.TrimPrefix(line, "#"))
+		if rest, ok := strings.CutPrefix(line, "#"); ok {
+			fields := strings.Fields(rest)
 			if len(fields) == 0 {
 				continue
 			}

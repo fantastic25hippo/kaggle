@@ -417,11 +417,7 @@ func extractExitMarker(stdout, marker string) (int, string, bool) {
 		return 0, stdout, false
 	}
 	rest := stdout[idx+len(marker):]
-	end := strings.IndexByte(rest, '\n')
-	codeStr, tail := rest, ""
-	if end >= 0 {
-		codeStr, tail = rest[:end], rest[end+1:]
-	}
+	codeStr, tail, _ := strings.Cut(rest, "\n")
 	code, err := strconv.Atoi(strings.TrimSpace(codeStr))
 	if err != nil {
 		return 0, stdout, false

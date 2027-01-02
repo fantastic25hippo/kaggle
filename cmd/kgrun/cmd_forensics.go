@@ -48,10 +48,7 @@ func parseForensicsArgs(args []string) (forensicsOptions, bool, error) {
 			opts.path, opts.pathSet = a, true
 			continue
 		}
-		name, val, hasEq := a, "", false
-		if idx := strings.IndexByte(a, '='); idx >= 0 {
-			name, val, hasEq = a[:idx], a[idx+1:], true
-		}
+		name, val, hasEq := strings.Cut(a, "=")
 		nextVal := func() (string, error) {
 			if hasEq {
 				return val, nil

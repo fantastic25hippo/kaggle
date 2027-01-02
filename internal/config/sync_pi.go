@@ -249,8 +249,8 @@ func t3PiAgentDirs(doc any) []string {
 			for _, item := range e {
 				switch it := item.(type) {
 				case string:
-					if strings.HasPrefix(it, "PI_CODING_AGENT_DIR=") {
-						add(strings.TrimPrefix(it, "PI_CODING_AGENT_DIR="))
+					if dir, ok := strings.CutPrefix(it, "PI_CODING_AGENT_DIR="); ok {
+						add(dir)
 					}
 				case map[string]any:
 					if it["name"] == "PI_CODING_AGENT_DIR" {

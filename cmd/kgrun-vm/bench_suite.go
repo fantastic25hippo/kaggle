@@ -262,8 +262,8 @@ func (r *benchRunner) postStream(ctx context.Context, payload map[string]any) (*
 		for {
 			line, rerr := reader.ReadString('\n')
 			line = strings.TrimSpace(line)
-			if strings.HasPrefix(line, "data:") {
-				data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+			if rest, ok := strings.CutPrefix(line, "data:"); ok {
+				data := strings.TrimSpace(rest)
 				if data == "[DONE]" {
 					break
 				}
