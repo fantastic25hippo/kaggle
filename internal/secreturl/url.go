@@ -113,6 +113,7 @@ func isLoopbackURLArg(s string) bool {
 	h := u.Hostname()
 	return h == "127.0.0.1" || h == "::1" || h == "localhost"
 }
+
 // ResolveOptions configures secreturl.Resolve.
 type ResolveOptions struct {
 	Args      []string
