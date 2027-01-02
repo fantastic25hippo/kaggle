@@ -65,7 +65,7 @@ query_vram_json() {
 }
 write_boot_json() {
   local state="$1" err_tail="${2:-}"
-  local total_ms=$(( $(now_ms) - START_MS ))
+  local total_ms; total_ms=$(( $(now_ms) - START_MS ))
   [[ -z "$err_tail" && ( "$state" == "READY" || "$state" == "FAILED" ) && -f "$ENGINE_ERR" ]] && err_tail="$(collect_stderr_tail)"
   (
     exec 9>"$LOCK_FILE"
@@ -90,7 +90,7 @@ stop_guarded() {
   local tgt="$p"; if [[ "$grp" == "1" ]]; then [[ "$pg" =~ ^[0-9]+$ && "$pg" -gt 1 ]] || pg="$p"; tgt="-$pg"; fi
   kill -TERM "$tgt" 2>/dev/null || kill -TERM "$p" 2>/dev/null || true
   for _ in 1 2 3 4 5; do kill -0 "$p" 2>/dev/null || break; sleep 0.1; done
-  kill -0 "$p" 2>/dev/null && { kill -KILL "$tgt" 2>/dev/null || kill -KILL "$p" 2>/dev/null || true; sleep 0.05; } || true
+  if kill -0 "$p" 2>/dev/null; then kill -KILL "$tgt" 2>/dev/null || kill -KILL "$p" 2>/dev/null || true; sleep 0.05; fi
 }
 fail_boot() {
   LAST_ERR="$1"
@@ -239,7 +239,7 @@ if [[ -f "$DMON_PID_FILE" ]]; then
   if [[ "$old_dmon" =~ ^[0-9]+$ ]] && kill -0 "$old_dmon" 2>/dev/null && [[ "$(tr '\0' ' ' < "/proc/$old_dmon/cmdline" 2>/dev/null || true)" == *nvidia-smi* ]]; then
     kill -TERM "$old_dmon" 2>/dev/null || true
     for _ in 1 2 3 4 5; do kill -0 "$old_dmon" 2>/dev/null || break; sleep 0.1; done
-    kill -0 "$old_dmon" 2>/dev/null && kill -KILL "$old_dmon" 2>/dev/null || true
+    if kill -0 "$old_dmon" 2>/dev/null; then kill -KILL "$old_dmon" 2>/dev/null || true; fi
   fi
 fi
 : > "$DMON_LOG"

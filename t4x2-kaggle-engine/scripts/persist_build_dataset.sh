@@ -67,8 +67,13 @@ mkdir -p "$STAGE"
 # Archive payload: bin/ + ninja/cache files + every CMakeFiles dir and object.
 # File list is built with find so no shell glob limits apply on large trees.
 FILE_LIST="$(mktemp)"
-find "$BUILD_DIR" \( -name CMakeFiles -type d \) -o -name '*.o' -o -path "$BUILD_DIR/bin/*" \
-    -o -name build.ninja -o -name CMakeCache.txt | sed "s|^$BUILD_DIR/||" | sort -u > "$FILE_LIST"
+(
+    cd "$BUILD_DIR"
+    find . \( -name CMakeFiles -type d \) -o -name '*.o' -o -path './bin/*' \
+        -o -name build.ninja -o -name CMakeCache.txt
+) | while IFS= read -r rel; do
+    printf '%s\n' "${rel#./}"
+done | sort -u > "$FILE_LIST"
 
 PAYLOAD="$STAGE/$ARCHIVE_NAME"
 case "$ARCHIVE_NAME" in
@@ -93,14 +98,18 @@ esac
 rm -f "$FILE_LIST"
 FILE_LIST=""
 
-cat > "$STAGE/dataset-metadata.json" <<EOF
-{
-    "title": "$SLUG",
-    "id": "$DATASET",
-    "licenses": [{"name": "CC0-1.0"}],
-    "isPrivate": true
+json_esc() {
+    local s="${1-}"
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    s="${s//$'\n'/\\n}"
+    s="${s//$'\r'/\\r}"
+    s="${s//$'\t'/\\t}"
+    printf '%s' "$s"
 }
-EOF
+
+printf '{\n    "title": "%s",\n    "id": "%s",\n    "licenses": [{"name": "CC0-1.0"}],\n    "isPrivate": true\n}\n' \
+    "$(json_esc "$SLUG")" "$(json_esc "$DATASET")" > "$STAGE/dataset-metadata.json"
 
 BYTES="$(stat -c %s "$PAYLOAD")"
 SHA256="$(sha256sum "$PAYLOAD" | awk '{print $1}')"
