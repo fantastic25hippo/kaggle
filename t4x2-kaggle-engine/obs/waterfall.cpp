@@ -70,10 +70,6 @@ double WaterfallTracker::bucket_ms(WaterfallBucket bucket) const {
   return buckets_[idx];
 }
 
-double WaterfallTracker::float_bucket_ms(WaterfallBucket bucket) const {
-  return bucket_ms(bucket);
-}
-
 double WaterfallTracker::sum_buckets_ms() const {
   double s = 0.0;
   for (double b : buckets_) s += b;
@@ -134,10 +130,6 @@ void WaterfallTracker::record_cache_access(StepPhase phase, int gpu, uint64_t by
   } else {
     s.h2d_miss_bytes += bytes;
   }
-}
-
-void WaterfallTracker::add_h2d_miss_bytes(StepPhase phase, uint64_t bytes) {
-  cache_[static_cast<int>(phase)].h2d_miss_bytes += bytes;
 }
 
 void WaterfallTracker::set_moe_obs_snapshot(StepPhase phase, uint64_t hit_count,
@@ -312,21 +304,6 @@ double WaterfallTracker::per_gpu_hit_pct(const CachePhaseStats& stats, int gpu) 
   if (stats.per_gpu_access_count[gpu] == 0) return 0.0;
   return 100.0 * static_cast<double>(stats.per_gpu_hit_count[gpu]) /
          static_cast<double>(stats.per_gpu_access_count[gpu]);
-}
-
-JsonObject WaterfallTracker::waterfall_json() const {
-  JsonObject buckets;
-  for (int i = 0; i < static_cast<int>(WaterfallBucket::Count); ++i) {
-    buckets.dbl(waterfall_bucket_name(static_cast<WaterfallBucket>(i)), buckets_[i]);
-  }
-  JsonObject j;
-  j.raw("buckets", buckets.dump())
-      .dbl("wall_ms", wall_ms_)
-      .dbl("hidden_h2d_ms", hidden_h2d_ms_)
-      .dbl("sum_buckets_ms", sum_buckets_ms())
-      .boolean("invariant_ok", invariant_ok_)
-      .str("error", error_);
-  return j;
 }
 
 JsonObject WaterfallTracker::cache_json(StepPhase phase) const {

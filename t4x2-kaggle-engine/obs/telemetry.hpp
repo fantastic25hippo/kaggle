@@ -61,7 +61,6 @@ struct JsonValue {
 
   const JsonValue* find(const std::string& key) const;
   bool get_u64(const std::string& key, uint64_t* out) const;
-  bool get_i64(const std::string& key, int64_t* out) const;
   bool get_double(const std::string& key, double* out) const;
   bool get_bool(const std::string& key, bool* out) const;
   bool get_string(const std::string& key, std::string* out) const;
@@ -90,7 +89,6 @@ struct ProcIoSnapshot {
 };
 
 bool parse_proc_io_text(const std::string& text, ProcIoSnapshot* out);
-bool read_proc_io_for_pid(int pid, ProcIoSnapshot* out, std::string* err = nullptr);
 bool read_proc_io_self(ProcIoSnapshot* out, std::string* err = nullptr);
 JsonObject proc_io_to_json(const ProcIoSnapshot& snap);
 
@@ -123,7 +121,6 @@ class TelemetryLogger {
   const std::string& last_error() const { return last_error_; }
   bool ok() const { return last_error_.empty(); }
   uint64_t records() const;
-  uint64_t last_ts_ns() const;
 
   bool log(const std::string& event, const JsonObject& body);
   bool log_boot(const JsonObject& body);

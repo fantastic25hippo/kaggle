@@ -16,7 +16,6 @@ namespace t4x2 {
 
 namespace {
 TeardownGuard* g_active_guard = nullptr;
-volatile std::sig_atomic_t g_last_signal = 0;
 bool g_atexit_registered = false;
 
 struct ErrorEntry {
@@ -197,7 +196,6 @@ void TeardownGuard::set_process_handlers(bool install_atexit) {
 }
 
 void TeardownGuard::signal_handler(int sig) {
-  g_last_signal = sig;
   if (g_active_guard) {
     std::string reason = "signal:";
     reason += (sig == SIGINT) ? "SIGINT" : (sig == SIGTERM ? "SIGTERM" : "OTHER");
@@ -211,8 +209,6 @@ void TeardownGuard::atexit_handler() {
     g_active_guard->teardown("atexit");
   }
 }
-
-int TeardownGuard::last_signal() { return static_cast<int>(g_last_signal); }
 
 TeardownResult TeardownGuard::teardown(const std::string& reason) {
   if (done_) return result_;

@@ -102,8 +102,6 @@ class TeardownGuard {
   const TeardownResult& last_result() const { return result_; }
   uint64_t query_count() const { return query_count_; }
 
-  static int last_signal();
-
  private:
   static void signal_handler(int sig);
   static void atexit_handler();

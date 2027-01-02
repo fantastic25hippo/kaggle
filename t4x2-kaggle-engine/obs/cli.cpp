@@ -311,11 +311,6 @@ CliResult parse_impl(const std::vector<std::string>& args,
 
 }  // namespace
 
-const std::string& cli_usage() {
-  static const std::string usage(kUsage);
-  return usage;
-}
-
 CliResult cli_parse_args(const std::vector<std::string>& args,
                          const std::vector<std::pair<std::string, std::string>>& env) {
   return parse_impl(args, env);
