@@ -119,7 +119,7 @@ func posNum(v any) *float64 {
 // LoadModelPhysics mirrors load_model_physics: CLI override > oracle
 // fields > configs/models/*.json name match. modelsDir "" skips the
 // config lookup (fail-closed None, mirroring the deleted hardcoded
-// nemochonk fallback). modelName is the --model CLI value.
+// model fallback). modelName is the --model CLI value.
 func LoadModelPhysics(activeOverride, flopsOverride float64, modelName string, oracleData map[string]any, modelsDir string) map[string]any {
 	active := activeOverride
 	flops := flopsOverride
@@ -393,7 +393,7 @@ func FormatImpossibleEntry(receipt map[string]any, diagnosis, goal, nextTry stri
 	return fmt.Sprintf("## IMPOSSIBLE — %s\n"+
 		"- Status: FAIL (receipt ok=False, phase_profile=%s)\n"+
 		"- Diagnosis: %s\n"+
-		"- Model/Harness: %s / verify_e2e.py\n"+
+		"- Model/Harness: %s / kgrun qualify\n"+
 		"- Goal: %s\n"+
 		"- Exact Failing Check + Receipt Path: %s | receipt: %s\n"+
 		"- nsys <= 5%% residual: %s\n"+
