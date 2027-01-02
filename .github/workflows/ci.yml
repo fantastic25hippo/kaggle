@@ -44,3 +44,43 @@ jobs:
       - name: Go tests and repo hygiene
         run: go test -race -count=1 ./... && go vet ./...
 
+  cuda-compile-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CUDA_APT_VERSION: "12-8"
+      T4X2_LLAMACPP_SRC_DIR: /tmp/llama.cpp-src
+      T4X2_LLAMACPP_BUILD_DIR: /tmp/llama.cpp-sm75-build
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Read pinned llama.cpp commit
+        id: meta
+        run: |
+          commit="$(jq -r '.commit' configs/engines/llamacpp-t4-7635c1fd.json)"
+          if [ -z "$commit" ] || [ "$commit" = "null" ]; then
+            echo "error: missing pinned llama.cpp commit in engine config" >&2
+            exit 1
+          fi
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+      - name: Cache llama.cpp checkout
+        uses: actions/cache@v4
+        with:
+          path: /tmp/llama.cpp-src
+          key: llamacpp-${{ steps.meta.outputs.commit }}-cuda-${{ env.CUDA_APT_VERSION }}
+      - name: Install minimal CUDA compiler packages (CPU-only, no GPU driver)
+        run: |
+          curl -fsSL https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb -o /tmp/cuda-keyring.deb
+          sudo dpkg -i /tmp/cuda-keyring.deb
+          rm -f /tmp/cuda-keyring.deb
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake \
+            ninja-build \
+            "cuda-nvcc-${CUDA_APT_VERSION}" \
+            "cuda-cudart-dev-${CUDA_APT_VERSION}" \
+            "libcublas-dev-${CUDA_APT_VERSION}" \
+            "cuda-nvml-dev-${CUDA_APT_VERSION}"
+      - name: Compile patched llama.cpp CUDA and C++ units for sm_75
+        run: bash t4x2-kaggle-engine/scripts/ci_cuda_compile_check.sh
+
+
