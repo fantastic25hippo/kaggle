@@ -208,4 +208,96 @@ fi
 			t.Fatalf("expected HTTP 403 diagnostic:\n%s", out)
 		}
 	})
+
+	runVerifyOnly := func(t *testing.T, dataset, mockBin string) (string, error) {
+		t.Helper()
+		script := filepath.Join(repoRoot(t), "t4x2-kaggle-engine", "scripts", "persist_build_dataset.sh")
+		cmd := exec.Command("bash", script, "--verify-only", dataset)
+		env := append([]string{}, os.Environ()...)
+		for i, kv := range env {
+			if strings.HasPrefix(kv, "PATH=") {
+				env[i] = "PATH=" + mockBin + ":" + strings.TrimPrefix(kv, "PATH=")
+			}
+		}
+		env = append(env, "T4X2_VERIFY_MAX_ATTEMPTS=3", "T4X2_VERIFY_POLL_SECS=0")
+		cmd.Env = env
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+
+	t.Run("verify_only_succeeds_without_upload", func(t *testing.T) {
+		t.Parallel()
+		mock := `#!/usr/bin/env bash
+if [ "$1" = "datasets" ] && [ "$2" = "create" -o "$2" = "version" ]; then
+  echo "ERROR: upload must not be invoked in --verify-only mode" >&2
+  exit 99
+fi
+if [ "$1" = "datasets" ] && [ "$2" = "status" ]; then
+  echo "ready"
+  exit 0
+fi
+if [ "$1" = "datasets" ] && [ "$2" = "files" ]; then
+  echo "name size"
+  echo "test-cache-slug.tar.gz 123"
+  echo "SHA256SUMS.txt 64"
+  exit 0
+fi
+` + persistMockCommon + "exit 0\n"
+		_, _, mockBin := setupPersistTestEnv(t, mock)
+		out, err := runVerifyOnly(t, dataset, mockBin)
+		if err != nil {
+			t.Fatalf("expected --verify-only success, got err=%v\nout=%s", err, out)
+		}
+		if !strings.Contains(out, "persist_build_dataset: verified dataset="+dataset) {
+			t.Fatalf("missing verified marker:\n%s", out)
+		}
+	})
+
+	t.Run("verify_only_http_403_fails_closed", func(t *testing.T) {
+		t.Parallel()
+		mock := `#!/usr/bin/env bash
+if [ "$1" = "datasets" ] && [ "$2" = "status" ]; then
+  echo "403 Client Error: Forbidden" >&2
+  exit 1
+fi
+exit 0
+`
+		_, _, mockBin := setupPersistTestEnv(t, mock)
+		out, err := runVerifyOnly(t, dataset, mockBin)
+		if err == nil {
+			t.Fatalf("expected --verify-only HTTP 403 failure, got 0\nout=%s", out)
+		}
+		if !strings.Contains(out, "HTTP 403") {
+			t.Fatalf("expected HTTP 403 diagnostic:\n%s", out)
+		}
+	})
+
+	t.Run("verify_only_not_private_fails_closed", func(t *testing.T) {
+		t.Parallel()
+		mock := `#!/usr/bin/env bash
+if [ "$1" = "datasets" ] && [ "$2" = "status" ]; then
+  echo "ready"
+  exit 0
+fi
+if [ "$1" = "datasets" ] && [ "$2" = "files" ]; then
+  echo "test-cache-slug.tar.gz 123"
+  echo "SHA256SUMS.txt 64"
+  exit 0
+fi
+if [ "$1" = "datasets" ] && [ "$2" = "metadata" ]; then
+  mkdir -p "$5"
+  printf '{"isPrivate": false}\n' > "$5/dataset-metadata.json"
+  exit 0
+fi
+exit 0
+`
+		_, _, mockBin := setupPersistTestEnv(t, mock)
+		out, err := runVerifyOnly(t, dataset, mockBin)
+		if err == nil {
+			t.Fatalf("expected --verify-only failure on isPrivate=false, got 0\nout=%s", out)
+		}
+		if !strings.Contains(out, "isPrivate=true") {
+			t.Fatalf("expected isPrivate=true diagnostic:\n%s", out)
+		}
+	})
 }

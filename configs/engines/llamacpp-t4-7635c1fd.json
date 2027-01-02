@@ -28,7 +28,8 @@
   "build_cache": {
     "kaggle_dataset": "zainzulu/t4x2-llamacpp-7635c1fd-sm75",
     "archive_name": "t4x2-llamacpp-7635c1fd-sm75.tar.gz",
-    "archive_sha256": "d7541d859310f67b86144a3516671eab65d2d5bf65a0763ad9632b8986f98d2a"
+    "archive_sha256": "d7541d859310f67b86144a3516671eab65d2d5bf65a0763ad9632b8986f98d2a",
+    "binary_sha256": ""
   },
   "runtime": {
     "health_path": "/health",

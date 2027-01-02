@@ -3,6 +3,10 @@
 # Kaggle dataset so future VMs can skip the cold nvcc compile.
 #
 # Usage: persist_build_dataset.sh [BUILD_DIR] [DATASET_SLUG] [STAGE_DIR]
+#        persist_build_dataset.sh --verify-only [DATASET_SLUG]
+#        persist_build_dataset.sh --verify-only [BUILD_DIR] [DATASET_SLUG] [STAGE_DIR]
+#   --verify-only  check remote dataset status, archive + SHA256SUMS.txt listing,
+#                  and isPrivate=true metadata without building or uploading
 #   BUILD_DIR   build tree containing bin/ (default: $T4X2_BUILD_DIR or /tmp/build-7635c1fd)
 #   DATASET     owner/slug (default: $T4X2_DATASET or zainzulu/t4x2-llamacpp-7635c1fd-sm75)
 #   STAGE_DIR   staging dir for payload+metadata (default: $T4X2_STAGE_DIR or /tmp/t4x2-dataset-stage)
@@ -18,26 +22,72 @@
 # Never prints credentials; the kaggle CLI uses its own configured auth.
 set -euo pipefail
 
-BUILD_DIR="${1:-${T4X2_BUILD_DIR:-/tmp/build-7635c1fd}}"
-DATASET="${2:-${T4X2_DATASET:-zainzulu/t4x2-llamacpp-7635c1fd-sm75}}"
-STAGE="${3:-${T4X2_STAGE_DIR:-/tmp/t4x2-dataset-stage}}"
+VERIFY_ONLY=0
+POSITIONAL=()
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --verify-only)
+            VERIFY_ONLY=1
+            shift
+            ;;
+        -h|--help)
+            echo "Usage: persist_build_dataset.sh [--verify-only] [BUILD_DIR] [DATASET_SLUG] [STAGE_DIR]"
+            echo "       persist_build_dataset.sh --verify-only [DATASET_SLUG]"
+            exit 0
+            ;;
+        --)
+            shift
+            while [ "$#" -gt 0 ]; do
+                POSITIONAL+=("$1")
+                shift
+            done
+            ;;
+        -*)
+            echo "error: unknown flag: $1" >&2
+            exit 2
+            ;;
+        *)
+            POSITIONAL+=("$1")
+            shift
+            ;;
+    esac
+done
+
+DEFAULT_BUILD_DIR="${T4X2_BUILD_DIR:-/tmp/build-7635c1fd}"
+DEFAULT_DATASET="${T4X2_DATASET:-zainzulu/t4x2-llamacpp-7635c1fd-sm75}"
+DEFAULT_STAGE_DIR="${T4X2_STAGE_DIR:-/tmp/t4x2-dataset-stage}"
+
+if [ "$VERIFY_ONLY" -eq 1 ] && [ "${#POSITIONAL[@]}" -eq 1 ]; then
+    BUILD_DIR="$DEFAULT_BUILD_DIR"
+    DATASET="${POSITIONAL[0]:-$DEFAULT_DATASET}"
+    STAGE="$DEFAULT_STAGE_DIR"
+else
+    BUILD_DIR="${POSITIONAL[0]:-$DEFAULT_BUILD_DIR}"
+    DATASET="${POSITIONAL[1]:-$DEFAULT_DATASET}"
+    STAGE="${POSITIONAL[2]:-$DEFAULT_STAGE_DIR}"
+fi
+
 SLUG="${DATASET##*/}"
 ARCHIVE_NAME="${T4X2_ARCHIVE_NAME:-${SLUG}.tar.gz}"
 VERIFY_MAX_ATTEMPTS="${T4X2_VERIFY_MAX_ATTEMPTS:-30}"
 VERIFY_POLL_SECS="${T4X2_VERIFY_POLL_SECS:-5}"
 
-if [ ! -d "$BUILD_DIR" ]; then
-    echo "error: build dir not found: $BUILD_DIR" >&2
-    exit 1
-fi
-if [ ! -x "$BUILD_DIR/bin/llama-server" ]; then
-    echo "error: $BUILD_DIR/bin/llama-server missing or not executable" >&2
-    exit 1
-fi
 if ! command -v kaggle >/dev/null 2>&1; then
     echo "error: kaggle CLI not found in PATH" >&2
     exit 1
 fi
+case "$DATASET" in
+    */*)
+        if [ -z "${DATASET%%/*}" ] || [ -z "${DATASET##*/}" ]; then
+            echo "error: invalid dataset slug (expected <owner>/<slug>): $DATASET" >&2
+            exit 1
+        fi
+        ;;
+    *)
+        echo "error: invalid dataset slug (expected <owner>/<slug>): $DATASET" >&2
+        exit 1
+        ;;
+esac
 case "$ARCHIVE_NAME" in
     ""|*/*|*..*)
         echo "error: invalid archive name: $ARCHIVE_NAME" >&2
@@ -60,6 +110,120 @@ cleanup() {
     [ -n "$VERIFY_META_DIR" ] && rm -rf "$VERIFY_META_DIR"
 }
 trap cleanup EXIT
+
+is_auth_error() {
+    printf '%s' "$1" | grep -Eiq '(^|[^0-9])403([^0-9]|$)|forbidden|unauthorized|permission denied'
+}
+
+is_not_found_error() {
+    printf '%s' "$1" | grep -Eiq '(^|[^0-9])404([^0-9]|$)|not[[:space:]]+found'
+}
+
+verify_dataset_visibility() {
+    local mode="$1"
+    # 1. Poll kaggle datasets status until ready.
+    local ready=0
+    local last_poll_out=""
+    local attempt poll_out poll_rc norm_status
+    for ((attempt = 1; attempt <= VERIFY_MAX_ATTEMPTS; attempt++)); do
+        poll_out=""
+        poll_rc=0
+        poll_out="$(kaggle datasets status "$DATASET" 2>&1)" || poll_rc=$?
+        last_poll_out="$poll_out"
+        if is_auth_error "$poll_out"; then
+            echo "error: ${mode} kaggle datasets status authorization failure (HTTP 403, rc=$poll_rc) for $DATASET: $poll_out" >&2
+            echo "remediation: verify Kaggle API token read scope/owner match and private dataset visibility, then re-run 'kaggle datasets status $DATASET'" >&2
+            exit 1
+        fi
+        if [ "$VERIFY_ONLY" -eq 1 ] && is_not_found_error "$poll_out"; then
+            echo "error: ${mode} dataset not found (HTTP 404, rc=$poll_rc) for $DATASET: $poll_out" >&2
+            echo "remediation: persist the dataset first or check the <owner>/<slug> identifier for $DATASET" >&2
+            exit 1
+        fi
+        if [ "$poll_rc" -eq 0 ]; then
+            norm_status="$(printf '%s' "$poll_out" | tr '[:upper:]' '[:lower:]' | tr -d '\r' | xargs)"
+            case "$norm_status" in
+                ready|*.ready)
+                    ready=1
+                    break
+                    ;;
+                *error*|*fail*)
+                    echo "error: ${mode} dataset status reported failure for $DATASET: $poll_out" >&2
+                    exit 1
+                    ;;
+            esac
+        fi
+        if [ "$attempt" -lt "$VERIFY_MAX_ATTEMPTS" ] && [ "$VERIFY_POLL_SECS" -gt 0 ]; then
+            sleep "$VERIFY_POLL_SECS"
+        fi
+    done
+    if [ "$ready" -ne 1 ]; then
+        echo "error: timed out waiting for ${mode} dataset $DATASET to reach ready status after $VERIFY_MAX_ATTEMPTS attempts (last: $last_poll_out)" >&2
+        echo "remediation: run 'kaggle datasets status $DATASET' to check processing state before using this cache" >&2
+        exit 1
+    fi
+
+    # 2. List remote files and confirm both the archive and SHA256SUMS.txt exist.
+    local files_out=""
+    local files_rc=0
+    files_out="$(kaggle datasets files "$DATASET" 2>&1)" || files_rc=$?
+    if [ "$files_rc" -ne 0 ]; then
+        if is_auth_error "$files_out"; then
+            echo "error: Kaggle returned HTTP 403 while listing files for $DATASET: $files_out" >&2
+            echo "remediation: verify Kaggle API credentials have read access to private dataset $DATASET" >&2
+        else
+            echo "error: ${mode} kaggle datasets files failed for $DATASET: $files_out" >&2
+        fi
+        exit 1
+    fi
+    if ! printf '%s\n' "$files_out" | grep -Fq "$ARCHIVE_NAME"; then
+        echo "error: ${mode} remote file list missing archive $ARCHIVE_NAME for $DATASET" >&2
+        exit 1
+    fi
+    if ! printf '%s\n' "$files_out" | grep -Fq "SHA256SUMS.txt"; then
+        echo "error: ${mode} remote file list missing SHA256SUMS.txt for $DATASET" >&2
+        exit 1
+    fi
+
+    # 3. Fetch remote metadata and confirm isPrivate is true.
+    VERIFY_META_DIR="$(mktemp -d)"
+    local meta_out=""
+    local meta_rc=0
+    meta_out="$(kaggle datasets metadata "$DATASET" -p "$VERIFY_META_DIR" 2>&1)" || meta_rc=$?
+    if [ "$meta_rc" -ne 0 ]; then
+        if is_auth_error "$meta_out"; then
+            echo "error: Kaggle returned HTTP 403 while reading metadata for $DATASET: $meta_out" >&2
+            echo "remediation: verify Kaggle API credentials have read access to private dataset $DATASET" >&2
+        else
+            echo "error: ${mode} kaggle datasets metadata failed for $DATASET: $meta_out" >&2
+        fi
+        exit 1
+    fi
+    local remote_meta="$VERIFY_META_DIR/dataset-metadata.json"
+    if [ ! -f "$remote_meta" ]; then
+        echo "error: ${mode} dataset-metadata.json not found for $DATASET" >&2
+        exit 1
+    fi
+    if ! grep -Eq '"isPrivate"[[:space:]]*:[[:space:]]*true([[:space:]]*[,}])' "$remote_meta"; then
+        echo "error: ${mode} dataset $DATASET metadata does not confirm isPrivate=true" >&2
+        exit 1
+    fi
+}
+
+if [ "$VERIFY_ONLY" -eq 1 ]; then
+    verify_dataset_visibility "verify-only"
+    echo "persist_build_dataset: verified dataset=$DATASET archive=$ARCHIVE_NAME isPrivate=true"
+    exit 0
+fi
+
+if [ ! -d "$BUILD_DIR" ]; then
+    echo "error: build dir not found: $BUILD_DIR" >&2
+    exit 1
+fi
+if [ ! -x "$BUILD_DIR/bin/llama-server" ]; then
+    echo "error: $BUILD_DIR/bin/llama-server missing or not executable" >&2
+    exit 1
+fi
 
 rm -rf "$STAGE"
 mkdir -p "$STAGE"
@@ -119,14 +283,6 @@ echo "bytes=$BYTES"
 echo "sha256=$SHA256"
 echo "dataset=$DATASET stage=$STAGE"
 
-is_auth_error() {
-    printf '%s' "$1" | grep -Eiq '(^|[^0-9])403([^0-9]|$)|forbidden|unauthorized|permission denied'
-}
-
-is_not_found_error() {
-    printf '%s' "$1" | grep -Eiq '(^|[^0-9])404([^0-9]|$)|not[[:space:]]+found'
-}
-
 MSG="sm_75 build cache 7635c1fd payload_sha256=$SHA256 bytes=$BYTES"
 STATUS_OUT=""
 STATUS_RC=0
@@ -147,79 +303,6 @@ else
 fi
 
 # Bounded post-upload readback verification:
-# 1. Poll kaggle datasets status until ready.
-READY=0
-LAST_POLL_OUT=""
-for ((attempt = 1; attempt <= VERIFY_MAX_ATTEMPTS; attempt++)); do
-    POLL_OUT=""
-    POLL_RC=0
-    POLL_OUT="$(kaggle datasets status "$DATASET" 2>&1)" || POLL_RC=$?
-    LAST_POLL_OUT="$POLL_OUT"
-    if is_auth_error "$POLL_OUT"; then
-        echo "error: post-upload kaggle datasets status authorization failure (HTTP 403, rc=$POLL_RC) for $DATASET: $POLL_OUT" >&2
-        echo "remediation: verify Kaggle API token permissions/owner match and dataset privacy settings, then re-run 'kaggle datasets status $DATASET'" >&2
-        exit 1
-    fi
-    if [ "$POLL_RC" -eq 0 ]; then
-        NORM_STATUS="$(printf '%s' "$POLL_OUT" | tr '[:upper:]' '[:lower:]' | tr -d '\r' | xargs)"
-        case "$NORM_STATUS" in
-            ready|*.ready)
-                READY=1
-                break
-                ;;
-            *error*|*fail*)
-                echo "error: post-upload dataset status reported failure for $DATASET: $POLL_OUT" >&2
-                exit 1
-                ;;
-        esac
-    fi
-    if [ "$attempt" -lt "$VERIFY_MAX_ATTEMPTS" ] && [ "$VERIFY_POLL_SECS" -gt 0 ]; then
-        sleep "$VERIFY_POLL_SECS"
-    fi
-done
-if [ "$READY" -ne 1 ]; then
-    echo "error: timed out waiting for post-upload dataset $DATASET to reach ready status after $VERIFY_MAX_ATTEMPTS attempts (last: $LAST_POLL_OUT)" >&2
-    echo "remediation: run 'kaggle datasets status $DATASET' to check processing state before using this cache" >&2
-    exit 1
-fi
-
-# 2. List remote files and confirm both the archive and SHA256SUMS.txt exist.
-FILES_OUT=""
-FILES_RC=0
-FILES_OUT="$(kaggle datasets files "$DATASET" 2>&1)" || FILES_RC=$?
-if [ "$FILES_RC" -ne 0 ]; then
-    if is_auth_error "$FILES_OUT"; then
-        echo "error: Kaggle returned HTTP 403 while listing files for $DATASET: $FILES_OUT" >&2
-        echo "remediation: verify Kaggle API credentials have read access to private dataset $DATASET" >&2
-    else
-        echo "error: post-upload kaggle datasets files failed for $DATASET: $FILES_OUT" >&2
-    fi
-    exit 1
-fi
-if ! printf '%s\n' "$FILES_OUT" | grep -Fq "$ARCHIVE_NAME"; then
-    echo "error: post-upload remote file list missing archive $ARCHIVE_NAME for $DATASET" >&2
-    exit 1
-fi
-if ! printf '%s\n' "$FILES_OUT" | grep -Fq "SHA256SUMS.txt"; then
-    echo "error: post-upload remote file list missing SHA256SUMS.txt for $DATASET" >&2
-    exit 1
-fi
-
-# 3. Fetch remote metadata and confirm isPrivate is true.
-VERIFY_META_DIR="$(mktemp -d)"
-META_OUT=""
-if ! META_OUT="$(kaggle datasets metadata "$DATASET" -p "$VERIFY_META_DIR" 2>&1)"; then
-    echo "error: post-upload kaggle datasets metadata failed for $DATASET: $META_OUT" >&2
-    exit 1
-fi
-REMOTE_META="$VERIFY_META_DIR/dataset-metadata.json"
-if [ ! -f "$REMOTE_META" ]; then
-    echo "error: post-upload dataset-metadata.json not found for $DATASET" >&2
-    exit 1
-fi
-if ! grep -Eq '"isPrivate"[[:space:]]*:[[:space:]]*true([[:space:]]*[,}])' "$REMOTE_META"; then
-    echo "error: post-upload dataset $DATASET metadata does not confirm isPrivate=true" >&2
-    exit 1
-fi
+verify_dataset_visibility "post-upload"
 
 echo "persist_build_dataset: done dataset=$DATASET sha256=$SHA256 bytes=$BYTES"

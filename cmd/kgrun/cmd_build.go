@@ -140,10 +140,14 @@ func runBuildWithIO(args []string, runner build.DetachedRunner, stdout, stderr i
 	if !ok {
 		return die(2, fmt.Sprintf("kgrun build: unknown engine %q", id))
 	}
+	var cacheBinarySHA string
+	if eng.BuildCache != nil {
+		cacheBinarySHA = eng.BuildCache.BinarySHA256
+	}
 	opts := build.Options{
 		EngineID:       id,
 		BuildCache:     eng.BuildCache,
-		BinarySHA256:   eng.Artifacts.BinarySHA256,
+		BinarySHA256:   cacheBinarySHA,
 		Commit:         eng.Commit,
 		RequireCache:   *requireCache,
 		CompileOnly:    *compileOnly,

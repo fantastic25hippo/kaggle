@@ -354,6 +354,24 @@ func TestBuildScriptBashExecution(t *testing.T) {
 		if _, err := os.Stat(stale); err != nil {
 			t.Fatalf("expected BUILD_DIR untouched on failure, err=%v", err)
 		}
+		for _, want := range []string{
+			"KGRUN_BUILD_CACHE_MISS reason=" + build.CacheMissSHAMismatch,
+			archiveSHA,
+			"Recovery:",
+		} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("output missing %q:\n%s", want, out)
+			}
+		}
+		entries, err := os.ReadDir(tmp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), ".kgrun-build-") {
+				t.Fatalf("leftover temp dir %s after corrupted archive", e.Name())
+			}
+		}
 	})
 
 	t.Run("missing_archive_exits_3", func(t *testing.T) {
@@ -435,11 +453,11 @@ func TestBuildScriptBashExecution(t *testing.T) {
 			RequireCache: true,
 			InputRoot:    inputRoot,
 			BuildDir:     buildDir,
-			BinarySHA256: strings.Repeat("b", 64),
 			BuildCache: &config.BuildCacheConfig{
 				KaggleDataset: "owner1/cache-slug",
 				ArchiveName:   "cache.tar.gz",
 				ArchiveSHA256: archiveSHA,
+				BinarySHA256:  strings.Repeat("b", 64),
 			},
 		}
 		out, code := runBuildScriptBash(t, build.BuildScript(opts))
@@ -448,6 +466,25 @@ func TestBuildScriptBashExecution(t *testing.T) {
 		}
 		if _, err := os.Stat(stale); err != nil {
 			t.Fatalf("expected BUILD_DIR untouched on mismatch, err=%v", err)
+		}
+		for _, want := range []string{
+			"KGRUN_BUILD_CACHE_MISS reason=" + build.CacheMissBinarySHAMismatch,
+			binSHA,
+			strings.Repeat("b", 64),
+			"Recovery:",
+		} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("output missing %q:\n%s", want, out)
+			}
+		}
+		entries, err := os.ReadDir(tmp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), ".kgrun-build-") {
+				t.Fatalf("leftover temp dir %s after binary_sha256 mismatch", e.Name())
+			}
 		}
 	})
 }
