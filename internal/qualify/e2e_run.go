@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // Laptop orchestrator (verify_e2e.main receipt assembly) driving the
@@ -233,6 +234,7 @@ func RunE2E(ctx context.Context, o E2EOptions, vm QualifyVMRunner) (map[string]a
 			"dump_layer": dumpCheck["pass"], "step_profiles_written": true,
 		}
 		receipt["receipt_path"] = outPath
+		AttachGPUBudget(receipt, o.PriorWeeklyGPUHours, 0.0)
 		if _, err := EvaluateReceiptOK(receipt, hwCfg, o.PhaseProfile); err != nil {
 			return receipt, 1, err
 		}
@@ -257,11 +259,17 @@ func RunE2E(ctx context.Context, o E2EOptions, vm QualifyVMRunner) (map[string]a
 		RingMiB: o.RingMiB, T4X2TPCache: o.T4X2TPCache, P2P: o.P2P,
 		CapVRAMMiB: candCap, LaunchA: launchToMap(launchA), LaunchB: launchToMap(launchB),
 	}
+	runStart := time.Now()
 	frag, err := vm(ctx, req)
 	if err != nil {
 		return receipt, 1, err
 	}
+	runGPUHours := ComputeRunGPUHours(time.Since(runStart))
+	if reported := Fnum(frag["run_gpu_hours"]); reported != nil && *reported >= 0 {
+		runGPUHours = round4(*reported)
+	}
 	mergeReceiptFragment(receipt, frag, o, obsDir, physics, outPath, baseline)
+	AttachGPUBudget(receipt, o.PriorWeeklyGPUHours, runGPUHours)
 	if _, err := EvaluateReceiptOK(receipt, hwCfg, o.PhaseProfile); err != nil {
 		return receipt, 1, err
 	}
