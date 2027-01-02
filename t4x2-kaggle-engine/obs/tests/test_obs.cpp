@@ -340,6 +340,36 @@ static void test_cli() {
     }
     CHECK_TRUE(contains(def.usage, "--t4x2-tp-cache"));
   }
+  // --ctx-size: default 4096, space and = forms, env form, CLI override, invalid values fail loud.
+  {
+    CliResult def = cli_parse_args({"--obs-dir", "/tmp/o"}, Env{});
+    CHECK_TRUE(def.status == CliStatus::Ok);
+    CHECK_EQ_INT(def.cfg.ctx_size, 4096);
+    CHECK_TRUE(contains(def.usage, "--ctx-size"));
+    CliResult sp = cli_parse_args({"--obs-dir", "/tmp/o", "--ctx-size", "8192"}, Env{});
+    CHECK_TRUE(sp.status == CliStatus::Ok);
+    CHECK_EQ_INT(sp.cfg.ctx_size, 8192);
+    CliResult eq = cli_parse_args({"--obs-dir", "/tmp/o", "--ctx-size=512"}, Env{});
+    CHECK_TRUE(eq.status == CliStatus::Ok);
+    CHECK_EQ_INT(eq.cfg.ctx_size, 512);
+    CliResult envr = cli_parse_args({}, Env{{"T4X2_OBS_DIR", "/tmp/o"}, {"T4X2_CTX_SIZE", "2048"}});
+    CHECK_TRUE(envr.status == CliStatus::Ok);
+    CHECK_EQ_INT(envr.cfg.ctx_size, 2048);
+    CliResult ovr = cli_parse_args({"--ctx-size", "1024"},
+                                   Env{{"T4X2_OBS_DIR", "/tmp/o"}, {"T4X2_CTX_SIZE", "2048"}});
+    CHECK_TRUE(ovr.status == CliStatus::Ok);
+    CHECK_EQ_INT(ovr.cfg.ctx_size, 1024);
+    CHECK_TRUE(cli_parse_args({"--obs-dir", "/tmp/o", "--ctx-size"}, Env{}).status ==
+               CliStatus::Error);
+    for (const char* bad : {"0", "-1", "511", "abc", "4096x"}) {
+      CliResult r = cli_parse_args({"--obs-dir", "/tmp/o", "--ctx-size", bad}, Env{});
+      CHECK_TRUE(r.status == CliStatus::Error);
+      CHECK_TRUE(contains(r.error, "ctx"));
+      CliResult re = cli_parse_args({}, Env{{"T4X2_OBS_DIR", "/tmp/o"}, {"T4X2_CTX_SIZE", bad}});
+      CHECK_TRUE(re.status == CliStatus::Error);
+      CHECK_TRUE(contains(re.error, "ctx"));
+    }
+  }
   // Invalid enum/range values.
   {
     CHECK_TRUE(cli_parse_args({"--obs-dir", "/tmp/o", "--profile", "weird"}, Env{}).status ==

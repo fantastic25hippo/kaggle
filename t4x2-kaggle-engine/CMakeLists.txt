@@ -97,8 +97,22 @@ if(TARGET t4x2_runtime AND TARGET t4x2_models)
   add_test(NAME t4x2_engine_plan_only_nemochonk
     COMMAND t4x2-engine --plan-only --model nemochonk --ring-mib 1280
             --obs-dir "${CMAKE_CURRENT_BINARY_DIR}/ctest_obs_plan_nemochonk")
+  set_tests_properties(t4x2_engine_plan_only_nemochonk PROPERTIES
+    PASS_REGULAR_EXPRESSION "-c 4096")
   add_test(NAME t4x2_engine_plan_only_qwen35moe
     COMMAND t4x2-engine --plan-only --model qwen35moe --ring-mib 1280
             --obs-dir "${CMAKE_CURRENT_BINARY_DIR}/ctest_obs_plan_qwen35moe")
+  set_tests_properties(t4x2_engine_plan_only_qwen35moe PROPERTIES
+    PASS_REGULAR_EXPRESSION "-c 4096")
+  add_test(NAME t4x2_engine_plan_only_ctx_below_min
+    COMMAND t4x2-engine --plan-only --model nemochonk --ring-mib 1280 --ctx-size 256
+            --obs-dir "${CMAKE_CURRENT_BINARY_DIR}/ctest_obs_plan_ctx_min")
+  set_tests_properties(t4x2_engine_plan_only_ctx_below_min PROPERTIES
+    WILL_FAIL TRUE)
+  add_test(NAME t4x2_engine_plan_only_ctx_exceeds_kv_budget
+    COMMAND t4x2-engine --plan-only --model nemochonk --ring-mib 1280 --ctx-size 200000
+            --obs-dir "${CMAKE_CURRENT_BINARY_DIR}/ctest_obs_plan_ctx_oom")
+  set_tests_properties(t4x2_engine_plan_only_ctx_exceeds_kv_budget PROPERTIES
+    WILL_FAIL TRUE)
 endif()
 

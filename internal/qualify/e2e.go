@@ -31,6 +31,7 @@ type E2EOptions struct {
 	ObsDir, Out               string
 	HardwareConfig            string
 	CapVRAMMiB, RingMiB       int
+	CtxSize                   int
 	T4X2TPCache               int
 	P2P                       string
 	Repeats                   int
@@ -98,6 +99,9 @@ func (o *E2EOptions) Validate() error {
 	if o.CapVRAMMiB < 0 || o.CapVRAMMiB > 30720 {
 		return fmt.Errorf("--cap-vram-mib invalid: %d", o.CapVRAMMiB)
 	}
+	if o.CtxSize != 0 && o.CtxSize < minDaemonCtxSize {
+		return fmt.Errorf("--ctx-size must be >= %d (got %d)", minDaemonCtxSize, o.CtxSize)
+	}
 	if (o.PhaseProfile == "phase2" || o.PhaseProfile == "phase3") && o.T4X2TPCache != 1 {
 		return fmt.Errorf("--phase-profile phase2|phase3 requires --t4x2-tp-cache 1 (never -sm layer for phase2/phase3)")
 	}
@@ -158,10 +162,13 @@ func BackendEnv(tpCache int, launchEnv map[string]string, obsSubdir string) map[
 	return env
 }
 
+const minDaemonCtxSize = 512
+
 var daemonForbiddenFlags = []string{"-p", "--prompt", "-n", "--n-predict"}
 
 // ValidateDaemonCmd mirrors BackendDaemon.start's refusal to pass CLI
-// prompt/generation flags to the HTTP daemon.
+// prompt/generation flags to the HTTP daemon and enforces a bounded
+// -c / --ctx-size (>= 512) flag.
 func ValidateDaemonCmd(cmd []string) error {
 	for _, forbidden := range daemonForbiddenFlags {
 		for _, a := range cmd {
@@ -169,6 +176,36 @@ func ValidateDaemonCmd(cmd []string) error {
 				return fmt.Errorf("refusing to pass CLI %s to llama-server HTTP daemon", forbidden)
 			}
 		}
+	}
+	foundCtx := false
+	for i := 0; i < len(cmd); i++ {
+		a := cmd[i]
+		var rawVal string
+		switch {
+		case a == "-c" || a == "--ctx-size":
+			if i+1 >= len(cmd) {
+				return fmt.Errorf("invalid %s flag: missing context size value", a)
+			}
+			i++
+			rawVal = cmd[i]
+		case strings.HasPrefix(a, "-c="):
+			rawVal = strings.TrimPrefix(a, "-c=")
+		case strings.HasPrefix(a, "--ctx-size="):
+			rawVal = strings.TrimPrefix(a, "--ctx-size=")
+		default:
+			continue
+		}
+		n, err := strconv.Atoi(rawVal)
+		if err != nil {
+			return fmt.Errorf("invalid context size %q: must be an integer >= %d", rawVal, minDaemonCtxSize)
+		}
+		if n < minDaemonCtxSize {
+			return fmt.Errorf("invalid context size %d: must be >= %d", n, minDaemonCtxSize)
+		}
+		foundCtx = true
+	}
+	if !foundCtx {
+		return fmt.Errorf("refusing daemon launch without bounded -c/--ctx-size (>= %d)", minDaemonCtxSize)
 	}
 	return nil
 }
@@ -178,6 +215,7 @@ type Launch struct {
 	LaunchArgs       []string          `json:"launch_args"`
 	Env              map[string]string `json:"env"`
 	SplitMode        string            `json:"split_mode"`
+	CtxSize          int               `json:"ctx_size,omitempty"`
 	MoeCacheMiB      int               `json:"moe_cache_mib"`
 	P2P              bool              `json:"p2p"`
 	HasSpill         bool              `json:"has_spill"`
@@ -249,6 +287,9 @@ func EnginePlanLaunch(o E2EOptions, oracle Oracle, obsDir string, capMiB *int) (
 	if effCap != 0 {
 		cmd = append(cmd, "--cap-vram-mib", strconv.Itoa(effCap))
 	}
+	if o.CtxSize > 0 {
+		cmd = append(cmd, "--ctx-size", strconv.Itoa(o.CtxSize))
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeout*float64(time.Second)))
 	defer cancel()
 	c := exec.CommandContext(ctx, cmd[0], cmd[1:]...)
@@ -309,6 +350,7 @@ func EnginePlanLaunch(o E2EOptions, oracle Oracle, obsDir string, capMiB *int) (
 	}
 	return &Launch{
 		LaunchArgs: launchArgs, Env: env, SplitMode: splitMode,
+		CtxSize:     int(FnumVal(mem["ctx_size"])),
 		MoeCacheMiB: int(FnumVal(mem["moe_cache_mib"])),
 		P2P:         pyTruthy(mem["p2p_matrix"]),
 		HasSpill:    hasSpill, SpilledRoutedGiB: spilled,
@@ -365,6 +407,9 @@ func ResolveLaunch(o E2EOptions, oracle Oracle, obsDir string, capMiB int) (*Lau
 		if _, present := plan.Env["GGML_CUDA_DISABLE_GRAPHS"]; present {
 			return nil, fmt.Errorf("--t4x2-tp-cache 1 requires GGML_CUDA_DISABLE_GRAPHS unset in plan env")
 		}
+	}
+	if err := ValidateDaemonCmd(plan.LaunchArgs); err != nil {
+		return nil, fmt.Errorf("invalid engine launch_args: %w", err)
 	}
 	return plan, nil
 }

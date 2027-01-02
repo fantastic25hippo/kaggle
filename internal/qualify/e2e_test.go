@@ -11,17 +11,32 @@ import (
 )
 
 func TestDaemonRefusesCLIPromptFlags(t *testing.T) {
-	cmd := []string{"/bin/true", "-p", "hello"}
+	cmd := []string{"/bin/true", "-c", "4096", "-p", "hello"}
 	if err := qualify.ValidateDaemonCmd(cmd); err == nil {
 		t.Fatal("expected refusal for -p in daemon cmd")
 	}
 	for _, bad := range []string{"--prompt", "-n", "--n-predict"} {
-		if err := qualify.ValidateDaemonCmd([]string{"srv", bad}); err == nil {
+		if err := qualify.ValidateDaemonCmd([]string{"srv", "-c", "4096", bad}); err == nil {
 			t.Fatalf("expected refusal for %s", bad)
 		}
 	}
-	if err := qualify.ValidateDaemonCmd([]string{"srv", "--host", "127.0.0.1", "--port", "8080"}); err != nil {
-		t.Fatalf("clean cmd refused: %v", err)
+	for _, okCmd := range [][]string{
+		{"srv", "--host", "127.0.0.1", "--port", "8080", "-c", "4096"},
+		{"srv", "--ctx-size", "2048"}, {"srv", "-c=512"}, {"srv", "--ctx-size=8192"},
+	} {
+		if err := qualify.ValidateDaemonCmd(okCmd); err != nil {
+			t.Fatalf("clean cmd %v refused: %v", okCmd, err)
+		}
+	}
+	for _, badCmd := range [][]string{
+		{"srv", "--host", "127.0.0.1", "--port", "8080"}, {"srv", "-c"}, {"srv", "--ctx-size"},
+		{"srv", "-c="}, {"srv", "--ctx-size="}, {"srv", "-c", "abc"}, {"srv", "--ctx-size=4k"},
+		{"srv", "-c", "511"}, {"srv", "-c", "0"}, {"srv", "-c", "-1"}, {"srv", "--ctx-size=256"},
+		{"srv", "-c", "4096", "-c", "128"},
+	} {
+		if err := qualify.ValidateDaemonCmd(badCmd); err == nil {
+			t.Fatalf("expected refusal for invalid ctx-size cmd %v", badCmd)
+		}
 	}
 }
 
@@ -65,17 +80,32 @@ func TestInterleavedOrderAndBenchPhaseMetrics(t *testing.T) {
 // test fixture (memory_plan event in <obs>/obs.jsonl).
 func fakeEngine(t *testing.T, split string, p2p bool) string {
 	t.Helper()
+	return fakeEngineWithCtx(t, split, p2p, []string{"-c", "4096"})
+}
+
+func fakeEngineWithCtx(t *testing.T, split string, p2p bool, ctxArgs []string) string {
+	t.Helper()
 	script := filepath.Join(t.TempDir(), "t4x2-engine")
+	var pyExtra strings.Builder
+	for _, a := range ctxArgs {
+		pyExtra.WriteString(", '" + a + "'")
+	}
 	body := "#!/usr/bin/env python3\n" +
 		"import json, sys\n" +
 		"from pathlib import Path\n" +
 		"argv = sys.argv[1:]\n" +
 		"obs = Path(argv[argv.index('--obs-dir') + 1])\n" +
 		"obs.mkdir(parents=True, exist_ok=True)\n" +
-		"mem = {'event': 'memory_plan', 'launch_args': ['-m', 'model.gguf', '-sm', '" + split + "', " +
-		"'-ngl', '99', '-ts', '1,1', '--t4x2-tp-cache', '1'], " +
+		"launch = ['-m', 'model.gguf', '-sm', '" + split + "', '-ngl', '99', '-ts', '1,1', '--t4x2-tp-cache', '1'" + pyExtra.String() + "]\n" +
+		"ctx_size = 4096\n" +
+		"if '--ctx-size' in argv:\n" +
+		"    v = argv[argv.index('--ctx-size') + 1]\n" +
+		"    ctx_size = int(v)\n" +
+		"    if '-c' in launch:\n" +
+		"        launch[launch.index('-c') + 1] = v\n" +
+		"mem = {'event': 'memory_plan', 'launch_args': launch, " +
 		"'env': ['T4X2_TP_CACHE=1', 'T4X2_TP_CACHE_GUARD_MIB=13887', 'T4X2_RING_MIB=256', 'T4X2_OBS_MOE=1'], " +
-		"'split_mode': '" + split + "', " +
+		"'split_mode': '" + split + "', 'ctx_size': ctx_size, " +
 		"'moe_cache_mib': 0, 'p2p_matrix': " + map[bool]string{true: "True", false: "False"}[p2p] + ", 'has_spill': False, 'spilled_routed_gib': 0.0, " +
 		"'t4x2_tp_cache': 1, 'vram_guard_mib': 13887, " +
 		"'pin_cap_mib': 0, 'capacity': {'ar_count': 40}}\n" +
@@ -152,6 +182,47 @@ func TestResolveLaunchTP1LayerPlanFailsClosed(t *testing.T) {
 	eng := fakeEngine(t, "layer", true)
 	if _, err := qualify.ResolveLaunch(launchOpts(eng), launchOracle(), t.TempDir(), 0); err == nil {
 		t.Fatal("expected fail-closed for tp-cache 1 + -sm layer plan")
+	}
+}
+
+func TestResolveLaunchCtxSizeValidationAndForwarding(t *testing.T) {
+	if _, err := qualify.ResolveLaunch(launchOpts(fakeEngineWithCtx(t, "tensor", true, nil)), launchOracle(), t.TempDir(), 0); err == nil {
+		t.Fatal("expected fail-closed when launch_args omit -c/--ctx-size")
+	}
+	if _, err := qualify.ResolveLaunch(launchOpts(fakeEngineWithCtx(t, "tensor", true, []string{"-c", "256"})), launchOracle(), t.TempDir(), 0); err == nil {
+		t.Fatal("expected fail-closed when launch_args have -c < 512")
+	}
+	o := launchOpts(fakeEngine(t, "tensor", true))
+	o.CtxSize = 8192
+	launch, err := qualify.ResolveLaunch(o, launchOracle(), t.TempDir(), 0)
+	if err != nil || launch.CtxSize != 8192 {
+		t.Fatalf("ResolveLaunch CtxSize=8192: launch=%+v err=%v", launch, err)
+	}
+	if !strings.Contains(strings.Join(launch.LaunchArgs, " "), "-c 8192") {
+		t.Fatalf("launch_args=%v missing -c 8192", launch.LaunchArgs)
+	}
+}
+
+func TestRunE2ETamperedEngineMissingCtxFailsClosedBeforeVM(t *testing.T) {
+	// Adversarial Layer 3 test: tampered engine emits valid -sm tensor and TP cache
+	// env vars without -c or --ctx-size; RunE2E must return exit code 2 before VM runs.
+	eng := fakeEngineWithCtx(t, "tensor", true, nil)
+	o := liveOpts(t)
+	o.T4X2Engine = eng
+	vmCalled := false
+	runner := func(_ context.Context, _ qualify.QualifyVMRequest) (map[string]any, error) {
+		vmCalled = true
+		return passingFragment(750.0), nil
+	}
+	_, code, err := qualify.RunE2E(context.Background(), o, runner)
+	if err == nil {
+		t.Fatal("expected RunE2E error for tampered engine missing -c/--ctx-size")
+	}
+	if code != 2 {
+		t.Fatalf("exit code=%d, want 2 (err=%v)", code, err)
+	}
+	if vmCalled {
+		t.Fatal("QualifyVMRunner must not be invoked when ResolveLaunch fails closed")
 	}
 }
 
