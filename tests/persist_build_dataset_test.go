@@ -208,4 +208,99 @@ fi
 			t.Fatalf("expected HTTP 403 diagnostic:\n%s", out)
 		}
 	})
+
+	t.Run("status_http_403_triggers_cpu_mount_fallback_and_passes_on_sha_match", func(t *testing.T) {
+		t.Parallel()
+		counter := filepath.Join(t.TempDir(), "count")
+		var stageDir string
+		buildDir, stageDir, mockBin := setupPersistTestEnv(t, "")
+		archivePath := filepath.Join(stageDir, "test-cache-slug.tar.gz")
+		mock := `#!/usr/bin/env bash
+if [ "$1" = "datasets" ] && [ "$2" = "status" ]; then
+  n=0
+  if [ -f "` + counter + `" ]; then n="$(cat "` + counter + `")"; fi
+  n=$((n+1))
+  echo "$n" > "` + counter + `"
+  if [ "$n" -eq 1 ]; then echo "404 Client Error: Not Found" >&2; exit 1; fi
+  echo "403 Client Error: Forbidden for url: https://www.kaggle.com/api/v1/datasets/status" >&2
+  exit 1
+fi
+if [ "$1" = "datasets" ] && [ "$2" = "create" ]; then
+  echo "Dataset created"
+  exit 0
+fi
+if [ "$1" = "kernels" ] && [ "$2" = "push" ]; then
+  grep -Eq '"enable_gpu"[[:space:]]*:[[:space:]]*"false"' "$4/kernel-metadata.json" || exit 98
+  echo "Kernel pushed"
+  exit 0
+fi
+if [ "$1" = "kernels" ] && [ "$2" = "status" ]; then
+  echo "owner1/t4x2-cpu-mount-verify has status \"complete\""
+  exit 0
+fi
+if [ "$1" = "kernels" ] && [ "$2" = "output" ]; then
+  mkdir -p "$5"
+  sha="$(sha256sum "` + archivePath + `" | awk '{print $1}')"
+  printf 'T4X2_CPU_MOUNT_OK path=/kaggle/input/datasets/owner1/test-cache-slug/test-cache-slug.tar.gz sha256=%s\n' "$sha" > "$5/cpu_mount_verify.txt"
+  exit 0
+fi
+exit 0
+`
+		if err := os.WriteFile(filepath.Join(mockBin, "kaggle"), []byte(mock), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		out, err := runPersistScript(t, buildDir, dataset, stageDir, mockBin)
+		if err != nil {
+			t.Fatalf("expected CPU mount fallback success, got err=%v\nout=%s", err, out)
+		}
+		if !strings.Contains(out, "verify_dataset_cpu_mount: OK") {
+			t.Fatalf("expected CPU mount OK marker:\n%s", out)
+		}
+		if !strings.Contains(out, "persist_build_dataset: done dataset="+dataset) || !strings.Contains(out, "verify=cpu-mount") {
+			t.Fatalf("expected done marker with verify=cpu-mount:\n%s", out)
+		}
+	})
+
+	t.Run("status_http_403_cpu_mount_sha_mismatch_fails_closed", func(t *testing.T) {
+		t.Parallel()
+		counter := filepath.Join(t.TempDir(), "count")
+		mock := `#!/usr/bin/env bash
+if [ "$1" = "datasets" ] && [ "$2" = "status" ]; then
+  n=0
+  if [ -f "` + counter + `" ]; then n="$(cat "` + counter + `")"; fi
+  n=$((n+1))
+  echo "$n" > "` + counter + `"
+  if [ "$n" -eq 1 ]; then echo "404 Client Error: Not Found" >&2; exit 1; fi
+  echo "403 Client Error: Forbidden" >&2
+  exit 1
+fi
+if [ "$1" = "datasets" ] && [ "$2" = "create" ]; then
+  exit 0
+fi
+if [ "$1" = "kernels" ] && [ "$2" = "push" ]; then
+  exit 0
+fi
+if [ "$1" = "kernels" ] && [ "$2" = "status" ]; then
+  echo "complete"
+  exit 0
+fi
+if [ "$1" = "kernels" ] && [ "$2" = "output" ]; then
+  mkdir -p "$5"
+  printf 'T4X2_CPU_MOUNT_OK path=/kaggle/input/datasets/owner1/test-cache-slug/test-cache-slug.tar.gz sha256=0000000000000000000000000000000000000000000000000000000000000000\n' > "$5/cpu_mount_verify.txt"
+  exit 0
+fi
+exit 0
+`
+		buildDir, stageDir, mockBin := setupPersistTestEnv(t, mock)
+		out, err := runPersistScript(t, buildDir, dataset, stageDir, mockBin)
+		if err == nil {
+			t.Fatalf("expected failure on CPU mount SHA-256 mismatch, got 0\nout=%s", out)
+		}
+		if strings.Contains(out, "persist_build_dataset: done") {
+			t.Fatalf("must not print done on SHA-256 mismatch:\n%s", out)
+		}
+		if !strings.Contains(out, "SHA-256 mismatch") {
+			t.Fatalf("expected SHA-256 mismatch diagnostic:\n%s", out)
+		}
+	})
 }

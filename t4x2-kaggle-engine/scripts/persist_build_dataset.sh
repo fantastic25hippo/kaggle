@@ -56,8 +56,12 @@ fi
 FILE_LIST=""
 VERIFY_META_DIR=""
 cleanup() {
-    [ -n "$FILE_LIST" ] && rm -f "$FILE_LIST"
-    [ -n "$VERIFY_META_DIR" ] && rm -rf "$VERIFY_META_DIR"
+    if [ -n "$FILE_LIST" ]; then
+        rm -f "$FILE_LIST"
+    fi
+    if [ -n "$VERIFY_META_DIR" ]; then
+        rm -rf "$VERIFY_META_DIR"
+    fi
 }
 trap cleanup EXIT
 
@@ -119,12 +123,39 @@ echo "bytes=$BYTES"
 echo "sha256=$SHA256"
 echo "dataset=$DATASET stage=$STAGE"
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CPU_VERIFY_SCRIPT="${T4X2_CPU_VERIFY_SCRIPT:-$SCRIPT_DIR/verify_dataset_cpu_mount.sh}"
+
 is_auth_error() {
     printf '%s' "$1" | grep -Eiq '(^|[^0-9])403([^0-9]|$)|forbidden|unauthorized|permission denied'
 }
 
 is_not_found_error() {
     printf '%s' "$1" | grep -Eiq '(^|[^0-9])404([^0-9]|$)|not[[:space:]]+found'
+}
+
+verify_via_cpu_mount_fallback() {
+    local stage_label="$1"
+    local auth_out="$2"
+    echo "warning: post-upload $stage_label returned HTTP 403 for $DATASET: $auth_out" >&2
+    echo "fallback: running zero-GPU Kaggle CPU mount verification for $DATASET ($ARCHIVE_NAME)" >&2
+    if [ ! -f "$CPU_VERIFY_SCRIPT" ]; then
+        echo "error: post-upload $stage_label authorization failure (HTTP 403) and CPU mount verification script missing: $CPU_VERIFY_SCRIPT" >&2
+        echo "remediation: verify Kaggle API token permissions or run a zero-GPU Kaggle CPU kernel to confirm /kaggle/input/datasets/$DATASET/$ARCHIVE_NAME matches sha256=$SHA256" >&2
+        return 1
+    fi
+    local cpu_out=""
+    local cpu_rc=0
+    cpu_out="$(bash "$CPU_VERIFY_SCRIPT" "$DATASET" "$ARCHIVE_NAME" "$SHA256" 2>&1)" || cpu_rc=$?
+    if [ "$cpu_rc" -eq 0 ]; then
+        printf '%s\n' "$cpu_out"
+        echo "persist_build_dataset: done dataset=$DATASET sha256=$SHA256 bytes=$BYTES verify=cpu-mount"
+        return 0
+    fi
+    echo "error: post-upload $stage_label failed with HTTP 403 AND zero-GPU CPU mount verification failed (rc=$cpu_rc) for $DATASET" >&2
+    echo "cpu_mount_detail: $cpu_out" >&2
+    echo "remediation: verify Kaggle API token permissions/owner match for 'kaggle datasets status $DATASET', or attach $DATASET to a zero-GPU Kaggle CPU kernel (set KAGGLE_JUPYTER_URL or ensure 'kaggle kernels push' works) and confirm /kaggle/input/datasets/$DATASET/$ARCHIVE_NAME matches sha256=$SHA256" >&2
+    return 1
 }
 
 MSG="sm_75 build cache 7635c1fd payload_sha256=$SHA256 bytes=$BYTES"
@@ -147,7 +178,7 @@ else
 fi
 
 # Bounded post-upload readback verification:
-# 1. Poll kaggle datasets status until ready.
+# 1. Poll kaggle datasets status until ready (fall back to zero-GPU CPU mount on HTTP 403).
 READY=0
 LAST_POLL_OUT=""
 for ((attempt = 1; attempt <= VERIFY_MAX_ATTEMPTS; attempt++)); do
@@ -156,8 +187,9 @@ for ((attempt = 1; attempt <= VERIFY_MAX_ATTEMPTS; attempt++)); do
     POLL_OUT="$(kaggle datasets status "$DATASET" 2>&1)" || POLL_RC=$?
     LAST_POLL_OUT="$POLL_OUT"
     if is_auth_error "$POLL_OUT"; then
-        echo "error: post-upload kaggle datasets status authorization failure (HTTP 403, rc=$POLL_RC) for $DATASET: $POLL_OUT" >&2
-        echo "remediation: verify Kaggle API token permissions/owner match and dataset privacy settings, then re-run 'kaggle datasets status $DATASET'" >&2
+        if verify_via_cpu_mount_fallback "kaggle datasets status" "$POLL_OUT"; then
+            exit 0
+        fi
         exit 1
     fi
     if [ "$POLL_RC" -eq 0 ]; then
@@ -183,14 +215,17 @@ if [ "$READY" -ne 1 ]; then
     exit 1
 fi
 
-# 2. List remote files and confirm both the archive and SHA256SUMS.txt exist.
+# 2. List remote files and confirm both the archive and SHA256SUMS.txt exist
+#    (fall back to zero-GPU CPU mount on HTTP 403).
 FILES_OUT=""
 FILES_RC=0
 FILES_OUT="$(kaggle datasets files "$DATASET" 2>&1)" || FILES_RC=$?
 if [ "$FILES_RC" -ne 0 ]; then
     if is_auth_error "$FILES_OUT"; then
-        echo "error: Kaggle returned HTTP 403 while listing files for $DATASET: $FILES_OUT" >&2
-        echo "remediation: verify Kaggle API credentials have read access to private dataset $DATASET" >&2
+        if verify_via_cpu_mount_fallback "kaggle datasets files" "$FILES_OUT"; then
+            exit 0
+        fi
+        exit 1
     else
         echo "error: post-upload kaggle datasets files failed for $DATASET: $FILES_OUT" >&2
     fi

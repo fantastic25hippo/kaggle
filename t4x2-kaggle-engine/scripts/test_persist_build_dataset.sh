@@ -30,6 +30,66 @@ echo "$*" >> "$KAGGLE_STUB_LOG"
 
 sub="${1:-}"
 action="${2:-}"
+if [ "$sub" = "kernels" ]; then
+    case "$action" in
+        push)
+            if [ "${KAGGLE_STUB_KERNEL_PUSH_RC:-1}" -ne 0 ]; then
+                printf '%s\n' "${KAGGLE_STUB_KERNEL_PUSH_OUT:-kernels push unavailable}" >&2
+                exit "${KAGGLE_STUB_KERNEL_PUSH_RC:-1}"
+            fi
+            # Validate enable_gpu is false in kernel-metadata.json
+            kdir=""
+            shift 2
+            while [ "$#" -gt 0 ]; do
+                if [ "$1" = "-p" ]; then
+                    kdir="${2:-}"
+                    shift 2
+                else
+                    shift
+                fi
+            done
+            if [ -n "$kdir" ] && [ -f "$kdir/kernel-metadata.json" ]; then
+                if ! grep -Eq '"enable_gpu"[[:space:]]*:[[:space:]]*"false"' "$kdir/kernel-metadata.json"; then
+                    echo "ERROR: expected enable_gpu=false in kernel-metadata.json" >&2
+                    exit 98
+                fi
+            fi
+            echo "Kernel version 1 successfully pushed."
+            exit 0
+            ;;
+        status)
+            printf '%s\n' "${KAGGLE_STUB_KERNEL_STATUS_OUT:-complete}"
+            exit "${KAGGLE_STUB_KERNEL_STATUS_RC:-0}"
+            ;;
+        output)
+            out_dir=""
+            shift 2
+            while [ "$#" -gt 0 ]; do
+                if [ "$1" = "-p" ]; then
+                    out_dir="${2:-}"
+                    shift 2
+                else
+                    shift
+                fi
+            done
+            if [ -n "$out_dir" ]; then
+                mkdir -p "$out_dir"
+                if [ -n "${KAGGLE_STUB_KERNEL_RECEIPT:-}" ]; then
+                    printf '%s\n' "$KAGGLE_STUB_KERNEL_RECEIPT" > "$out_dir/cpu_mount_verify.txt"
+                elif [ -n "${KAGGLE_STUB_KERNEL_STAGE_DIR:-}" ]; then
+                    actual_sha="$(sha256sum "$KAGGLE_STUB_KERNEL_STAGE_DIR/${KAGGLE_STUB_ARCHIVE_NAME}" | awk '{print $1}')"
+                    printf 'T4X2_CPU_MOUNT_OK path=%s sha256=%s\n' \
+                        "${KAGGLE_STUB_KERNEL_MOUNT_PATH}" "$actual_sha" > "$out_dir/cpu_mount_verify.txt"
+                fi
+            fi
+            exit "${KAGGLE_STUB_KERNEL_OUTPUT_RC:-0}"
+            ;;
+        *)
+            echo "unexpected kaggle kernels action: $action" >&2
+            exit 2
+            ;;
+    esac
+fi
 if [ "$sub" != "datasets" ]; then
     echo "unexpected kaggle command: $*" >&2
     exit 2
@@ -269,4 +329,102 @@ SHA256SUMS.txt  99" \
 tar -tzf "$TMP_ROOT/stage-special_dir/${SLUG}.tar.gz" | grep -qx "bin/llama-server" || fail "special_dir: archive missing bin/llama-server"
 grep -Fq "\"id\": \"$DATASET\"" "$TMP_ROOT/stage-special_dir/dataset-metadata.json" || fail "special_dir: dataset-metadata.json missing id"
 
-echo "test_persist_build_dataset: PASS (9/9 cases)"
+# Case 10: Post-upload status HTTP 403 triggers zero-GPU headless CPU kernel mount fallback and passes on SHA-256 match.
+OUT=""
+RC=0
+OUT="$(
+    KAGGLE_STUB_INITIAL_STATUS_OUT="404 - Not Found" \
+    KAGGLE_STUB_INITIAL_STATUS_RC=1 \
+    KAGGLE_STUB_POLL1_OUT="403 - Forbidden" \
+    KAGGLE_STUB_POLL1_RC=1 \
+    KAGGLE_STUB_KERNEL_PUSH_RC=0 \
+    KAGGLE_STUB_KERNEL_STATUS_OUT='testowner/t4x2-cpu-mount-verify has status "complete"' \
+    KAGGLE_STUB_KERNEL_STAGE_DIR="$TMP_ROOT/stage-cpu_kernel_ok" \
+    KAGGLE_STUB_ARCHIVE_NAME="${SLUG}.tar.gz" \
+    KAGGLE_STUB_KERNEL_MOUNT_PATH="/kaggle/input/datasets/$DATASET/${SLUG}.tar.gz" \
+    T4X2_CPU_VERIFY_MODE=kernel \
+    run_case "cpu_kernel_ok" 2>&1
+)" || RC=$?
+[ "$RC" -eq 0 ] || fail "cpu_kernel_ok: expected exit 0, got $RC (out=$OUT)"
+grep -q "kernels push" "$TMP_ROOT/log-cpu_kernel_ok" || fail "cpu_kernel_ok: expected kaggle kernels push"
+grep -q "kernels output" "$TMP_ROOT/log-cpu_kernel_ok" || fail "cpu_kernel_ok: expected kaggle kernels output"
+printf '%s\n' "$OUT" | grep -q "verify_dataset_cpu_mount: OK" || fail "cpu_kernel_ok: missing CPU mount OK marker"
+printf '%s\n' "$OUT" | grep -q "persist_build_dataset: done.*verify=cpu-mount" || fail "cpu_kernel_ok: missing done marker"
+
+# Case 11: Post-upload status HTTP 403 -> CPU kernel mount SHA-256 mismatch must fail closed.
+OUT=""
+RC=0
+OUT="$(
+    KAGGLE_STUB_INITIAL_STATUS_OUT="404 - Not Found" \
+    KAGGLE_STUB_INITIAL_STATUS_RC=1 \
+    KAGGLE_STUB_POLL1_OUT="403 - Forbidden" \
+    KAGGLE_STUB_POLL1_RC=1 \
+    KAGGLE_STUB_KERNEL_PUSH_RC=0 \
+    KAGGLE_STUB_KERNEL_STATUS_OUT="complete" \
+    KAGGLE_STUB_KERNEL_RECEIPT="T4X2_CPU_MOUNT_OK path=/kaggle/input/datasets/$DATASET/${SLUG}.tar.gz sha256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" \
+    T4X2_CPU_VERIFY_MODE=kernel \
+    run_case "cpu_kernel_sha_mismatch" 2>&1
+)" || RC=$?
+[ "$RC" -ne 0 ] || fail "cpu_kernel_sha_mismatch: expected non-zero exit"
+! printf '%s\n' "$OUT" | grep -q "persist_build_dataset: done" || fail "cpu_kernel_sha_mismatch: must not print done"
+printf '%s\n' "$OUT" | grep -q "SHA-256 mismatch" || fail "cpu_kernel_sha_mismatch: expected SHA-256 mismatch diagnostic"
+
+# Case 12: Post-upload files HTTP 403 -> JWS zero-GPU CPU session fallback via kgrun exec succeeds on fallback mount path.
+JWS_INPUT_ROOT="$TMP_ROOT/fake-kaggle-input"
+mkdir -p "$JWS_INPUT_ROOT/$SLUG"
+cat > "$STUB_BIN/kgrun" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+if [ "${1:-}" = "exec" ]; then
+    if [ -n "${KGRUN_STUB_COPY_FROM:-}" ] && [ -n "${KGRUN_STUB_COPY_TO:-}" ]; then
+        mkdir -p "$(dirname "$KGRUN_STUB_COPY_TO")"
+        cp "$KGRUN_STUB_COPY_FROM" "$KGRUN_STUB_COPY_TO"
+    fi
+    bash -s
+    exit $?
+fi
+echo "unexpected kgrun args: $*" >&2
+exit 2
+EOF
+chmod +x "$STUB_BIN/kgrun"
+
+OUT=""
+RC=0
+OUT="$(
+    KAGGLE_STUB_INITIAL_STATUS_OUT="404 - Not Found" \
+    KAGGLE_STUB_INITIAL_STATUS_RC=1 \
+    KAGGLE_STUB_POLL_OUT="ready" \
+    KAGGLE_STUB_FILES_OUT="403 - Forbidden" \
+    KAGGLE_STUB_FILES_RC=1 \
+    KAGGLE_JUPYTER_URL="https://example.invalid/jws-mock" \
+    T4X2_CPU_VERIFY_MODE=jws \
+    T4X2_KAGGLE_INPUT_ROOT="$JWS_INPUT_ROOT" \
+    KGRUN_STUB_COPY_FROM="$TMP_ROOT/stage-cpu_jws_ok/${SLUG}.tar.gz" \
+    KGRUN_STUB_COPY_TO="$JWS_INPUT_ROOT/$SLUG/${SLUG}.tar.gz" \
+    run_case "cpu_jws_ok" 2>&1
+)" || RC=$?
+[ "$RC" -eq 0 ] || fail "cpu_jws_ok: expected exit 0, got $RC (out=$OUT)"
+printf '%s\n' "$OUT" | grep -q "verify_dataset_cpu_mount: OK" || fail "cpu_jws_ok: missing CPU mount OK marker"
+printf '%s\n' "$OUT" | grep -q "persist_build_dataset: done.*verify=cpu-mount" || fail "cpu_jws_ok: missing done marker"
+
+# Case 13: Post-upload files HTTP 403 -> JWS zero-GPU CPU session fallback fails closed when archive is missing.
+EMPTY_INPUT_ROOT="$TMP_ROOT/empty-kaggle-input"
+mkdir -p "$EMPTY_INPUT_ROOT"
+OUT=""
+RC=0
+OUT="$(
+    KAGGLE_STUB_INITIAL_STATUS_OUT="404 - Not Found" \
+    KAGGLE_STUB_INITIAL_STATUS_RC=1 \
+    KAGGLE_STUB_POLL_OUT="ready" \
+    KAGGLE_STUB_FILES_OUT="403 - Forbidden" \
+    KAGGLE_STUB_FILES_RC=1 \
+    KAGGLE_JUPYTER_URL="https://example.invalid/jws-mock" \
+    T4X2_CPU_VERIFY_MODE=jws \
+    T4X2_KAGGLE_INPUT_ROOT="$EMPTY_INPUT_ROOT" \
+    run_case "cpu_jws_missing" 2>&1
+)" || RC=$?
+[ "$RC" -ne 0 ] || fail "cpu_jws_missing: expected non-zero exit"
+! printf '%s\n' "$OUT" | grep -q "persist_build_dataset: done" || fail "cpu_jws_missing: must not print done"
+printf '%s\n' "$OUT" | grep -q "reason=missing" || fail "cpu_jws_missing: expected missing archive diagnostic"
+
+echo "test_persist_build_dataset: PASS (13/13 cases)"
