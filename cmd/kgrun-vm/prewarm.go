@@ -96,14 +96,8 @@ func (c prewarmConfig) availableBytes() (int64, bool) {
 		if isAllDigits(cm) && isAllDigits(cc) {
 			maxV, _ := strconv.ParseInt(cm, 10, 64)
 			curV, _ := strconv.ParseInt(cc, 10, 64)
-			used := curV - inactive
-			if used < 0 {
-				used = 0
-			}
-			avail := maxV - used
-			if avail < 0 {
-				avail = 0
-			}
+			used := max(curV-inactive, 0)
+			avail := max(maxV-used, 0)
 			avails = append(avails, avail)
 		}
 	}
@@ -122,13 +116,11 @@ func (c prewarmConfig) availableBytes() (int64, bool) {
 	if len(avails) == 0 {
 		return 0, false
 	}
-	min := avails[0]
+	minAvail := avails[0]
 	for _, v := range avails[1:] {
-		if v < min {
-			min = v
-		}
+		minAvail = min(minAvail, v)
 	}
-	return min, true
+	return minAvail, true
 }
 
 func isAllDigits(s string) bool {
@@ -148,10 +140,7 @@ func isAllDigits(s string) bool {
 func realResidency(path string, size int64) (resident, sampled int, err error) {
 	page := int64(os.Getpagesize())
 	pages := (size + page - 1) / page
-	n := int64(prewarmSamplePages)
-	if pages < n {
-		n = pages
-	}
+	n := min(int64(prewarmSamplePages), pages)
 	if n <= 0 {
 		return 0, 0, nil
 	}
@@ -229,13 +218,7 @@ func prewarmFile(path string, cfg prewarmConfig) prewarmSummary {
 	}
 	chunk := int64(prewarmChunkBytes)
 	nChunks := int((targetBytes + chunk - 1) / chunk)
-	workers := nChunks
-	if workers > prewarmWorkers {
-		workers = prewarmWorkers
-	}
-	if workers < 1 {
-		workers = 1
-	}
+	workers := max(min(nChunks, prewarmWorkers), 1)
 	sum.Chunks, sum.Workers = nChunks, workers
 	var bytesRead, preadCalls atomic.Int64
 	var fdMu sync.Mutex
@@ -256,15 +239,9 @@ func prewarmFile(path string, cfg prewarmConfig) prewarmSummary {
 			buf := make([]byte, 1<<20)
 			for c := w; c < nChunks; c += workers {
 				off := int64(c) * chunk
-				rem := targetBytes - off
-				if rem > chunk {
-					rem = chunk
-				}
+				rem := min(targetBytes-off, chunk)
 				for rem > 0 {
-					want := int64(len(buf))
-					if rem < want {
-						want = rem
-					}
+					want := min(int64(len(buf)), rem)
 					n, rErr := f.ReadAt(buf[:want], off)
 					preadCalls.Add(1)
 					if n > 0 {

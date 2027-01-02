@@ -42,17 +42,13 @@ func selectPhaseCase(o E2EOptions, cases map[string]any, kind string) string {
 	if kind == "pp" {
 		mx := 0
 		for _, m := range o.PPLengths {
-			if m > mx {
-				mx = m
-			}
+			mx = max(mx, m)
 		}
 		wanted = fmt.Sprintf("pp_m%d", mx)
 	} else {
 		mx := 0
 		for _, n := range o.TGTokens {
-			if n > mx {
-				mx = n
-			}
+			mx = max(mx, n)
 		}
 		wanted = fmt.Sprintf("tg_n%d", mx)
 	}

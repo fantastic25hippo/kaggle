@@ -223,10 +223,7 @@ func ValidateRemoteDir(dir string) error {
 }
 
 func remoteTimeoutString(d time.Duration) string {
-	secs := (d + time.Second - 1) / time.Second
-	if secs < 1 {
-		secs = 1
-	}
+	secs := max((d+time.Second-1)/time.Second, 1)
 	return strconv.FormatInt(int64(secs), 10) + "s"
 }
 

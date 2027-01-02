@@ -205,12 +205,8 @@ func gpuSpread(byGPU map[int][]float64) float64 {
 			sum += v
 		}
 		avg := sum / float64(len(vals))
-		if avg < minAvg {
-			minAvg = avg
-		}
-		if avg > maxAvg {
-			maxAvg = avg
-		}
+		minAvg = min(minAvg, avg)
+		maxAvg = max(maxAvg, avg)
 	}
 	if maxAvg < minAvg {
 		return 0

@@ -72,14 +72,8 @@ func ComputeRooflineMetrics(phase string, tokS, activeBytesGBPerToken, flopsPerT
 			out["fp16_dual_utilization_pct"] = 100.0 * tf / RoofDualFP16TFLOPs
 		}
 	}
-	miss := h2dMissBytes
-	if miss < 0 {
-		miss = 0
-	}
-	exposed := exposedPcieH2DMs
-	if exposed < 0 {
-		exposed = 0
-	}
+	miss := max(h2dMissBytes, 0)
+	exposed := max(exposedPcieH2DMs, 0)
 	nominalMs := float64(miss) / H2DBWBytesPerSec * 1000.0
 	out["h2d_nominal_ms_at_roof"] = nominalMs
 	out["h2d_hidden_estimate_ms"] = math.Max(0.0, nominalMs-exposed)
