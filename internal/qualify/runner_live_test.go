@@ -1,15 +1,9 @@
 package qualify
 
 import (
-	"bufio"
 	"context"
-	"crypto/sha1"
-	"encoding/base64"
-	"encoding/binary"
 	"encoding/json"
 	"fmt"
-	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -21,7 +15,6 @@ import (
 	"time"
 
 	"github.com/fantastic25hippo/kaggle/internal/jws"
-	"github.com/fantastic25hippo/kaggle/internal/secreturl"
 )
 
 func passingToolResponses(t *testing.T, fx *Fixture) []ToolResponse {
@@ -198,7 +191,7 @@ func TestRunLiveRefreshesDmonAfterBench(t *testing.T) {
 		case strings.Contains(code, "can_device_access_peer"):
 			return `{"p2p_matrix":[[true,true],[true,true]],"rlimit_memlock_bytes":67108864}` + "\n", "", 0
 		case strings.Contains(script, "bench-suite"):
-			return benchSuiteUsedMarker + "\n" + `{"cold":{"ms":1,"timings":{"prompt_per_second":1656.8,"predicted_per_second":65.69}},"warm":{"ms":1,"timings":{"predicted_per_second":65.69}},"prefill_smi":"1020, 5000, 69.5, Active\n990, 5000, 70.5, Not Active","decode_smi":"1450, 5000, 52.0, Not Active","tools":[],"soak_ok":0,"soak_http_err":0,"soak_timeout":0}` + "\n" + marker + "0\n", "", 0
+			return benchSuiteUsedMarker + "\n" + `{"cold":{"ms":100,"ttft_ms":25,"timings":{"prompt_per_second":1656.8,"predicted_per_second":65.69}},"warm":{"ms":80,"ttft_ms":15,"timings":{"predicted_per_second":65.69}},"prefill_smi":"1020, 5000, 69.5, Active\n990, 5000, 70.5, Not Active","decode_smi":"1450, 5000, 52.0, Not Active","tools":[],"soak_ok":0,"soak_http_err":0,"soak_timeout":0}` + "\n" + marker + "0\n", "", 0
 		default:
 			return marker + "0\n", "", 0
 		}
@@ -238,6 +231,178 @@ func TestRunLiveRefreshesDmonAfterBench(t *testing.T) {
 	}
 	if breads != 2 {
 		t.Fatalf("expected boot.json transient first-read failure to retry once, got %d reads", breads)
+	}
+}
+
+func newLiveVerifyMockJWS(t *testing.T, bootJSON, benchJSON string) (*jws.Client, string) {
+	t.Helper()
+	return newVerifyTestJWS(t, func(code string) (string, string, time.Duration) {
+		script, marker := verifyDecodeShell(code)
+		switch {
+		case strings.Contains(script, "cat /tmp/kgrun/state/vram_peak.log"):
+			return "11000,11500\n" + marker + "0\n", "", 0
+		case strings.Contains(script, "vram_peak.pid") && strings.Contains(script, "kill"):
+			return marker + "0\n", "", 0
+		case strings.Contains(script, "nohup") && strings.Contains(script, "vram_peak.log"):
+			return marker + "0\n", "", 0
+		case strings.Contains(script, "__KGRUN_GPU_"):
+			gi := strings.Index(script, "__KGRUN_GPU_")
+			pfx := script[gi : gi+strings.Index(script[gi:], "SMI")]
+			out := pfx + "SMI\n" +
+				"0, Tesla T4, 580.178.04, 00000000:00:04.0, 3, 16, Disabled, 70.00, 1590, 5001, 1590, 5001, 45, 0x0, Not Active, Not Active\n" +
+				pfx + "CUDA\n" + `{"p2p_matrix":[[true,true],[true,true]],"rlimit_memlock_bytes":67108864}` + "\n" +
+				pfx + "END\n"
+			return out + marker + "0\n", "", 0
+		case strings.Contains(script, "__KGRUN_BOOTLOG_"):
+			bi := strings.Index(script, "__KGRUN_BOOTLOG_")
+			pfx := script[bi : bi+strings.Index(script[bi:], "BOOT_BEGIN")]
+			return pfx + "BOOT_BEGIN\n" + bootJSON + "\n" + pfx + "BOOT_END\n" + pfx + "LOG_BEGIN\nengine log\n" + pfx + "LOG_END\n" + marker + "0\n", "", 0
+		case strings.Contains(script, "bench-suite"):
+			return benchSuiteUsedMarker + "\n" + benchJSON + "\n" + marker + "0\n", "", 0
+		default:
+			return marker + "0\n", "", 0
+		}
+	})
+}
+
+func TestRunLiveWiresTTFTMSAndProxyDelta(t *testing.T) {
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"pong"},"finish_reason":"stop"}]}`))
+	}))
+	defer proxySrv.Close()
+
+	const (
+		coldMS     = 1450.0
+		coldTTFTMS = 312.5
+		warmMS     = 920.0
+		warmTTFTMS = 48.25
+	)
+	benchJSON := fmt.Sprintf(
+		`{"cold":{"ms":%v,"ttft_ms":%v,"timings":{"prompt_per_second":1656.8,"predicted_per_second":65.69}},"warm":{"ms":%v,"ttft_ms":%v,"timings":{"predicted_per_second":65.69}},"tools":[],"soak_ok":105,"soak_oom":0,"soak_hang":0,"soak_http_err":0,"soak_timeout":0}`,
+		coldMS, coldTTFTMS, warmMS, warmTTFTMS,
+	)
+	bootJSON := `{"state":"READY","engine_source":"kaggle_input","model_source":"kaggle_input","stderr_sink":"file"}`
+	client, kid := newLiveVerifyMockJWS(t, bootJSON, benchJSON)
+
+	res, err := Run(context.Background(), RunDeps{
+		JWS:        client,
+		KernelID:   kid,
+		HTTPClient: proxySrv.Client(),
+	}, RunOptions{
+		ConfigsDir:   filepath.Join("..", "..", "configs"),
+		NsysMode:     "off",
+		ProxyBaseURL: proxySrv.URL,
+	})
+	if err != nil {
+		t.Fatalf("Run live: %v", err)
+	}
+	if res.Workload.Metrics.Cold16KTTFTMS != coldTTFTMS {
+		t.Fatalf("Cold16KTTFTMS=%v, want %v (must not use total ms=%v)", res.Workload.Metrics.Cold16KTTFTMS, coldTTFTMS, coldMS)
+	}
+	if res.Workload.Metrics.Warm16KTTFTMS != warmTTFTMS {
+		t.Fatalf("Warm16KTTFTMS=%v, want %v (must not use total ms=%v)", res.Workload.Metrics.Warm16KTTFTMS, warmTTFTMS, warmMS)
+	}
+	pi := res.Workload.Gates.PiE2E
+	if !pi.OK {
+		t.Fatalf("expected PiE2E OK=true, got %+v", pi)
+	}
+	wantDelta := round2(pi.WarmMS - warmTTFTMS)
+	if pi.ProxyTTFTDeltaMS != wantDelta {
+		t.Fatalf("ProxyTTFTDeltaMS=%v, want round2(%v - %v)=%v (not total warm ms=%v)", pi.ProxyTTFTDeltaMS, pi.WarmMS, warmTTFTMS, wantDelta, warmMS)
+	}
+}
+
+func TestRunLiveRejectsNonPositiveTTFTMS(t *testing.T) {
+	bootJSON := `{"state":"READY","stderr_sink":"file"}`
+	cases := []struct {
+		name      string
+		benchJSON string
+	}{
+		{
+			name:      "missing_ttft_ms",
+			benchJSON: `{"cold":{"ms":100},"warm":{"ms":80},"tools":[],"soak_ok":105}`,
+		},
+		{
+			name:      "zero_cold_ttft_ms",
+			benchJSON: `{"cold":{"ms":100,"ttft_ms":0},"warm":{"ms":80,"ttft_ms":12},"tools":[],"soak_ok":105}`,
+		},
+		{
+			name:      "negative_warm_ttft_ms",
+			benchJSON: `{"cold":{"ms":100,"ttft_ms":25},"warm":{"ms":80,"ttft_ms":-1},"tools":[],"soak_ok":105}`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client, kid := newLiveVerifyMockJWS(t, bootJSON, tc.benchJSON)
+			_, err := Run(context.Background(), RunDeps{JWS: client, KernelID: kid}, RunOptions{
+				ConfigsDir: filepath.Join("..", "..", "configs"),
+				NsysMode:   "off",
+			})
+			if err == nil || !strings.Contains(err.Error(), "ttft_ms") {
+				t.Fatalf("%s: expected non-positive ttft_ms error, got %v", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestRunLiveSoakFailsClosedOnBadOrOmittedStderrSink(t *testing.T) {
+	fx, _, err := LoadFixture()
+	if err != nil {
+		t.Fatalf("LoadFixture: %v", err)
+	}
+	toolsJSON, err := json.Marshal(passingToolResponses(t, fx))
+	if err != nil {
+		t.Fatalf("marshal passing tools: %v", err)
+	}
+	benchJSON := fmt.Sprintf(
+		`{"cold":{"ms":100,"ttft_ms":25},"warm":{"ms":80,"ttft_ms":15},"tools":%s,"soak_ok":%d,"soak_oom":0,"soak_hang":0,"soak_http_err":0,"soak_timeout":0}`,
+		string(toolsJSON), len(fx.SoakTurns),
+	)
+
+	cases := []struct {
+		name     string
+		bootJSON string
+		wantSink string
+		wantPass bool
+	}{
+		{
+			name:     "file_sink_passes",
+			bootJSON: `{"state":"READY","stderr_sink":"file"}`,
+			wantSink: "file",
+			wantPass: true,
+		},
+		{
+			name:     "pipe_sink_fails",
+			bootJSON: `{"state":"READY","stderr_sink":"pipe"}`,
+			wantSink: "pipe",
+			wantPass: false,
+		},
+		{
+			name:     "omitted_sink_fails",
+			bootJSON: `{"state":"READY"}`,
+			wantSink: "",
+			wantPass: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client, kid := newLiveVerifyMockJWS(t, tc.bootJSON, benchJSON)
+			res, err := Run(context.Background(), RunDeps{JWS: client, KernelID: kid}, RunOptions{
+				ConfigsDir: filepath.Join("..", "..", "configs"),
+				NsysMode:   "off",
+			})
+			if err != nil {
+				t.Fatalf("Run live: %v", err)
+			}
+			soak := res.Workload.Gates.MultiTurnSoak
+			if soak.StderrSink != tc.wantSink {
+				t.Fatalf("soak.StderrSink=%q, want %q", soak.StderrSink, tc.wantSink)
+			}
+			if soak.Pass != tc.wantPass {
+				t.Fatalf("soak.Pass=%v, want %v (soak=%+v)", soak.Pass, tc.wantPass, soak)
+			}
+		})
 	}
 }
 
@@ -308,165 +473,4 @@ func TestFetchRemoteBootAndLogSingleCall(t *testing.T) {
 	if calls != 1 || bootRaw != `{"state":"READY"}` || strings.TrimSpace(logTail) != "stdout tail" {
 		t.Fatalf("calls=%d boot=%q log=%q", calls, bootRaw, logTail)
 	}
-}
-
-func verifyTestWSAccept(key string) string {
-	sum := sha1.Sum([]byte(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
-	return base64.StdEncoding.EncodeToString(sum[:])
-}
-
-func readVerifyTestClientFrame(br *bufio.Reader) ([]byte, error) {
-	var h [2]byte
-	if _, err := io.ReadFull(br, h[:]); err != nil {
-		return nil, err
-	}
-	op := h[0] & 0x0f
-	masked := h[1]&0x80 != 0
-	ln := uint64(h[1] & 0x7f)
-	if ln == 126 {
-		var ext [2]byte
-		if _, err := io.ReadFull(br, ext[:]); err != nil {
-			return nil, err
-		}
-		ln = uint64(binary.BigEndian.Uint16(ext[:]))
-	} else if ln == 127 {
-		var ext [8]byte
-		if _, err := io.ReadFull(br, ext[:]); err != nil {
-			return nil, err
-		}
-		ln = binary.BigEndian.Uint64(ext[:])
-	}
-	var mask [4]byte
-	if masked {
-		if _, err := io.ReadFull(br, mask[:]); err != nil {
-			return nil, err
-		}
-	}
-	d := make([]byte, ln)
-	if _, err := io.ReadFull(br, d); err != nil {
-		return nil, err
-	}
-	if masked {
-		for i := range d {
-			d[i] ^= mask[i%4]
-		}
-	}
-	if op == 0x8 {
-		return nil, io.EOF
-	}
-	return d, nil
-}
-
-func writeVerifyTestServerFrame(conn net.Conn, v any) {
-	b, _ := json.Marshal(v)
-	hdr := []byte{0x81}
-	switch {
-	case len(b) <= 125:
-		hdr = append(hdr, byte(len(b)))
-	case len(b) <= 65535:
-		hdr = append(hdr, 126, byte(len(b)>>8), byte(len(b)))
-	default:
-		hdr = append(hdr, 127, 0, 0, 0, 0, byte(len(b)>>24), byte(len(b)>>16), byte(len(b)>>8), byte(len(b)))
-	}
-	_, _ = conn.Write(append(hdr, b...))
-}
-
-func verifyDecodeShell(code string) (script, marker string) {
-	if i := strings.Index(code, "b64decode('"); i >= 0 {
-		rest := code[i+len("b64decode('"):]
-		if j := strings.IndexByte(rest, '\''); j >= 0 {
-			if raw, err := base64.StdEncoding.DecodeString(rest[:j]); err == nil {
-				script = string(raw)
-			}
-		}
-	}
-	if i := strings.Index(code, "__KGRUN_EXIT_"); i >= 0 {
-		rest := code[i:]
-		if j := strings.IndexByte(rest, ':'); j >= 0 {
-			marker = rest[:j+1]
-		}
-	}
-	return script, marker
-}
-
-func newVerifyTestJWS(t *testing.T, fn func(code string) (string, string, time.Duration)) (*jws.Client, string) {
-	t.Helper()
-	const (
-		jwe = "eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2R0NNIn0..TEST_IV_0001.TEST_CT_0002.TEST_TAG_0003"
-		kid = "kern-verify-test"
-	)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !strings.HasSuffix(r.URL.Path, "/api/kernels/"+kid+"/channels") {
-			w.WriteHeader(http.StatusNotFound)
-			return
-		}
-		hj, ok := w.(http.Hijacker)
-		if !ok {
-			http.Error(w, "no hijack", http.StatusInternalServerError)
-			return
-		}
-		conn, rw, err := hj.Hijack()
-		if err != nil {
-			return
-		}
-		defer conn.Close()
-		_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + verifyTestWSAccept(r.Header.Get("Sec-WebSocket-Key")) + "\r\n\r\n")
-		_ = rw.Flush()
-		for {
-			raw, err := readVerifyTestClientFrame(rw.Reader)
-			if err != nil {
-				return
-			}
-			var req struct {
-				Header struct {
-					MsgID   string `json:"msg_id"`
-					MsgType string `json:"msg_type"`
-				} `json:"header"`
-				Content struct {
-					Code string `json:"code"`
-				} `json:"content"`
-			}
-			if json.Unmarshal(raw, &req) != nil || req.Header.MsgType != "execute_request" {
-				continue
-			}
-			stdout, stderr, delay := fn(req.Content.Code)
-			if delay > 0 {
-				time.Sleep(delay)
-			}
-			if stdout != "" {
-				writeVerifyTestServerFrame(conn, map[string]any{
-					"channel":       "iopub",
-					"header":        map[string]any{"msg_type": "stream"},
-					"parent_header": map[string]any{"msg_id": req.Header.MsgID},
-					"content":       map[string]any{"name": "stdout", "text": stdout},
-				})
-			}
-			if stderr != "" {
-				writeVerifyTestServerFrame(conn, map[string]any{
-					"channel":       "iopub",
-					"header":        map[string]any{"msg_type": "stream"},
-					"parent_header": map[string]any{"msg_id": req.Header.MsgID},
-					"content":       map[string]any{"name": "stderr", "text": stderr},
-				})
-			}
-			writeVerifyTestServerFrame(conn, map[string]any{
-				"channel":       "shell",
-				"header":        map[string]any{"msg_type": "execute_reply"},
-				"parent_header": map[string]any{"msg_id": req.Header.MsgID},
-				"content":       map[string]any{"status": "ok"},
-			})
-			writeVerifyTestServerFrame(conn, map[string]any{
-				"channel":       "iopub",
-				"header":        map[string]any{"msg_type": "status"},
-				"parent_header": map[string]any{"msg_id": req.Header.MsgID},
-				"content":       map[string]any{"execution_state": "idle"},
-			})
-		}
-	}))
-	t.Cleanup(srv.Close)
-	sec, err := secreturl.Parse(srv.URL + "/k/12345678/" + jwe + "/proxy")
-	if err != nil {
-		t.Fatalf("parse fake secret URL: %v", err)
-	}
-	return jws.New(sec, sec.HTTPClient(nil, 10*time.Second)), kid
 }

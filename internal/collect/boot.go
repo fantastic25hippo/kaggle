@@ -97,7 +97,7 @@ func AssembleBoot(p *plan.RunPlan, remoteBootJSON []byte, engineLog, runID strin
 		EngineSource: rb.EngineSource, ModelSource: rb.ModelSource, VerifyMode: rb.VerifyMode,
 		ModelSizeBytes: rb.ModelSizeBytes, EffectiveLoadGiBS: ComputeEffectiveLoadGiBS(rb.ModelSizeBytes, int64(timings["launch_to_ready"])),
 		ResolvedArgv: append([]string(nil), p.Argv...), ResolvedEnvKeys: envKeys,
-		StderrSink: cmp.Or(rb.StderrSink, p.StderrSink, config.StderrFile), StderrTail: stderrTail,
+		StderrSink: rb.StderrSink, StderrTail: stderrTail,
 		TimingsMS: timings, VRAMPreMiB: rb.VRAMPreMiB, VRAMPostMiB: rb.VRAMPostMiB, StopVRAMAfterMiB: rb.StopVRAMAfterMiB,
 		LogHints: extractLogHints(engineLog+"\n"+stderrTail, p.Params),
 	}, nil

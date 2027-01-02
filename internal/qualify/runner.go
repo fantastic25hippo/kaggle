@@ -88,13 +88,15 @@ func Run(ctx context.Context, deps RunDeps, opts RunOptions) (*VerifyResult, err
 		planSHA = rp.PlanSHA256
 	}
 	bootState := "UNKNOWN"
+	bootStderrSink := ""
 	if opts.DryRun {
 		bootState = "DRY_RUN"
+		bootStderrSink = config.StderrFile
 	}
 	res := &VerifyResult{
 		Boot: &collect.BootArtifact{
 			SchemaVersion: config.SchemaVersion, RunID: runID, TSUTC: ts, PlanSHA256: planSHA, State: bootState,
-			HardwareID: hwID, EngineID: engID, ModelID: opts.ModelID, StderrSink: config.StderrFile,
+			HardwareID: hwID, EngineID: engID, ModelID: opts.ModelID, StderrSink: bootStderrSink,
 			TimingsMS: map[string]int{}, LogHints: map[string]any{},
 		},
 		GPU: &collect.GPUArtifact{
@@ -193,10 +195,12 @@ func Run(ctx context.Context, deps RunDeps, opts RunOptions) (*VerifyResult, err
 	var bench struct {
 		Cold struct {
 			MS      float64            `json:"ms"`
+			TTFTMS  float64            `json:"ttft_ms"`
 			Timings map[string]float64 `json:"timings"`
 		} `json:"cold"`
 		Warm struct {
 			MS      float64            `json:"ms"`
+			TTFTMS  float64            `json:"ttft_ms"`
 			Timings map[string]float64 `json:"timings"`
 		} `json:"warm"`
 		PrefillSMI  string         `json:"prefill_smi"`
@@ -210,6 +214,9 @@ func Run(ctx context.Context, deps RunDeps, opts RunOptions) (*VerifyResult, err
 	}
 	if jerr := json.Unmarshal([]byte(lastJSONLine(benchStdout)), &bench); jerr != nil {
 		return nil, fmt.Errorf("parse localhost bench JSON: %w", jerr)
+	}
+	if bench.Cold.TTFTMS <= 0 || bench.Warm.TTFTMS <= 0 {
+		return nil, fmt.Errorf("kgrun-vm bench-suite returned non-positive ttft_ms (cold=%v, warm=%v)", bench.Cold.TTFTMS, bench.Warm.TTFTMS)
 	}
 
 	stopSampler()
@@ -227,7 +234,7 @@ func Run(ctx context.Context, deps RunDeps, opts RunOptions) (*VerifyResult, err
 	refreshDmonAfterBench(ctx, deps.JWS, deps.KernelID, res.GPU, "/tmp/kgrun/state/dmon.log")
 
 	m := &res.Workload.Metrics
-	m.Cold16KTTFTMS, m.Warm16KTTFTMS = bench.Cold.MS, bench.Warm.MS
+	m.Cold16KTTFTMS, m.Warm16KTTFTMS = bench.Cold.TTFTMS, bench.Warm.TTFTMS
 	if v, ok := bench.Cold.Timings["prompt_per_second"]; ok {
 		m.Cold16KPPTokS = v
 	}
@@ -261,7 +268,11 @@ func Run(ctx context.Context, deps RunDeps, opts RunOptions) (*VerifyResult, err
 			oomCount = cgOOM
 		}
 	}
-	soak.Passed, soak.Target, soak.StderrSink = bench.SoakOK, len(fx.SoakTurns), config.StderrFile
+	stderrSink := ""
+	if res.Boot != nil {
+		stderrSink = res.Boot.StderrSink
+	}
+	soak.Passed, soak.Target, soak.StderrSink = bench.SoakOK, len(fx.SoakTurns), stderrSink
 	soak.OOMCount, soak.HangCount, soak.HTTPErrors, soak.TimeoutCount = oomCount, bench.SoakHang, bench.SoakHTTPErr, bench.SoakTimeout
 
 	if nsysMode := strings.ToLower(strings.TrimSpace(opts.NsysMode)); nsysMode == "on" || nsysMode == "auto" {

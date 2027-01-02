@@ -118,8 +118,8 @@ func TestKgrunPR4VerifyFakeE2E(t *testing.T) {
 		})
 	}
 	localBenchJSON, _ := json.Marshal(map[string]any{
-		"cold":          map[string]any{"ms": 120.0, "timings": map[string]any{"prompt_per_second": 1800.0, "predicted_per_second": 75.0, "cache_n": 0, "prompt_n": 16000}},
-		"warm":          map[string]any{"ms": 40.0, "timings": map[string]any{"prompt_per_second": 1200.0, "predicted_per_second": 80.0, "cache_n": 15900, "prompt_n": 100}},
+		"cold":          map[string]any{"ms": 120.0, "ttft_ms": 35.0, "timings": map[string]any{"prompt_per_second": 1800.0, "predicted_per_second": 75.0, "cache_n": 0, "prompt_n": 16000}},
+		"warm":          map[string]any{"ms": 40.0, "ttft_ms": 12.0, "timings": map[string]any{"prompt_per_second": 1200.0, "predicted_per_second": 80.0, "cache_n": 15900, "prompt_n": 100}},
 		"tools":         toolsResp,
 		"soak_ok":       len(fx.SoakTurns),
 		"soak_http_err": 0,
@@ -380,7 +380,7 @@ func TestKgrunPR4VerifyLiveZeroVRAMSamplesFailsAndStopsSampler(t *testing.T) {
 	bin := buildKgrunBin(t)
 	cfgDir, _ := writePR3TestConfigs(t)
 	urlFile := filepath.Join(t.TempDir(), "kgrun.url")
-	localBenchJSON := `{"cold":{"ms":1,"timings":{}},"warm":{"ms":1,"timings":{}},"tools":[],"soak_ok":0,"soak_http_err":0,"soak_timeout":0}`
+	localBenchJSON := `{"cold":{"ms":100,"ttft_ms":25,"timings":{}},"warm":{"ms":80,"ttft_ms":15,"timings":{}},"tools":[],"soak_ok":0,"soak_http_err":0,"soak_timeout":0}`
 
 	var mu sync.Mutex
 	samplerStarts, samplerStops := 0, 0
