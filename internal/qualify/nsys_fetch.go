@@ -91,23 +91,29 @@ func parseNsysPrepareOutput(out string) (total int64, empty bool, found bool) {
 // fetchRemoteNsysCSV downloads a remote nsys CSV without pulling raw .nsys-rep
 // files, using gzip+base64 chunks well below the 4 MiB Kaggle WS frame ceiling.
 func fetchRemoteNsysCSV(ctx context.Context, jwsClient *jws.Client, kernelID, remotePath string) (string, error) {
-	return fetchRemoteNsysCSVWith(ctx, jwsQualifyExec(jwsClient, "nsys"), kernelID, remotePath, nsysChunkBytes)
+	return fetchRemoteNsysCSVWith(ctx, jwsQualifyExec(jwsClient, "nsys"), kernelID, remotePath, nsysChunkBytes, 0, 0)
 }
 
-func fetchRemoteNsysCSVWith(ctx context.Context, exec qualifyShellExec, kernelID, remotePath string, chunkBytes int) (string, error) {
+func fetchRemoteNsysCSVWith(ctx context.Context, exec qualifyShellExec, kernelID, remotePath string, chunkBytes, maxB64, maxCSV int) (string, error) {
 	if exec == nil {
 		return "", fmt.Errorf("nil nsys shell exec")
 	}
 	if chunkBytes <= 0 {
 		chunkBytes = nsysChunkBytes
 	}
+	if maxB64 <= 0 {
+		maxB64 = maxNsysB64Bytes
+	}
+	if maxCSV <= 0 {
+		maxCSV = maxNsysCSVBytes
+	}
 	prepOut, err := exec(ctx, kernelID, nsysPrepareScript(remotePath), 60*time.Second)
 	if err != nil {
 		return "", err
 	}
 	if looksLikeNsysCSV(prepOut) {
-		if len(prepOut) > maxNsysCSVBytes {
-			return "", fmt.Errorf("nsys CSV size %d exceeds maximum %d bytes", len(prepOut), maxNsysCSVBytes)
+		if len(prepOut) > maxCSV {
+			return "", fmt.Errorf("nsys CSV size %d exceeds maximum %d bytes", len(prepOut), maxCSV)
 		}
 		return prepOut, nil
 	}
@@ -126,8 +132,8 @@ func fetchRemoteNsysCSVWith(ctx context.Context, exec qualifyShellExec, kernelID
 	if total <= 0 {
 		return "", nil
 	}
-	if total > maxNsysB64Bytes {
-		return "", fmt.Errorf("nsys base64 size %d exceeds maximum %d bytes", total, maxNsysB64Bytes)
+	if total > int64(maxB64) {
+		return "", fmt.Errorf("nsys base64 size %d exceeds maximum %d bytes", total, maxB64)
 	}
 
 	var b64 strings.Builder
@@ -141,8 +147,8 @@ func fetchRemoteNsysCSVWith(ctx context.Context, exec qualifyShellExec, kernelID
 		if chunk == "" {
 			return "", fmt.Errorf("empty nsys base64 chunk at offset %d", off)
 		}
-		if int64(b64.Len())+int64(len(chunk)) > maxNsysB64Bytes {
-			return "", fmt.Errorf("nsys base64 accumulated size %d exceeds maximum %d bytes", int64(b64.Len())+int64(len(chunk)), maxNsysB64Bytes)
+		if int64(b64.Len())+int64(len(chunk)) > int64(maxB64) {
+			return "", fmt.Errorf("nsys base64 accumulated size %d exceeds maximum %d bytes", int64(b64.Len())+int64(len(chunk)), maxB64)
 		}
 		b64.WriteString(chunk)
 	}
@@ -158,12 +164,12 @@ func fetchRemoteNsysCSVWith(ctx context.Context, exec qualifyShellExec, kernelID
 		return "", fmt.Errorf("open nsys gzip: %w", err)
 	}
 	defer zr.Close()
-	csvBytes, err := io.ReadAll(io.LimitReader(zr, maxNsysCSVBytes+1))
+	csvBytes, err := io.ReadAll(io.LimitReader(zr, int64(maxCSV)+1))
 	if err != nil {
 		return "", fmt.Errorf("gunzip nsys CSV: %w", err)
 	}
-	if len(csvBytes) > maxNsysCSVBytes {
-		return "", fmt.Errorf("decompressed nsys CSV size exceeds maximum %d bytes", maxNsysCSVBytes)
+	if len(csvBytes) > maxCSV {
+		return "", fmt.Errorf("decompressed nsys CSV size exceeds maximum %d bytes", maxCSV)
 	}
 	return string(csvBytes), nil
 }
@@ -176,7 +182,7 @@ func collectRemoteNsysWith(ctx context.Context, exec qualifyShellExec, kernelID 
 	if w == nil {
 		return
 	}
-	trace, err := fetchRemoteNsysCSVWith(ctx, exec, kernelID, "/tmp/kgrun/state/nsys_gpu_trace.csv", chunkBytes)
+	trace, err := fetchRemoteNsysCSVWith(ctx, exec, kernelID, "/tmp/kgrun/state/nsys_gpu_trace.csv", chunkBytes, 0, 0)
 	if err != nil || strings.TrimSpace(trace) == "" {
 		return
 	}
@@ -184,10 +190,10 @@ func collectRemoteNsysWith(ctx context.Context, exec qualifyShellExec, kernelID 
 	if err != nil {
 		return
 	}
-	if api, aerr := fetchRemoteNsysCSVWith(ctx, exec, kernelID, "/tmp/kgrun/state/nsys_api_sum.csv", chunkBytes); aerr == nil && strings.TrimSpace(api) != "" {
+	if api, aerr := fetchRemoteNsysCSVWith(ctx, exec, kernelID, "/tmp/kgrun/state/nsys_api_sum.csv", chunkBytes, 0, 0); aerr == nil && strings.TrimSpace(api) != "" {
 		_ = ParseNsysAPISumCSV(api, ns, decodeSteps)
 	}
-	if mem, merr := fetchRemoteNsysCSVWith(ctx, exec, kernelID, "/tmp/kgrun/state/nsys_mem_size.csv", chunkBytes); merr == nil && strings.TrimSpace(mem) != "" {
+	if mem, merr := fetchRemoteNsysCSVWith(ctx, exec, kernelID, "/tmp/kgrun/state/nsys_mem_size.csv", chunkBytes, 0, 0); merr == nil && strings.TrimSpace(mem) != "" {
 		_ = ParseNsysMemSizeCSV(mem, ns)
 	}
 	w.Nsys = ns

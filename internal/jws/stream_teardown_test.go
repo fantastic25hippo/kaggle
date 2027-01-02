@@ -20,6 +20,7 @@ import (
 )
 
 func TestRunDetachedCancelLatencyTermToKill(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -31,7 +32,7 @@ func TestRunDetachedCancelLatencyTermToKill(t *testing.T) {
 
 	latencyExec := func(callCtx context.Context, _ string, script string, _ time.Duration) (*jws.ExecResult, error) {
 		totalExecs.Add(1)
-		time.Sleep(450 * time.Millisecond)
+		time.Sleep(50 * time.Millisecond)
 		if callCtx.Err() != nil {
 			return nil, callCtx.Err()
 		}
@@ -76,8 +77,8 @@ func TestRunDetachedCancelLatencyTermToKill(t *testing.T) {
 		RemoteTimeout:  time.Minute,
 		RemoteDir:      dir,
 		JobID:          "latkill",
-		PollInterval:   50 * time.Millisecond,
-		TermGrace:      500 * time.Millisecond,
+		PollInterval:   20 * time.Millisecond,
+		TermGrace:      100 * time.Millisecond,
 		CleanupTimeout: 5 * time.Second,
 		Exec:           latencyExec,
 	})
@@ -119,6 +120,7 @@ func TestRunDetachedCancelLatencyTermToKill(t *testing.T) {
 }
 
 func TestRunDetachedCancelRealBashKillScript(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
 	dir := t.TempDir()
 	var mu sync.Mutex
@@ -159,7 +161,7 @@ func TestRunDetachedCancelRealBashKillScript(t *testing.T) {
 	c := detTestClient(t)
 	_, err := c.RunDetached(ctx, "k", "sleep 30", jws.DetachedOptions{
 		RemoteTimeout: 30 * time.Second, RemoteDir: dir, JobID: "realkill",
-		PollInterval: time.Hour, TermGrace: 200 * time.Millisecond, CleanupTimeout: 5 * time.Second,
+		PollInterval: time.Hour, TermGrace: 100 * time.Millisecond, CleanupTimeout: 5 * time.Second,
 		Exec: localExec,
 	})
 	if err == nil || !strings.Contains(err.Error(), "context canceled") {

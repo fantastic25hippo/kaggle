@@ -23,6 +23,7 @@ import (
 )
 
 func TestSupervisorScriptConstraints(t *testing.T) {
+	t.Parallel()
 	lines := strings.Split(strings.TrimRight(supervisor.Script, "\n"), "\n")
 	if len(lines) > 280 {
 		t.Fatalf("supervisor.sh has %d lines (max 280)", len(lines))
@@ -58,6 +59,7 @@ func TestSupervisorScriptConstraints(t *testing.T) {
 }
 
 func TestSupervisorScriptFakeNvidiaSMIRejectsBadFields(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	binDir := filepath.Join(tmp, "bin")
 	if err := os.MkdirAll(binDir, 0o755); err != nil {
@@ -99,6 +101,7 @@ exit 0
 }
 
 func TestBoundHeadTail(t *testing.T) {
+	t.Parallel()
 	small := "short stderr output"
 	if got := supervisor.BoundHeadTail(small, 100); got != small {
 		t.Fatalf("expected small string unchanged, got %q", got)
@@ -126,6 +129,7 @@ func TestBoundHeadTail(t *testing.T) {
 }
 
 func TestFetchEngineStderrSnippetFakeJWS(t *testing.T) {
+	t.Parallel()
 	if _, err := supervisor.FetchEngineStderrSnippet(context.Background(), nil, "k", "", 0); err == nil {
 		t.Fatalf("expected error on nil client")
 	}
@@ -292,6 +296,7 @@ func TestFetchEngineStderrSnippetFakeJWS(t *testing.T) {
 }
 
 func TestSupervisorReadyStderrTailAndScrub(t *testing.T) {
+	t.Parallel()
 	env := newLocalSupervisorEnv(t)
 	synthJWE := "eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2R0NNIn0.." + "IV_READY_1." + "CT_READY_2." + "TAG_READY_3"
 	synthGH := "ghp_" + "AbCdEf1234567890"
@@ -311,7 +316,7 @@ func TestSupervisorReadyStderrTailAndScrub(t *testing.T) {
 		"debug tok1 " + synthGH + " tok2 " + synthPAT + " " + tokExpand + "\n" +
 		"EOF\n" +
 		"trap 'exit 0' TERM INT\n" +
-		"while true; do sleep 0.1; done\n")
+		"while true; do sleep 0.02; done\n")
 	stageLocalInputs(t, env, 0o666, engineBody, "")
 	errFile := filepath.Join(env.remoteDir, "state", "engine.stderr.log")
 	waitCurl := "#!/usr/bin/env bash\nfor a in \"$@\"; do\n  case \"$a\" in\n    *\"/health\"*)\n      for _ in $(seq 1 20); do [[ -s '" + errFile + "' ]] && exit 0; sleep 0.05; done\n      exit 0 ;;\n  esac\ndone\nexit 22\n"

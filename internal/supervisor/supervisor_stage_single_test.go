@@ -27,6 +27,7 @@ import (
 )
 
 func TestStageAndStartSingleShotAndFallback(t *testing.T) {
+	t.Parallel()
 	jwe := "eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2R0NNIn0.." + "TEST_IV_0001." + "TEST_CT_0002." + "TEST_TAG_0003"
 	basePath := "/k/12345678/" + jwe + "/proxy"
 	const kernelID = "kern-ss-1"
@@ -39,7 +40,7 @@ func TestStageAndStartSingleShotAndFallback(t *testing.T) {
 		}
 		http.NotFound(w, r)
 	}))
-	defer healthSrv.Close()
+	t.Cleanup(healthSrv.Close)
 	portStr := healthSrv.URL[strings.LastIndex(healthSrv.URL, ":")+1:]
 	healthPort, err := strconv.Atoi(portStr)
 	if err != nil {
@@ -209,6 +210,7 @@ func TestStageAndStartSingleShotAndFallback(t *testing.T) {
 	}
 
 	t.Run("single_shot_one_exec", func(t *testing.T) {
+		t.Parallel()
 		remoteDir := t.TempDir()
 		client, count, _, mu, closeSrv := newFakeServer(t)
 		defer closeSrv()
@@ -245,6 +247,7 @@ func TestStageAndStartSingleShotAndFallback(t *testing.T) {
 	})
 
 	t.Run("fast_path_reuse", func(t *testing.T) {
+		t.Parallel()
 		remoteDir := t.TempDir()
 		stateDir := filepath.Join(remoteDir, "state")
 		if err := os.MkdirAll(stateDir, 0o755); err != nil {
@@ -277,6 +280,7 @@ func TestStageAndStartSingleShotAndFallback(t *testing.T) {
 	})
 
 	t.Run("force_bypasses_reuse", func(t *testing.T) {
+		t.Parallel()
 		remoteDir := t.TempDir()
 		stateDir := filepath.Join(remoteDir, "state")
 		if err := os.MkdirAll(stateDir, 0o755); err != nil {
@@ -305,6 +309,7 @@ func TestStageAndStartSingleShotAndFallback(t *testing.T) {
 	})
 
 	t.Run("chunked_fallback", func(t *testing.T) {
+		t.Parallel()
 		remoteDir := t.TempDir()
 		client, count, _, mu, closeSrv := newFakeServer(t)
 		defer closeSrv()
@@ -329,8 +334,9 @@ func TestStageAndStartSingleShotAndFallback(t *testing.T) {
 	})
 
 	t.Run("force_stops_previous_engine", func(t *testing.T) {
+		t.Parallel()
 		env := newLocalSupervisorEnv(t)
-		engineBody := []byte("#!/usr/bin/env bash\ntrap 'exit 0' TERM INT\nwhile true; do sleep 0.1; done\n")
+		engineBody := []byte("#!/usr/bin/env bash\ntrap 'exit 0' TERM INT\nwhile true; do sleep 0.02; done\n")
 		stageLocalInputs(t, env, 0o666, engineBody, "")
 		out1, err := runLocalSupervisor(t, env)
 		if err != nil {
@@ -356,6 +362,7 @@ func TestStageAndStartSingleShotAndFallback(t *testing.T) {
 	})
 
 	t.Run("rejects_unsafe_remote_dir_and_prevents_heredoc_injection", func(t *testing.T) {
+		t.Parallel()
 		workDir := t.TempDir()
 		existingSup := filepath.Join(workDir, "supervisor.sh")
 		if err := os.WriteFile(existingSup, []byte(supervisor.Script), 0o755); err != nil {
@@ -450,6 +457,7 @@ func TestStageAndStartSingleShotAndFallback(t *testing.T) {
 	})
 
 	t.Run("remote_dir_with_spaces_and_no_heredoc", func(t *testing.T) {
+		t.Parallel()
 		remoteDir := filepath.Join(t.TempDir(), "dir with spaces")
 		client, count, inners, mu, closeSrv := newFakeServer(t)
 		defer closeSrv()

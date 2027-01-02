@@ -300,20 +300,30 @@ func mockPTYCLIServer(t *testing.T) string {
 	return srv.URL + secPath
 }
 
+const testReexecEnv = "KGRUN_TEST_REEXEC_MAIN"
+
+func TestMain(m *testing.M) {
+	if os.Getenv(testReexecEnv) == "1" {
+		os.Exit(run(os.Args))
+	}
+	os.Exit(m.Run())
+}
+
 func cleanEnv(extra ...string) []string {
 	env := slices.DeleteFunc(os.Environ(), func(kv string) bool {
 		return strings.HasPrefix(kv, secreturl.EnvVar+"=") ||
 			strings.HasPrefix(kv, "KGRUN_URL_FILE=") ||
-			strings.HasPrefix(kv, "XDG_RUNTIME_DIR=")
+			strings.HasPrefix(kv, "XDG_RUNTIME_DIR=") ||
+			strings.HasPrefix(kv, testReexecEnv+"=")
 	})
 	return append(env, extra...)
 }
 
 func TestKgrunPTYNonBlockingCommands(t *testing.T) {
-	bin := filepath.Join(t.TempDir(), "kgrun")
-	buildCmd := exec.Command("go", "build", "-o", bin, ".")
-	if out, err := buildCmd.CombinedOutput(); err != nil {
-		t.Fatalf("build kgrun: %v\n%s", err, out)
+	t.Parallel()
+	bin, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
 	}
 
 	rawURL := mockPTYCLIServer(t)
@@ -332,12 +342,13 @@ func TestKgrunPTYNonBlockingCommands(t *testing.T) {
 
 	for _, tc := range ptyCases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			_, slave := openTestPTY(t)
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
 
 			cmd := exec.CommandContext(ctx, bin, tc.args...)
-			cmd.Env = cleanEnv("KGRUN_URL_FILE=" + urlFile)
+			cmd.Env = cleanEnv(testReexecEnv+"=1", "KGRUN_URL_FILE="+urlFile)
 			cmd.Stdin = slave
 			var stdout, stderr bytes.Buffer
 			cmd.Stdout = &stdout
@@ -359,10 +370,11 @@ func TestKgrunPTYNonBlockingCommands(t *testing.T) {
 	}
 
 	t.Run("probe_with_piped_stdin", func(t *testing.T) {
+		t.Parallel()
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		cmd := exec.CommandContext(ctx, bin, "probe", "--read-stdin", "--timeout", "3s")
-		cmd.Env = cleanEnv()
+		cmd.Env = cleanEnv(testReexecEnv + "=1")
 		cmd.Stdin = strings.NewReader(rawURL + "\n")
 		var stdout, stderr bytes.Buffer
 		cmd.Stdout = &stdout
@@ -376,10 +388,11 @@ func TestKgrunPTYNonBlockingCommands(t *testing.T) {
 	})
 
 	t.Run("exec_stdin_script_with_url_file", func(t *testing.T) {
+		t.Parallel()
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		cmd := exec.CommandContext(ctx, bin, "exec", "--stdin", "--timeout", "3s")
-		cmd.Env = cleanEnv("KGRUN_URL_FILE=" + urlFile)
+		cmd.Env = cleanEnv(testReexecEnv+"=1", "KGRUN_URL_FILE="+urlFile)
 		cmd.Stdin = strings.NewReader("echo from-stdin\n")
 		var stdout, stderr bytes.Buffer
 		cmd.Stdout = &stdout

@@ -21,6 +21,7 @@ import (
 )
 
 func TestFetchRemoteStatusSingleDial(t *testing.T) {
+	t.Parallel()
 	jwe := "eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2R0NNIn0.." + "MOCK_IV_1.MOCK_CT_2.MOCK_TAG_3"
 	secPath := "/k/99999999/" + jwe + "/proxy"
 	var wsDials atomic.Int32
@@ -99,6 +100,7 @@ type stopTestBoot struct {
 }
 
 func TestStopAtomicScriptRealBash(t *testing.T) {
+	t.Parallel()
 	// Spawn a real process whose argv contains special shell characters.
 	special := `srv'$x"` + "`"
 	cmd := exec.Command("bash", "-c", "sleep 30; :", special)
@@ -179,4 +181,37 @@ func TestStopAtomicScriptRealBash(t *testing.T) {
 		t.Fatalf("expected killedEngine=true refused=false vramOK=true, got ke=%v refused=%v vramOK=%v\n%s", ke2, refused2, vramOK, out2)
 	}
 	waitProcessGone(t, cmd, pid)
+}
+
+func TestExecuteStopRefusedMismatch(t *testing.T) {
+	t.Parallel()
+	sec, _, _, _, _, _ := mockStopServer(t, mockStopCfg{
+		bootJSON: `{"pid":555,"dmon_pid":666}`, stopEC: "STOP_EC:3:2\n",
+		vramOut: "100\n", healthCode: http.StatusBadGateway,
+	})
+	res := executeStop(context.Background(), sec, stopOptions{
+		timeout: 5 * time.Second, vramTimeout: 5 * time.Second,
+		baselineMiB: 256, pidPath: filepath.Join(t.TempDir(), "kgrun.pid"),
+	})
+	if res.Stopped || !res.RefusedMismatch {
+		t.Fatalf("expected Stopped=false RefusedMismatch=true, got %+v", res)
+	}
+}
+
+func TestExecuteStopActiveEngineSuccess(t *testing.T) {
+	t.Parallel()
+	sec, _, _, kills, _, _ := mockStopServer(t, mockStopCfg{
+		bootJSON: `{"pid":777,"dmon_pid":888}`, stopEC: "STOP_EC:0:0\n",
+		vramOut: "120\n118\n", healthCode: http.StatusBadGateway,
+	})
+	res := executeStop(context.Background(), sec, stopOptions{
+		timeout: 5 * time.Second, vramTimeout: 5 * time.Second,
+		baselineMiB: 256, pidPath: filepath.Join(t.TempDir(), "kgrun.pid"),
+	})
+	if !res.Stopped || !res.KilledEngine || !res.KilledDmon || !res.HealthDown || res.RefusedMismatch {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+	if kills.Load() != 1 {
+		t.Fatalf("expected 1 kill script execution, got %d", kills.Load())
+	}
 }

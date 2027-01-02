@@ -323,19 +323,20 @@ func TestNoLegacyPagingHooksFailClosed(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 
-	// A legacy hook after an arbitrarily long (>1MiB) line must still be
-	// found: the old bufio.Scanner silently truncated at its token cap.
-	longLine := strings.Repeat("a", 2<<20)
+	// A legacy hook after a line exceeding bufio.MaxScanTokenSize (64 KiB)
+	// and scanLinesFailClosed's 64 KiB reader buffer must still be found:
+	// the old bufio.Scanner silently truncated at its token cap.
+	longLine := strings.Repeat("a", bufio.MaxScanTokenSize+4096)
 	longFile := docLintWrite(t, dir, "long.cpp", longLine+"\nlegacy: T4X2_DONTNEED\n")
 	matches, _ := checkNoLegacyPagingHooks([]string{longFile})
 	if !strings.Contains(strings.Join(matches, "\n"), "long.cpp:2:") {
-		t.Fatalf("long-line scan missed hook after >1MiB line: %v", matches)
+		t.Fatalf("long-line scan missed hook after >64KiB line: %v", matches)
 	}
 	// Token on the long line itself is also detected.
-	longTok := docLintWrite(t, dir, "longtok.cpp", strings.Repeat("b", 2<<20)+" DIRECT_IO\n")
+	longTok := docLintWrite(t, dir, "longtok.cpp", strings.Repeat("b", bufio.MaxScanTokenSize+4096)+" DIRECT_IO\n")
 	matches, _ = checkNoLegacyPagingHooks([]string{longTok})
 	if len(matches) == 0 {
-		t.Fatal("long-line scan missed token on the >1MiB line itself")
+		t.Fatal("long-line scan missed token on the >64KiB line itself")
 	}
 
 	// Unreadable entries fail closed: a dangling symlink inside a scanned

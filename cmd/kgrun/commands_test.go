@@ -68,6 +68,7 @@ func runStopAtomicRealBash(t *testing.T, boot stopTestBoot, dmonPath string) (st
 }
 
 func TestStopAtomicScriptStarttimeHandlesCommWithSpaces(t *testing.T) {
+	t.Parallel()
 	opts := stopOptions{vramTimeout: 100 * time.Millisecond, baselineMiB: 256}
 	nonce := "deadbeef02"
 	script := stopAtomicScript(opts, nonce)
@@ -121,6 +122,7 @@ func TestStopAtomicScriptStarttimeHandlesCommWithSpaces(t *testing.T) {
 }
 
 func TestStopAtomicScriptKillsDmonAndReportsKilledDmon(t *testing.T) {
+	t.Parallel()
 	cmd := exec.Command("sleep", "30")
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
@@ -144,6 +146,7 @@ func TestStopAtomicScriptKillsDmonAndReportsKilledDmon(t *testing.T) {
 }
 
 func TestIsKgrunNamePrefixCollisions(t *testing.T) {
+	t.Parallel()
 	cases := map[string]bool{
 		"kgrun":        true,
 		"kgrun-pr25":   true,
@@ -162,6 +165,7 @@ func TestIsKgrunNamePrefixCollisions(t *testing.T) {
 }
 
 func TestTightPollingIntervalsAndDeadlineClamp(t *testing.T) {
+	t.Parallel()
 	if tightPollInterval != 10*time.Millisecond {
 		t.Fatalf("tightPollInterval = %v, want 10ms", tightPollInterval)
 	}
@@ -185,6 +189,7 @@ func TestTightPollingIntervalsAndDeadlineClamp(t *testing.T) {
 }
 
 func TestCmdKgrunFileLineBudget(t *testing.T) {
+	t.Parallel()
 	for _, name := range []string{"commands.go", "up.go", "runlog.go", "main.go", "stop_verify.go", "status.go"} {
 		raw, err := os.ReadFile(name)
 		if err != nil {
@@ -375,6 +380,7 @@ func writeStopMockFrame(w io.Writer, msg any) {
 }
 
 func TestExecuteStopPIDAbsentFastPath(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name      string
 		bootJSON  string
@@ -386,6 +392,7 @@ func TestExecuteStopPIDAbsentFastPath(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			sec, _, _, dials, _, healths := mockStopServer(t, mockStopCfg{
 				bootJSON: tc.bootJSON, stopEC: tc.stopEC, vramOut: "100\n105\n", healthCode: http.StatusBadGateway,
 			})
@@ -408,7 +415,9 @@ func TestExecuteStopPIDAbsentFastPath(t *testing.T) {
 }
 
 func TestExecuteStopStalledHealthAndStalledJWS(t *testing.T) {
+	t.Parallel()
 	t.Run("stalled_health", func(t *testing.T) {
+		t.Parallel()
 		sec, jwe, secPath, _, _, _ := mockStopServer(t, mockStopCfg{
 			bootJSON: `{"pid":0,"dmon_pid":0}`, vramOut: "80\n", healthDelay: 10 * time.Second,
 		})
@@ -428,6 +437,7 @@ func TestExecuteStopStalledHealthAndStalledJWS(t *testing.T) {
 		}
 	})
 	t.Run("stalled_jws_upgrade", func(t *testing.T) {
+		t.Parallel()
 		sec, jwe, secPath, _, _, _ := mockStopServer(t, mockStopCfg{stallWS: true})
 		start := time.Now()
 		res := executeStop(context.Background(), sec, stopOptions{
@@ -445,6 +455,7 @@ func TestExecuteStopStalledHealthAndStalledJWS(t *testing.T) {
 		}
 	})
 	t.Run("stalled_jws_and_interrupt", func(t *testing.T) {
+		t.Parallel()
 		sec, jwe, secPath, _, _, _ := mockStopServer(t, mockStopCfg{stallWS: true, stallInterrupt: true})
 		start := time.Now()
 		res := executeStop(context.Background(), sec, stopOptions{
@@ -461,35 +472,4 @@ func TestExecuteStopStalledHealthAndStalledJWS(t *testing.T) {
 			t.Fatalf("secret leaked: %q", res.Error)
 		}
 	})
-}
-
-func TestExecuteStopRefusedMismatch(t *testing.T) {
-	sec, _, _, _, _, _ := mockStopServer(t, mockStopCfg{
-		bootJSON: `{"pid":555,"dmon_pid":666}`, stopEC: "STOP_EC:3:2\n",
-		vramOut: "100\n", healthCode: http.StatusBadGateway,
-	})
-	res := executeStop(context.Background(), sec, stopOptions{
-		timeout: 5 * time.Second, vramTimeout: 5 * time.Second,
-		baselineMiB: 256, pidPath: filepath.Join(t.TempDir(), "kgrun.pid"),
-	})
-	if res.Stopped || !res.RefusedMismatch {
-		t.Fatalf("expected Stopped=false RefusedMismatch=true, got %+v", res)
-	}
-}
-
-func TestExecuteStopActiveEngineSuccess(t *testing.T) {
-	sec, _, _, kills, _, _ := mockStopServer(t, mockStopCfg{
-		bootJSON: `{"pid":777,"dmon_pid":888}`, stopEC: "STOP_EC:0:0\n",
-		vramOut: "120\n118\n", healthCode: http.StatusBadGateway,
-	})
-	res := executeStop(context.Background(), sec, stopOptions{
-		timeout: 5 * time.Second, vramTimeout: 5 * time.Second,
-		baselineMiB: 256, pidPath: filepath.Join(t.TempDir(), "kgrun.pid"),
-	})
-	if !res.Stopped || !res.KilledEngine || !res.KilledDmon || !res.HealthDown || res.RefusedMismatch {
-		t.Fatalf("unexpected result: %+v", res)
-	}
-	if kills.Load() != 1 {
-		t.Fatalf("expected 1 kill script execution, got %d", kills.Load())
-	}
 }

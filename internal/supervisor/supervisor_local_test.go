@@ -48,7 +48,7 @@ func newLocalSupervisorEnv(t *testing.T) *localSupervisorEnv {
 	}
 	fakeSMI := `#!/usr/bin/env bash
 case "$*" in
-  *dmon*) trap 'exit 0' TERM INT; while true; do sleep 0.1; done ;;
+  *dmon*) trap 'exit 0' TERM INT; while true; do sleep 0.02; done ;;
   *memory.used*) echo 128; echo 128 ;;
   *) echo "5001, 0x0000000000000000" ;;
 esac
@@ -207,9 +207,11 @@ func testProcStarttime(pid int) string {
 }
 
 func TestSupervisorZeroHFBootStagesNonExecutableInput(t *testing.T) {
-	engineBody := []byte("#!/usr/bin/env bash\ntrap 'exit 0' TERM INT\nwhile true; do sleep 0.1; done\n")
+	t.Parallel()
+	engineBody := []byte("#!/usr/bin/env bash\ntrap 'exit 0' TERM INT\nwhile true; do sleep 0.02; done\n")
 
 	t.Run("stages_0666_input_to_cache", func(t *testing.T) {
+		t.Parallel()
 		env := newLocalSupervisorEnv(t)
 		stageLocalInputs(t, env, 0o666, engineBody, "")
 		out, err := runLocalSupervisor(t, env)
@@ -242,6 +244,7 @@ func TestSupervisorZeroHFBootStagesNonExecutableInput(t *testing.T) {
 	})
 
 	t.Run("sha256_mismatch_fails", func(t *testing.T) {
+		t.Parallel()
 		env := newLocalSupervisorEnv(t)
 		stageLocalInputs(t, env, 0o666, engineBody, strings.Repeat("0", 64))
 		out, err := runLocalSupervisor(t, env)
@@ -256,6 +259,7 @@ func TestSupervisorZeroHFBootStagesNonExecutableInput(t *testing.T) {
 }
 
 func TestSupervisorDmonImmediateExitResetsPid(t *testing.T) {
+	t.Parallel()
 	env := newLocalSupervisorEnv(t)
 	fakeSMI := `#!/usr/bin/env bash
 case "$*" in
@@ -267,7 +271,7 @@ esac
 	if err := os.WriteFile(filepath.Join(env.binDir, "nvidia-smi"), []byte(fakeSMI), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	engineBody := []byte("#!/usr/bin/env bash\ntrap 'exit 0' TERM INT\nwhile true; do sleep 0.1; done\n")
+	engineBody := []byte("#!/usr/bin/env bash\ntrap 'exit 0' TERM INT\nwhile true; do sleep 0.02; done\n")
 	stageLocalInputs(t, env, 0o666, engineBody, "")
 
 	out, err := runLocalSupervisor(t, env)
@@ -286,8 +290,9 @@ esac
 }
 
 func TestSupervisorDmonTrackingAndStaleLogTruncation(t *testing.T) {
+	t.Parallel()
 	env := newLocalSupervisorEnv(t)
-	engineBody := []byte("#!/usr/bin/env bash\ntrap 'exit 0' TERM INT\nwhile true; do sleep 0.1; done\n")
+	engineBody := []byte("#!/usr/bin/env bash\ntrap 'exit 0' TERM INT\nwhile true; do sleep 0.02; done\n")
 	stageLocalInputs(t, env, 0o666, engineBody, "")
 
 	out1, err := runLocalSupervisor(t, env)
@@ -336,7 +341,9 @@ func TestSupervisorDmonTrackingAndStaleLogTruncation(t *testing.T) {
 }
 
 func TestSupervisorFailBootReapsChildren(t *testing.T) {
+	t.Parallel()
 	t.Run("health_timeout", func(t *testing.T) {
+		t.Parallel()
 		env := newLocalSupervisorEnv(t)
 		failCurl := "#!/usr/bin/env bash\nexit 22\n"
 		if err := os.WriteFile(filepath.Join(env.binDir, "curl"), []byte(failCurl), 0o755); err != nil {
@@ -344,7 +351,7 @@ func TestSupervisorFailBootReapsChildren(t *testing.T) {
 		}
 		childPidFile := filepath.Join(env.remoteDir, "state", "engine_child.pid")
 		engineBody := []byte(fmt.Sprintf(
-			"#!/usr/bin/env bash\ntrap '' TERM\necho 'ENGINE_TIMEOUT_DIAG: error loading layers' >&2\nsleep 30 &\necho $! > %q\nwhile true; do sleep 0.1; done\n",
+			"#!/usr/bin/env bash\ntrap '' TERM\necho 'ENGINE_TIMEOUT_DIAG: error loading layers' >&2\nsleep 30 &\necho $! > %q\nwhile true; do sleep 0.02; done\n",
 			childPidFile,
 		))
 		stageLocalInputs(t, env, 0o666, engineBody, "")
@@ -402,6 +409,7 @@ func TestSupervisorFailBootReapsChildren(t *testing.T) {
 	})
 
 	t.Run("immediate_engine_exit", func(t *testing.T) {
+		t.Parallel()
 		env := newLocalSupervisorEnv(t)
 		engineBody := []byte("#!/usr/bin/env bash\necho 'ENGINE_EARLY_EXIT_DIAG: fatal init failure' >&2\nexit 1\n")
 		stageLocalInputs(t, env, 0o666, engineBody, "")
