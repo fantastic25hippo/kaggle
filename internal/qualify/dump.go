@@ -174,8 +174,6 @@ func LoadDumpRecords(path string) []map[string]any {
 	return out
 }
 
-func numOrNilPtr(v any) *float64 { return Fnum(v) }
-
 // EvaluateDumpRecord mirrors evaluate_dump_record. refObj may be nil.
 func EvaluateDumpRecord(obj map[string]any, defaultResidency string, refObj map[string]any) map[string]any {
 	residency := strings.ToLower(strVal(obj["residency"]))
@@ -196,13 +194,13 @@ func EvaluateDumpRecord(obj map[string]any, defaultResidency string, refObj map[
 	}
 	var failures []string
 	layer := obj["layer"]
-	nanP := numOrNilPtr(obj["nan_count"])
-	infP := numOrNilPtr(obj["inf_count"])
-	relP := numOrNilPtr(obj["relative_L2"])
+	nanP := Fnum(obj["nan_count"])
+	infP := Fnum(obj["inf_count"])
+	relP := Fnum(obj["relative_L2"])
 	if relP == nil {
-		relP = numOrNilPtr(obj["relative_l2"])
+		relP = Fnum(obj["relative_l2"])
 	}
-	madP := numOrNilPtr(obj["max_abs_diff"])
+	madP := Fnum(obj["max_abs_diff"])
 	maxAbsBasis := ""
 	if madP != nil {
 		maxAbsBasis = "max_abs_diff"
@@ -214,8 +212,8 @@ func EvaluateDumpRecord(obj map[string]any, defaultResidency string, refObj map[
 		}
 		nanP = fptr(float64(dm["nan_count"].(int)))
 		infP = fptr(float64(dm["inf_count"].(int)))
-		relP = numOrNilPtr(dm["relative_l2"])
-		madP = numOrNilPtr(dm["max_abs_diff"])
+		relP = Fnum(dm["relative_l2"])
+		madP = Fnum(dm["max_abs_diff"])
 		maxAbsBasis = "computed_values_diff"
 	}
 	if refObj != nil && refValues != nil && values != nil {
@@ -257,7 +255,7 @@ func EvaluateDumpRecord(obj map[string]any, defaultResidency string, refObj map[
 	}
 	if madP == nil {
 		if _, hasL2 := obj["l2"]; !hasL2 {
-			if mp := numOrNilPtr(obj["max_abs"]); mp != nil {
+			if mp := Fnum(obj["max_abs"]); mp != nil {
 				madP = mp
 				maxAbsBasis = "max_abs"
 			}
@@ -299,21 +297,14 @@ func EvaluateDumpRecord(obj map[string]any, defaultResidency string, refObj map[
 		"layer": layer, "residency": residency,
 		"nan_count": nanCount, "inf_count": infCount,
 		"nan_inf_ok":  nanCount == 0 && infCount == 0,
-		"relative_L2": nullableFloatPtr(relP), "relative_L2_ok": boolPtrOrNil(relOK),
-		"max_abs": nullableFloatPtr(madP), "max_abs_basis": maxAbsBasisOrNil(maxAbsBasis, madP),
-		"max_abs_ok": boolPtrOrNil(madOK), "max_abs_limit": maxAbsLimit,
+		"relative_L2": ptrOrNil(relP), "relative_L2_ok": ptrOrNil(relOK),
+		"max_abs": ptrOrNil(madP), "max_abs_basis": maxAbsBasisOrNil(maxAbsBasis, madP),
+		"max_abs_ok": ptrOrNil(madOK), "max_abs_limit": maxAbsLimit,
 		"hard_max_abs_limit":     DumpMaxAbsLimitSpilled,
 		"resident_max_abs_limit": DumpMaxAbsLimitResident,
 		"relative_L2_limit":      DumpRelL2Limit,
 		"pass":                   len(failures) == 0, "failures": failures,
 	}
-}
-
-func boolPtrOrNil(p *bool) any {
-	if p == nil {
-		return nil
-	}
-	return *p
 }
 
 func maxAbsBasisOrNil(basis string, madP *float64) any {
@@ -458,8 +449,8 @@ func CollectLayerDumps(dumpLayer, dumpLayerRef, mode, obsDir string, backendDump
 		"relative_L2_limit":        DumpRelL2Limit,
 		"max_abs_limit_spilled":    DumpMaxAbsLimitSpilled,
 		"max_abs_limit_resident":   DumpMaxAbsLimitResident,
-		"max_relative_L2_observed": nullableFloatPtr(maxRel),
-		"max_abs_observed":         nullableFloatPtr(maxAbs),
+		"max_relative_L2_observed": ptrOrNil(maxRel),
+		"max_abs_observed":         ptrOrNil(maxAbs),
 		"records":                  records, "failures": failures,
 	}
 }

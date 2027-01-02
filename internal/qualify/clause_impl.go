@@ -22,7 +22,7 @@ func clause1Parity(receipt map[string]any, isFull bool) (bool, string) {
 	} else {
 		dumpChecked = len(records)
 	}
-	dumpOK := isNumVal(dumpChecked) && *Fnum(dumpChecked) > 0 && len(records) > 0
+	dumpOK := isNum(dumpChecked) && *Fnum(dumpChecked) > 0 && len(records) > 0
 	if dumpOK {
 		for _, rv := range records {
 			rec, ok := rv.(map[string]any)
@@ -65,7 +65,7 @@ func clause1Parity(receipt map[string]any, isFull bool) (bool, string) {
 		}
 		mx := Fnum(p["max_abs_chosen_logprob_diff"])
 		if (mx != nil && *mx > limitLP) || p["logprob_ok"] == false {
-			return false, fmt.Sprintf("clause1 governing parity: prompt %s chosen-logprob max_abs %s > %s", pyStr(pid), pyRepr(fval(mx)), pyRepr(limitLP))
+			return false, fmt.Sprintf("clause1 governing parity: prompt %s chosen-logprob max_abs %s > %s", pyStr(pid), pyRepr(ptrOrNil(mx)), pyRepr(limitLP))
 		}
 		margins := orPick(p["margins"], p["actual_margins"])
 		expMargins := p["expected_margins"]
@@ -84,7 +84,7 @@ func clause1Parity(receipt map[string]any, isFull bool) (bool, string) {
 				}
 			}
 			if m == nil || *m >= 0.05 {
-				return false, fmt.Sprintf("clause1 governing parity: prompt %s token %d mismatch (actual=%s expected=%s) with margin=%s >= 0.05 or missing", pyStr(pid), i, pyRepr(a), pyRepr(e), pyRepr(fval(m)))
+				return false, fmt.Sprintf("clause1 governing parity: prompt %s token %d mismatch (actual=%s expected=%s) with margin=%s >= 0.05 or missing", pyStr(pid), i, pyRepr(a), pyRepr(e), pyRepr(ptrOrNil(m)))
 			}
 			if !dumpOK {
 				return false, fmt.Sprintf("clause1 governing parity: prompt %s token %d tie mismatch (margin=%s < 0.05) without dump-layer proof (per-layer rel_L2 <= 1e-2 and max_abs_lp <= %s)", pyStr(pid), i, pyRepr(*m), pyRepr(limitLP))
@@ -92,15 +92,6 @@ func clause1Parity(receipt map[string]any, isFull bool) (bool, string) {
 		}
 	}
 	return true, "clause1 governing parity FAILED"
-}
-
-func isNumVal(v any) bool { return Fnum(v) != nil }
-
-func fval(f *float64) any {
-	if f == nil {
-		return nil
-	}
-	return *f
 }
 
 // firstPresent returns rec[k] for the first key present (even if null),
@@ -143,7 +134,7 @@ func clause3Cgroup(receipt map[string]any, hw map[string]any) (bool, string) {
 		anonMiB != nil && fileMiB != nil && peakMiB != nil &&
 		(*anonMiB+*fileMiB) <= (*ceiling-*headroom) && *peakMiB <= (*ceiling-*headroom)
 	return ok, fmt.Sprintf("clause3 cgroup safety: oom_kill=%s anon+file_mib=%s memory_peak_mib=%s ceiling=%s headroom=%s",
-		pyRepr(oom), pyRepr(sum), pyRepr(fval(peakMiB)), pyRepr(fval(ceiling)), pyRepr(fval(headroom)))
+		pyRepr(oom), pyRepr(sum), pyRepr(ptrOrNil(peakMiB)), pyRepr(ptrOrNil(ceiling)), pyRepr(ptrOrNil(headroom)))
 }
 
 func clause4VRAM(receipt map[string]any, hw map[string]any, isFull bool) (bool, string) {
@@ -166,7 +157,7 @@ func clause4VRAM(receipt map[string]any, hw map[string]any, isFull bool) (bool, 
 		}
 	}
 	if peaks == nil || vramLimit == nil {
-		return false, fmt.Sprintf("clause4 VRAM: peaks=%s %s=%s (missing)", pyRepr(peaksVal(peaks)), limitName, pyRepr(fval(vramLimit)))
+		return false, fmt.Sprintf("clause4 VRAM: peaks=%s %s=%s (missing)", pyRepr(peaksVal(peaks)), limitName, pyRepr(ptrOrNil(vramLimit)))
 	}
 	for _, pk := range peaks {
 		if pk > *vramLimit {
@@ -174,7 +165,7 @@ func clause4VRAM(receipt map[string]any, hw map[string]any, isFull bool) (bool, 
 		}
 	}
 	if ledger == nil || len(ledger) != len(peaks) {
-		return false, fmt.Sprintf("clause4 ledger closure: ledger_mib=%s peaks=%s (missing/mismatch)", pyRepr(ledgerVal(ledger)), pyRepr(peaks))
+		return false, fmt.Sprintf("clause4 ledger closure: ledger_mib=%s peaks=%s (missing/mismatch)", pyRepr(peaksVal(ledger)), pyRepr(peaks))
 	}
 	for i := range peaks {
 		if math.Abs(peaks[i]-ledger[i]) > 256.0 {
@@ -190,7 +181,6 @@ func peaksVal(v []float64) any {
 	}
 	return v
 }
-func ledgerVal(v []float64) any { return peaksVal(v) }
 
 func teardownVal(receipt map[string]any) any {
 	v := pick(receipt, []string{"teardown_vram_mib"}, []string{"vram", "teardown_mib"})
@@ -228,7 +218,7 @@ func clause7GraphSync(receipt map[string]any) (bool, string) {
 	hcUs := Fnum(pick(receipt, []string{"host_call_us_per_layer"}, []string{"graph_sync", "host_call_us_per_layer"}, []string{"moe_telemetry", "host_call_us_per_layer"}))
 	ok := fnumEq(metaSyncs, 0.0) && hcPct != nil && *hcPct <= 2.0 && hcUs != nil && *hcUs <= 6.0
 	return ok, fmt.Sprintf("clause7 graph & sync: meta_split1_syncs=%s (need 0) host_call_overhead_pct=%s (need <=2.0) host_call_us_per_layer=%s (need <=6.0)",
-		pyRepr(metaSyncs), pyRepr(fval(hcPct)), pyRepr(fval(hcUs)))
+		pyRepr(metaSyncs), pyRepr(ptrOrNil(hcPct)), pyRepr(ptrOrNil(hcUs)))
 }
 
 func clause8Counters(receipt map[string]any) (bool, string) {
@@ -283,13 +273,13 @@ func clause9Throughput(receipt map[string]any, hw map[string]any, phaseProfile s
 	}
 	prefix := fmt.Sprintf("clause9 throughput (%s, p2p_matrix=%s, mode=%s)", phaseProfile, pyRepr(p2pMatrix), mode)
 	if decodeVal == nil || *decodeVal < bars.DecodeTokS {
-		return false, fmt.Sprintf("%s: decode_tok_s=%s < bar %s", prefix, pyRepr(fval(decodeVal)), pyRepr(bars.DecodeTokS))
+		return false, fmt.Sprintf("%s: decode_tok_s=%s < bar %s", prefix, pyRepr(ptrOrNil(decodeVal)), pyRepr(bars.DecodeTokS))
 	}
 	if bars.PP256TokS != nil && (pp256Val == nil || *pp256Val < *bars.PP256TokS) {
-		return false, fmt.Sprintf("%s: pp256_tok_s=%s < bar %s", prefix, pyRepr(fval(pp256Val)), pyRepr(*bars.PP256TokS))
+		return false, fmt.Sprintf("%s: pp256_tok_s=%s < bar %s", prefix, pyRepr(ptrOrNil(pp256Val)), pyRepr(*bars.PP256TokS))
 	}
 	if pp1024Val == nil || *pp1024Val < bars.PP1024TokS {
-		return false, fmt.Sprintf("%s: pp1024_tok_s=%s < bar %s", prefix, pyRepr(fval(pp1024Val)), pyRepr(bars.PP1024TokS))
+		return false, fmt.Sprintf("%s: pp1024_tok_s=%s < bar %s", prefix, pyRepr(ptrOrNil(pp1024Val)), pyRepr(bars.PP1024TokS))
 	}
 	return true, "clause9 throughput FAILED"
 }

@@ -323,7 +323,7 @@ func EvaluateReceiptOK(receipt map[string]any, hwCfg map[string]any, phaseProfil
 	hardCap := Fnum(hw["pinned_hard_cap_mib"])
 	pinnedF := Fnum(pinned)
 	c5OK := pinnedF != nil && *pinnedF <= 512.0 && hardCap != nil && *pinnedF <= *hardCap
-	clause("clause5_pinned_ceiling", c5OK, fmt.Sprintf("clause5 pinned ceiling: pinned_mib=%s (need <=512 and <= pinned_hard_cap_mib=%s)", pyRepr(pinnedFVal(pinnedF)), pyRepr(hardCapVal(hardCap))))
+	clause("clause5_pinned_ceiling", c5OK, fmt.Sprintf("clause5 pinned ceiling: pinned_mib=%s (need <=512 and <= pinned_hard_cap_mib=%s)", pyRepr(ptrOrNil(pinnedF)), pyRepr(ptrOrNil(hardCap))))
 
 	// Clause 6: teardown.
 	clause("clause6_teardown", clause6Teardown(receipt), fmt.Sprintf("clause6 teardown: teardown_vram_mib=%s (need [0, 0])", pyRepr(teardownVal(receipt))))
@@ -348,11 +348,3 @@ func EvaluateReceiptOK(receipt map[string]any, hwCfg map[string]any, phaseProfil
 	receipt["ok"] = len(reasons) == 0
 	return len(reasons) == 0, nil
 }
-
-func pinnedFVal(f *float64) any {
-	if f == nil {
-		return nil
-	}
-	return *f
-}
-func hardCapVal(f *float64) any { return pinnedFVal(f) }

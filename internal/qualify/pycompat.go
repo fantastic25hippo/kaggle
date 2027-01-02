@@ -11,6 +11,14 @@ import (
 
 func finiteVal(f float64) bool { return !math.IsNaN(f) && !math.IsInf(f, 0) }
 
+// ptrOrNil dereferences p or returns an untyped nil when p is nil.
+func ptrOrNil[T any](p *T) any {
+	if p == nil {
+		return nil
+	}
+	return *p
+}
+
 // pyTruthy mirrors Python truthiness for JSON-decoded values.
 func pyTruthy(v any) bool {
 	switch x := v.(type) {
@@ -171,30 +179,25 @@ func pyRepr(v any) string {
 		}
 		return "[" + strings.Join(parts, ", ") + "]"
 	case map[string]any:
-		keys := make([]string, 0, len(x))
-		for k := range x {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		parts := make([]string, 0, len(keys))
-		for _, k := range keys {
-			parts = append(parts, pyRepr(k)+": "+pyRepr(x[k]))
-		}
-		return "{" + strings.Join(parts, ", ") + "}"
+		return pyReprMap(x)
 	case map[string]bool:
-		keys := make([]string, 0, len(x))
-		for k := range x {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		parts := make([]string, 0, len(keys))
-		for _, k := range keys {
-			parts = append(parts, pyRepr(k)+": "+pyRepr(x[k]))
-		}
-		return "{" + strings.Join(parts, ", ") + "}"
+		return pyReprMap(x)
 	default:
 		return fmt.Sprintf("%v", v)
 	}
+}
+
+func pyReprMap[V any](m map[string]V) string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, pyRepr(k)+": "+pyRepr(m[k]))
+	}
+	return "{" + strings.Join(parts, ", ") + "}"
 }
 
 func pyStr(v any) string {
