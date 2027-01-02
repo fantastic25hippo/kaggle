@@ -29,7 +29,8 @@ func WithIdlePollInterval(d time.Duration) IdleOption {
 	}
 }
 
-// WithIdleOnTouch registers a callback invoked whenever inference activity updates lastActivity.
+// WithIdleOnTouch registers a callback invoked asynchronously by Run when
+// inference activity advances lastActivity to a newer UTC second.
 func WithIdleOnTouch(fn func(time.Time)) IdleOption {
 	return func(w *IdleWatcher) {
 		w.onTouch = fn
@@ -39,7 +40,7 @@ func WithIdleOnTouch(fn func(time.Time)) IdleOption {
 // IdleWatcher tracks in-flight inference requests and triggers onIdle once
 // inactivity reaches timeout with zero requests in flight.
 //
-// inFlight, lastActivity, and stopping are guarded by the single mutex mu:
+// inFlight, lastActivity, touched, and stopping are guarded by the single mutex mu:
 // tryBeginStop atomically (under mu) verifies zero in-flight and an expired
 // idle window and flips stopping before onIdle runs, so a request admitted
 // via BeginInference can never race the fire decision and be killed
@@ -50,12 +51,13 @@ type IdleWatcher struct {
 	now          func() time.Time
 	onIdle       func(context.Context)
 	onTouch      func(time.Time)
+	touchCh      chan struct{}
 
 	mu           sync.Mutex
 	inFlight     int64
 	lastActivity time.Time
+	touched      bool
 	stopping     bool
-	touchMu      sync.Mutex
 }
 
 // NewIdleWatcher creates an IdleWatcher initialized with the current time.
@@ -65,6 +67,7 @@ func NewIdleWatcher(timeout time.Duration, onIdle func(context.Context), opts ..
 		timeout: timeout,
 		now:     time.Now,
 		onIdle:  onIdle,
+		touchCh: make(chan struct{}, 1),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -89,9 +92,12 @@ func (w *IdleWatcher) BeginInference() bool {
 		return false
 	}
 	w.inFlight++
-	w.lastActivity = t
+	if t.After(w.lastActivity) {
+		w.lastActivity = t
+	}
+	w.touched = true
 	w.mu.Unlock()
-	w.notifyTouch(t)
+	w.signalTouch()
 	return true
 }
 
@@ -107,18 +113,28 @@ func (w *IdleWatcher) EndInference() {
 	if w.inFlight > 0 {
 		w.inFlight--
 	}
-	w.lastActivity = t
+	if t.After(w.lastActivity) {
+		w.lastActivity = t
+	}
+	w.touched = true
 	w.mu.Unlock()
-	w.notifyTouch(t)
+	w.signalTouch()
 }
 
-func (w *IdleWatcher) notifyTouch(t time.Time) {
-	if w.onTouch == nil {
+func (w *IdleWatcher) signalTouch() {
+	if w.onTouch == nil || w.touchCh == nil {
 		return
 	}
-	w.touchMu.Lock()
-	w.onTouch(t)
-	w.touchMu.Unlock()
+	select {
+	case w.touchCh <- struct{}{}:
+	default:
+	}
+}
+
+func (w *IdleWatcher) touchSnapshot() (time.Time, bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.lastActivity, w.touched
 }
 
 // tryBeginStop atomically claims the stop transition: under mu it verifies
@@ -160,10 +176,43 @@ func (w *IdleWatcher) LastActivity() time.Time {
 }
 
 // Run blocks until ctx is canceled or idle timeout fires with zero in-flight requests.
+// While running, Run asynchronously drains touch signals and invokes onTouch at most
+// once per UTC second, flushing any pending newer second before returning.
 func (w *IdleWatcher) Run(ctx context.Context) {
-	if w == nil || w.timeout <= 0 {
+	if w == nil {
 		<-ctx.Done()
 		return
+	}
+	var (
+		hasFlushed     bool
+		lastFlushedSec int64
+	)
+	flushTouch := func() {
+		if w.onTouch == nil {
+			return
+		}
+		t, touched := w.touchSnapshot()
+		if !touched {
+			return
+		}
+		sec := t.UTC().Unix()
+		if hasFlushed && sec <= lastFlushedSec {
+			return
+		}
+		hasFlushed = true
+		lastFlushedSec = sec
+		w.onTouch(t)
+	}
+	if w.timeout <= 0 {
+		for {
+			select {
+			case <-ctx.Done():
+				flushTouch()
+				return
+			case <-w.touchCh:
+				flushTouch()
+			}
+		}
 	}
 	interval := w.pollInterval
 	if interval <= 0 {
@@ -177,9 +226,13 @@ func (w *IdleWatcher) Run(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
+			flushTouch()
 			return
+		case <-w.touchCh:
+			flushTouch()
 		case <-t.C:
 			if w.tryBeginStop() {
+				flushTouch()
 				if w.onIdle != nil {
 					w.onIdle(ctx)
 				}
