@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -11,6 +12,8 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sort"
+	"strings"
 	"syscall"
 	"time"
 
@@ -18,6 +21,66 @@ import (
 	"github.com/fantastic25hippo/kaggle/internal/proxy"
 	"github.com/fantastic25hippo/kaggle/internal/secreturl"
 )
+
+type modelAliasFlag map[string]string
+
+func (m *modelAliasFlag) String() string {
+	if m == nil || len(*m) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(*m))
+	for k := range *m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, k+"="+(*m)[k])
+	}
+	return strings.Join(parts, ",")
+}
+
+func (m *modelAliasFlag) Set(val string) error {
+	alias, target, ok := strings.Cut(val, "=")
+	alias, target = strings.TrimSpace(alias), strings.TrimSpace(target)
+	if !ok || alias == "" || target == "" {
+		return fmt.Errorf("model alias must be alias=target")
+	}
+	if *m == nil {
+		*m = map[string]string{}
+	}
+	(*m)[alias] = target
+	return nil
+}
+
+func newKeepAliveCallback(secret *secreturl.SecretURL, logger *slog.Logger) func(int, error) {
+	return func(status int, err error) {
+		if err == nil || errors.Is(err, context.Canceled) {
+			return
+		}
+		scrubbed := err
+		if secret != nil {
+			scrubbed = secret.ScrubError(err)
+		}
+		if errors.Is(err, keepalive.ErrSessionExpired) {
+			logger.Warn(
+				"keepalive session expired; refresh with 'kgrun save-url' or 'kgrun up --from-clipboard'",
+				"event", "keepalive_session_expired",
+				"status", status,
+				"err", scrubbed,
+				"recovery", "kgrun save-url || kgrun up --from-clipboard",
+			)
+			return
+		}
+		logger.Warn(
+			"keepalive ping failed; run 'kgrun status' or refresh with 'kgrun up --from-clipboard'",
+			"event", "keepalive_error",
+			"status", status,
+			"err", scrubbed,
+			"recovery", "kgrun status || kgrun up --from-clipboard",
+		)
+	}
+}
 
 var stderrLog = newLogger(os.Stderr)
 
@@ -76,10 +139,18 @@ func run(args []string) int {
 	}
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	listen, kaInt, cInt := fs.String("listen", "127.0.0.1:18080", "loopback listen address"), fs.Duration("keepalive-interval", keepalive.DefaultInterval, "keep-alive interval"), fs.Duration("keepalive-comment-interval", proxy.DefaultKeepAliveCommentInterval, "SSE comment interval")
+	readStdin := fs.Bool("read-stdin", false, "read Kaggle URL from stdin")
+	servedModel := fs.String("served-model", "", "active served model ID for request rewriting")
+	var aliases modelAliasFlag
+	fs.Var(&aliases, "model-alias", "repeatable model alias mapping (alias=target)")
 	if fs.Parse(args[2:]) != nil || fs.NArg() > 0 || secreturl.ValidateLoopbackListen(*listen) != nil {
 		return die(2, "invalid flags or arguments")
 	}
-	secret, err := secreturl.Load(args, os.Stdin)
+	secret, err := secreturl.Resolve(secreturl.ResolveOptions{
+		Args:      args,
+		ReadStdin: *readStdin,
+		Stdin:     os.Stdin,
+	})
 	if err != nil {
 		return die(1, err)
 	}
@@ -90,8 +161,16 @@ func run(args []string) int {
 		stderrLog.Error("bind failed", "event", "bind_failed", "listen", *listen, "err", secret.ScrubError(err))
 		return die(1, "bind failed")
 	}
-	keeper := keepalive.New(secret, nil, *kaInt, nil)
-	h, err := proxy.New(proxy.Config{Secret: secret, KeepAliveCommentInterval: *cInt, OnActivity: keeper.Touch, Logger: stderrLog})
+	keeper := keepalive.New(secret, nil, *kaInt, newKeepAliveCallback(secret, stderrLog))
+	h, err := proxy.New(proxy.Config{
+		Secret:                   secret,
+		KeepAliveCommentInterval: *cInt,
+		OnActivity:               keeper.Touch,
+		Logger:                   stderrLog,
+		ServedModelID:            strings.TrimSpace(*servedModel),
+		ModelAliasMap:            aliases,
+		BearerToken:              os.Getenv("KGRUN_BEARER_TOKEN"),
+	})
 	if err != nil {
 		_ = ln.Close()
 		return die(1, secret.ScrubError(err))

@@ -423,42 +423,9 @@ func (r *benchRunner) runBenchSuiteWith(ctx context.Context, cfg benchConfig) (*
 const benchSuiteUsage = "usage: kgrun-vm bench-suite [--config path] [--base-url url]  (config JSON on stdin when --config omitted)\n"
 
 func runBenchSuite(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
-	var configPath, baseURL string
-	for i := 0; i < len(args); i++ {
-		switch {
-		case args[i] == "-h" || args[i] == "--help":
-			fmt.Fprint(stdout, benchSuiteUsage)
-			return 0
-		case args[i] == "--config" && i+1 < len(args):
-			configPath = args[i+1]
-			i++
-		case args[i] == "--base-url" && i+1 < len(args):
-			baseURL = args[i+1]
-			i++
-		case strings.HasPrefix(args[i], "--config="):
-			configPath = strings.TrimPrefix(args[i], "--config=")
-		case strings.HasPrefix(args[i], "--base-url="):
-			baseURL = strings.TrimPrefix(args[i], "--base-url=")
-		default:
-			fmt.Fprintf(stderr, "kgrun-vm bench-suite: unknown arg %q\n", args[i])
-			return 2
-		}
-	}
-	var raw []byte
-	var err error
-	if configPath != "" {
-		raw, err = os.ReadFile(configPath)
-	} else {
-		raw, err = io.ReadAll(stdin)
-	}
-	if err != nil {
-		fmt.Fprintf(stderr, "kgrun-vm bench-suite: read config: %v\n", err)
-		return 2
-	}
-	var cfg benchConfig
-	if err := json.Unmarshal(raw, &cfg); err != nil {
-		fmt.Fprintf(stderr, "kgrun-vm bench-suite: parse config: %v\n", err)
-		return 2
+	cfg, baseURL, code, ok := loadJSONConfigCLI[benchConfig]("bench-suite", benchSuiteUsage, args, stdin, stdout, stderr)
+	if !ok {
+		return code
 	}
 	if baseURL == "" {
 		baseURL = cfg.BaseURL

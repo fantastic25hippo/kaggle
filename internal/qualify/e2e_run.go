@@ -122,6 +122,13 @@ func RunE2E(ctx context.Context, o E2EOptions, vm QualifyVMRunner) (map[string]a
 	if err := o.Validate(); err != nil {
 		return nil, 2, err
 	}
+	if strings.TrimSpace(o.Model) == "" {
+		m, err := ResolveDefaultModel(o.ConfigsDir)
+		if err != nil {
+			return nil, 2, fmt.Errorf("--model is required (or set default_model in configs/defaults.json): %w", err)
+		}
+		o.Model = m
+	}
 	hwCfg, err := LoadHardwareConfig(o.HardwareConfig)
 	if err != nil {
 		return nil, 2, err

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -25,7 +26,7 @@ const (
 	EnvVar             = "KAGGLE_JUPYTER_URL"
 	UserAgent          = "Mozilla/5.0"
 	Redacted           = "[REDACTED]"
-	SessionExpiredJSON = `{"error":{"code":"kaggle_session_expired","message":"Kaggle Jupyter Server session expired or unreachable"}}`
+	SessionExpiredJSON = `{"error":{"code":"kaggle_session_expired","message":"Kaggle Jupyter Server session expired or unreachable. Refresh the Kaggle URL with 'kgrun save-url' or 'kgrun up --from-clipboard'."}}`
 )
 
 var (
@@ -34,7 +35,12 @@ var (
 	badExecArgRe = regexp.MustCompile(`/k/|/proxy|kaggle\.net|kaggle\.com|` + EnvVar + `|(?:^|[^a-zA-Z0-9])--?url|--jupyter-url|--token|-token`)
 )
 
-type SecretURL struct{ base, jwe, path string }
+type SecretURL struct {
+	base, jwe, path string
+	replacer        *strings.Replacer
+	baseHasJWE      bool
+	parsed          url.URL
+}
 type scrubbedErr struct {
 	msg   string
 	cause error
@@ -56,11 +62,18 @@ func Parse(raw string) (*SecretURL, error) {
 	if err != nil || u.Host == "" {
 		return nil, errors.New("invalid Kaggle Jupyter URL")
 	}
-	h, p := u.Hostname(), strings.Split(strings.TrimPrefix(u.Path, "/"), "/")
-	if (u.Scheme != "https" && !(u.Scheme == "http" && (h == "127.0.0.1" || h == "::1" || h == "localhost"))) || u.User != nil || u.RawQuery != "" || u.Fragment != "" || len(p) != 4 || p[0] != "k" || p[1] == "" || p[2] == "" || p[1] == ".." || p[2] == ".." || p[3] != "proxy" {
+	p := strings.Split(strings.TrimPrefix(u.Path, "/"), "/")
+	if (u.Scheme != "https" && !(u.Scheme == "http" && IsLoopbackHost(u.Hostname()))) || u.User != nil || u.RawQuery != "" || u.Fragment != "" || len(p) != 4 || p[0] != "k" || p[1] == "" || p[2] == "" || p[1] == ".." || p[2] == ".." || p[3] != "proxy" {
 		return nil, errors.New("URL must match /k/<id>/<jwe>/proxy")
 	}
-	return &SecretURL{cleaned, p[2], u.Path}, nil
+	return &SecretURL{
+		base:       cleaned,
+		jwe:        p[2],
+		path:       u.Path,
+		replacer:   strings.NewReplacer(cleaned, Redacted, p[2], Redacted, u.Path, Redacted),
+		baseHasJWE: strings.Contains(cleaned, p[2]),
+		parsed:     *u,
+	}, nil
 }
 func RejectArgs(args []string) error {
 	for _, a := range args[min(1, len(args)):] {
@@ -110,24 +123,109 @@ func isLoopbackURLArg(s string) bool {
 	if u.Scheme != "http" && u.Scheme != "https" {
 		return false
 	}
-	h := u.Hostname()
-	return h == "127.0.0.1" || h == "::1" || h == "localhost"
+	return IsLoopbackHost(u.Hostname())
 }
-func Load(args []string, stdin io.Reader) (*SecretURL, error) {
-	if err := RejectArgs(args); err != nil {
-		return nil, err
+
+// IsLoopbackHost reports whether host (bare host or host:port, optionally
+// bracketed IPv6) is exactly 127.0.0.1, ::1, or localhost (case-insensitive).
+// It is the shared loopback predicate for Host-header, URL, and listen checks.
+func IsLoopbackHost(host string) bool {
+	if host == "" {
+		return false
+	}
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	} else if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
+	}
+	switch strings.ToLower(host) {
+	case "127.0.0.1", "localhost", "::1":
+		return true
+	default:
+		return false
+	}
+}
+
+// ResolveOptions configures secreturl.Resolve.
+type ResolveOptions struct {
+	Args      []string
+	FilePath  string
+	Clipboard func() (*SecretURL, error)
+	ReadStdin bool
+	Stdin     io.Reader
+	SkipFile  bool
+}
+
+// Resolve loads a Kaggle Jupyter URL in strict order:
+//  1. Validate Args with RejectArgs (when non-empty).
+//  2. KAGGLE_JUPYTER_URL env var (always unset immediately).
+//  3. Optional Clipboard callback (returning (nil, nil) falls through).
+//  4. Saved runtime URL file safety check (0600 regular non-symlink; unsafe
+//     files fail closed, a missing file falls through).
+//  5. Optional Stdin (only when ReadStdin is true, Stdin is non-nil, and Stdin
+//     is not a TTY/character device; a TTY or unclosed pipe never blocks).
+//  6. Saved runtime URL file via LoadFile (when the step-4 check passed).
+//
+// Returns ErrMissingEnvVar when no source yields a URL.
+func Resolve(opts ResolveOptions) (*SecretURL, error) {
+	if len(opts.Args) > 0 {
+		if err := RejectArgs(opts.Args); err != nil {
+			return nil, err
+		}
 	}
 	val, _ := os.Getenv(EnvVar), os.Unsetenv(EnvVar)
 	if s := strings.TrimSpace(val); s != "" {
 		return Parse(s)
 	}
-	for sc := bufio.NewScanner(io.LimitReader(cmp.Or(stdin, io.Reader(strings.NewReader(""))), 16<<10)); sc.Scan(); {
-		if s := strings.TrimSpace(sc.Text()); s != "" {
-			return Parse(s)
+	if opts.Clipboard != nil {
+		u, err := opts.Clipboard()
+		if err != nil {
+			return nil, err
 		}
+		if u != nil {
+			return u, nil
+		}
+	}
+	path := opts.FilePath
+	if path == "" && !opts.SkipFile {
+		path = RuntimeURLPath()
+	}
+	fileExists := false
+	if path != "" {
+		if err := checkFile(path, true); err != nil {
+			if !os.IsNotExist(err) {
+				return nil, err
+			}
+		} else {
+			fileExists = true
+		}
+	}
+	if opts.ReadStdin && opts.Stdin != nil && !isTTYReader(opts.Stdin) {
+		for sc := bufio.NewScanner(io.LimitReader(opts.Stdin, 16<<10)); sc.Scan(); {
+			if s := strings.TrimSpace(sc.Text()); s != "" {
+				return Parse(s)
+			}
+		}
+	}
+	if fileExists {
+		return LoadFile(path)
 	}
 	return nil, ErrMissingEnvVar
 }
+
+// isTTYReader reports whether r is a terminal/character-device file (e.g.
+// an interactive TTY or PTY). Reading such a reader can block indefinitely,
+// so Resolve skips it. Non-file readers and stat errors are treated as
+// readable: a closed pipe fails its read immediately instead of hanging.
+func isTTYReader(r io.Reader) bool {
+	f, ok := r.(*os.File)
+	if !ok {
+		return false
+	}
+	fi, err := f.Stat()
+	return err == nil && fi.Mode()&os.ModeCharDevice != 0
+}
+
 func RuntimeURLPath() string {
 	return cmp.Or(os.Getenv("KGRUN_URL_FILE"), map[bool]string{true: filepath.Join(os.Getenv("XDG_RUNTIME_DIR"), "kgrun.url")}[os.Getenv("XDG_RUNTIME_DIR") != ""])
 }
@@ -166,7 +264,9 @@ func SaveFile(path string, u *SecretURL) error {
 	return u.ScrubError(err)
 }
 func ValidateLoopbackListen(addr string) error {
-	if ap, err := netip.ParseAddrPort(addr); err != nil || !ap.Addr().IsLoopback() {
+	// ParseAddrPort requires an IP literal (so "localhost:port" is rejected);
+	// Addr().String() canonicalizes it, then the shared exact-set predicate applies.
+	if ap, err := netip.ParseAddrPort(addr); err != nil || !IsLoopbackHost(ap.Addr().String()) {
 		return errors.New("listen address must be loopback IP:port")
 	}
 	return nil
@@ -192,15 +292,82 @@ func (u *SecretURL) WithTarget(sub string, fn func(scheme, host, reqURI string) 
 	rel, q, _ := strings.Cut(sub, "?")
 	return u.ScrubError(fn(p.Scheme, p.Host, strings.TrimRight(p.Path, "/")+"/"+strings.TrimPrefix(rel, "/")+map[bool]string{true: "?" + q}[q != ""]))
 }
+
+// HasControlChars reports whether s contains a byte below 0x20 or DEL (0x7f).
+func HasControlChars(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+// HasForbiddenSegment reports whether any "/"-separated segment of s equals
+// one of the forbidden segments (e.g. "." or "..").
+func HasForbiddenSegment(s string, forbidden ...string) bool {
+	for _, seg := range strings.Split(s, "/") {
+		for _, f := range forbidden {
+			if seg == f {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func validateRelPath(relPath string) error {
+	if strings.ContainsAny(relPath, "?#\\") || HasControlChars(relPath) || HasForbiddenSegment(relPath, "..") {
+		return errors.New("invalid request path")
+	}
+	return nil
+}
+func validateRawQuery(rawQuery string) error {
+	if strings.ContainsRune(rawQuery, '#') || HasControlChars(rawQuery) {
+		return errors.New("invalid request query")
+	}
+	return nil
+}
 func (u *SecretURL) NewRequest(ctx context.Context, method, relPath, rawQuery string, body io.Reader) (*http.Request, error) {
-	req, err := http.NewRequestWithContext(ctx, method, u.base+"/"+strings.TrimPrefix(relPath, "/")+map[bool]string{true: "?" + rawQuery}[rawQuery != ""], body)
+	if u == nil {
+		return nil, errors.New("nil SecretURL")
+	}
+	if err := validateRelPath(relPath); err != nil {
+		return nil, u.ScrubError(err)
+	}
+	if err := validateRawQuery(rawQuery); err != nil {
+		return nil, u.ScrubError(err)
+	}
+	baseURL := u.parsed
+	if baseURL.Scheme == "" {
+		parsed, err := url.Parse(u.base)
+		if err != nil {
+			return nil, u.ScrubError(err)
+		}
+		baseURL = *parsed
+	}
+	targetURL := baseURL
+	targetURL.Path = strings.TrimRight(baseURL.Path, "/") + "/" + strings.TrimPrefix(relPath, "/")
+	targetURL.RawPath = ""
+	targetURL.RawQuery = rawQuery
+	targetURL.Fragment = ""
+	req, err := http.NewRequestWithContext(ctx, method, targetURL.String(), body)
 	if err == nil {
 		req.Header.Set("User-Agent", UserAgent)
 	}
 	return req, u.ScrubError(err)
 }
 func (u *SecretURL) Scrub(s string) string {
-	return jwePathRe.ReplaceAllString(strings.NewReplacer(u.base, Redacted, u.jwe, Redacted, u.path, Redacted).Replace(s), Redacted)
+	if s == "" {
+		return ""
+	}
+	if u.replacer != nil && (strings.Contains(s, u.jwe) || (!u.baseHasJWE && strings.Contains(s, u.base))) {
+		s = u.replacer.Replace(s)
+	}
+	if strings.Contains(s, "/k/") {
+		s = jwePathRe.ReplaceAllString(s, Redacted)
+	}
+	return s
 }
 func (u *SecretURL) ScrubError(err error) error {
 	if err == nil {

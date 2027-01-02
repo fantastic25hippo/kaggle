@@ -101,10 +101,10 @@ func captureRunUp(t *testing.T, args []string) (int, string, string) {
 
 func TestRunUpFlagValidationErrors(t *testing.T) {
 	tests := []struct {
-		name       string
-		args       []string
-		wantSub    string
-		forbidSub  string
+		name      string
+		args      []string
+		wantSub   string
+		forbidSub string
 	}{
 		{
 			name:    "unknown_flag",

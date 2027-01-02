@@ -41,8 +41,10 @@ func TestCLIServeStartAndGracefulShutdown(t *testing.T) {
 				t.Fatalf("start: %v", err)
 			}
 			lineCh := make(chan string, 1)
+			stderrDone := make(chan struct{})
 			var stderrBuf bytes.Buffer
 			go func() {
+				defer close(stderrDone)
 				sc := bufio.NewScanner(stderrPipe)
 				first := true
 				for sc.Scan() {
@@ -62,11 +64,13 @@ func TestCLIServeStartAndGracefulShutdown(t *testing.T) {
 				_ = serveAddrFromStartupLine(t, line)
 			case <-time.After(3 * time.Second):
 				_ = cmd.Process.Kill()
+				<-stderrDone
 				t.Fatal("timed out waiting for startup line")
 			}
 			if err := cmd.Process.Signal(sig); err != nil {
 				t.Fatalf("signal %v: %v", sig, err)
 			}
+			<-stderrDone
 			if err := cmd.Wait(); err != nil {
 				t.Fatalf("expected clean exit 0 on %v, got %v (stderr=%q)", sig, err, stderrBuf.String())
 			}
@@ -78,6 +82,7 @@ func TestCLIServeStartAndGracefulShutdown(t *testing.T) {
 func TestCLIServeEndToEndPathBSSE(t *testing.T) {
 	t.Parallel()
 	bin := buildKgrun(t)
+	var reqMu sync.Mutex
 	var gotStream any
 	var gotHasStreamOpts bool
 	_, rawURL := newMockCLIServer(t, func(w http.ResponseWriter, r *http.Request) {
@@ -94,8 +99,10 @@ func TestCLIServeEndToEndPathBSSE(t *testing.T) {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
+		reqMu.Lock()
 		gotStream = reqBody["stream"]
 		_, gotHasStreamOpts = reqBody["stream_options"]
+		reqMu.Unlock()
 		time.Sleep(60 * time.Millisecond)
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"id":"chatcmpl-e2e","created":1,"model":"m","system_fingerprint":"fp","choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","reasoning_content":"think","content":"hi","tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}]}}],"usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}}`))
@@ -115,8 +122,10 @@ func TestCLIServeEndToEndPathBSSE(t *testing.T) {
 		t.Fatalf("start: %v", err)
 	}
 	lineCh := make(chan string, 1)
+	stderrDone := make(chan struct{})
 	var stderrBuf bytes.Buffer
 	go func() {
+		defer close(stderrDone)
 		sc := bufio.NewScanner(stderrPipe)
 		first := true
 		for sc.Scan() {
@@ -137,6 +146,7 @@ func TestCLIServeEndToEndPathBSSE(t *testing.T) {
 		addr = serveAddrFromStartupLine(t, line)
 	case <-time.After(3 * time.Second):
 		_ = cmd.Process.Kill()
+		<-stderrDone
 		t.Fatal("timed out waiting for startup line")
 	}
 
@@ -164,12 +174,16 @@ func TestCLIServeEndToEndPathBSSE(t *testing.T) {
 	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
 		t.Fatalf("sigterm: %v", err)
 	}
+	<-stderrDone
 	if err := cmd.Wait(); err != nil {
 		t.Fatalf("expected exit 0 on SIGTERM, got %v stderr=%q", err, stderrBuf.String())
 	}
 
-	if gotStream != false || gotHasStreamOpts {
-		t.Fatalf("upstream request not rewritten: stream=%v has_stream_options=%v", gotStream, gotHasStreamOpts)
+	reqMu.Lock()
+	streamVal, hasStreamOpts := gotStream, gotHasStreamOpts
+	reqMu.Unlock()
+	if streamVal != false || hasStreamOpts {
+		t.Fatalf("upstream request not rewritten: stream=%v has_stream_options=%v", streamVal, hasStreamOpts)
 	}
 	for _, want := range []string{": keep-alive", `"reasoning_content":"think"`, `"content":"hi"`, `"index":0`, `"finish_reason":"tool_calls"`, `"usage":`, "data: [DONE]"} {
 		if !strings.Contains(body, want) {
@@ -260,7 +274,7 @@ func TestCLIServeSingleLineOpenPipe(t *testing.T) {
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, bin, "serve", "--listen", "127.0.0.1:0")
+	cmd := exec.CommandContext(ctx, bin, "serve", "--read-stdin", "--listen", "127.0.0.1:0")
 	cmd.Env = baseEnvWithoutURL()
 	stdinPipe, err := cmd.StdinPipe()
 	if err != nil {

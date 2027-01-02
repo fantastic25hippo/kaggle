@@ -25,109 +25,39 @@ func TestDaemonRefusesCLIPromptFlags(t *testing.T) {
 	}
 }
 
-func benchBaseline() map[string]any {
-	return map[string]any{"prompts": []any{map[string]any{
-		"id": "p1", "prompt_text": "The capital of France is",
-		"prompt_token_count":  5,
-		"generated_token_ids": []any{1, 2, 3, 4},
-		"chosen_logprobs":     []any{-0.1, -0.2, -0.3, -0.4},
-	}}}
-}
-
-func benchOpts(mode string) qualify.E2EOptions {
-	o := qualify.DefaultE2EOptions()
-	o.Mode = mode
-	o.PPLengths = []int{64}
-	o.TGTokens = []int{8}
-	return o
-}
-
-func TestInterleavedABAOrderAndAggregation(t *testing.T) {
+func TestInterleavedOrderAndBenchPhaseMetrics(t *testing.T) {
 	if got := qualify.InterleavedOrder(3); strings.Join(got, ",") != "A,B,A,A,B,A,A,B,A" {
 		t.Fatalf("order=%v", got)
 	}
-	o := benchOpts("full")
-	da := &fakeCompleter{pp: 100, tg: 40}
-	db := &fakeCompleter{pp: 200, tg: 80}
-	res := qualify.RunBench(o, map[string]qualify.CompletionFunc{"A": da.complete, "B": db.complete}, benchBaseline())
-	if res["pass"] != true {
-		t.Fatalf("pass=%v failures=%v", res["pass"], res["failures"])
+	o := qualify.DefaultE2EOptions()
+	o.PPLengths = []int{64}
+	o.TGTokens = []int{8}
+	bench := map[string]any{
+		"cases": map[string]any{
+			"pp_m64": map[string]any{
+				"kind":    "pp",
+				"summary": map[string]any{"B": map[string]any{"median_tok_s": 200.0}},
+				"runs": []any{
+					map[string]any{"label": "A", "ok": true, "tok_s": 100.0, "timings": map[string]any{"prompt_ms": 20.0}},
+					map[string]any{"label": "B", "ok": true, "tok_s": 200.0, "timings": map[string]any{"prompt_ms": 10.0}},
+				},
+			},
+			"tg_n8": map[string]any{
+				"kind":    "tg",
+				"summary": map[string]any{"B": map[string]any{"median_tok_s": 80.0}},
+				"runs": []any{
+					map[string]any{"label": "A", "ok": true, "tok_s": 40.0, "timings": map[string]any{"predicted_ms": 100.0}},
+					map[string]any{"label": "B", "ok": true, "tok_s": 80.0, "timings": map[string]any{"predicted_ms": 50.0}},
+				},
+			},
+		},
 	}
-	cases := res["cases"].(map[string]any)
-	if len(cases) != 3 {
-		t.Fatalf("cases=%d want 3", len(cases))
-	}
-	if len(da.calls) != 18 || len(db.calls) != 9 {
-		t.Fatalf("calls A=%d B=%d want 18/9", len(da.calls), len(db.calls))
-	}
-	for cid, recAny := range cases {
-		rec := recAny.(map[string]any)
-		var labels []string
-		for _, r := range rec["runs"].([]any) {
-			run := r.(map[string]any)
-			labels = append(labels, run["label"].(string))
-			if run["ok"] != true {
-				t.Fatalf("%s run not ok: %v", cid, run)
-			}
-			if _, has := run["timings"].(map[string]any)["prompt_per_second"]; !has && cid == "pp_m64" {
-				t.Fatalf("%s run missing timings: %v", cid, run)
-			}
-			if _, has := run["elapsed_s"]; has {
-				t.Fatalf("%s run must not carry elapsed_s: %v", cid, run)
-			}
-		}
-		want := "A,B,A,A,B,A,A,B,A"
-		if strings.Join(labels, ",") != want {
-			t.Fatalf("%s labels=%v", cid, labels)
-		}
-		sum := rec["summary"].(map[string]any)
-		if sum["A"].(map[string]any)["n"] != 6 || sum["B"].(map[string]any)["n"] != 3 {
-			t.Fatalf("%s summary=%v", cid, sum)
-		}
-		if sum["B_over_A"] != 2.0 {
-			t.Fatalf("%s B_over_A=%v want 2.0", cid, sum["B_over_A"])
-		}
-	}
-	pp := res["pp"].(map[string]any)
-	if pp["pp_m64"].(map[string]any)["B"].(map[string]any)["median_tok_s"] != 200.0 {
-		t.Fatalf("pp median=%v", pp["pp_m64"])
-	}
-	tg := res["tg"].(map[string]any)
-	if tg["tg_n8"].(map[string]any)["B"].(map[string]any)["median_tok_s"] != 80.0 {
-		t.Fatalf("tg median=%v", tg["tg_n8"])
-	}
-	phaseTokS, phaseElapsed := qualify.BenchPhaseMetrics(o, res)
+	phaseTokS, phaseElapsed := qualify.BenchPhaseMetrics(o, bench)
 	if *phaseTokS["pp"] != 200.0 || *phaseTokS["tg"] != 80.0 {
 		t.Fatalf("phase_tok_s=%v/%v", phaseTokS["pp"], phaseTokS["tg"])
 	}
 	if *phaseElapsed["pp"] != 0.01 || *phaseElapsed["tg"] != 0.05 {
 		t.Fatalf("phase_elapsed=%v/%v", phaseElapsed["pp"], phaseElapsed["tg"])
-	}
-}
-
-func TestBenchCompletionErrorMarksFailed(t *testing.T) {
-	o := benchOpts("full")
-	da := &fakeCompleter{pp: 100, tg: 40}
-	db := &fakeCompleter{err: "boom"}
-	res := qualify.RunBench(o, map[string]qualify.CompletionFunc{"A": da.complete, "B": db.complete}, benchBaseline())
-	if res["pass"] != false {
-		t.Fatal("expected bench fail")
-	}
-	found := false
-	for _, f := range res["failures"].([]string) {
-		if strings.Contains(f, "boom") {
-			found = true
-		}
-	}
-	if !found {
-		t.Fatalf("failures=%v", res["failures"])
-	}
-	pp := res["pp"].(map[string]any)["pp_m64"].(map[string]any)
-	if _, hasB := pp["B"]; hasB {
-		t.Fatalf("B must be absent from pp summary: %v", pp)
-	}
-	if pp["A"].(map[string]any)["n"] != 6 {
-		t.Fatalf("A n=%v", pp["A"])
 	}
 }
 
@@ -449,5 +379,30 @@ func TestE2ELiveQualifyVMFailureAppendsImpossible(t *testing.T) {
 	// Diagnosis for clause9 failure is model-ceiling (python _diagnose_failure).
 	if !strings.Contains(string(raw), "Diagnosis: model-ceiling") {
 		t.Fatalf("IMPOSSIBLE.md=%s", raw)
+	}
+}
+
+func TestDefaultE2EOptionsModelAgnosticAndDefaultsFallback(t *testing.T) {
+	if got := qualify.DefaultE2EOptions().Model; got != "" {
+		t.Fatalf("DefaultE2EOptions().Model=%q, want empty", got)
+	}
+	o := qualify.DefaultE2EOptions()
+	o.DryRun = true
+	o.ConfigsDir = t.TempDir() // no defaults.json
+	if _, code, err := qualify.RunE2E(context.Background(), o, nil); err == nil || code != 2 {
+		t.Fatalf("missing model+defaults.json: code=%d err=%v", code, err)
+	}
+	root := qualifyRepoRoot(t)
+	o.ConfigsDir = filepath.Join(root, "configs")
+	o.OracleDir = filepath.Join(root, "t4x2-kaggle-engine", "oracles")
+	o.ObsDir = t.TempDir()
+	o.Out = filepath.Join(o.ObsDir, "receipt.json")
+	receipt, code, err := qualify.RunE2E(context.Background(), o, nil)
+	if err != nil || code != 1 {
+		t.Fatalf("defaults.json dry-run: code=%d err=%v", code, err)
+	}
+	wantModel, err := qualify.ResolveDefaultModel(o.ConfigsDir)
+	if err != nil || receipt["model"] != wantModel {
+		t.Fatalf("resolved model=%v want=%q err=%v", receipt["model"], wantModel, err)
 	}
 }

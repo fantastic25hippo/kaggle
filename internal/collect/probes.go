@@ -76,10 +76,6 @@ func mergeProbeSysValues(h *HostInfo, po *probeOutput) {
 	}
 }
 
-func shellQuoteCollect(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
-}
-
 // ParseCgroupMemory parses cgroup v2/v1, meminfo, vmstat, cpu, df, and proc_stat snapshots into HostInfo.
 func ParseCgroupMemory(raw string, h *HostInfo) {
 	if h.CgroupMemoryStat == nil {

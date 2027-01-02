@@ -7,7 +7,7 @@ import (
 	"strings"
 )
 
-// ---- bench (mirrors BuildBenchCases / RunBench output shapes) ----
+// ---- bench (case planning + interleaved A/B/A sweep) ----
 
 type vmBenchCase struct {
 	ID       string

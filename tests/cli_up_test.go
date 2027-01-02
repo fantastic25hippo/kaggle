@@ -48,7 +48,7 @@ func TestCLIUpStdinSkipAndFullBootstrap(t *testing.T) {
 
 	// 1) Full bootstrap via stdin pipe using v1 RunPlan + embedded supervisor
 	stdout, stderr, code := runKgrun(t, bin, baseEnvWithoutURL(), rawURL+"\n",
-		"up", "--configs-dir", cfgDir, "--model", "model-alpha", "--listen", addr, "--pidfile", pidfile, "--log", logfile, "--bootstrap-timeout", "15s")
+		"up", "--read-stdin", "--configs-dir", cfgDir, "--model", "model-alpha", "--listen", addr, "--pidfile", pidfile, "--log", logfile, "--bootstrap-timeout", "15s")
 	if code != 0 {
 		t.Fatalf("kgrun up failed exit=%d stdout=%q stderr=%q", code, stdout, stderr)
 	}
@@ -76,7 +76,7 @@ func TestCLIUpStdinSkipAndFullBootstrap(t *testing.T) {
 
 	// 2) Second kgrun up with --skip-bootstrap replaces old kgrun PID
 	stdout, stderr, code = runKgrun(t, bin, baseEnvWithoutURL(), rawURL+"\n",
-		"up", "--skip-bootstrap", "--listen", addr, "--pidfile", pidfile, "--log", logfile)
+		"up", "--read-stdin", "--skip-bootstrap", "--listen", addr, "--pidfile", pidfile, "--log", logfile)
 	if code != 0 {
 		t.Fatalf("second kgrun up failed exit=%d stdout=%q stderr=%q", code, stdout, stderr)
 	}
@@ -130,7 +130,7 @@ func TestCLIUpReconfigureModelAndCtx(t *testing.T) {
 	killPidfileOnCleanup(t, pidfile)
 
 	stdout, stderr, code := runKgrun(t, bin, baseEnvWithoutURL(), rawURL+"\n",
-		"up", "--configs-dir", cfgDir, "--model", "model-alpha", "--ctx", "65536", "--kv-type", "f16",
+		"up", "--read-stdin", "--configs-dir", cfgDir, "--model", "model-alpha", "--ctx", "65536", "--kv-type", "f16",
 		"--listen", addr, "--pidfile", pidfile, "--log", logfile, "--bootstrap-timeout", "15s")
 	if code != 0 {
 		t.Fatalf("kgrun up --model/--ctx/--kv-type failed exit=%d stdout=%q stderr=%q", code, stdout, stderr)
@@ -212,6 +212,11 @@ func TestCLIUpClipboardClearedAndForeignPIDPreserved(t *testing.T) {
 	t.Parallel()
 	bin := buildKgrun(t)
 	_, rawURL := newMockCLIServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/v1/models") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":[{"id":"demo-model"}]}`))
+			return
+		}
 		w.WriteHeader(http.StatusOK)
 	})
 	tmp := t.TempDir()
@@ -305,6 +310,11 @@ func TestCLIUpSystemdScopeEscapeAndFallback(t *testing.T) {
 	t.Parallel()
 	bin := buildKgrun(t)
 	_, rawURL := newMockCLIServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/v1/models") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":[{"id":"demo-model"}]}`))
+			return
+		}
 		w.WriteHeader(http.StatusOK)
 	})
 
@@ -327,7 +337,7 @@ exec "$@"
 		killPidfileOnCleanup(t, pidfile)
 		env := envForMockSystemd(t, mockBin, "DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/kgrun-mock-bus")
 		stdout, stderr, code := runKgrun(t, bin, env, rawURL+"\n",
-			"up", "--skip-bootstrap", "--listen", addr, "--pidfile", pidfile, "--log", logfile)
+			"up", "--read-stdin", "--skip-bootstrap", "--listen", addr, "--pidfile", pidfile, "--log", logfile)
 		if code != 0 {
 			t.Fatalf("kgrun up failed exit=%d stdout=%q stderr=%q", code, stdout, stderr)
 		}
@@ -340,9 +350,9 @@ exec "$@"
 		}
 		assertNoSecretLeak(t, rawURL, string(argsRaw), "")
 		args := strings.Split(strings.TrimRight(string(argsRaw), "\n"), "\n")
-		if len(args) != 9 || args[0] != "--user" || args[1] != "--scope" ||
+		if len(args) != 10 || args[0] != "--user" || args[1] != "--scope" ||
 			!strings.HasPrefix(args[2], "--unit=kgrun-serve-") || args[3] != "--collect" || args[4] != "--" ||
-			!strings.HasSuffix(args[5], "kgrun") || args[6] != "serve" || args[7] != "--listen" || args[8] != addr {
+			!strings.HasSuffix(args[5], "kgrun") || args[6] != "serve" || args[7] != "--read-stdin" || args[8] != "--listen" || args[9] != addr {
 			t.Fatalf("unexpected systemd-run argv: %q", args)
 		}
 		if strings.TrimPrefix(args[2], "--unit=kgrun-serve-") == "" {
@@ -385,7 +395,7 @@ exec "$@"
 		addr := freeLoopbackAddr(t)
 		killPidfileOnCleanup(t, pidfile)
 		stdout, stderr, code := runKgrun(t, bin, env, rawURL+"\n",
-			"up", "--skip-bootstrap", "--listen", addr, "--pidfile", pidfile, "--log", logfile)
+			"up", "--read-stdin", "--skip-bootstrap", "--listen", addr, "--pidfile", pidfile, "--log", logfile)
 		if code != 0 {
 			t.Fatalf("kgrun up failed exit=%d stdout=%q stderr=%q", code, stdout, stderr)
 		}
@@ -414,7 +424,7 @@ exec "$@"
 		addr := freeLoopbackAddr(t)
 		killPidfileOnCleanup(t, pidfile)
 		stdout, stderr, code := runKgrun(t, bin, env, rawURL+"\n",
-			"up", "--skip-bootstrap", "--listen", addr, "--pidfile", pidfile, "--log", logfile)
+			"up", "--read-stdin", "--skip-bootstrap", "--listen", addr, "--pidfile", pidfile, "--log", logfile)
 		if code != 0 {
 			t.Fatalf("kgrun up fallback failed exit=%d stdout=%q stderr=%q", code, stdout, stderr)
 		}
@@ -450,7 +460,7 @@ exec "$@"
 		addr := freeLoopbackAddr(t)
 		killPidfileOnCleanup(t, pidfile)
 		stdout, stderr, code := runKgrun(t, bin, env, rawURL+"\n",
-			"up", "--skip-bootstrap", "--listen", addr, "--pidfile", pidfile, "--log", logfile)
+			"up", "--read-stdin", "--skip-bootstrap", "--listen", addr, "--pidfile", pidfile, "--log", logfile)
 		if code != 0 {
 			t.Fatalf("kgrun up fallback failed exit=%d stdout=%q stderr=%q", code, stdout, stderr)
 		}
