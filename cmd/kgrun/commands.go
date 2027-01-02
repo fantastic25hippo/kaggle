@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -22,23 +21,6 @@ import (
 )
 
 const tightPollInterval = 10 * time.Millisecond
-
-func loadSecretFallback(args []string, readStdin bool) (*secreturl.SecretURL, error) {
-	var r io.Reader
-	if readStdin {
-		r = os.Stdin
-	}
-	sec, err := secreturl.Load(args, r)
-	if err == nil {
-		return sec, nil
-	}
-	if errors.Is(err, secreturl.ErrMissingEnvVar) {
-		if urlPath := secreturl.RuntimeURLPath(); urlPath != "" {
-			return secreturl.LoadFile(urlPath)
-		}
-	}
-	return nil, err
-}
 
 func isKgrunName(name string) bool { return name == "kgrun" || strings.HasPrefix(name, "kgrun-") }
 
@@ -80,10 +62,15 @@ func runProbe(fullArgs, args []string) int {
 	fs := flag.NewFlagSet("probe", flag.ContinueOnError)
 	_ = fs.Bool("json", true, "output JSON")
 	timeout := fs.Duration("timeout", probe.DefaultTimeout, "probe timeout")
+	readStdin := fs.Bool("read-stdin", false, "read Kaggle URL from stdin")
 	if err := fs.Parse(args); err != nil || fs.NArg() > 0 || *timeout <= 0 {
-		return die(2, "usage: kgrun probe [--json] [--timeout 15s]")
+		return die(2, "usage: kgrun probe [--json] [--timeout 15s] [--read-stdin]")
 	}
-	secret, err := loadSecretFallback(fullArgs, true)
+	secret, err := secreturl.Resolve(secreturl.ResolveOptions{
+		Args:      fullArgs,
+		ReadStdin: *readStdin,
+		Stdin:     os.Stdin,
+	})
 	if err != nil {
 		return die(1, err)
 	}
@@ -125,7 +112,7 @@ func runExec(fullArgs, args []string) int {
 	if strings.TrimSpace(script) == "" {
 		return die(2, "empty command")
 	}
-	secret, err := loadSecretFallback(nil, !*fromStdin)
+	secret, err := secreturl.Resolve(secreturl.ResolveOptions{})
 	if err != nil {
 		return die(1, err)
 	}
@@ -164,13 +151,16 @@ func runExec(fullArgs, args []string) int {
 
 func runModels(args []string) int {
 	if len(args) < 1 {
-		return die(2, "usage: kgrun models <export-pi|sync-pi> [...]")
+		return die(2, "usage: kgrun models <list|ls|export-pi|sync-pi> [...]")
 	}
-	if args[0] == "sync-pi" {
+	switch args[0] {
+	case "list", "ls":
+		return runModelsList(args[1:])
+	case "sync-pi":
 		return runModelsSyncPi(args[1:])
-	}
-	if args[0] != "export-pi" {
-		return die(2, "usage: kgrun models <export-pi|sync-pi> [...]")
+	case "export-pi":
+	default:
+		return die(2, "usage: kgrun models <list|ls|export-pi|sync-pi> [...]")
 	}
 	fs := flag.NewFlagSet("models export-pi", flag.ContinueOnError)
 	configsDir := fs.String("configs-dir", "configs", "path to configs directory")

@@ -146,9 +146,9 @@ func parseDmonFloat(fields []string, colMap map[string]int, col string, offset i
 
 func summarizeSamples(samples []dmonSample, duty float64) DmonSummary {
 	var (
-		smSum, memSum, pwrSum, pclkSum, mclkSum, gtempSum, rxSum, txSum     float64
-		smPk, memPk, pwrPk, pclkPk, mclkPk, gtempPk, rxPk, txPk             float64
-		perGPUPwr, perGPUTemp, perGPUSM                                      = map[int][]float64{}, map[int][]float64{}, map[int][]float64{}
+		smSum, memSum, pwrSum, pclkSum, mclkSum, gtempSum, rxSum, txSum float64
+		smPk, memPk, pwrPk, pclkPk, mclkPk, gtempPk, rxPk, txPk         float64
+		perGPUPwr, perGPUTemp, perGPUSM                                 = map[int][]float64{}, map[int][]float64{}, map[int][]float64{}
 	)
 	for _, s := range samples {
 		smSum += s.sm

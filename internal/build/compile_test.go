@@ -1,8 +1,16 @@
 package build_test
 
 import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -182,4 +190,264 @@ func TestRunColdCompileUnpatchedGuard(t *testing.T) {
 	if fr.calls != 1 || res.Action != "cold-compile" {
 		t.Fatalf("allowed unpatched cold compile: %+v calls=%d", res, fr.calls)
 	}
+}
+
+type tarEntry struct {
+	name string
+	body []byte
+	mode int64
+}
+
+func writeTarGz(t *testing.T, path string, entries []tarEntry) string {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	gw := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gw)
+	for _, e := range entries {
+		hdr := &tar.Header{
+			Name: e.name,
+			Mode: e.mode,
+			Size: int64(len(e.body)),
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write(e.body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, buf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(buf.Bytes())
+	return hex.EncodeToString(sum[:])
+}
+
+func runBuildScriptBash(t *testing.T, script string) (string, int) {
+	t.Helper()
+	cmd := exec.Command("bash", "-c", script)
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		return string(out), 0
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return string(out), exitErr.ExitCode()
+	}
+	t.Fatalf("failed to run bash: %v", err)
+	return "", -1
+}
+
+func TestBuildScriptBashExecution(t *testing.T) {
+	t.Parallel()
+	binPayload := []byte("#!/usr/bin/env bash\necho llama-server-ok\n")
+	binSumArr := sha256.Sum256(binPayload)
+	binSHA := hex.EncodeToString(binSumArr[:])
+
+	setupDirtyBuildDir := func(t *testing.T, root string) (string, string) {
+		t.Helper()
+		buildDir := filepath.Join(root, "build")
+		if err := os.MkdirAll(buildDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		stale := filepath.Join(buildDir, "stale.o")
+		if err := os.WriteFile(stale, []byte("stale"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return buildDir, stale
+	}
+
+	t.Run("valid_archive_clean_swap_and_binary_sha256", func(t *testing.T) {
+		t.Parallel()
+		tmp := t.TempDir()
+		inputRoot := filepath.Join(tmp, "input")
+		buildDir, stale := setupDirtyBuildDir(t, tmp)
+		archivePath := filepath.Join(inputRoot, "datasets", "owner1", "cache-slug", "cache.tar.gz")
+		archiveSHA := writeTarGz(t, archivePath, []tarEntry{
+			{name: "bin/llama-server", body: binPayload, mode: 0o755},
+			{name: "build.ninja", body: []byte("rule cc\n"), mode: 0o644},
+		})
+		opts := build.Options{
+			EngineID:     "eng-a",
+			Commit:       "abc1234",
+			RequireCache: true,
+			InputRoot:    inputRoot,
+			BuildDir:     buildDir,
+			BinarySHA256: binSHA,
+			BuildCache: &config.BuildCacheConfig{
+				KaggleDataset: "owner1/cache-slug",
+				ArchiveName:   "cache.tar.gz",
+				ArchiveSHA256: archiveSHA,
+			},
+		}
+		out, code := runBuildScriptBash(t, build.BuildScript(opts))
+		if code != 0 {
+			t.Fatalf("expected exit 0, got %d:\n%s", code, out)
+		}
+		if !strings.Contains(out, "KGRUN_BUILD_CACHE_HIT path="+archivePath+" sha256="+archiveSHA) {
+			t.Fatalf("missing cache hit marker:\n%s", out)
+		}
+		if !strings.Contains(out, "KGRUN_BUILD_OK bin="+filepath.Join(buildDir, "bin", "llama-server")) {
+			t.Fatalf("missing build ok marker:\n%s", out)
+		}
+		if _, err := os.Stat(stale); !os.IsNotExist(err) {
+			t.Fatalf("expected stale file %s removed by atomic swap, err=%v", stale, err)
+		}
+		info, err := os.Stat(filepath.Join(buildDir, "bin", "llama-server"))
+		if err != nil || info.Mode()&0o111 == 0 {
+			t.Fatalf("expected executable bin/llama-server, info=%v err=%v", info, err)
+		}
+		entries, err := os.ReadDir(tmp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), ".kgrun-build-") {
+				t.Fatalf("leftover temp dir %s after swap", e.Name())
+			}
+		}
+	})
+
+	t.Run("corrupted_archive_1byte_exits_3", func(t *testing.T) {
+		t.Parallel()
+		tmp := t.TempDir()
+		inputRoot := filepath.Join(tmp, "input")
+		buildDir, stale := setupDirtyBuildDir(t, tmp)
+		archivePath := filepath.Join(inputRoot, "datasets", "owner1", "cache-slug", "cache.tar.gz")
+		archiveSHA := writeTarGz(t, archivePath, []tarEntry{
+			{name: "bin/llama-server", body: binPayload, mode: 0o755},
+		})
+		data, err := os.ReadFile(archivePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data[len(data)-1] ^= 0xff
+		if err := os.WriteFile(archivePath, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		opts := build.Options{
+			EngineID:     "eng-a",
+			Commit:       "abc1234",
+			RequireCache: true,
+			InputRoot:    inputRoot,
+			BuildDir:     buildDir,
+			BinarySHA256: binSHA,
+			BuildCache: &config.BuildCacheConfig{
+				KaggleDataset: "owner1/cache-slug",
+				ArchiveName:   "cache.tar.gz",
+				ArchiveSHA256: archiveSHA,
+			},
+		}
+		out, code := runBuildScriptBash(t, build.BuildScript(opts))
+		if code != 3 {
+			t.Fatalf("expected exit 3 on 1-byte corruption, got %d:\n%s", code, out)
+		}
+		if _, err := os.Stat(stale); err != nil {
+			t.Fatalf("expected BUILD_DIR untouched on failure, err=%v", err)
+		}
+	})
+
+	t.Run("missing_archive_exits_3", func(t *testing.T) {
+		t.Parallel()
+		tmp := t.TempDir()
+		buildDir, stale := setupDirtyBuildDir(t, tmp)
+		opts := build.Options{
+			EngineID:     "eng-a",
+			Commit:       "abc1234",
+			RequireCache: true,
+			InputRoot:    filepath.Join(tmp, "empty-input"),
+			BuildDir:     buildDir,
+			BinarySHA256: binSHA,
+			BuildCache: &config.BuildCacheConfig{
+				KaggleDataset: "owner1/cache-slug",
+				ArchiveName:   "cache.tar.gz",
+				ArchiveSHA256: strings.Repeat("a", 64),
+			},
+		}
+		out, code := runBuildScriptBash(t, build.BuildScript(opts))
+		if code != 3 {
+			t.Fatalf("expected exit 3 on missing archive, got %d:\n%s", code, out)
+		}
+		if _, err := os.Stat(stale); err != nil {
+			t.Fatalf("expected BUILD_DIR untouched on failure, err=%v", err)
+		}
+	})
+
+	t.Run("missing_or_non_executable_binary_exits_nonzero", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name    string
+			entries []tarEntry
+		}{
+			{name: "missing_bin", entries: []tarEntry{{name: "build.ninja", body: []byte("ok\n"), mode: 0o644}}},
+			{name: "non_exec_bin", entries: []tarEntry{{name: "bin/llama-server", body: binPayload, mode: 0o644}}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				tmp := t.TempDir()
+				inputRoot := filepath.Join(tmp, "input")
+				buildDir, stale := setupDirtyBuildDir(t, tmp)
+				archivePath := filepath.Join(inputRoot, "datasets", "owner1", "cache-slug", "cache.tar.gz")
+				archiveSHA := writeTarGz(t, archivePath, tc.entries)
+				opts := build.Options{
+					EngineID:     "eng-a",
+					Commit:       "abc1234",
+					RequireCache: true,
+					InputRoot:    inputRoot,
+					BuildDir:     buildDir,
+					BuildCache: &config.BuildCacheConfig{
+						KaggleDataset: "owner1/cache-slug",
+						ArchiveName:   "cache.tar.gz",
+						ArchiveSHA256: archiveSHA,
+					},
+				}
+				out, code := runBuildScriptBash(t, build.BuildScript(opts))
+				if code == 0 {
+					t.Fatalf("expected non-zero exit for %s, got 0:\n%s", tc.name, out)
+				}
+				if _, err := os.Stat(stale); err != nil {
+					t.Fatalf("expected BUILD_DIR untouched for %s, err=%v", tc.name, err)
+				}
+			})
+		}
+	})
+
+	t.Run("binary_sha256_mismatch_exits_3", func(t *testing.T) {
+		t.Parallel()
+		tmp := t.TempDir()
+		inputRoot := filepath.Join(tmp, "input")
+		buildDir, stale := setupDirtyBuildDir(t, tmp)
+		archivePath := filepath.Join(inputRoot, "datasets", "owner1", "cache-slug", "cache.tar.gz")
+		archiveSHA := writeTarGz(t, archivePath, []tarEntry{
+			{name: "bin/llama-server", body: binPayload, mode: 0o755},
+		})
+		opts := build.Options{
+			EngineID:     "eng-a",
+			Commit:       "abc1234",
+			RequireCache: true,
+			InputRoot:    inputRoot,
+			BuildDir:     buildDir,
+			BinarySHA256: strings.Repeat("b", 64),
+			BuildCache: &config.BuildCacheConfig{
+				KaggleDataset: "owner1/cache-slug",
+				ArchiveName:   "cache.tar.gz",
+				ArchiveSHA256: archiveSHA,
+			},
+		}
+		out, code := runBuildScriptBash(t, build.BuildScript(opts))
+		if code != 3 {
+			t.Fatalf("expected exit 3 on binary_sha256 mismatch, got %d:\n%s", code, out)
+		}
+		if _, err := os.Stat(stale); err != nil {
+			t.Fatalf("expected BUILD_DIR untouched on mismatch, err=%v", err)
+		}
+	})
 }

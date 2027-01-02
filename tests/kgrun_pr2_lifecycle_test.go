@@ -160,7 +160,9 @@ func TestKgrunPR2ProxyGuardrails(t *testing.T) {
 		t.Fatal(err)
 	}
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"stream":true,"messages":[]}`)))
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18080/v1/chat/completions", strings.NewReader(`{"stream":true,"messages":[]}`))
+	req.Header.Set("Content-Type", "application/json")
+	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusBadGateway || !strings.Contains(rec.Body.String(), "invalid_upstream_json") {
 		t.Fatalf("expected 502 invalid_upstream_json, got %d: %s", rec.Code, rec.Body.String())
 	}
@@ -172,7 +174,7 @@ func TestKgrunPR2ProxyGuardrails(t *testing.T) {
 		})
 		hp, _ := proxy.New(proxy.Config{Secret: uExp})
 		rr := httptest.NewRecorder()
-		hp.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/v1/models", nil))
+		hp.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:18080/v1/models", nil))
 		if rr.Code != http.StatusServiceUnavailable || !strings.Contains(rr.Body.String(), "kaggle_session_expired") {
 			t.Fatalf("status %d expected 503 kaggle_session_expired, got %d: %s", code, rr.Code, rr.Body.String())
 		}
@@ -188,7 +190,7 @@ func TestKgrunPR2ProxyGuardrails(t *testing.T) {
 	logBuf.Reset()
 	hp, _ := proxy.New(proxy.Config{Secret: uOK, Logger: slog.New(slog.NewTextHandler(&logBuf, nil))})
 	rr := httptest.NewRecorder()
-	hp.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/v1/models", nil))
+	hp.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:18080/v1/models", nil))
 	if rr.Code != http.StatusOK || !strings.Contains(logBuf.String(), "upstream_timings") {
 		t.Fatalf("expected 200 + upstream_timings log, got %d log=%q", rr.Code, logBuf.String())
 	}
@@ -196,7 +198,9 @@ func TestKgrunPR2ProxyGuardrails(t *testing.T) {
 	// >16 MiB request rejected with 413
 	bigReq := bytes.NewReader(make([]byte, (16<<20)+16))
 	rr = httptest.NewRecorder()
-	hp.ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bigReq))
+	reqBig := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18080/v1/chat/completions", bigReq)
+	reqBig.Header.Set("Content-Type", "application/json")
+	hp.ServeHTTP(rr, reqBig)
 	if rr.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("expected 413 on >16 MiB request, got %d", rr.Code)
 	}

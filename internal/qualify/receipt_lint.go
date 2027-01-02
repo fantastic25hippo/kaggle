@@ -69,211 +69,18 @@ func WalkValues(obj any, path string, out *[]WalkedValue) {
 	}
 }
 
-func medianFloat(vals any) any {
-	list := asList(vals)
-	var fs []float64
-	for _, v := range list {
-		if f, ok := medianNum(v); ok {
-			fs = append(fs, f)
-		}
+func isV1Receipt(base string, data map[string]any, strictAll bool) bool {
+	if IsV1ReceiptName(base, strictAll) {
+		return true
 	}
-	if len(fs) == 0 {
-		return nil
+	schema := strings.ToLower(pyStr(data["schema"]))
+	if strings.HasPrefix(schema, "t4x2_run") || strings.Contains(schema, "run3") || strings.Contains(schema, "run4") {
+		return true
 	}
-	sort.Float64s(fs)
-	mid := len(fs) / 2
-	if len(fs)%2 == 1 {
-		return fs[mid]
+	if _, hasMPE := data["machine_predicate_evaluation"]; hasMPE {
+		return true
 	}
-	return (fs[mid-1] + fs[mid]) / 2.0
-}
-
-func medianNum(v any) (float64, bool) {
-	switch x := v.(type) {
-	case bool:
-		if x {
-			return 1, true
-		}
-		return 0, true
-	}
-	f := Fnum(v)
-	if f == nil {
-		return 0, false
-	}
-	return *f, true
-}
-
-func ppTokS(thr map[string]any, keys ...string) any {
-	for _, k := range keys {
-		v := thr[k]
-		if m, ok := v.(map[string]any); ok {
-			return m["tok_s"]
-		}
-		if _, ok := medianNum(v); ok {
-			if _, isBool := v.(bool); !isBool {
-				return v
-			}
-		}
-	}
-	return nil
-}
-
-func intOrZero(v any) int64 {
-	if !pyTruthy(v) {
-		return 0
-	}
-	n, err := pythonInt(v)
-	if err != nil {
-		return 0
-	}
-	return n
-}
-
-func falsyMap(m map[string]any, key string) map[string]any {
-	v := m[key]
-	if !pyTruthy(v) {
-		return map[string]any{}
-	}
-	return asMap(v)
-}
-
-// NormalizeCommittedV1Receipt maps a committed Run 3/4 receipt cell onto
-// evaluate_receipt_ok's input shape honestly (missing stays missing).
-// Returns profile ("phase2"/"phase3") and whether a profile applies.
-func NormalizeCommittedV1Receipt(data map[string]any, cell string) (string, map[string]any, bool) {
-	if cell == "" {
-		cell = "full_cell"
-	}
-	schema := pyStr(data["schema"])
-	profile := ""
-	hasProfile := true
-	switch {
-	case strings.Contains(schema, "run3"):
-		profile = "phase2"
-	case strings.Contains(schema, "run4"):
-		profile = "phase3"
-	default:
-		hasProfile = false
-	}
-	c := asMap(data[cell])
-	mode := "full"
-	if strings.HasPrefix(cell, "cap") {
-		mode = "cap"
-	}
-	parityIn := falsyMap(c, "parity")
-	promptSrc := asList(parityIn["prompts"])
-	prompts := make([]any, 0, len(promptSrc))
-	for _, pv := range promptSrc {
-		p := asMap(pv)
-		n := intOrZero(p["match_prefix64"])
-		expected := make([]any, n)
-		actual := make([]any, n)
-		margins := make([]any, n)
-		for i := range margins {
-			margins[i] = p["margin_at_first_diff_top1_top2"]
-		}
-		prompts = append(prompts, map[string]any{
-			"id":                          p["id"],
-			"expected_token_ids":          expected,
-			"actual_token_ids":            actual,
-			"margins":                     margins,
-			"first_diff":                  p["first_diff"],
-			"max_abs_chosen_logprob_diff": p["max_abs_lp_diff_prefix64"],
-		})
-	}
-	obs := falsyMap(c, "obs_final")
-	cg := falsyMap(c, "cgroup")
-	thrVal := orPick(c["throughput"], c["throughput_from_server_slot_logs"])
-	thr := asMap(thrVal)
-	decodeMed := medianFloat(thr["decode256_tok_s"])
-	peak := asMap(c["peak_vram_mib"])
-	var fullDecode, capDecode any
-	if mode == "full" {
-		fullDecode = decodeMed
-	} else {
-		capDecode = decodeMed
-	}
-	mib := func(v any) any {
-		f := Fnum(v)
-		if f == nil {
-			return nil
-		}
-		return *f / 1048576
-	}
-	rec := map[string]any{
-		"mode":                      mode,
-		"parity":                    map[string]any{"prompts": prompts, "pass": false, "failures": []any{}},
-		"gguf_fd_closed":            pyTruthy(c["gguf_fd_closed"]),
-		"gguf_post_boot_read_bytes": c["gguf_post_boot_read_bytes"],
-		"rchar_delta":               c["rchar_delta_post_workload"],
-		"cgroup": map[string]any{
-			"oom_kill":        cg["oom_kill_delta"],
-			"anon_mib":        mib(cg["anon_bytes"]),
-			"file_mib":        mib(cg["file_bytes"]),
-			"memory_peak_mib": mib(cg["memory_peak_bytes"]),
-		},
-		"vram_peak_mib":     []any{peak["gpu0"], peak["gpu1"]},
-		"pinned_mib":        c["pinned_mib"],
-		"teardown_vram_mib": c["teardown_vram_mib"],
-		"meta_split1_syncs": obs["sync_counter"],
-		"counters_wired":    false,
-		"moe_telemetry": map[string]any{
-			"sync_counter":                      obs["sync_counter"],
-			"graph_recapture_count":             obs["graph_recapture_count"],
-			"spilled_expert_cpu_fallback_count": obs["spilled_expert_cpu_fallback_count"],
-			"hot_eviction_on_miss_count":        obs["hot_eviction_on_miss_count"],
-			"exposed_h2d_ms":                    obs["exposed_h2d_ms"],
-			"counters_wired":                    false,
-		},
-		"throughput": map[string]any{
-			"full_decode_tok_s":  fullDecode,
-			"cap20_decode_tok_s": capDecode,
-			"decode_tok_s":       decodeMed,
-			"pp256_tok_s":        ppTokS(thr, "pp256", "pp256_tok_s"),
-			"pp1024_tok_s":       ppTokS(thr, "pp1024", "pp1024_tok_s"),
-		},
-	}
-	return profile, rec, hasProfile
-}
-
-// MachinePredEval mirrors machine_predicate_evaluation's return dict.
-type MachinePredEval struct {
-	OK            bool            `json:"ok"`
-	Profile       string          `json:"profile"`
-	ClausesPassed int             `json:"clauses_passed"`
-	ClauseResults map[string]bool `json:"clause_results"`
-	FailedClauses []string        `json:"failed_clauses"`
-}
-
-// MachinePredicateEvaluation computes the expected machine gate for a
-// receipt, or nil when no run3/run4 profile applies.
-func MachinePredicateEvaluation(data map[string]any, hw map[string]any) (*MachinePredEval, error) {
-	profile, rec, has := NormalizeCommittedV1Receipt(data, "full_cell")
-	if !has {
-		return nil, nil
-	}
-	ok, err := EvaluateReceiptOK(rec, hw, profile)
-	if err != nil {
-		return nil, err
-	}
-	clauses := map[string]bool{}
-	if cr, ok2 := rec["clause_results"].(map[string]bool); ok2 {
-		clauses = cr
-	}
-	passed := 0
-	var failed []string
-	for k, v := range clauses {
-		if v {
-			passed++
-		} else {
-			failed = append(failed, k)
-		}
-	}
-	sort.Strings(failed)
-	if failed == nil {
-		failed = []string{}
-	}
-	return &MachinePredEval{OK: ok, Profile: profile, ClausesPassed: passed, ClauseResults: clauses, FailedClauses: failed}, nil
+	return false
 }
 
 func decodeStrictJSON(raw []byte) (any, error) {
@@ -319,7 +126,7 @@ func CheckReceiptBytes(name string, raw []byte, strictAll bool, hw map[string]an
 			errors = append(errors, fmt.Sprintf("%s: forbidden secret/URL pattern %s", name, pyRepr(pat)))
 		}
 	}
-	if !IsV1ReceiptName(name, strictAll) {
+	if !isV1Receipt(name, data, strictAll) {
 		return errors
 	}
 	if loc := tmpPathRe.FindStringIndex(text); loc != nil {
@@ -363,7 +170,7 @@ func CheckReceiptBytes(name string, raw []byte, strictAll bool, hw map[string]an
 		committedRaw, present := data["machine_predicate_evaluation"]
 		committed, isMap := committedRaw.(map[string]any)
 		if !present || !isMap {
-			errors = append(errors, fmt.Sprintf("%s: missing machine_predicate_evaluation (run verify_e2e.evaluate_receipt_ok)", name))
+			errors = append(errors, fmt.Sprintf("%s: missing machine_predicate_evaluation (run kgrun qualify / internal/qualify.MachinePredicateEvaluation)", name))
 		} else {
 			expMap := map[string]any{
 				"ok":             expected.OK,
@@ -436,7 +243,7 @@ func LintReceipts(args []string, strictAll bool) (checked []string, errs []strin
 			paths = append(paths, p)
 		}
 	}
-	if len(paths) == 0 {
+	if len(args) == 0 {
 		bench, err := FindBenchDir()
 		if err != nil {
 			return nil, nil, "lint_receipts: FAIL: no receipts found"

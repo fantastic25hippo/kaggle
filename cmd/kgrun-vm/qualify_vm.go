@@ -313,6 +313,10 @@ func secondsOr(v float64, def time.Duration) time.Duration {
 }
 
 func (cfg qualifyConfig) probeResult(name string, pid int, comp *completionResult, mon *gpuMonitor, deps qualifyDeps, stderrTail string) qualifyProbeResult {
+	ggufOpen, ggufErr := ggufFdsOpen(deps.procRoot, pid)
+	if ggufErr != nil {
+		ggufOpen = -1
+	}
 	return qualifyProbeResult{
 		Name:        name,
 		Pid:         pid,
@@ -324,7 +328,7 @@ func (cfg qualifyConfig) probeResult(name string, pid int, comp *completionResul
 		GpuMonitor:  mon.snapshot(),
 		Cgroup:      readCgroup(deps.cgroupRoot, deps.procSelf),
 		ProcIO:      readProcIO(deps.procRoot, pid),
-		GgufFdsOpen: ggufFdsOpen(deps.procRoot, pid),
+		GgufFdsOpen: ggufOpen,
 		StderrTail:  stderrTail,
 	}
 }
@@ -423,42 +427,9 @@ func runQualifyVMWith(ctx context.Context, cfg qualifyConfig, deps qualifyDeps) 
 const qualifyVMUsage = "usage: kgrun-vm qualify-vm [--config path] [--base-url url]  (config JSON on stdin when --config omitted; QualifyVMRequest JSON with launch_a/launch_b+prompts selects fragment mode, --base-url selects single-shot)\n"
 
 func runQualifyVM(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
-	var configPath, baseURL string
-	for i := 0; i < len(args); i++ {
-		switch {
-		case args[i] == "-h" || args[i] == "--help":
-			fmt.Fprint(stdout, qualifyVMUsage)
-			return 0
-		case args[i] == "--config" && i+1 < len(args):
-			configPath = args[i+1]
-			i++
-		case args[i] == "--base-url" && i+1 < len(args):
-			baseURL = args[i+1]
-			i++
-		case strings.HasPrefix(args[i], "--config="):
-			configPath = strings.TrimPrefix(args[i], "--config=")
-		case strings.HasPrefix(args[i], "--base-url="):
-			baseURL = strings.TrimPrefix(args[i], "--base-url=")
-		default:
-			fmt.Fprintf(stderr, "kgrun-vm qualify-vm: unknown arg %q\n", args[i])
-			return 2
-		}
-	}
-	var raw []byte
-	var err error
-	if configPath != "" {
-		raw, err = os.ReadFile(configPath)
-	} else {
-		raw, err = io.ReadAll(stdin)
-	}
-	if err != nil {
-		fmt.Fprintf(stderr, "kgrun-vm qualify-vm: read config: %v\n", err)
-		return 2
-	}
-	var cfg qualifyConfig
-	if err := json.Unmarshal(raw, &cfg); err != nil {
-		fmt.Fprintf(stderr, "kgrun-vm qualify-vm: parse config: %v\n", err)
-		return 2
+	cfg, baseURL, code, ok := loadJSONConfigCLI[qualifyConfig]("qualify-vm", qualifyVMUsage, args, stdin, stdout, stderr)
+	if !ok {
+		return code
 	}
 	if baseURL != "" {
 		cfg.BaseURL = baseURL

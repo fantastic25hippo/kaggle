@@ -17,6 +17,7 @@ import (
 	"github.com/fantastic25hippo/kaggle/internal/jws"
 	"github.com/fantastic25hippo/kaggle/internal/qualify"
 	"github.com/fantastic25hippo/kaggle/internal/secreturl"
+	"github.com/fantastic25hippo/kaggle/internal/shellquote"
 )
 
 const (
@@ -65,10 +66,6 @@ type stopOptions struct {
 	pidPath                   string
 }
 
-func posixSingleQuote(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
-}
-
 func stopRemoteScript(b remoteBootFile) string {
 	return fmt.Sprintf(`check_and_kill() {
   pid="$1"; pgid="$2"; want_st="$3"; want_cmd="$4"; is_grp="$5"
@@ -93,7 +90,7 @@ check_and_kill %d %d %s %s 1; ec_e=$?
 check_and_kill %d 0 %s '' 0; ec_d=$?
 rm -f /tmp/kgrun/state/dmon.pid 2>/dev/null || true
 printf 'STOP_EC:%%d:%%d\n' "$ec_e" "$ec_d"
-`, b.PID, b.PGID, posixSingleQuote(b.PIDStartTime), posixSingleQuote(b.CmdlineMatch), b.DmonPID, posixSingleQuote(b.DmonStart))
+`, b.PID, b.PGID, shellquote.Quote(b.PIDStartTime), shellquote.Quote(b.CmdlineMatch), b.DmonPID, shellquote.Quote(b.DmonStart))
 }
 
 func parseVRAMLines(out string) []int {
@@ -247,7 +244,7 @@ func runStop(fullArgs, args []string) int {
 	}
 	*timeout = min(*timeout, stopHardTimeoutCap)
 	*vramTO = min(*vramTO, *timeout)
-	secret, err := loadSecretFallback(fullArgs, true)
+	secret, err := secreturl.Resolve(secreturl.ResolveOptions{Args: fullArgs})
 	if err != nil {
 		return die(1, err)
 	}
@@ -279,7 +276,7 @@ type statusReport struct {
 
 func runStatus(fullArgs, args []string) int {
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
-	pidPath := fs.String("pidfile", "/tmp/kgrun.pid", "local proxy pidfile")
+	pidPath := fs.String("pidfile", defaultRuntimeFile("kgrun.pid", "/tmp/kgrun.pid"), "local proxy pidfile")
 	listen := fs.String("listen", "127.0.0.1:18080", "local proxy listen address")
 	timeout := fs.Duration("timeout", 15*time.Second, "remote status timeout")
 	_ = fs.Bool("json", true, "output JSON")
@@ -294,7 +291,7 @@ func runStatus(fullArgs, args []string) int {
 			rep.LocalProxy.Alive = p.Signal(syscall.Signal(0)) == nil
 		}
 	}
-	secret, err := loadSecretFallback(fullArgs, false)
+	secret, err := secreturl.Resolve(secreturl.ResolveOptions{Args: fullArgs})
 	if err != nil {
 		rep.RemoteErr = err.Error()
 		_ = writeJSON(rep)
@@ -340,8 +337,7 @@ func validateLoopbackURL(raw string) error {
 	if strings.Contains(u.Path, "/k/") || strings.Contains(u.Path, "/proxy") {
 		return fmt.Errorf("proxy-url must not contain Kaggle proxy paths")
 	}
-	h := strings.ToLower(u.Hostname())
-	if h != "127.0.0.1" && h != "localhost" && h != "::1" {
+	if !secreturl.IsLoopbackHost(u.Hostname()) {
 		return fmt.Errorf("proxy-url host must be loopback (127.0.0.1, localhost, or ::1)")
 	}
 	return nil
@@ -430,7 +426,7 @@ func runVerify(fullArgs, args []string) int {
 		}
 		return 0
 	}
-	secret, err := resolveSecret(false, false)
+	secret, err := secreturl.Resolve(secreturl.ResolveOptions{})
 	if err != nil {
 		return die(1, err)
 	}

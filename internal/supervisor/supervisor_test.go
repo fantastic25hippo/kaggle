@@ -48,6 +48,13 @@ func TestSupervisorScriptConstraints(t *testing.T) {
 			t.Fatalf("supervisor.sh contains forbidden nvidia-smi field %q", banned)
 		}
 	}
+	// Must prepend /usr/local/nvidia/lib64 to LD_LIBRARY_PATH and use curl -f on /health.
+	if !strings.Contains(supervisor.Script, `export LD_LIBRARY_PATH="/usr/local/nvidia/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"`) {
+		t.Fatalf("supervisor.sh must prepend /usr/local/nvidia/lib64 to LD_LIBRARY_PATH")
+	}
+	if !regexp.MustCompile(`curl\s+[^;\n]*-[A-Za-z]*f[^;\n]*\$\{HEALTH_PATH\}`).MatchString(supervisor.Script) {
+		t.Fatalf("supervisor.sh curl /health probe must include -f")
+	}
 }
 
 func TestSupervisorScriptFakeNvidiaSMIRejectsBadFields(t *testing.T) {
@@ -334,4 +341,94 @@ func TestSupervisorReadyStderrTailAndScrub(t *testing.T) {
 			t.Fatalf("stderr_tail leaked secret %q", secret)
 		}
 	}
+}
+
+func TestSupervisorLDLibraryPathAndFailedStderrTail(t *testing.T) {
+	cases := []struct {
+		name  string
+		in    string
+		check func(t *testing.T, got string)
+	}{
+		{
+			name: "prepends_when_missing",
+			in:   "/custom/lib",
+			check: func(t *testing.T, got string) {
+				if got != "/usr/local/nvidia/lib64:/custom/lib" {
+					t.Fatalf("LD_LIBRARY_PATH=%q, want /usr/local/nvidia/lib64:/custom/lib", got)
+				}
+			},
+		},
+		{
+			name: "no_duplicate_when_present",
+			in:   "/custom/a:/usr/local/nvidia/lib64:/custom/b",
+			check: func(t *testing.T, got string) {
+				if got != "/custom/a:/usr/local/nvidia/lib64:/custom/b" || strings.Count(got, "/usr/local/nvidia/lib64") != 1 {
+					t.Fatalf("LD_LIBRARY_PATH duplicated or altered: %q", got)
+				}
+			},
+		},
+		{
+			name: "sets_cleanly_when_empty",
+			in:   "",
+			check: func(t *testing.T, got string) {
+				if got != "/usr/local/nvidia/lib64" {
+					t.Fatalf("LD_LIBRARY_PATH=%q, want /usr/local/nvidia/lib64", got)
+				}
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run("ld_library_path_"+tc.name, func(t *testing.T) {
+			t.Setenv("LD_LIBRARY_PATH", tc.in)
+			env := newLocalSupervisorEnv(t)
+			ldFile := filepath.Join(env.remoteDir, "state", "captured_ld.txt")
+			engineBody := []byte("#!/usr/bin/env bash\nprintf '%s' \"${LD_LIBRARY_PATH:-}\" > '" + ldFile + "'\ntrap 'exit 0' TERM INT\nwhile true; do sleep 0.1; done\n")
+			stageLocalInputs(t, env, 0o666, engineBody, "")
+			out, err := runLocalSupervisor(t, env)
+			if err != nil {
+				t.Fatalf("supervisor start failed: %v\n%s", err, out)
+			}
+			bs := readLocalBootState(t, env.remoteDir)
+			t.Cleanup(func() { killBootProcesses(bs) })
+			raw, err := os.ReadFile(ldFile)
+			if err != nil {
+				t.Fatalf("read captured LD_LIBRARY_PATH: %v", err)
+			}
+			tc.check(t, string(raw))
+		})
+	}
+
+	t.Run("failed_boot_retains_stderr_diagnostics", func(t *testing.T) {
+		env := newLocalSupervisorEnv(t)
+		filler := strings.Repeat("INFO harmless boot filler line beyond 3000 bytes tail window\n", 80)
+		engineBody := []byte("#!/usr/bin/env bash\n" +
+			"cat >&2 <<'EOF'\n" +
+			"error: GGML_ASSERT(src_ss[0].axis != GGML_BACKEND_SPLIT_AXIS_0) in split tensor init\n" +
+			"warn: nccl fallback failed during offload\n" +
+			filler +
+			"EOF\n" +
+			"exit 1\n")
+		stageLocalInputs(t, env, 0o666, engineBody, "")
+		failCurl := "#!/usr/bin/env bash\nexit 22\n"
+		if err := os.WriteFile(filepath.Join(env.binDir, "curl"), []byte(failCurl), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		out, err := runLocalSupervisor(t, env)
+		if err == nil {
+			t.Fatalf("expected FAILED boot, got success:\n%s", out)
+		}
+		bs := readLocalBootState(t, env.remoteDir)
+		t.Cleanup(func() { killBootProcesses(bs) })
+		if bs.State != "FAILED" {
+			t.Fatalf("boot state=%q, want FAILED", bs.State)
+		}
+		if len(bs.StderrTail) == 0 || len(bs.StderrTail) > 4096 {
+			t.Fatalf("stderr_tail len=%d, want 1..4096", len(bs.StderrTail))
+		}
+		for _, kw := range []string{"GGML_ASSERT", "split tensor", "nccl fallback", "offload"} {
+			if !strings.Contains(bs.StderrTail, kw) {
+				t.Fatalf("FAILED stderr_tail missing %q:\n%s", kw, bs.StderrTail)
+			}
+		}
+	})
 }
