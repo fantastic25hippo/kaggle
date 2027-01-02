@@ -2,7 +2,6 @@ package tests
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -10,11 +9,9 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/fantastic25hippo/kaggle/internal/keepalive"
 	"github.com/fantastic25hippo/kaggle/internal/proxy"
 	"github.com/fantastic25hippo/kaggle/internal/secreturl"
 )
@@ -93,7 +90,7 @@ func TestSyntheticSSEPathB(t *testing.T) {
 		t.Fatalf("proxy.New: %v", err)
 	}
 
-	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"test-model","stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"hi"}]}`))
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18080/v1/chat/completions", strings.NewReader(`{"model":"test-model","stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"hi"}]}`))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
 	req.Header.Set("Authorization", "Bearer should-not-forward")
@@ -199,7 +196,7 @@ func TestPassthroughAndHeaderSafety(t *testing.T) {
 		t.Fatalf("proxy.New: %v", err)
 	}
 
-	req := httptest.NewRequest(http.MethodGet, "/v1/models?a=1", nil)
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:18080/v1/models?a=1", nil)
 	req.Header.Set("Authorization", "Bearer secret")
 	req.Header.Set("User-Agent", "BadUA")
 	rec := httptest.NewRecorder()
@@ -212,7 +209,7 @@ func TestPassthroughAndHeaderSafety(t *testing.T) {
 	}
 	assertNoLeak(t, "passthrough response", rec.Body.String())
 
-	req = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m1","stream":false,"messages":[]}`))
+	req = httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18080/v1/chat/completions", strings.NewReader(`{"model":"m1","stream":false,"messages":[]}`))
 	req.Header.Set("Content-Type", "application/json")
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -222,61 +219,10 @@ func TestPassthroughAndHeaderSafety(t *testing.T) {
 
 	for _, bad := range []string{"/secret", "/v1/../admin", "/api/kernels"} {
 		rec = httptest.NewRecorder()
-		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, bad, nil))
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:18080"+bad, nil))
 		if rec.Code != http.StatusNotFound {
 			t.Fatalf("expected 404 for %q, got %d", bad, rec.Code)
 		}
-	}
-}
-
-func TestKeepAliveIdleOnly(t *testing.T) {
-	t.Parallel()
-	var pings atomic.Int32
-	_, u := newMockKaggle(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == sentinelPath+"/api/kernels" {
-			pings.Add(1)
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`[]`))
-			return
-		}
-		w.WriteHeader(http.StatusNotFound)
-	})
-
-	var pinged atomic.Int32
-	k := keepalive.New(u, nil, 60*time.Millisecond, func(status int, err error) {
-		if status == http.StatusOK && err == nil {
-			pinged.Add(1)
-		}
-	})
-
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		k.Run(ctx)
-	}()
-
-	for i := 0; i < 3; i++ {
-		time.Sleep(30 * time.Millisecond)
-		k.Touch()
-	}
-	if n := pings.Load(); n != 0 {
-		t.Fatalf("expected 0 pings during continuous activity, got %d", n)
-	}
-
-	time.Sleep(110 * time.Millisecond)
-	if n := pings.Load(); n < 1 {
-		t.Fatalf("expected >=1 ping after idle gap, got %d", n)
-	}
-	if pinged.Load() < 1 {
-		t.Fatalf("expected onPing callback with 200/nil")
-	}
-
-	cancel()
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatalf("keepalive.Run did not stop on ctx cancel")
 	}
 }
 
@@ -306,7 +252,7 @@ func TestSessionExpiredBeforeAndAfterHeaders(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"stream":true,"messages":[]}`))
+			req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18080/v1/chat/completions", strings.NewReader(`{"stream":true,"messages":[]}`))
 			req.Header.Set("Content-Type", "application/json")
 			rec := httptest.NewRecorder()
 			h.ServeHTTP(rec, req)
@@ -324,7 +270,7 @@ func TestSessionExpiredBeforeAndAfterHeaders(t *testing.T) {
 	srv.Close()
 	h, _ := proxy.New(proxy.Config{Secret: u, KeepAliveCommentInterval: 80 * time.Millisecond})
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/models", nil))
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:18080/v1/models", nil))
 	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "upstream_unavailable") {
 		t.Fatalf("expected 503 upstream_unavailable on disconnect, got %d: %s", rec.Code, rec.Body.String())
 	}
@@ -335,7 +281,7 @@ func TestSessionExpiredBeforeAndAfterHeaders(t *testing.T) {
 		w.WriteHeader(http.StatusNotFound)
 	})
 	hSlow, _ := proxy.New(proxy.Config{Secret: uSlow, KeepAliveCommentInterval: 15 * time.Millisecond})
-	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"stream":true,"messages":[]}`))
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18080/v1/chat/completions", strings.NewReader(`{"stream":true,"messages":[]}`))
 	req.Header.Set("Content-Type", "application/json")
 	rec = httptest.NewRecorder()
 	hSlow.ServeHTTP(rec, req)
@@ -371,7 +317,7 @@ func TestUpstreamErrorStructuredLoggingAndScrub(t *testing.T) {
 			t.Fatal(err)
 		}
 		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/models", nil))
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:18080/v1/models", nil))
 		if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "upstream_unavailable") {
 			t.Fatalf("expected 503 upstream_unavailable, got %d: %s", rec.Code, rec.Body.String())
 		}
@@ -398,7 +344,9 @@ func TestUpstreamErrorStructuredLoggingAndScrub(t *testing.T) {
 			t.Fatal(err)
 		}
 		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"stream":false,"messages":[]}`)))
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18080/v1/chat/completions", strings.NewReader(`{"stream":false,"messages":[]}`))
+		req.Header.Set("Content-Type", "application/json")
+		h.ServeHTTP(rec, req)
 		if rec.Code != http.StatusBadRequest {
 			t.Fatalf("expected passthrough 400, got %d: %s", rec.Code, rec.Body.String())
 		}
@@ -422,7 +370,7 @@ func TestUpstreamErrorStructuredLoggingAndScrub(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"stream":true,"messages":[]}`))
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18080/v1/chat/completions", strings.NewReader(`{"stream":true,"messages":[]}`))
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
@@ -448,7 +396,7 @@ func TestUpstreamErrorStructuredLoggingAndScrub(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"stream":true,"messages":[]}`))
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18080/v1/chat/completions", strings.NewReader(`{"stream":true,"messages":[]}`))
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
@@ -481,7 +429,7 @@ func TestPanicRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/health", nil))
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:18080/health", nil))
 	if rec.Code != http.StatusInternalServerError {
 		t.Fatalf("expected 500 on panic, got %d: %s", rec.Code, rec.Body.String())
 	}

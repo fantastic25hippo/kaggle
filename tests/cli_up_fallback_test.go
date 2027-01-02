@@ -16,6 +16,11 @@ func TestCLIUpStructuredUTCLogging(t *testing.T) {
 	t.Parallel()
 	bin := buildKgrun(t)
 	_, rawURL := newMockCLIServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/v1/models") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":[{"id":"demo-model"}]}`))
+			return
+		}
 		w.WriteHeader(http.StatusOK)
 	})
 	tmp := t.TempDir()
@@ -119,12 +124,16 @@ func envWithOverrides(overrides map[string]string) []string {
 func TestCLISaveURLAndUpRuntimeFallback(t *testing.T) {
 	t.Parallel()
 	bin := buildKgrun(t)
-	_, rawURL := newMockCLIServer(t, func(w http.ResponseWriter, r *http.Request) {
+	okHandler := func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/v1/models") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":[{"id":"demo-model"}]}`))
+			return
+		}
 		w.WriteHeader(http.StatusOK)
-	})
-	_, freshURL := newMockCLIServer(t, func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	})
+	}
+	_, rawURL := newMockCLIServer(t, okHandler)
+	_, freshURL := newMockCLIServer(t, okHandler)
 	tmp := t.TempDir()
 	urlFile := filepath.Join(tmp, "kgrun.url")
 	clipState := filepath.Join(tmp, "clip.txt")

@@ -187,6 +187,11 @@ func TestCLIUpClipboardClearedAndForeignPIDPreserved(t *testing.T) {
 	t.Parallel()
 	bin := buildKgrun(t)
 	_, rawURL := newMockCLIServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/v1/models") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":[{"id":"demo-model"}]}`))
+			return
+		}
 		w.WriteHeader(http.StatusOK)
 	})
 	tmp := t.TempDir()
@@ -280,6 +285,11 @@ func TestCLIUpSystemdScopeEscapeAndFallback(t *testing.T) {
 	t.Parallel()
 	bin := buildKgrun(t)
 	_, rawURL := newMockCLIServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/v1/models") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":[{"id":"demo-model"}]}`))
+			return
+		}
 		w.WriteHeader(http.StatusOK)
 	})
 

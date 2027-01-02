@@ -25,7 +25,7 @@ const (
 	EnvVar             = "KAGGLE_JUPYTER_URL"
 	UserAgent          = "Mozilla/5.0"
 	Redacted           = "[REDACTED]"
-	SessionExpiredJSON = `{"error":{"code":"kaggle_session_expired","message":"Kaggle Jupyter Server session expired or unreachable"}}`
+	SessionExpiredJSON = `{"error":{"code":"kaggle_session_expired","message":"Kaggle Jupyter Server session expired or unreachable. Refresh the Kaggle URL with 'kgrun save-url' or 'kgrun up --from-clipboard'."}}`
 )
 
 var (
@@ -38,6 +38,7 @@ type SecretURL struct {
 	base, jwe, path string
 	replacer        *strings.Replacer
 	baseHasJWE      bool
+	parsed          url.URL
 }
 type scrubbedErr struct {
 	msg   string
@@ -70,6 +71,7 @@ func Parse(raw string) (*SecretURL, error) {
 		path:       u.Path,
 		replacer:   strings.NewReplacer(cleaned, Redacted, p[2], Redacted, u.Path, Redacted),
 		baseHasJWE: strings.Contains(cleaned, p[2]),
+		parsed:     *u,
 	}, nil
 }
 func RejectArgs(args []string) error {
@@ -268,8 +270,57 @@ func (u *SecretURL) WithTarget(sub string, fn func(scheme, host, reqURI string) 
 	rel, q, _ := strings.Cut(sub, "?")
 	return u.ScrubError(fn(p.Scheme, p.Host, strings.TrimRight(p.Path, "/")+"/"+strings.TrimPrefix(rel, "/")+map[bool]string{true: "?" + q}[q != ""]))
 }
+func validateRelPath(relPath string) error {
+	if strings.ContainsAny(relPath, "?#\\") {
+		return errors.New("invalid request path")
+	}
+	for i := 0; i < len(relPath); i++ {
+		if relPath[i] < 0x20 || relPath[i] == 0x7f {
+			return errors.New("invalid request path")
+		}
+	}
+	for _, seg := range strings.Split(relPath, "/") {
+		if seg == ".." {
+			return errors.New("invalid request path")
+		}
+	}
+	return nil
+}
+func validateRawQuery(rawQuery string) error {
+	if strings.ContainsRune(rawQuery, '#') {
+		return errors.New("invalid request query")
+	}
+	for i := 0; i < len(rawQuery); i++ {
+		if rawQuery[i] < 0x20 || rawQuery[i] == 0x7f {
+			return errors.New("invalid request query")
+		}
+	}
+	return nil
+}
 func (u *SecretURL) NewRequest(ctx context.Context, method, relPath, rawQuery string, body io.Reader) (*http.Request, error) {
-	req, err := http.NewRequestWithContext(ctx, method, u.base+"/"+strings.TrimPrefix(relPath, "/")+map[bool]string{true: "?" + rawQuery}[rawQuery != ""], body)
+	if u == nil {
+		return nil, errors.New("nil SecretURL")
+	}
+	if err := validateRelPath(relPath); err != nil {
+		return nil, u.ScrubError(err)
+	}
+	if err := validateRawQuery(rawQuery); err != nil {
+		return nil, u.ScrubError(err)
+	}
+	baseURL := u.parsed
+	if baseURL.Scheme == "" {
+		parsed, err := url.Parse(u.base)
+		if err != nil {
+			return nil, u.ScrubError(err)
+		}
+		baseURL = *parsed
+	}
+	targetURL := baseURL
+	targetURL.Path = strings.TrimRight(baseURL.Path, "/") + "/" + strings.TrimPrefix(relPath, "/")
+	targetURL.RawPath = ""
+	targetURL.RawQuery = rawQuery
+	targetURL.Fragment = ""
+	req, err := http.NewRequestWithContext(ctx, method, targetURL.String(), body)
 	if err == nil {
 		req.Header.Set("User-Agent", UserAgent)
 	}

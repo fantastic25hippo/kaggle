@@ -3,12 +3,16 @@ package proxy
 import (
 	"bytes"
 	"cmp"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"mime"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -20,9 +24,13 @@ const (
 	DefaultUpstreamTimeout          = 5 * time.Minute
 	MaxBodyBytes                    = 16 << 20
 
-	UpstreamUnavailableJSON = `{"error":{"code":"upstream_unavailable","message":"Upstream engine unavailable"}}`
-	RequestTooLargeJSON     = `{"error":{"code":"request_too_large","message":"Request body exceeds 16 MiB limit"}}`
-	ResponseTooLargeJSON    = `{"error":{"code":"upstream_response_too_large","message":"Upstream response body exceeds 16 MiB limit"}}`
+	UpstreamUnavailableJSON  = `{"error":{"code":"upstream_unavailable","message":"Upstream engine unavailable. Run 'kgrun status' to inspect or restart with 'kgrun up'."}}`
+	RequestTooLargeJSON      = `{"error":{"code":"request_too_large","message":"Request body exceeds 16 MiB limit"}}`
+	ResponseTooLargeJSON     = `{"error":{"code":"upstream_response_too_large","message":"Upstream response body exceeds 16 MiB limit"}}`
+	ForbiddenHostJSON        = `{"error":{"code":"forbidden_host","message":"Host header must be a loopback address"}}`
+	ForbiddenOriginJSON      = `{"error":{"code":"forbidden_origin","message":"Cross-origin browser requests are not allowed"}}`
+	UnsupportedMediaTypeJSON = `{"error":{"code":"unsupported_media_type","message":"Content-Type must be application/json"}}`
+	UnauthorizedJSON         = `{"error":{"code":"unauthorized","message":"Missing or invalid bearer token"}}`
 )
 
 var errUpstreamTooLarge = errors.New("upstream response exceeds 16 MiB limit")
@@ -36,6 +44,7 @@ type Config struct {
 	Logger                   *slog.Logger
 	ServedModelID            string
 	ModelAliasMap            map[string]string
+	BearerToken              string
 }
 
 type Handler struct {
@@ -46,6 +55,7 @@ type Handler struct {
 	log           *slog.Logger
 	servedModelID string
 	aliasMap      map[string]string
+	bearerToken   string
 }
 
 func New(cfg Config) (*Handler, error) {
@@ -62,7 +72,75 @@ func New(cfg Config) (*Handler, error) {
 		log:           cmp.Or(cfg.Logger, slog.Default()),
 		servedModelID: cfg.ServedModelID,
 		aliasMap:      cfg.ModelAliasMap,
+		bearerToken:   cfg.BearerToken,
 	}, nil
+}
+
+func isLoopbackHost(hostport string) bool {
+	if hostport == "" {
+		return false
+	}
+	host := hostport
+	if h, _, err := net.SplitHostPort(hostport); err == nil {
+		host = h
+	} else if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
+	}
+	switch strings.ToLower(host) {
+	case "127.0.0.1", "localhost", "::1":
+		return true
+	default:
+		return false
+	}
+}
+
+func isAllowedOrigin(origins []string) bool {
+	for _, raw := range origins {
+		u, err := url.Parse(raw)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+			return false
+		}
+		if u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+			return false
+		}
+		if !isLoopbackHost(u.Host) {
+			return false
+		}
+	}
+	return true
+}
+
+func isAllowedFetchSite(values []string) bool {
+	for _, raw := range values {
+		switch strings.ToLower(strings.TrimSpace(raw)) {
+		case "same-origin", "none":
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func requiresJSONContentType(method string) bool {
+	switch method {
+	case http.MethodPost, http.MethodPut, http.MethodPatch:
+		return true
+	default:
+		return false
+	}
+}
+
+func hasJSONContentType(ct string) bool {
+	mediaType, _, err := mime.ParseMediaType(ct)
+	return err == nil && mediaType == "application/json"
+}
+
+func isValidBearerAuth(authHeader, expected string) bool {
+	scheme, token, ok := strings.Cut(authHeader, " ")
+	if !ok || !strings.EqualFold(scheme, "Bearer") {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(token), []byte(expected)) == 1
 }
 
 func writeJSON(w http.ResponseWriter, code int, body string) {
@@ -71,19 +149,24 @@ func writeJSON(w http.ResponseWriter, code int, body string) {
 	_, _ = io.WriteString(w, body)
 }
 
-func (h *Handler) rewriteModel(path string, body []byte) []byte {
+func (h *Handler) rewriteRequest(method, path string, body []byte) ([]byte, bool) {
 	if path != "/v1/chat/completions" && path != "/v1/completions" {
-		return body
+		return body, false
 	}
-	var p map[string]any
+	var p map[string]json.RawMessage
 	if json.Unmarshal(body, &p) != nil || p == nil {
-		return body
+		return body, false
 	}
 	changed := false
 	if _, ok := p["cache_prompt"]; !ok {
-		p["cache_prompt"], changed = true, true
+		p["cache_prompt"], changed = json.RawMessage("true"), true
 	}
-	rawModel, _ := p["model"].(string)
+	var rawModel string
+	if raw, ok := p["model"]; ok {
+		if err := json.Unmarshal(raw, &rawModel); err != nil {
+			rawModel = ""
+		}
+	}
 	target := ""
 	if rawModel != "" && len(h.aliasMap) > 0 {
 		target = h.aliasMap[rawModel]
@@ -92,16 +175,30 @@ func (h *Handler) rewriteModel(path string, body []byte) []byte {
 		target = h.servedModelID
 	}
 	if target != "" && target != rawModel {
-		p["model"], changed = target, true
+		if encoded, err := json.Marshal(target); err == nil {
+			p["model"], changed = encoded, true
+		}
+	}
+	stream := false
+	if method == http.MethodPost && path == "/v1/chat/completions" {
+		if raw, ok := p["stream"]; ok {
+			var isStream bool
+			if json.Unmarshal(raw, &isStream) == nil && isStream {
+				stream = true
+				p["stream"] = json.RawMessage("false")
+				delete(p, "stream_options")
+				changed = true
+			}
+		}
 	}
 	if !changed {
-		return body
+		return body, stream
 	}
 	out, err := json.Marshal(p)
 	if err != nil {
-		return body
+		return body, stream
 	}
-	return out
+	return out, stream
 }
 
 func (h *Handler) doUpstream(r *http.Request, body []byte) (st int, ct string, data []byte, exp bool, dur time.Duration, err error) {
@@ -146,13 +243,32 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}()
+	if !isLoopbackHost(r.Host) {
+		writeJSON(w, http.StatusForbidden, ForbiddenHostJSON)
+		return
+	}
+	if !isAllowedOrigin(r.Header.Values("Origin")) || !isAllowedFetchSite(r.Header.Values("Sec-Fetch-Site")) {
+		writeJSON(w, http.StatusForbidden, ForbiddenOriginJSON)
+		return
+	}
+	if !isAllowedProxyPath(r) {
+		writeJSON(w, http.StatusNotFound, `{"error":{"code":"not_found","message":"route not allowed"}}`)
+		return
+	}
+	if h.bearerToken != "" && strings.HasPrefix(r.URL.Path, "/v1/") {
+		if !isValidBearerAuth(r.Header.Get("Authorization"), h.bearerToken) {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="kgrun"`)
+			writeJSON(w, http.StatusUnauthorized, UnauthorizedJSON)
+			return
+		}
+	}
+	if strings.HasPrefix(r.URL.Path, "/v1/") && requiresJSONContentType(r.Method) && !hasJSONContentType(r.Header.Get("Content-Type")) {
+		writeJSON(w, http.StatusUnsupportedMediaType, UnsupportedMediaTypeJSON)
+		return
+	}
 	if h.act != nil {
 		h.act()
 		defer h.act()
-	}
-	if strings.Contains(r.URL.Path, "..") || strings.Contains(strings.ToLower(r.URL.RawPath), "%2e%2e") || (r.URL.Path != "/health" && !strings.HasPrefix(r.URL.Path, "/v1/")) {
-		writeJSON(w, http.StatusNotFound, `{"error":{"code":"not_found","message":"route not allowed"}}`)
-		return
 	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, MaxBodyBytes)
@@ -166,14 +282,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, `{"error":{"code":"bad_request","message":"failed to read request body"}}`)
 		return
 	}
-	body = h.rewriteModel(r.URL.Path, body)
-
-	var p map[string]any
-	if r.Method == http.MethodPost && r.URL.Path == "/v1/chat/completions" && json.Unmarshal(body, &p) == nil && p["stream"] == true {
-		p["stream"] = false
-		delete(p, "stream_options")
-		rw, _ := json.Marshal(p)
-		h.serveSSE(w, r, rw, &wrote)
+	body, stream := h.rewriteRequest(r.Method, r.URL.Path, body)
+	if stream {
+		h.serveSSE(w, r, body, &wrote)
 		return
 	}
 
