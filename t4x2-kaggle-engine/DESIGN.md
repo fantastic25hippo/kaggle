@@ -1,6 +1,6 @@
 # `T4x2-kaggle-engine` v1 Design Lock
 
-Single source of truth: `configs/hardware/t4x2.json` (CMake-generated `t4x2_hardware_config.hpp`, Go `SafetyCeilingMiB()`, and `kgrun qualify` (`internal/qualify/`)). Quantitative claims carry Rule-4 labels (**MEASURED**, **DOCUMENTED**, **DERIVED**, **ESTIMATE**, **GAP**). Target workload example: NemoChonk-Nano-95B-A7B-IQ2_S (`DOCUMENTED`, `KAGGLE_DISCOVERY_LOG.md`); engine core is model-agnostic with zero model IDs in C++/Go/rules/configs.
+Single source of truth: `configs/hardware/t4x2.json` (Go `SafetyCeilingMiB()` and `kgrun qualify` (`internal/qualify/`)). Quantitative claims carry Rule-4 labels (**MEASURED**, **DOCUMENTED**, **DERIVED**, **ESTIMATE**, **GAP**). Target workload example: NemoChonk-Nano-95B-A7B-IQ2_S (`DOCUMENTED`, `KAGGLE_DISCOVERY_LOG.md`); engine core is model-agnostic with zero model IDs in C++/Go/rules/configs.
 
 ## 1. Architecture: `Option (B-inside-llamacpp)` (`t4x2_tp_moe_cache`)
 
@@ -43,4 +43,4 @@ Spillable-set invariant: cold pool is routed experts only; trunk, shared/latent/
 
 ## 4. Gates & Guardrails
 
-`tests/doc_lint_test.go` (`TestDesignDocLint`/`TestDesignDocNoDeadRefs`) enforces byte cap `<= 8,192 B`, Rule-4 labels, zero ephemeral `/tmp/<path>` citations, zero stale phrases, zero dead deleted-script references, and exact `t4x2.json` / generated-header numeric parity. `tests/engine_hygiene_test.go` (`TestNoLegacyPagingHooks`) pre-lands the Phase 3 deletion guard for legacy `v0` hooks. Oracles live in `t4x2-kaggle-engine/oracles/*.json`; parity/teardown gates bind to `configs/hardware/t4x2.json`.
+`tests/doc_lint_test.go` (`TestDesignDocLint`/`TestDesignDocNoDeadRefs`) enforces byte cap `<= 8,192 B`, Rule-4 labels, zero ephemeral `/tmp/<path>` citations, zero stale phrases, zero dead deleted-script references, and exact `t4x2.json` numeric parity. `tests/engine_hygiene_test.go` (`TestNoLegacyPagingHooks`) pre-lands the Phase 3 deletion guard for legacy `v0` hooks. Oracles live in `t4x2-kaggle-engine/oracles/*.json`; parity/teardown gates bind to `configs/hardware/t4x2.json`.

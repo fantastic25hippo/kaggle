@@ -177,14 +177,13 @@ func RunE2E(ctx context.Context, o E2EOptions, vm QualifyVMRunner) (map[string]a
 	candCap := CandidateCapMiB(o)
 	modelsDir := filepath.Join(o.ConfigsDir, "models")
 	physics := LoadModelPhysics(o.ActiveBytesGBPerToken, o.FlopsPerToken, o.Model, oracle.Data, modelsDir)
-	var launchA, launchB *Launch
-	if o.T4X2Engine != "" {
-		if launchA, err = ResolveLaunch(o, oracle, obsDir, 0); err != nil {
-			return nil, 2, err
-		}
-		if launchB, err = ResolveLaunch(o, oracle, obsDir, candCap); err != nil {
-			return nil, 2, err
-		}
+	launchA, err := ResolveLaunch(o, oracle, obsDir, 0)
+	if err != nil {
+		return nil, 2, err
+	}
+	launchB, err := ResolveLaunch(o, oracle, obsDir, candCap)
+	if err != nil {
+		return nil, 2, err
 	}
 	p2pMatrix := false
 	var arCount any

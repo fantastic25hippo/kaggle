@@ -243,19 +243,17 @@ func TestNoLegacyPagingHooks(t *testing.T) {
 		t.Fatalf("expected non-comment cudaLaunchHostFunc to fail, got matches=%v", matches)
 	}
 
-	// Real targets: walk src/ recursively (not one hardcoded file) plus
-	// the hooks patch. Other patches legitimately contain these tokens in
-	// added v1 lines (posix_fadvise cold-pool in tp_moe_cache,
+	// Real targets: scan the hooks patch. Other patches legitimately contain
+	// these tokens in added v1 lines (posix_fadvise cold-pool in tp_moe_cache,
 	// cudaLaunchHostFunc in traps), so they are covered by the qualifier
 	// walk below, not the legacy/hostfunc scans.
 	defaults := []string{
-		filepath.Join(eng, "src"),
 		filepath.Join(eng, "patches", "ggml_t4x2_hooks.patch"),
 	}
-	if matches, checked := checkNoLegacyPagingHooks(defaults); len(matches) > 0 || checked < 2 {
+	if matches, checked := checkNoLegacyPagingHooks(defaults); len(matches) > 0 || checked < 1 {
 		t.Fatalf("real targets: expected PASS, got matches=%v checked=%d", matches, checked)
 	}
-	if matches, checked := checkNoCudaLaunchHostFunc(defaults); len(matches) > 0 || checked < 2 {
+	if matches, checked := checkNoCudaLaunchHostFunc(defaults); len(matches) > 0 || checked < 1 {
 		t.Fatalf("real targets cudaLaunchHostFunc: expected PASS, got matches=%v checked=%d", matches, checked)
 	}
 }
@@ -284,10 +282,9 @@ func TestEngineCudaTypoAndHealthProbeHygiene(t *testing.T) {
 	}
 
 	cudaTargets := []string{
-		filepath.Join(eng, "src"),
 		filepath.Join(eng, "patches"),
 	}
-	if matches, checked := checkNoBareForceinline(cudaTargets); len(matches) > 0 || checked < 2 {
+	if matches, checked := checkNoBareForceinline(cudaTargets); len(matches) > 0 || checked < 3 {
 		t.Fatalf("real CUDA targets __forceinline: expected PASS, got matches=%v checked=%d", matches, checked)
 	}
 

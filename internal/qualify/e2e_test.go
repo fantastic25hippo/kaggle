@@ -61,97 +61,145 @@ func TestInterleavedOrderAndBenchPhaseMetrics(t *testing.T) {
 	}
 }
 
-// fakeEngine writes a python --plan-only stub mirroring the python
-// test fixture (memory_plan event in <obs>/obs.jsonl).
-func fakeEngine(t *testing.T, split string, p2p bool) string {
+func launchOpts(t *testing.T, p2p string) qualify.E2EOptions {
 	t.Helper()
-	script := filepath.Join(t.TempDir(), "t4x2-engine")
-	body := "#!/usr/bin/env python3\n" +
-		"import json, sys\n" +
-		"from pathlib import Path\n" +
-		"argv = sys.argv[1:]\n" +
-		"obs = Path(argv[argv.index('--obs-dir') + 1])\n" +
-		"obs.mkdir(parents=True, exist_ok=True)\n" +
-		"mem = {'event': 'memory_plan', 'launch_args': ['-m', 'model.gguf', '-sm', '" + split + "', " +
-		"'-ngl', '99', '-ts', '1,1', '--t4x2-tp-cache', '1'], " +
-		"'env': ['T4X2_TP_CACHE=1', 'T4X2_TP_CACHE_GUARD_MIB=13887', 'T4X2_RING_MIB=256', 'T4X2_OBS_MOE=1'], " +
-		"'split_mode': '" + split + "', " +
-		"'moe_cache_mib': 0, 'p2p_matrix': " + map[bool]string{true: "True", false: "False"}[p2p] + ", 'has_spill': False, 'spilled_routed_gib': 0.0, " +
-		"'t4x2_tp_cache': 1, 'vram_guard_mib': 13887, " +
-		"'pin_cap_mib': 0, 'capacity': {'ar_count': 40}}\n" +
-		"(obs / 'obs.jsonl').write_text(json.dumps(mem) + '\\n')\n"
-	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	return script
-}
-
-func launchOpts(engine string) qualify.E2EOptions {
 	o := qualify.DefaultE2EOptions()
-	o.T4X2Engine = engine
+	o.ConfigsDir = filepath.Join(qualifyRepoRoot(t), "configs")
 	o.RingMiB = 256
+	o.P2P = p2p
 	return o
 }
 
 func launchOracle() qualify.Oracle {
 	return qualify.Oracle{Path: "oracle.json", Data: map[string]any{
-		"model_filename": "model.gguf", "architecture": "nemochonk",
+		"model_filename": "model.gguf", "architecture": "nemochonk", "ar_count": 40,
 	}}
 }
 
-func TestResolveLaunchRequiresPlanOnlyEngine(t *testing.T) {
-	// Fallback launch deleted: no --t4x2-engine => fail-closed.
-	if _, err := qualify.ResolveLaunch(launchOpts(""), launchOracle(), t.TempDir(), 0); err == nil {
-		t.Fatal("expected fail-closed without engine")
+func TestResolveLaunchGoPlannerMatrix(t *testing.T) {
+	obsDir := t.TempDir()
+	cases := []struct {
+		name         string
+		p2pMode      string
+		capMiB       int
+		modelPath    string
+		wantModelRef string
+		wantP2P      bool
+		wantGuard    int
+		wantCapEnv   string
+	}{
+		{
+			name: "full_regime_a", p2pMode: "on", capMiB: 0,
+			modelPath: "/tmp/m.gguf", wantModelRef: "/tmp/m.gguf",
+			wantP2P: true, wantGuard: 13887, wantCapEnv: "",
+		},
+		{
+			name: "full_regime_c_off", p2pMode: "off", capMiB: 0,
+			modelPath: "", wantModelRef: "model.gguf",
+			wantP2P: false, wantGuard: 13887, wantCapEnv: "",
+		},
+		{
+			name: "full_regime_c_auto", p2pMode: "auto", capMiB: 0,
+			modelPath: "", wantModelRef: "model.gguf",
+			wantP2P: false, wantGuard: 13887, wantCapEnv: "",
+		},
+		{
+			name: "cap20_regime_a", p2pMode: "on", capMiB: 20000,
+			modelPath: "/tmp/m.gguf", wantModelRef: "/tmp/m.gguf",
+			wantP2P: true, wantGuard: 9600, wantCapEnv: "20000",
+		},
+		{
+			name: "cap20_regime_c", p2pMode: "off", capMiB: 20000,
+			modelPath: "", wantModelRef: "model.gguf",
+			wantP2P: false, wantGuard: 9600, wantCapEnv: "20000",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			o := launchOpts(t, tc.p2pMode)
+			o.ModelPath = tc.modelPath
+			launch, err := qualify.ResolveLaunch(o, launchOracle(), obsDir, tc.capMiB)
+			if err != nil {
+				t.Fatalf("ResolveLaunch: %v", err)
+			}
+			if launch.Source != "go-planner" {
+				t.Fatalf("source=%q, want go-planner", launch.Source)
+			}
+			if launch.SplitMode != "tensor" {
+				t.Fatalf("split_mode=%q, want tensor", launch.SplitMode)
+			}
+			if launch.P2P != tc.wantP2P {
+				t.Fatalf("p2p=%v, want %v", launch.P2P, tc.wantP2P)
+			}
+			if launch.VRAMGuardMiB != tc.wantGuard {
+				t.Fatalf("vram_guard_mib=%d, want %d", launch.VRAMGuardMiB, tc.wantGuard)
+			}
+			wantArgs := []string{
+				"-m", tc.wantModelRef, "-sm", "tensor", "-ngl", "99", "-ts", "1,1",
+				"--t4x2-tp-cache", "1", "-ot", `token_embd\.weight=CPU`,
+				"-t", "4", "-fa", "on", "-ctk", "f16", "-ctv", "f16",
+				"-ub", "1024", "-b", "2048", "-lv", "4",
+			}
+			if strings.Join(launch.LaunchArgs, "\x00") != strings.Join(wantArgs, "\x00") {
+				t.Fatalf("launch_args=%v, want %v", launch.LaunchArgs, wantArgs)
+			}
+			wantEnv := map[string]string{
+				"T4X2_OBS_DIR":            obsDir,
+				"T4X2_OBS_LEVEL":          "step",
+				"T4X2_TP_CACHE":           "1",
+				"T4X2_TP_CACHE_GUARD_MIB": map[int]string{13887: "13887", 9600: "9600"}[tc.wantGuard],
+				"T4X2_RING_MIB":           "256",
+				"T4X2_OBS_MOE":            "1",
+			}
+			if tc.wantCapEnv != "" {
+				wantEnv["T4X2_VRAM_CAP_MIB"] = tc.wantCapEnv
+			}
+			if tc.wantP2P {
+				wantEnv["NCCL_P2P_LEVEL"] = "SYS"
+				wantEnv["NCCL_SHM_DISABLE"] = "1"
+			}
+			if len(launch.Env) != len(wantEnv) {
+				t.Fatalf("env=%v, want %v", launch.Env, wantEnv)
+			}
+			for k, v := range wantEnv {
+				if launch.Env[k] != v {
+					t.Fatalf("env[%q]=%q, want %q (full env=%v)", k, launch.Env[k], v, launch.Env)
+				}
+			}
+			if _, present := launch.Env["GGML_CUDA_DISABLE_GRAPHS"]; present {
+				t.Fatal("GGML_CUDA_DISABLE_GRAPHS must be unset in plan env")
+			}
+			if launch.Capacity["ar_count"] != 40 {
+				t.Fatalf("capacity.ar_count=%v, want 40", launch.Capacity["ar_count"])
+			}
+		})
 	}
 }
 
-func TestResolveLaunchUsesPlanOnlyVerbatim(t *testing.T) {
-	eng := fakeEngine(t, "tensor", true)
-	o := launchOpts(eng)
-	o.ModelPath = "/tmp/m.gguf"
-	launch, err := qualify.ResolveLaunch(o, launchOracle(), t.TempDir(), 0)
-	if err != nil {
-		t.Fatalf("ResolveLaunch: %v", err)
+func TestResolveLaunchFailClosed(t *testing.T) {
+	obsDir := t.TempDir()
+	// Invalid cap-vram-mib fails closed.
+	o := launchOpts(t, "auto")
+	if _, err := qualify.ResolveLaunch(o, launchOracle(), obsDir, 1000); err == nil {
+		t.Fatal("expected fail-closed for invalid cap-vram-mib=1000")
 	}
-	if launch.Source != "t4x2-engine" || launch.Env["T4X2_TP_CACHE"] != "1" || launch.Env["T4X2_RING_MIB"] != "256" {
-		t.Fatalf("launch=%+v", launch)
+	// Ring below hardware minimum fails closed.
+	oLowRing := launchOpts(t, "auto")
+	oLowRing.RingMiB = 64
+	if _, err := qualify.ResolveLaunch(oLowRing, launchOracle(), obsDir, 0); err == nil {
+		t.Fatal("expected fail-closed for ring_mib < 128")
 	}
-	if launch.LaunchArgs[0] != "-m" || launch.LaunchArgs[1] != "/tmp/m.gguf" {
-		t.Fatalf("launch_args=%v", launch.LaunchArgs)
+	// Invalid p2p mode fails closed.
+	oBadP2P := launchOpts(t, "bogus")
+	if _, err := qualify.ResolveLaunch(oBadP2P, launchOracle(), obsDir, 0); err == nil {
+		t.Fatal("expected fail-closed for invalid p2p mode")
 	}
-	if !launch.P2P || launch.SplitMode != "tensor" {
-		t.Fatalf("p2p=%v split=%v", launch.P2P, launch.SplitMode)
-	}
-}
-
-func TestResolveLaunchRegimeCStaysTensor(t *testing.T) {
-	eng := fakeEngine(t, "tensor", false)
-	launch, err := qualify.ResolveLaunch(launchOpts(eng), launchOracle(), t.TempDir(), 0)
-	if err != nil {
-		t.Fatalf("ResolveLaunch: %v", err)
-	}
-	if launch.P2P {
-		t.Fatal("regime C p2p must be false")
-	}
-	if launch.SplitMode != "tensor" {
-		t.Fatalf("split=%v", launch.SplitMode)
-	}
-	found := false
-	for i := 0; i+1 < len(launch.LaunchArgs); i++ {
-		if launch.LaunchArgs[i] == "-sm" && launch.LaunchArgs[i+1] == "tensor" {
-			found = true
-		}
-	}
-	if !found {
-		t.Fatalf("launch_args=%v must contain -sm tensor", launch.LaunchArgs)
-	}
-}
-
-func TestResolveLaunchTP1LayerPlanFailsClosed(t *testing.T) {
-	eng := fakeEngine(t, "layer", true)
-	if _, err := qualify.ResolveLaunch(launchOpts(eng), launchOracle(), t.TempDir(), 0); err == nil {
-		t.Fatal("expected fail-closed for tp-cache 1 + -sm layer plan")
+	// Missing explicit hardware config fails closed.
+	oMissingHW := launchOpts(t, "auto")
+	oMissingHW.HardwareConfig = filepath.Join(obsDir, "nonexistent.json")
+	if _, err := qualify.ResolveLaunch(oMissingHW, launchOracle(), obsDir, 0); err == nil {
+		t.Fatal("expected fail-closed for missing hardware config")
 	}
 }
 

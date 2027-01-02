@@ -20,7 +20,7 @@ const qualifyUsage = "usage: kgrun qualify [--profile phase2|phase3] [--dry-run]
 type qualifyFlags struct {
 	profile, model, mode, out, obsDir, oracle, oracleDir, hwCfg *string
 	ringMiB, repeats, capVRAM                                   *int
-	vmBin, configsDir, engine, backend, dumpLayer, dumpLayerRef *string
+	vmBin, configsDir, backend, dumpLayer, dumpLayerRef         *string
 	dryRun, asJSON                                              *bool
 }
 
@@ -41,7 +41,6 @@ func buildQualifyFlagSet() (*flag.FlagSet, qualifyFlags) {
 		capVRAM:      fs.Int("cap-vram-mib", 0, "candidate cap VRAM MiB (0 with --mode cap selects 20000)"),
 		vmBin:        fs.String("vm-bin", "", "staged kgrun-vm path for qualify-vm (default: $KGRUN_VM_BIN or PATH)"),
 		configsDir:   fs.String("configs-dir", "", "path to configs directory (default $KGRUN_CONFIGS_DIR or discovered configs)"),
-		engine:       fs.String("t4x2-engine", "", "optional t4x2-engine binary for plan-only launch args"),
 		backend:      fs.String("backend", "", "path to patched candidate engine binary"),
 		dumpLayer:    fs.String("dump-layer", "", "candidate layer dump file/dir"),
 		dumpLayerRef: fs.String("dump-layer-ref", "", "reference layer dump file/dir for parity diff"),
@@ -90,7 +89,7 @@ func runQualifyWithFlags(f qualifyFlags) int {
 	profile, dryRun, model, mode := f.profile, f.dryRun, f.model, f.mode
 	out, obsDir, oracle, oracleDir, hwCfg := f.out, f.obsDir, f.oracle, f.oracleDir, f.hwCfg
 	ringMiB, repeats, capVRAM, vmBin, configsDir := f.ringMiB, f.repeats, f.capVRAM, f.vmBin, f.configsDir
-	engine, backend, dumpLayer, dumpLayerRef := f.engine, f.backend, f.dumpLayer, f.dumpLayerRef
+	backend, dumpLayer, dumpLayerRef := f.backend, f.dumpLayer, f.dumpLayerRef
 	if *profile != "phase2" && *profile != "phase3" {
 		return die(2, "invalid --profile (expected phase2|phase3)")
 	}
@@ -118,7 +117,6 @@ func runQualifyWithFlags(f qualifyFlags) int {
 	opts.CapVRAMMiB = *capVRAM
 	opts.VMBinPath = *vmBin
 	opts.ConfigsDir = resolvedConfigsDir
-	opts.T4X2Engine = *engine
 	opts.Backend = *backend
 	opts.DumpLayer = *dumpLayer
 	opts.DumpLayerRef = *dumpLayerRef
