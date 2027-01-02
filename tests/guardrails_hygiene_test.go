@@ -202,7 +202,7 @@ func TestRepoHygiene(t *testing.T) {
 		t.Fatalf("configs/engines/llamacpp-t4-b13710.json id=%v, want llamacpp-t4-b13710", engineCfg["id"])
 	}
 
-	// README.md <= 25 lines, 1:1 cmd/* & internal/* parity
+	// README.md <= 12 lines, 1:1 cmd/* & internal/* parity
 	// (local-link resolution and doc index live in TestAllMarkdownLocalLinksAndIndex).
 	readmeBytes, err := os.ReadFile(filepath.Join(root, "README.md"))
 	if err != nil {
@@ -210,8 +210,8 @@ func TestRepoHygiene(t *testing.T) {
 	}
 	readmeText := string(readmeBytes)
 	readmeLines := strings.Count(strings.TrimRight(readmeText, "\n"), "\n") + 1
-	if readmeLines > 25 {
-		t.Fatalf("README.md has %d lines (max 25)", readmeLines)
+	if readmeLines > 12 {
+		t.Fatalf("README.md has %d lines (max 12)", readmeLines)
 	}
 
 	diskDirs := map[string]bool{}
