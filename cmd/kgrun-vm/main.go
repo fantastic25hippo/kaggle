@@ -21,8 +21,8 @@ subcommands:
                           RLIMIT_MEMLOCK + input read benchmarks as JSON (fail-open)
   bench-suite [--config path] [--base-url url]
                           cold/warm/tool/soak chat bench as JSON (config JSON on stdin by default)
-  qualify-vm [--config path] [--base-url url]
-                          /completion parity probe or dual-backend lifecycle as JSON
+  qualify-vm [--config path]
+                          dual-backend qualification fragment runner as JSON
   health-check <url> <pid>
                           exit 0 iff HTTP 200 + JSON content-type/body and pid alive
   version                 print version

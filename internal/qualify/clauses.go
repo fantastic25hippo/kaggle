@@ -10,10 +10,13 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/fantastic25hippo/kaggle/internal/config"
+	"github.com/fantastic25hippo/kaggle/internal/vmutil"
 )
 
-// Ports of verify_e2e.py: load_hardware_config, throughput_bars and the
-// 9-clause evaluate_receipt_ok predicate (fail-closed, exact semantics).
+// Hardware config loading, throughput bars, and the 9-clause
+// EvaluateReceiptOK predicate (fail-closed, exact semantics).
 
 const (
 	FullMaxAbsLogP = 0.02
@@ -23,7 +26,7 @@ const (
 var PhaseProfiles = []string{"phase2", "phase3"}
 
 // DefaultHardwareConfigPath finds configs/hardware/t4x2.json by walking up
-// from the working directory (mirrors verify_e2e.DEFAULT_HW_CONFIG).
+// from the working directory.
 func DefaultHardwareConfigPath() (string, error) {
 	dir, err := os.Getwd()
 	if err != nil {
@@ -42,9 +45,31 @@ func DefaultHardwareConfigPath() (string, error) {
 	}
 }
 
-// LoadHardwareConfig mirrors load_hardware_config: derives
-// safety_ceiling_mib = vram_per_gpu_mib - vram_safety_headroom_mib when the
-// ceiling is absent and both inputs are numeric.
+// LoadHardware loads a typed config.Hardware from path (defaulting to
+// configs/hardware/t4x2.json when path is empty).
+func LoadHardware(path string) (config.Hardware, error) {
+	p := path
+	if p == "" {
+		var err error
+		p, err = DefaultHardwareConfigPath()
+		if err != nil {
+			return config.Hardware{}, err
+		}
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return config.Hardware{}, fmt.Errorf("cannot read hardware config %s: %w", p, err)
+	}
+	var hw config.Hardware
+	if err := json.Unmarshal(raw, &hw); err != nil {
+		return config.Hardware{}, fmt.Errorf("cannot read hardware config %s: %w", p, err)
+	}
+	return hw, nil
+}
+
+// LoadHardwareConfig loads the hardware config as a map (for legacy predicate
+// callers), deriving safety_ceiling_mib = vram_per_gpu_mib - vram_safety_headroom_mib
+// via config.Hardware when safety_ceiling_mib is absent.
 func LoadHardwareConfig(path string) (map[string]any, error) {
 	p := path
 	if p == "" {
@@ -72,45 +97,31 @@ func LoadHardwareConfig(path string) (map[string]any, error) {
 	for k, v := range m {
 		out[k] = v
 	}
-	if _, ok := out["safety_ceiling_mib"]; !ok {
-		per := Fnum(out["vram_per_gpu_mib"])
-		head := Fnum(out["vram_safety_headroom_mib"])
-		if per != nil && head != nil {
-			out["safety_ceiling_mib"] = *per - *head
+	if _, hasCeiling := out["safety_ceiling_mib"]; !hasCeiling {
+		var hw config.Hardware
+		if err := json.Unmarshal(raw, &hw); err == nil && hw.VRAMPerGPUMiB > 0 && hw.VRAMSafetyHeadroomMiB >= 0 {
+			if _, hasPer := out["vram_per_gpu_mib"]; hasPer {
+				if _, hasHead := out["vram_safety_headroom_mib"]; hasHead {
+					out["safety_ceiling_mib"] = float64(hw.SafetyCeilingMiB())
+				}
+			}
+		} else {
+			per := Fnum(out["vram_per_gpu_mib"])
+			head := Fnum(out["vram_safety_headroom_mib"])
+			if per != nil && head != nil {
+				out["safety_ceiling_mib"] = *per - *head
+			}
 		}
 	}
 	return out, nil
 }
 
-// Fnum mirrors _fnum: bools are excluded, only finite numbers qualify.
+// Fnum parses finite JSON/Go numeric values via vmutil.Fnum (bools excluded).
 func Fnum(v any) *float64 {
-	switch x := v.(type) {
-	case json.Number:
-		f, err := x.Float64()
-		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
-			return nil
-		}
-		return &f
-	case float64:
-		if math.IsNaN(x) || math.IsInf(x, 0) {
-			return nil
-		}
-		return &x
-	case float32:
-		f := float64(x)
-		if math.IsNaN(f) || math.IsInf(f, 0) {
-			return nil
-		}
-		return &f
-	case int:
-		f := float64(x)
-		return &f
-	case int64:
-		f := float64(x)
-		return &f
-	}
-	return nil
+	return vmutil.Fnum(v)
 }
+
+func isFinite(f float64) bool { return !math.IsNaN(f) && !math.IsInf(f, 0) }
 
 func fnumEq(v any, want float64) bool {
 	f := Fnum(v)
@@ -118,6 +129,56 @@ func fnumEq(v any, want float64) bool {
 }
 
 func isNum(v any) bool { return Fnum(v) != nil }
+
+func isNonEmpty(v any) bool {
+	switch x := v.(type) {
+	case nil:
+		return false
+	case bool:
+		return x
+	case string:
+		return x != ""
+	case []any:
+		return len(x) > 0
+	case map[string]any:
+		return len(x) > 0
+	default:
+		if f := Fnum(v); f != nil {
+			return *f != 0
+		}
+		return true
+	}
+}
+
+func asBool(v any) bool {
+	switch x := v.(type) {
+	case nil:
+		return false
+	case bool:
+		return x
+	case string:
+		return x != ""
+	default:
+		if f := Fnum(v); f != nil {
+			return *f != 0
+		}
+		return false
+	}
+}
+
+func tokensEqual(a, b any) bool {
+	if fa, fb := Fnum(a), Fnum(b); fa != nil && fb != nil {
+		return *fa == *fb
+	}
+	return a == b
+}
+
+func fmtVal(v any) string {
+	if v == nil {
+		return "<nil>"
+	}
+	return fmt.Sprintf("%v", v)
+}
 
 func deepGet(m any, path ...string) any {
 	cur := m
@@ -135,7 +196,7 @@ func deepGet(m any, path ...string) any {
 	return cur
 }
 
-// pick mirrors _pick: first path whose deep-get value is not None.
+// pick returns the first path whose deep-get value is non-nil.
 func pick(rec map[string]any, paths ...[]string) any {
 	for _, p := range paths {
 		if v := deepGet(rec, p...); v != nil {
@@ -145,10 +206,10 @@ func pick(rec map[string]any, paths ...[]string) any {
 	return nil
 }
 
-// orPick mirrors Python `a or b or ...` chains.
+// orPick returns the first non-empty value in vals.
 func orPick(vals ...any) any {
 	for _, v := range vals {
-		if pyTruthy(v) {
+		if isNonEmpty(v) {
 			return v
 		}
 	}
@@ -169,10 +230,21 @@ func asList(v any) []any {
 	return nil
 }
 
-// gpuList mirrors _gpu_list: list of all-numeric, or dict keyed by
-// int-parsable keys sorted numerically; otherwise nil.
+// gpuList extracts a per-GPU float64 slice from a numeric list or int-keyed map.
 func gpuList(v any) []float64 {
 	switch x := v.(type) {
+	case []float64:
+		if len(x) == 0 {
+			return nil
+		}
+		out := make([]float64, len(x))
+		for i, f := range x {
+			if !isFinite(f) {
+				return nil
+			}
+			out[i] = f
+		}
+		return out
 	case []any:
 		if len(x) == 0 {
 			return nil
@@ -216,7 +288,7 @@ func gpuList(v any) []float64 {
 	return nil
 }
 
-// ThroughputBars mirrors throughput_bars (Regime C / p2p matrix bars).
+// ThroughputBars holds the Regime C / p2p matrix throughput bars.
 type ThroughputBars struct {
 	DecodeTokS float64  `json:"decode_tok_s"`
 	PP256TokS  *float64 `json:"pp256_tok_s"`
@@ -227,13 +299,13 @@ func fptr(f float64) *float64 { return &f }
 
 func ThroughputBarsFor(phaseProfile string, p2pMatrix any, arCount *int64, mode string) (ThroughputBars, error) {
 	if phaseProfile != "phase2" && phaseProfile != "phase3" {
-		return ThroughputBars{}, fmt.Errorf("phase_profile must be one of ('phase2', 'phase3'), got %s", pyRepr(phaseProfile))
+		return ThroughputBars{}, fmt.Errorf("phase_profile must be one of ('phase2', 'phase3'), got %q", phaseProfile)
 	}
 	if mode != "full" && mode != "cap" {
-		return ThroughputBars{}, fmt.Errorf("mode must be 'full' or 'cap', got %s", pyRepr(mode))
+		return ThroughputBars{}, fmt.Errorf("mode must be 'full' or 'cap', got %q", mode)
 	}
 	phase3 := phaseProfile == "phase3"
-	if pyTruthy(p2pMatrix) {
+	if asBool(p2pMatrix) {
 		b := ThroughputBars{PP1024TokS: 650.0}
 		if mode == "full" {
 			b.DecodeTokS = 80.0
@@ -263,18 +335,31 @@ func ThroughputBarsFor(phaseProfile string, p2pMatrix any, arCount *int64, mode 
 	return b, nil
 }
 
-// Clause evaluation clause names, in Python insertion order.
+// ClauseNames lists the 9 qualification clauses in evaluation order.
 var ClauseNames = []string{
 	"clause1_parity", "clause2_zero_post_boot_io", "clause3_cgroup_safety",
 	"clause4_vram_ledger", "clause5_pinned_ceiling", "clause6_teardown",
 	"clause7_graph_sync", "clause8_counters", "clause9_throughput",
 }
 
-// EvaluateReceiptOK mirrors evaluate_receipt_ok: it mutates receipt with
-// clause_results / failure_reasons / ok and returns the same verdict.
+// EvaluateReceiptOK evaluates all 9 qualification clauses fail-closed, mutates
+// receipt with clause_results / failure_reasons / ok, and returns the verdict.
 func EvaluateReceiptOK(receipt map[string]any, hwCfg map[string]any, phaseProfile string) (bool, error) {
+	res, err := EvaluateReceipt(receipt, hwCfg, phaseProfile)
+	if err != nil {
+		return false, err
+	}
+	receipt["clause_results"] = res.ClauseResults
+	receipt["failure_reasons"] = res.FailureReasons
+	receipt["ok"] = res.OK
+	return res.OK, nil
+}
+
+// EvaluateReceipt evaluates all 9 qualification clauses fail-closed and returns
+// a typed ClauseEvalResult without mutating receipt.
+func EvaluateReceipt(receipt map[string]any, hwCfg map[string]any, phaseProfile string) (ClauseEvalResult, error) {
 	if phaseProfile != "phase2" && phaseProfile != "phase3" {
-		return false, fmt.Errorf("phase_profile must be one of ('phase2', 'phase3'), got %s", pyRepr(phaseProfile))
+		return ClauseEvalResult{}, fmt.Errorf("phase_profile must be one of ('phase2', 'phase3'), got %q", phaseProfile)
 	}
 	hw := hwCfg
 	if hw == nil {
@@ -284,9 +369,7 @@ func EvaluateReceiptOK(receipt map[string]any, hwCfg map[string]any, phaseProfil
 	if modeVal == nil {
 		modeVal = "full"
 	}
-	modeStr, _ := modeVal.(string)
 	isFull := modeVal == "full"
-	_ = modeStr
 	results := map[string]bool{}
 	var reasons []string
 	clause := func(name string, ok bool, reason string) {
@@ -305,7 +388,7 @@ func EvaluateReceiptOK(receipt map[string]any, hwCfg map[string]any, phaseProfil
 	postBytes := pick(receipt, []string{"gguf_post_boot_read_bytes"}, []string{"moe_telemetry", "gguf_post_boot_read_bytes"}, []string{"telemetry", "gguf_post_boot_read_bytes"}, []string{"gguf", "post_boot_read_bytes"})
 	rchar := pick(receipt, []string{"rchar_delta"}, []string{"gguf", "rchar_delta"}, []string{"telemetry", "rchar_delta"})
 	c2OK := fdClosed == true && fnumEq(postBytes, 0.0) && fnumEq(rchar, 0.0)
-	clause("clause2_zero_post_boot_io", c2OK, fmt.Sprintf("clause2 zero post-boot GGUF IO: gguf_fd_closed=%s gguf_post_boot_read_bytes=%s rchar_delta=%s (need True/0/0)", pyRepr(fdClosed), pyRepr(postBytes), pyRepr(rchar)))
+	clause("clause2_zero_post_boot_io", c2OK, fmt.Sprintf("clause2 zero post-boot GGUF IO: gguf_fd_closed=%v gguf_post_boot_read_bytes=%v rchar_delta=%v (need true/0/0)", fdClosed, postBytes, rchar))
 
 	// Clause 3: cgroup safety.
 	c3OK, c3Reason := clause3Cgroup(receipt, hw)
@@ -323,10 +406,10 @@ func EvaluateReceiptOK(receipt map[string]any, hwCfg map[string]any, phaseProfil
 	hardCap := Fnum(hw["pinned_hard_cap_mib"])
 	pinnedF := Fnum(pinned)
 	c5OK := pinnedF != nil && *pinnedF <= 512.0 && hardCap != nil && *pinnedF <= *hardCap
-	clause("clause5_pinned_ceiling", c5OK, fmt.Sprintf("clause5 pinned ceiling: pinned_mib=%s (need <=512 and <= pinned_hard_cap_mib=%s)", pyRepr(pinnedFVal(pinnedF)), pyRepr(hardCapVal(hardCap))))
+	clause("clause5_pinned_ceiling", c5OK, fmt.Sprintf("clause5 pinned ceiling: pinned_mib=%s (need <=512 and <= pinned_hard_cap_mib=%s)", fmtVal(pinnedFVal(pinnedF)), fmtVal(hardCapVal(hardCap))))
 
 	// Clause 6: teardown.
-	clause("clause6_teardown", clause6Teardown(receipt), fmt.Sprintf("clause6 teardown: teardown_vram_mib=%s (need [0, 0])", pyRepr(teardownVal(receipt))))
+	clause("clause6_teardown", clause6Teardown(receipt), fmt.Sprintf("clause6 teardown: teardown_vram_mib=%v (need [0, 0])", teardownVal(receipt)))
 
 	// Clause 7: graph & sync discipline.
 	c7OK, c7Reason := clause7GraphSync(receipt)
@@ -343,10 +426,11 @@ func EvaluateReceiptOK(receipt map[string]any, hwCfg map[string]any, phaseProfil
 	if reasons == nil {
 		reasons = []string{}
 	}
-	receipt["clause_results"] = results
-	receipt["failure_reasons"] = reasons
-	receipt["ok"] = len(reasons) == 0
-	return len(reasons) == 0, nil
+	return ClauseEvalResult{
+		OK:             len(reasons) == 0,
+		ClauseResults:  results,
+		FailureReasons: reasons,
+	}, nil
 }
 
 func pinnedFVal(f *float64) any {

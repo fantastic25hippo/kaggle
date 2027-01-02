@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/fantastic25hippo/kaggle/internal/vmutil"
 )
 
 const fakeFragBackendPy = `
@@ -100,9 +102,6 @@ func TestQualifyFragmentMode(t *testing.T) {
 	deps := fragTestDeps(t)
 	cfg := fragTestConfig()
 	cfg.ObsDir = t.TempDir()
-	if !cfg.isFragmentMode() {
-		t.Fatal("expected fragment mode detection")
-	}
 	frag, err := runQualifyFragment(context.Background(), cfg, deps)
 	if err != nil {
 		t.Fatalf("fragment: %v", err)
@@ -184,12 +183,7 @@ func TestQualifyFragmentMissingBinary(t *testing.T) {
 	}
 }
 
-func TestFragmentDetectionVsSingleShot(t *testing.T) {
-	// Single-shot config (slice-1 shape) is not fragment mode.
-	ss := qualifyConfig{BaseURL: "http://127.0.0.1:9", Prompt: "p", NPredict: 1}
-	if ss.isFragmentMode() {
-		t.Fatal("single-shot misdetected as fragment")
-	}
+func TestFragmentCLIMissingBinary(t *testing.T) {
 	// Fragment CLI with launches/prompts but no binary exits 1.
 	req := `{"model":"nemochonk","mode":"full","prompts":[{"prompt_text":"hi"}],"launch_a":{},"launch_b":{},"repeats":3}`
 	var out, errb strings.Builder
@@ -376,12 +370,12 @@ func TestVMParseMoeAndDumpLines(t *testing.T) {
 		`T4X2_OBS_MOE_TG {"global_hits":9}`,
 		`T4X2_LAYER_TAP {"layer":1,"values":[1.0]}`,
 	}, "\n")
-	moes := vmParseMoeLines(text)
+	moes := vmutil.ParseMoeLines(text)
 	if len(moes) != 3 || moes[0]["global_hits"] != float64(160) || moes[0]["exposed_h2d_ms"] != 1.25 ||
 		moes[1]["phase"] != "pp" || moes[2]["phase"] != "tg" {
 		t.Fatalf("moes=%v", moes)
 	}
-	dumps := vmParseDumpLines(text)
+	dumps := vmutil.ParseDumpLines(text)
 	if len(dumps) != 1 || dumps[0]["layer"] != float64(1) {
 		t.Fatalf("dumps=%v", dumps)
 	}

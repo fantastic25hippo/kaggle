@@ -162,27 +162,21 @@ func Run(ctx context.Context, deps RunDeps, opts RunOptions) (*VerifyResult, err
 		res.Boot = bootArt
 	}
 
-	// 2. Run direct localhost (127.0.0.1:8080) coding fixture over JWS.
+	// 2. Run direct localhost (127.0.0.1:8080) coding fixture over JWS via
+	// staged `kgrun-vm bench-suite`, which also samples per-GPU peak VRAM,
+	// reads post-bench dmon.log, and summarizes nsys CSVs on the VM.
+	nsysMode := strings.ToLower(strings.TrimSpace(opts.NsysMode))
+	collectNsys := nsysMode == "on" || nsysMode == "auto"
 	payload, _ := json.Marshal(map[string]any{
-		"cold_prompt": strings.Join(fx.DiffSegments, "\n\n"), "tool_cases": fx.ToolCases, "soak_turns": fx.SoakTurns,
+		"cold_prompt":       strings.Join(fx.DiffSegments, "\n\n"),
+		"tool_cases":        fx.ToolCases,
+		"soak_turns":        fx.SoakTurns,
+		"sample_vram":       true,
+		"collect_nsys":      collectNsys,
+		"nsys_decode_steps": 32,
+		"dmon_log_path":     "/tmp/kgrun/state/dmon.log",
 	})
-	_, _ = deps.JWS.ExecShell(ctx, deps.KernelID, vramSamplerStartScript, 15*time.Second)
-	samplerStopped := false
-	stopSampler := func() {
-		if samplerStopped {
-			return
-		}
-		samplerStopped = true
-		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
-		defer cancel()
-		_, _ = deps.JWS.ExecShell(cctx, deps.KernelID, vramSamplerStopScript, 15*time.Second)
-	}
-	defer stopSampler()
 
-	// Bench via staged `kgrun-vm bench-suite` (same JSON config on stdin,
-	// same JSON result). The PR-4a live A/B gate passed (cold/warm ms
-	// within 2ms), so localBenchPython is deleted and a missing staged
-	// binary is a hard error instead of a Python fallback.
 	benchStdout, usedVM, berr := runRemoteBenchSuite(ctx, deps.JWS, deps.KernelID, payload, opts.VMBinPath)
 	if berr != nil {
 		return nil, fmt.Errorf("kgrun-vm bench-suite: %w", berr)
@@ -199,32 +193,33 @@ func Run(ctx context.Context, deps RunDeps, opts RunOptions) (*VerifyResult, err
 			MS      float64            `json:"ms"`
 			Timings map[string]float64 `json:"timings"`
 		} `json:"warm"`
-		PrefillSMI  string         `json:"prefill_smi"`
-		DecodeSMI   string         `json:"decode_smi"`
-		Tools       []ToolResponse `json:"tools"`
-		SoakOK      int            `json:"soak_ok"`
-		SoakOOM     int            `json:"soak_oom"`
-		SoakHang    int            `json:"soak_hang"`
-		SoakHTTPErr int            `json:"soak_http_err"`
-		SoakTimeout int            `json:"soak_timeout"`
+		PrefillSMI        string         `json:"prefill_smi"`
+		DecodeSMI         string         `json:"decode_smi"`
+		Tools             []ToolResponse `json:"tools"`
+		SoakOK            int            `json:"soak_ok"`
+		SoakOOM           int            `json:"soak_oom"`
+		SoakHang          int            `json:"soak_hang"`
+		SoakHTTPErr       int            `json:"soak_http_err"`
+		SoakTimeout       int            `json:"soak_timeout"`
+		PeakVRAMPerGPUMiB []int          `json:"peak_vram_per_gpu_mib"`
+		Nsys              *NsysSummary   `json:"nsys"`
+		DmonLog           string         `json:"dmon_log"`
 	}
 	if jerr := json.Unmarshal([]byte(lastJSONLine(benchStdout)), &bench); jerr != nil {
 		return nil, fmt.Errorf("parse localhost bench JSON: %w", jerr)
 	}
 
-	stopSampler()
-	vramRaw := ""
-	if vres, verr := deps.JWS.ExecShell(ctx, deps.KernelID, vramSamplerReadScript, 15*time.Second); verr == nil && vres != nil {
-		vramRaw = vres.Stdout
+	if len(bench.PeakVRAMPerGPUMiB) == 0 {
+		return nil, fmt.Errorf("live bench VRAM sampler: no valid per-GPU VRAM samples")
 	}
-	peakVRAM, verr := ParsePeakVRAMPerGPU(vramRaw)
-	if verr != nil {
-		return nil, fmt.Errorf("live bench VRAM sampler: %w", verr)
-	}
-	res.Workload.Metrics.PeakVRAMPerGPUMiB = peakVRAM
+	res.Workload.Metrics.PeakVRAMPerGPUMiB = bench.PeakVRAMPerGPUMiB
 	res.GPU.PrefillSMI = collect.ParseSMIWindow(bench.PrefillSMI)
 	res.GPU.DecodeSMI = collect.ParseSMIWindow(bench.DecodeSMI)
-	refreshDmonAfterBench(ctx, deps.JWS, deps.KernelID, res.GPU, "/tmp/kgrun/state/dmon.log")
+	if strings.TrimSpace(bench.DmonLog) != "" {
+		if act, ov, perr := collect.ParseDmon(bench.DmonLog, 0); perr == nil {
+			res.GPU.DmonActive, res.GPU.DmonOverall = act, ov
+		}
+	}
 
 	m := &res.Workload.Metrics
 	m.Cold16KTTFTMS, m.Warm16KTTFTMS = bench.Cold.MS, bench.Warm.MS
@@ -264,8 +259,8 @@ func Run(ctx context.Context, deps RunDeps, opts RunOptions) (*VerifyResult, err
 	soak.Passed, soak.Target, soak.StderrSink = bench.SoakOK, len(fx.SoakTurns), config.StderrFile
 	soak.OOMCount, soak.HangCount, soak.HTTPErrors, soak.TimeoutCount = oomCount, bench.SoakHang, bench.SoakHTTPErr, bench.SoakTimeout
 
-	if nsysMode := strings.ToLower(strings.TrimSpace(opts.NsysMode)); nsysMode == "on" || nsysMode == "auto" {
-		collectRemoteNsys(ctx, deps.JWS, deps.KernelID, res.Workload, 32)
+	if collectNsys && bench.Nsys != nil {
+		res.Workload.Nsys = bench.Nsys
 	}
 	if opts.ProxyBaseURL != "" {
 		res.Workload.Gates.PiE2E = runProxyE2E(ctx, deps.HTTPClient, opts.ProxyBaseURL, m.Warm16KTTFTMS)
@@ -433,19 +428,6 @@ func writeArtifacts(outDir string, res *VerifyResult) error {
 		}
 	}
 	return nil
-}
-
-func refreshDmonAfterBench(ctx context.Context, client *jws.Client, kernelID string, gpu *collect.GPUArtifact, logPath string) {
-	if client == nil || gpu == nil || logPath == "" {
-		return
-	}
-	res, err := client.ExecShell(ctx, kernelID, fmt.Sprintf("cat '%s' 2>/dev/null || true", strings.ReplaceAll(logPath, "'", "'\\''")), 15*time.Second)
-	if err != nil || res == nil || strings.TrimSpace(res.Stdout) == "" {
-		return
-	}
-	if act, ov, perr := collect.ParseDmon(res.Stdout, 0); perr == nil {
-		gpu.DmonActive, gpu.DmonOverall = act, ov
-	}
 }
 
 func lastJSONLine(s string) string {

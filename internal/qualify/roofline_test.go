@@ -7,23 +7,34 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/fantastic25hippo/kaggle/internal/config"
 	"github.com/fantastic25hippo/kaggle/internal/qualify"
 )
 
 func f64p(f float64) *float64 { return &f }
 
+func loadTestHW(t *testing.T) config.Hardware {
+	t.Helper()
+	hw, err := qualify.LoadHardware(filepath.Join(qualifyRepoRoot(t), "configs", "hardware", "t4x2.json"))
+	if err != nil {
+		t.Fatalf("LoadHardware: %v", err)
+	}
+	return hw
+}
+
 func TestRooflineMath(t *testing.T) {
-	ro := qualify.ComputeRooflineMetrics("tg", f64p(50.0), f64p(2.6262), f64p(5.893e9), 12340000, 0.8, f64p(2.0))
+	hw := loadTestHW(t)
+	ro := qualify.ComputeRooflineMetrics(hw, "tg", f64p(50.0), f64p(2.6262), f64p(5.893e9), 12340000, 0.8, f64p(2.0))
 	roofs := ro["roofs"].(map[string]any)
-	if roofs["dual_gddr6_gb_s"] != 554.93 || roofs["dual_fp16_tflops"] != 41.95 || roofs["pcie_gen3_gb_s"] != 12.34 {
-		t.Fatalf("roofs=%v", roofs)
+	if roofs["dual_gddr6_gb_s"] != hw.PureReadBWGBSDual || roofs["dual_fp16_tflops"] != hw.FP16C32FTFLOPSDual || roofs["pcie_gen3_gb_s"] != 12.34 {
+		t.Fatalf("roofs=%v want gddr6=%v fp16=%v", roofs, hw.PureReadBWGBSDual, hw.FP16C32FTFLOPSDual)
 	}
 	bw := 2.6262 * 50.0
 	approxEq(t, "achieved_bw_gb_s", ro["achieved_bw_gb_s"], bw)
-	approxEq(t, "gddr6 util", ro["gddr6_dual_utilization_pct"], 100.0*bw/554.93)
+	approxEq(t, "gddr6 util", ro["gddr6_dual_utilization_pct"], 100.0*bw/hw.PureReadBWGBSDual)
 	tf := 5.893e9 * 50.0 / 1e12
 	approxEq(t, "achieved_tflops", ro["achieved_tflops"], tf)
-	approxEq(t, "fp16 util", ro["fp16_dual_utilization_pct"], 100.0*tf/41.95)
+	approxEq(t, "fp16 util", ro["fp16_dual_utilization_pct"], 100.0*tf/hw.FP16C32FTFLOPSDual)
 	approxEq(t, "h2d nominal ms", ro["h2d_nominal_ms_at_roof"], 1.0)
 	approxEq(t, "h2d hidden ms", ro["h2d_hidden_estimate_ms"], 0.2)
 	approxEq(t, "exposed fraction", ro["h2d_exposed_fraction_of_nominal_pct"], 80.0)
@@ -33,7 +44,7 @@ func TestRooflineMath(t *testing.T) {
 		t.Fatalf("method=%v", ro["pcie_utilization_method"])
 	}
 
-	roExposed := qualify.ComputeRooflineMetrics("pp", nil, f64p(2.6262), f64p(5.893e9), 12340000, 1.0, nil)
+	roExposed := qualify.ComputeRooflineMetrics(hw, "pp", nil, f64p(2.6262), f64p(5.893e9), 12340000, 1.0, nil)
 	if roExposed["achieved_bw_gb_s"] != nil {
 		t.Fatalf("achieved_bw must be nil without tok_s: %v", roExposed["achieved_bw_gb_s"])
 	}
@@ -74,6 +85,7 @@ func TestModelPhysicsLookupQwenAndNemochonk(t *testing.T) {
 }
 
 func TestStepProfilesJSONLPPTG(t *testing.T) {
+	hw := loadTestHW(t)
 	physics := map[string]any{
 		"active_bytes_gb_per_token": 2.6262, "flops_per_token": 5.893e9, "source": "test",
 	}
@@ -83,7 +95,7 @@ func TestStepProfilesJSONLPPTG(t *testing.T) {
 		{"phase": "tg", "global_hit_count": 9, "global_hit_bytes": 9000,
 			"h2d_miss_bytes": 1000, "per_gpu_hit_pct": []any{90.0, 90.0}, "exposed_h2d_ms": 0.02},
 	}
-	recs := qualify.BuildStepProfiles(moeLines,
+	recs := qualify.BuildStepProfiles(hw, moeLines,
 		map[string]*float64{"pp": f64p(200), "tg": f64p(50)},
 		map[string]*float64{"pp": f64p(0.01), "tg": f64p(1.0)}, physics, "test")
 	if len(recs) != 2 || recs[0]["phase"] != "pp" || recs[1]["phase"] != "tg" {
@@ -116,7 +128,7 @@ func TestStepProfilesJSONLPPTG(t *testing.T) {
 		t.Fatalf("first=%v", first)
 	}
 	// Unphased destructor snapshot maps to both pp and tg.
-	unphased := qualify.BuildStepProfiles(
+	unphased := qualify.BuildStepProfiles(hw,
 		[]map[string]any{{"global_hit_count": 1, "global_hit_bytes": 100, "h2d_miss_bytes": 0}},
 		map[string]*float64{"pp": f64p(10), "tg": f64p(5)}, nil, physics, "log")
 	if len(unphased) != 2 || unphased[0]["phase"] != "pp" || unphased[1]["phase"] != "tg" {

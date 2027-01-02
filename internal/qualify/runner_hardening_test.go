@@ -103,7 +103,7 @@ func TestRunWiresSoakOOMAndHangCounts(t *testing.T) {
 		case strings.Contains(code, "can_device_access_peer"):
 			return `{"p2p_matrix":[[true,true],[true,true]],"rlimit_memlock_bytes":67108864}` + "\n", "", 0
 		case strings.Contains(script, "bench-suite"):
-			return benchSuiteUsedMarker + "\n" + `{"cold":{"ms":1,"timings":{"prompt_per_second":1000,"predicted_per_second":60}},"warm":{"ms":1,"timings":{"predicted_per_second":60}},"tools":[],"soak_ok":105,"soak_oom":1,"soak_hang":2,"soak_http_err":0,"soak_timeout":0}` + "\n" + marker + "0\n", "", 0
+			return benchSuiteUsedMarker + "\n" + `{"cold":{"ms":1,"timings":{"prompt_per_second":1000,"predicted_per_second":60}},"warm":{"ms":1,"timings":{"predicted_per_second":60}},"tools":[],"soak_ok":105,"soak_oom":1,"soak_hang":2,"soak_http_err":0,"soak_timeout":0,"peak_vram_per_gpu_mib":[11000,11500]}` + "\n" + marker + "0\n", "", 0
 		default:
 			return marker + "0\n", "", 0
 		}

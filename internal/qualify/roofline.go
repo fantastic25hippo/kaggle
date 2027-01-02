@@ -9,45 +9,59 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+
+	"github.com/fantastic25hippo/kaggle/internal/config"
 )
 
-// Go port of the verify_e2e.py roofline / layer-dump / IMPOSSIBLE.md
-// surface: compute_roofline_metrics, load_model_physics,
-// build_step_profile(s), evaluate_dump_record / collect_layer_dumps,
-// format_impossible_entry / append_impossible_entry, write_receipt.
-// Roof constants are the dual-GDDR6 554.93 GB/s, sustained FP16
-// 41.95 TFLOPS, and PCIe Gen3 12.34 GB/s ceilings.
+// Roofline, step-profile, and IMPOSSIBLE.md helpers. Hardware ceilings
+// (dual GDDR6 bandwidth and dual FP16 TFLOPS) are loaded from
+// config.Hardware rather than hardcoded.
 
 const (
-	RoofDualGDDR6GBs   = 554.93
-	RoofDualFP16TFLOPs = 41.95
-	RoofPCIeGen3GBs    = 12.34
+	RoofPCIeGen3GBs = 12.34
 
 	DumpRelL2Limit          = 1e-2
 	DumpMaxAbsLimitSpilled  = 5e-2
 	DumpMaxAbsLimitResident = 1e-3
 )
 
-// RooflineConstants mirrors _roofline_constants.
-func RooflineConstants() map[string]any {
+// HardwareRoofs extracts the dual GDDR6 bandwidth and dual FP16 compute
+// ceilings from config.Hardware (preferring fp16_c32f_tflops_dual, falling
+// back to fp16_c16f_tflops_dual when c32f is unset).
+func HardwareRoofs(hw config.Hardware) RooflineRoofs {
+	fp16 := hw.FP16C32FTFLOPSDual
+	if fp16 <= 0 {
+		fp16 = hw.FP16C16FTFLOPSDual
+	}
+	return RooflineRoofs{
+		DualGDDR6GBs:   hw.PureReadBWGBSDual,
+		DualFP16TFLOPs: fp16,
+		PCIeGen3GBs:    RoofPCIeGen3GBs,
+	}
+}
+
+// RooflineConstants returns the roofline_constants receipt block for hw.
+func RooflineConstants(hw config.Hardware) map[string]any {
+	roofs := HardwareRoofs(hw)
 	return map[string]any{
-		"dual_gddr6_gb_s":        RoofDualGDDR6GBs,
-		"dual_fp16_tflops":       RoofDualFP16TFLOPs,
-		"pcie_gen3_gb_s":         RoofPCIeGen3GBs,
+		"dual_gddr6_gb_s":        roofs.DualGDDR6GBs,
+		"dual_fp16_tflops":       roofs.DualFP16TFLOPs,
+		"pcie_gen3_gb_s":         roofs.PCIeGen3GBs,
 		"local_teardown_bar_mib": LocalBarMiB,
 	}
 }
 
-// ComputeRooflineMetrics mirrors compute_roofline_metrics. Nil pointers
-// mean "not measured" (python None). tokS/active/flops must be finite
-// to produce achieved/roof-utilization numbers.
-func ComputeRooflineMetrics(phase string, tokS, activeBytesGBPerToken, flopsPerToken *float64, h2dMissBytes int64, exposedPcieH2DMs float64, elapsedS *float64) map[string]any {
+// ComputeRooflineMetrics computes achieved bandwidth/compute and utilization
+// against hardware ceilings loaded from config.Hardware. Nil pointers mean
+// "not measured". tokS/active/flops must be finite to produce utilization.
+func ComputeRooflineMetrics(hw config.Hardware, phase string, tokS, activeBytesGBPerToken, flopsPerToken *float64, h2dMissBytes int64, exposedPcieH2DMs float64, elapsedS *float64) map[string]any {
+	roofs := HardwareRoofs(hw)
 	out := map[string]any{
 		"phase": phase,
 		"roofs": map[string]any{
-			"dual_gddr6_gb_s":  RoofDualGDDR6GBs,
-			"dual_fp16_tflops": RoofDualFP16TFLOPs,
-			"pcie_gen3_gb_s":   RoofPCIeGen3GBs,
+			"dual_gddr6_gb_s":  roofs.DualGDDR6GBs,
+			"dual_fp16_tflops": roofs.DualFP16TFLOPs,
+			"pcie_gen3_gb_s":   roofs.PCIeGen3GBs,
 		},
 		"tok_s":                     nullableFloatPtr(tokS),
 		"active_bytes_gb_per_token": nullableFloatPtr(activeBytesGBPerToken),
@@ -59,17 +73,21 @@ func ComputeRooflineMetrics(phase string, tokS, activeBytesGBPerToken, flopsPerT
 		"h2d_nominal_ms_at_roof":  nil, "h2d_hidden_estimate_ms": nil,
 		"h2d_exposed_fraction_of_nominal_pct": nil,
 	}
-	if tokS != nil && finiteVal(*tokS) {
+	if tokS != nil && isFinite(*tokS) {
 		ts := *tokS
 		if activeBytesGBPerToken != nil && *activeBytesGBPerToken > 0 {
 			bw := *activeBytesGBPerToken * ts
 			out["achieved_bw_gb_s"] = bw
-			out["gddr6_dual_utilization_pct"] = 100.0 * bw / RoofDualGDDR6GBs
+			if roofs.DualGDDR6GBs > 0 {
+				out["gddr6_dual_utilization_pct"] = 100.0 * bw / roofs.DualGDDR6GBs
+			}
 		}
 		if flopsPerToken != nil && *flopsPerToken > 0 {
 			tf := *flopsPerToken * ts / 1e12
 			out["achieved_tflops"] = tf
-			out["fp16_dual_utilization_pct"] = 100.0 * tf / RoofDualFP16TFLOPs
+			if roofs.DualFP16TFLOPs > 0 {
+				out["fp16_dual_utilization_pct"] = 100.0 * tf / roofs.DualFP16TFLOPs
+			}
 		}
 	}
 	miss := h2dMissBytes
@@ -214,8 +232,8 @@ func LoadModelPhysics(activeOverride, flopsOverride float64, modelName string, o
 	}
 }
 
-// BuildStepProfile mirrors build_step_profile.
-func BuildStepProfile(phase string, moeLine map[string]any, tokS, elapsedS *float64, physics map[string]any, source string) map[string]any {
+// BuildStepProfile builds one step_profile record against hw ceilings.
+func BuildStepProfile(hw config.Hardware, phase string, moeLine map[string]any, tokS, elapsedS *float64, physics map[string]any, source string) map[string]any {
 	if physics == nil {
 		physics = map[string]any{}
 	}
@@ -246,16 +264,16 @@ func BuildStepProfile(phase string, moeLine map[string]any, tokS, elapsedS *floa
 			exposed = *f
 		}
 	}
-	rec["roofline"] = ComputeRooflineMetrics(phase, tokS,
+	rec["roofline"] = ComputeRooflineMetrics(hw, phase, tokS,
 		Fnum(physics["active_bytes_gb_per_token"]), Fnum(physics["flops_per_token"]),
 		miss, exposed, elapsedS)
 	rec["model_physics"] = physics
 	return rec
 }
 
-// BuildStepProfiles mirrors build_step_profiles: last explicit pp/tg
-// line wins per phase; a single unphased line maps to both phases.
-func BuildStepProfiles(moeLines []map[string]any, phaseTokS, phaseElapsedS map[string]*float64, physics map[string]any, source string) []map[string]any {
+// BuildStepProfiles builds step_profile records for pp/tg: last explicit
+// pp/tg line wins per phase; a single unphased line maps to both phases.
+func BuildStepProfiles(hw config.Hardware, moeLines []map[string]any, phaseTokS, phaseElapsedS map[string]*float64, physics map[string]any, source string) []map[string]any {
 	if physics == nil {
 		physics = map[string]any{}
 	}
@@ -288,7 +306,7 @@ func BuildStepProfiles(moeLines []map[string]any, phaseTokS, phaseElapsedS map[s
 		if line == nil && phaseTokS[ph] == nil && len(explicit[ph]) == 0 {
 			continue
 		}
-		records = append(records, BuildStepProfile(ph, line, phaseTokS[ph], phaseElapsedS[ph], physics, source))
+		records = append(records, BuildStepProfile(hw, ph, line, phaseTokS[ph], phaseElapsedS[ph], physics, source))
 	}
 	if records == nil {
 		records = []map[string]any{}
@@ -328,12 +346,12 @@ func stringListOK(v any) []string {
 	}
 	var out []string
 	for _, e := range asList(v) {
-		out = append(out, pyStr(e))
+		out = append(out, fmt.Sprintf("%v", e))
 	}
 	return out
 }
 
-// FormatImpossibleEntry mirrors format_impossible_entry.
+// FormatImpossibleEntry formats an IMPOSSIBLE.md entry for a failing receipt.
 func FormatImpossibleEntry(receipt map[string]any, diagnosis, goal, nextTry string) (string, error) {
 	if diagnosis == "" {
 		diagnosis = "model-ceiling"
@@ -345,7 +363,7 @@ func FormatImpossibleEntry(receipt map[string]any, diagnosis, goal, nextTry stri
 		}
 	}
 	if !valid {
-		return "", fmt.Errorf("diagnosis must be one of %v, got %s", ImpossibleDiagnoses, pyRepr(diagnosis))
+		return "", fmt.Errorf("diagnosis must be one of %v, got %q", ImpossibleDiagnoses, diagnosis)
 	}
 	failing := stringListOK(receipt["failure_reasons"])
 	if len(failing) == 0 {

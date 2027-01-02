@@ -280,3 +280,61 @@ func TestBenchSuitePlainJSONFallback(t *testing.T) {
 		t.Fatalf("plain JSON tok/s wrong: cold=%+v warm=%+v", res.Cold, res.Warm)
 	}
 }
+
+func TestBenchSuiteOnVMVRAMNsysAndDmon(t *testing.T) {
+	mock := &benchMock{plainJSON: true}
+	srv := httptest.NewServer(mock.handler(t))
+	defer srv.Close()
+	dir := t.TempDir()
+	tracePath := filepath.Join(dir, "nsys_gpu_trace.csv")
+	apiPath := filepath.Join(dir, "nsys_api_sum.csv")
+	memPath := filepath.Join(dir, "nsys_mem_size.csv")
+	dmonPath := filepath.Join(dir, "dmon.log")
+	if err := os.WriteFile(tracePath, []byte("Start (ns),Duration (ns),Device Id,Memory Op,Name\n0,100,0,,gemm_allreduce\n50,100,1,,gemm_compute\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(apiPath, []byte("Time (%),Total Time (ns),Num Calls,Name\n50,500,10,cudaEventSynchronize\n30,300,64,cudaGraphLaunch\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(memPath, []byte("Operation,Total (MB)\n[CUDA memcpy HtoD],8\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dmonPath, []byte("    0    62    60     -    90    55     0     0     0     0  5000  1470   120   140\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	runner := newBenchRunner(srv.URL)
+	runner.startSMI = fakeSMIStarter(&atomic.Int32{})
+	runner.gpuQueryFn = func() map[int]gpuRow {
+		return map[int]gpuRow{
+			0: {UsedMiB: 11200, TotalMiB: 15360},
+			1: {UsedMiB: 11800, TotalMiB: 15360},
+		}
+	}
+	cfg := benchConfig{
+		ColdPrompt:      "cold",
+		SampleVRAM:      true,
+		CollectNsys:     true,
+		NsysTracePath:   tracePath,
+		NsysAPIPath:     apiPath,
+		NsysMemPath:     memPath,
+		NsysDecodeSteps: 32,
+		DmonLogPath:     dmonPath,
+	}
+	res, err := runner.runBenchSuiteWith(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("runBenchSuiteWith: %v", err)
+	}
+	if len(res.PeakVRAMPerGPUMiB) != 2 || res.PeakVRAMPerGPUMiB[0] != 11200 || res.PeakVRAMPerGPUMiB[1] != 11800 {
+		t.Fatalf("PeakVRAMPerGPUMiB=%v want [11200 11800]", res.PeakVRAMPerGPUMiB)
+	}
+	if res.Nsys == nil || !res.Nsys.Available || res.Nsys.EventSyncCalls != 10 || res.Nsys.GraphLaunchCalls != 64 || res.Nsys.MicroGraphsPerStep != 2 {
+		t.Fatalf("Nsys=%+v", res.Nsys)
+	}
+	if res.Nsys.MemSizeBytes["[CUDA memcpy HtoD]"] != 8*1024*1024 {
+		t.Fatalf("MemSizeBytes=%v", res.Nsys.MemSizeBytes)
+	}
+	if !strings.Contains(res.DmonLog, "1470") {
+		t.Fatalf("DmonLog=%q", res.DmonLog)
+	}
+}

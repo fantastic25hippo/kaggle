@@ -1,18 +1,17 @@
 package main
 
 import (
-	"encoding/json"
 	"fmt"
 	"math"
+
+	"github.com/fantastic25hippo/kaggle/internal/vmutil"
 )
 
 // Fragment mode: the QualifyVMRequest stdin contract sent by
 // `kgrun qualify --profile` (internal/qualify.RunE2E) answered with
 // the receipt fragment on stdout that mergeReceiptFragment folds
 // into the 9-clause receipt. Field names mirror QualifyVMRequest
-// exactly. Embedded in qualifyConfig so one JSON decode serves all
-// modes: fragment (launch_*/prompts), lifecycle (backends[]), and
-// single-shot (--base-url /completion probe, slice 1).
+// exactly.
 type vmLaunch struct {
 	Binary           string            `json:"binary,omitempty"`
 	LaunchArgs       []string          `json:"launch_args,omitempty"`
@@ -42,90 +41,15 @@ type qualifyFragmentConfig struct {
 	LaunchB      *vmLaunch        `json:"launch_b,omitempty"`
 }
 
-func (c qualifyConfig) isFragmentMode() bool {
-	if c.LaunchA != nil || c.LaunchB != nil || len(c.Prompts) > 0 {
-		return true
-	}
-	if c.BaseURL == "" && len(c.Backends) == 0 && c.Prompt == "" {
-		return c.Model != "" || c.Mode != "" || c.Backend != "" || c.BackendA != ""
-	}
-	return false
-}
-
-// ---- small JSON-value helpers (prompts arrive as generic maps) ----
-
-func vmNumInt(v any) (int64, bool) {
-	switch n := v.(type) {
-	case float64:
-		if n == math.Trunc(n) && !math.IsInf(n, 0) && !math.IsNaN(n) {
-			return int64(n), true
-		}
-	case int:
-		return int64(n), true
-	case json.Number:
-		iv, err := n.Int64()
-		return iv, err == nil
-	}
-	return 0, false
-}
-
-func vmIntList(v any) []int64 {
-	lst, ok := v.([]any)
-	if !ok {
-		return nil
-	}
-	out := make([]int64, 0, len(lst))
-	for _, e := range lst {
-		if n, ok := vmNumInt(e); ok {
-			out = append(out, n)
-		} else {
-			out = append(out, 0)
-		}
-	}
-	return out
-}
-
-func vmFloatList(v any) []float64 {
-	lst, ok := v.([]any)
-	if !ok {
-		return nil
-	}
-	out := make([]float64, 0, len(lst))
-	for _, e := range lst {
-		if f, ok := finiteNumber(e); ok {
-			out = append(out, f)
-		} else {
-			out = append(out, 0)
-		}
-	}
-	return out
-}
-
-func vmStr(v any) string {
-	if s, ok := v.(string); ok {
-		return s
-	}
-	return ""
-}
-
-func vmFirstInt(raw map[string]any, keys ...string) any {
-	for _, k := range keys {
-		v, ok := raw[k]
-		if !ok {
-			continue
-		}
-		if _, isBool := v.(bool); isBool {
-			continue
-		}
-		if n, ok := vmNumInt(v); ok {
-			return n
-		}
+func vmFirstIntAny(raw map[string]any, keys ...string) any {
+	if p := vmutil.FirstInt(raw, keys...); p != nil {
+		return *p
 	}
 	return nil
 }
 
 func vmNullableFloat(v any) any {
-	if f, ok := finiteNumber(v); ok {
+	if f, ok := vmutil.FiniteFloat(v); ok {
 		return f
 	}
 	return nil
@@ -146,13 +70,13 @@ func vmRunParity(mode string, prompts []map[string]any, complete vmCompleter) ma
 		failures = append(failures, "oracle baseline has no prompts")
 	}
 	for idx, p := range prompts {
-		pid := vmStr(p["id"])
+		pid := vmutil.Str(p["id"])
 		if pid == "" {
 			pid = fmt.Sprintf("p%d", idx)
 		}
-		expectedIDs := vmIntList(p["generated_token_ids"])
-		expectedLP := vmFloatList(p["chosen_logprobs"])
-		promptText := vmStr(p["prompt_text"])
+		expectedIDs := vmutil.IntList(p["generated_token_ids"])
+		expectedLP := vmutil.FloatList(p["chosen_logprobs"])
+		promptText := vmutil.Str(p["prompt_text"])
 		nPredict := len(expectedIDs)
 		if nPredict == 0 {
 			nPredict = 64
