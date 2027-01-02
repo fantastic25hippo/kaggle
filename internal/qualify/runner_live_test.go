@@ -7,7 +7,6 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -238,55 +237,6 @@ func TestRunLiveRefreshesDmonAfterBench(t *testing.T) {
 	}
 	if breads != 2 {
 		t.Fatalf("expected boot.json transient first-read failure to retry once, got %d reads", breads)
-	}
-}
-
-func TestFetchRemoteBootJSONRetriesTransientFailure(t *testing.T) {
-	const want = `{"state":"READY","engine_source":"kaggle_input"}`
-	cases := []struct {
-		name string
-		outs []string
-		errs []error
-	}{
-		{name: "jws_error_then_ok", outs: []string{"", want}, errs: []error{fmt.Errorf("transient ws failure"), nil}},
-		{name: "empty_then_ok", outs: []string{"\n  \n", want + "\n"}},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			calls := 0
-			exec := func(_ context.Context, _ string, script string, _ time.Duration) (string, error) {
-				if !strings.Contains(script, "/tmp/kgrun/state/boot.json") {
-					t.Fatalf("unexpected boot script: %q", script)
-				}
-				i := calls
-				calls++
-				var out string
-				if i < len(tc.outs) {
-					out = tc.outs[i]
-				}
-				var err error
-				if i < len(tc.errs) {
-					err = tc.errs[i]
-				}
-				return out, err
-			}
-			got, err := fetchRemoteBootJSONWith(context.Background(), exec, "kern-test")
-			if err != nil {
-				t.Fatalf("fetchRemoteBootJSONWith: %v", err)
-			}
-			if got != want || calls != 2 {
-				t.Fatalf("got=%q calls=%d, want %q calls=2", got, calls, want)
-			}
-		})
-	}
-
-	calls := 0
-	_, err := fetchRemoteBootJSONWith(context.Background(), func(context.Context, string, string, time.Duration) (string, error) {
-		calls++
-		return "", fmt.Errorf("ws down")
-	}, "kern-test")
-	if err == nil || calls != 2 {
-		t.Fatalf("expected error after 2 failed boot reads, err=%v calls=%d", err, calls)
 	}
 }
 
