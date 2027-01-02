@@ -3,6 +3,9 @@ package tests
 import (
 	"encoding/json"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -265,15 +268,18 @@ func runDesignDocLint(root string, opts docLintOptions) []string {
 	return errs
 }
 
-// docLintDeadRefs are scripts deleted in the Pure-Go rewrite; DESIGN.md
+// docLintDeadRefs are scripts deleted in the Pure-Go rewrite; DESIGN.md,
+// IMPOSSIBLE.md, and non-comment string literals in internal/qualify/*.go
 // must carry zero live references to them (enforcement now lives in Go:
 // kgrun qualify / internal/qualify, receipt lint in tests/).
 var docLintDeadRefs = []string{
 	"verify_e2e.py",
+	"verify_e2e.evaluate_receipt_ok",
 	"lint_receipts.py",
 	"analyze_forensics.py",
 	"doc_lint.sh",
 	"check_no_legacy_paging_hooks.sh",
+	"test_check_no_legacy_paging_hooks.sh",
 	"install-pi-provider.sh",
 	"install-t3-rule.sh",
 }
@@ -284,6 +290,46 @@ func docLintCheckDeadRefs(text string, docPath string) []string {
 		if strings.Contains(text, ref) {
 			errs = append(errs, fmt.Sprintf("doc_lint: %s references deleted script %q (live enforcement: kgrun qualify / internal/qualify)", docPath, ref))
 		}
+	}
+	return errs
+}
+
+func docLintCheckGoStringLiterals(dir string) []string {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return []string{fmt.Sprintf("doc_lint: read %s: %v", dir, err)}
+	}
+	fset := token.NewFileSet()
+	var errs []string
+	scanned := 0
+	for _, ent := range entries {
+		name := ent.Name()
+		if ent.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		scanned++
+		path := filepath.Join(dir, name)
+		file, err := parser.ParseFile(fset, path, nil, 0)
+		if err != nil {
+			errs = append(errs, fmt.Sprintf("doc_lint: parse %s: %v", path, err))
+			continue
+		}
+		ast.Inspect(file, func(n ast.Node) bool {
+			lit, ok := n.(*ast.BasicLit)
+			if !ok || lit.Kind != token.STRING {
+				return true
+			}
+			val, err := strconv.Unquote(lit.Value)
+			if err != nil {
+				return true
+			}
+			pos := fset.Position(lit.Pos())
+			errs = append(errs, docLintCheckDeadRefs(val, fmt.Sprintf("%s:%d", path, pos.Line))...)
+			return true
+		})
+	}
+	if scanned == 0 {
+		return []string{fmt.Sprintf("doc_lint: no non-test Go files found in %s", dir)}
 	}
 	return errs
 }
@@ -386,11 +432,24 @@ func TestDesignDocNoDeadRefs(t *testing.T) {
 	if errs := runDesignDocLint(root, docLintOptions{docPath: design}); len(errs) != 0 {
 		t.Fatalf("real DESIGN.md doc_lint: %v", errs)
 	}
+	// Real IMPOSSIBLE.md and internal/qualify/*.go: zero dead references.
+	impossible := filepath.Join(root, "t4x2-kaggle-engine", "IMPOSSIBLE.md")
+	realImpossible, err := os.ReadFile(impossible)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if errs := docLintCheckDeadRefs(string(realImpossible), impossible); len(errs) != 0 {
+		t.Fatalf("real IMPOSSIBLE.md dead refs: %v", errs)
+	}
+	qualifyDir := filepath.Join(root, "internal", "qualify")
+	if errs := docLintCheckGoStringLiterals(qualifyDir); len(errs) != 0 {
+		t.Fatalf("real internal/qualify dead refs: %v", errs)
+	}
 	// Negative: every dead script name is caught, bare or under scripts/.
 	for _, ref := range docLintDeadRefs {
 		for _, text := range []string{"see scripts/" + ref + " for enforcement\n", "run " + ref + " now\n"} {
 			errs := docLintCheckDeadRefs(text, "fixture.md")
-			if len(errs) != 1 || !strings.Contains(errs[0], ref) {
+			if len(errs) == 0 || !strings.Contains(strings.Join(errs, "\n"), ref) {
 				t.Fatalf("ref %q text %q: errs=%v", ref, text, errs)
 			}
 		}
@@ -402,8 +461,38 @@ func TestDesignDocNoDeadRefs(t *testing.T) {
 	if !strings.Contains(strings.Join(errs, "\n"), "references deleted script \"verify_e2e.py\"") {
 		t.Fatalf("full-lint dead-ref negative: %v", errs)
 	}
+	// Negative IMPOSSIBLE.md fixture: deleted script refs rejected.
+	badImp := string(realImpossible) + "\n- machine-evaluated `verify_e2e.evaluate_receipt_ok()` and `test_check_no_legacy_paging_hooks.sh`\n"
+	impErrs := strings.Join(docLintCheckDeadRefs(badImp, "IMPOSSIBLE.md"), "\n")
+	for _, want := range []string{"verify_e2e.evaluate_receipt_ok", "test_check_no_legacy_paging_hooks.sh"} {
+		if !strings.Contains(impErrs, want) {
+			t.Fatalf("IMPOSSIBLE.md negative missing %q: %s", want, impErrs)
+		}
+	}
+	// Positive Go fixture: comments, test files, and frozen schema are allowed.
+	goodGoDir := filepath.Join(dir, "good_go")
+	if err := os.MkdirAll(goodGoDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	docLintWrite(t, goodGoDir, "ok.go", "package q\n// Ported from verify_e2e.py\nconst schema = \"t4x2_verify_e2e_receipt_v1\"\nconst harness = \"kgrun qualify\"\n")
+	docLintWrite(t, goodGoDir, "ok_test.go", "package q\nconst ignored = \"verify_e2e.py\"\n")
+	if errs := docLintCheckGoStringLiterals(goodGoDir); len(errs) != 0 {
+		t.Fatalf("positive Go fixture falsely flagged: %v", errs)
+	}
+	// Negative Go fixture: dead ref inside non-comment string literal fails.
+	badGoDir := filepath.Join(dir, "bad_go")
+	if err := os.MkdirAll(badGoDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	docLintWrite(t, badGoDir, "bad.go", "package q\nconst msg = \"run verify_e2e.py or verify_e2e.evaluate_receipt_ok\"\n")
+	goErrs := strings.Join(docLintCheckGoStringLiterals(badGoDir), "\n")
+	for _, want := range []string{"verify_e2e.py", "verify_e2e.evaluate_receipt_ok"} {
+		if !strings.Contains(goErrs, want) {
+			t.Fatalf("Go string literal negative missing %q: %s", want, goErrs)
+		}
+	}
 	// Positive control: live Go enforcement references are not flagged.
-	live := "Receipt gate: `kgrun qualify` (`internal/qualify/`), `tests/doc_lint_test.go`.\n"
+	live := "Receipt gate: `kgrun qualify` (`internal/qualify/`), `tests/doc_lint_test.go`, `tests/engine_hygiene_test.go`.\n"
 	if errs := docLintCheckDeadRefs(live, "fixture.md"); len(errs) != 0 {
 		t.Fatalf("live refs falsely flagged: %v", errs)
 	}

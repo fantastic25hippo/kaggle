@@ -24,7 +24,7 @@
   - `/tmp` sits on root `overlay` (`57.6 GiB` container scratch)
   - `/dev/shm` is separate (`14G tmpfs`)
   - `/kaggle/working` is separate (`19.5 GiB`)
-- **Decision:** Pin `/tmp/kgrun` in `kaggle/bootstrap.sh`.
+- **Decision:** Pin `/tmp/kgrun` in `internal/supervisor/supervisor.sh`.
 
 ---
 
@@ -65,7 +65,7 @@
 ## Live E2E Smoke Test & Bootstrap `SIGHUP` Fix (`MEASURED`, `2026-12-24 15:57 IST`)
 
 - **Bootstrap `SIGHUP` bug & fix (`MEASURED`):**
-  - Launching `llama-server` with a plain `&` in `kaggle/bootstrap.sh` allowed the exiting IPython `!curl ... | bash` shell to send `SIGHUP` and kill `llama-server` (`health: 500`).
+  - Launching `llama-server` with a plain `&` in `internal/supervisor/supervisor.sh` allowed the exiting IPython `!curl ... | bash` shell to send `SIGHUP` and kill `llama-server` (`health: 500`).
   - Wrapping the launch with `nohup env CUDA_VISIBLE_DEVICES=0 ... </dev/null` kept `PID 215` alive and healthy in `5s`.
 - **Local `kgrun probe` (`MEASURED`, `2026-12-24 15:57 IST`):**
   - Returned `{"ok":true,"kernels":{"ok":true,"status":200},"health":{"ok":true,"status":200}}`.
