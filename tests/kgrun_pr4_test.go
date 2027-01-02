@@ -34,9 +34,9 @@ func TestKgrunPR4VerifyDryRun(t *testing.T) {
 		t.Fatalf("kaggle/profile.sh must be deleted")
 	}
 
-	out, errOut, ec := runKgrunCmd(bin, "", "", "qualify", "--dry-run", "--configs-dir", cfgDir, "--out", outDir)
+	out, errOut, ec := runKgrunCmd(bin, "", "", "qualify", "suite", "--dry-run", "--configs-dir", cfgDir, "--out-dir", outDir)
 	if ec != 0 {
-		t.Fatalf("qualify --dry-run failed ec=%d out=%q err=%q", ec, out, errOut)
+		t.Fatalf("qualify suite --dry-run failed ec=%d out=%q err=%q", ec, out, errOut)
 	}
 
 	// Verify pinned fixture_sha256 in configs/suites/interactive-coding.json matches embedded fixture.

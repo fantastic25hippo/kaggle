@@ -123,8 +123,8 @@ func TestCLICommandsHonorEnvAndUpwardConfigsDiscovery(t *testing.T) {
 	if stdout, stderr, code := runKgrunInDir(t, bin, outside, envWithCfg, "", "verify", "--dry-run"); code != 0 || !strings.Contains(stdout, `"dry_run"`) {
 		t.Fatalf("verify --dry-run via KGRUN_CONFIGS_DIR: code=%d stdout=%q stderr=%q", code, stdout, stderr)
 	}
-	if stdout, stderr, code := runKgrunInDir(t, bin, outside, envWithCfg, "", "qualify", "--profile", "phase2", "--dry-run", "--obs-dir", t.TempDir()); code == 2 || !strings.Contains(stdout, `"dry_run":true`) || !strings.Contains(stdout, `"oracle_loaded":true`) {
-		t.Fatalf("qualify --dry-run via KGRUN_CONFIGS_DIR: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	if stdout, stderr, code := runKgrunInDir(t, bin, outside, envWithCfg, "", "qualify", "profile", "--profile", "phase2", "--dry-run", "--obs-dir", t.TempDir()); code == 2 || !strings.Contains(stdout, `"dry_run":true`) || !strings.Contains(stdout, `"oracle_loaded":true`) {
+		t.Fatalf("qualify profile --dry-run via KGRUN_CONFIGS_DIR: code=%d stdout=%q stderr=%q", code, stdout, stderr)
 	}
 	// build with bogus engine returns exit 2 (proving config loaded from KGRUN_CONFIGS_DIR rather than failing config.Load with exit 1).
 	if _, stderr, code := runKgrunInDir(t, bin, outside, envWithCfg, "", "build", "--engine", "nonexistent-engine"); code != 2 || !strings.Contains(stderr, "unknown engine") {
@@ -140,8 +140,8 @@ func TestCLICommandsHonorEnvAndUpwardConfigsDiscovery(t *testing.T) {
 	if stdout, stderr, code := runKgrunInDir(t, bin, nested, envNoCfg, "", "verify", "--dry-run"); code != 0 || !strings.Contains(stdout, `"dry_run"`) {
 		t.Fatalf("verify --dry-run upward discovery: code=%d stdout=%q stderr=%q", code, stdout, stderr)
 	}
-	if stdout, stderr, code := runKgrunInDir(t, bin, nested, envNoCfg, "", "qualify", "--profile", "phase2", "--dry-run", "--obs-dir", t.TempDir()); code == 2 || !strings.Contains(stdout, `"dry_run":true`) || !strings.Contains(stdout, `"oracle_loaded":true`) {
-		t.Fatalf("qualify --dry-run upward discovery: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	if stdout, stderr, code := runKgrunInDir(t, bin, nested, envNoCfg, "", "qualify", "profile", "--profile", "phase2", "--dry-run", "--obs-dir", t.TempDir()); code == 2 || !strings.Contains(stdout, `"dry_run":true`) || !strings.Contains(stdout, `"oracle_loaded":true`) {
+		t.Fatalf("qualify profile --dry-run upward discovery: code=%d stdout=%q stderr=%q", code, stdout, stderr)
 	}
 	if _, stderr, code := runKgrunInDir(t, bin, nested, envNoCfg, "", "build", "--engine", "nonexistent-engine"); code != 2 || !strings.Contains(stderr, "unknown engine") {
 		t.Fatalf("build upward discovery: code=%d stderr=%q", code, stderr)

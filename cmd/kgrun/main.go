@@ -112,8 +112,11 @@ func run(args []string) int {
 		return die(2, topLevelUsageLine())
 	}
 	if isHelpArg(args[1]) {
-		printTopLevelUsage(cliStdout)
+		printTopLevelUsage(stdoutWriter())
 		return 0
+	}
+	if args[1] == "verify" {
+		return runDeprecatedVerify(args, args[2:])
 	}
 	cmd, ok := lookupKgrunCommand(args[1])
 	if !ok {
@@ -194,7 +197,7 @@ func runServe(fullArgs, args []string) int {
 }
 
 func writeJSON(v any) error {
-	return writeJSONTo(os.Stdout, v)
+	return writeJSONTo(stdoutWriter(), v)
 }
 
 func writeJSONTo(w io.Writer, v any) error {

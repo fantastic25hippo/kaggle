@@ -13,7 +13,14 @@ import (
 	"github.com/fantastic25hippo/kaggle/internal/proxy"
 )
 
-var cliStdout io.Writer = os.Stdout
+var cliStdout io.Writer
+
+func stdoutWriter() io.Writer {
+	if cliStdout != nil {
+		return cliStdout
+	}
+	return os.Stdout
+}
 
 const jsonOnlyFlagUsage = "output JSON (JSON-only; --json=false is unsupported)"
 
@@ -128,18 +135,26 @@ func kgrunCommands() []cliCommand {
 			run:        func(_, args []string) int { return runForensics(args) },
 		},
 		{
-			name:       "qualify",
-			summary:    "Run qualification profiles or verification suites",
-			usage:      "kgrun qualify [flags]",
-			newFlagSet: func() *flag.FlagSet { fs, _ := buildQualifyFlagSet(); return fs },
-			run:        runQualify,
-		},
-		{
-			name:       "verify",
-			summary:    "Run verification suite and collect qualification artifacts",
-			usage:      "kgrun verify [flags]",
-			newFlagSet: func() *flag.FlagSet { fs, _ := buildVerifyFlagSet(); return fs },
-			run:        runVerify,
+			name:    "qualify",
+			summary: "Run qualification profiles or verification suites",
+			usage:   "kgrun qualify <profile|suite> [flags]",
+			subcommands: []cliCommand{
+				{
+					name:       "profile",
+					summary:    "Run 9-clause E2E qualification profile (phase2|phase3)",
+					usage:      "kgrun qualify profile [flags]",
+					newFlagSet: func() *flag.FlagSet { fs, _ := buildQualifyProfileFlagSet(); return fs },
+					run:        func(_, args []string) int { return runQualifyProfile(args) },
+				},
+				{
+					name:       "suite",
+					summary:    "Run remote verification suite and collect qualification artifacts",
+					usage:      "kgrun qualify suite [flags]",
+					newFlagSet: func() *flag.FlagSet { fs, _ := buildQualifySuiteFlagSet(); return fs },
+					run:        runQualifySuite,
+				},
+			},
+			run: runQualify,
 		},
 	}
 }
@@ -186,6 +201,18 @@ func printModelsUsage(w io.Writer) {
 	fmt.Fprintln(w, "\nRun 'kgrun models <subcommand> --help' for subcommand-specific flags.")
 }
 
+func printQualifyUsage(w io.Writer) {
+	fmt.Fprintln(w, "Usage: kgrun qualify <profile|suite> [flags]")
+	fmt.Fprintln(w, "\nRun qualification profiles or verification suites.")
+	fmt.Fprintln(w, "\nSubcommands:")
+	if cmd, ok := lookupKgrunCommand("qualify"); ok {
+		for _, sub := range cmd.subcommands {
+			fmt.Fprintf(w, "  %-11s %s\n", sub.name, sub.summary)
+		}
+	}
+	fmt.Fprintln(w, "\nRun 'kgrun qualify <subcommand> --help' for subcommand-specific flags.")
+}
+
 func printCommandUsage(w io.Writer, usage, summary string, fs *flag.FlagSet) {
 	fmt.Fprintf(w, "Usage: %s\n", usage)
 	if summary != "" {
@@ -203,7 +230,7 @@ func printCommandUsage(w io.Writer, usage, summary string, fs *flag.FlagSet) {
 }
 
 func parseKgrunFlags(fs *flag.FlagSet, args []string, usage, summary string) (bool, error) {
-	return parseKgrunFlagsTo(cliStdout, fs, args, usage, summary)
+	return parseKgrunFlagsTo(stdoutWriter(), fs, args, usage, summary)
 }
 
 func parseKgrunFlagsTo(w io.Writer, fs *flag.FlagSet, args []string, usage, summary string) (bool, error) {

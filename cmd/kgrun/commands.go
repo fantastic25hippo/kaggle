@@ -189,7 +189,7 @@ func runModels(args []string) int {
 		return die(2, "usage: kgrun models <list|ls|export-pi|sync-pi> [...]")
 	}
 	if isHelpArg(args[0]) {
-		printModelsUsage(cliStdout)
+		printModelsUsage(stdoutWriter())
 		return 0
 	}
 	switch args[0] {
