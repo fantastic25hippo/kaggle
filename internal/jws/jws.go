@@ -31,6 +31,10 @@ var ErrSessionExpired = errors.New("kaggle session expired")
 type Client struct {
 	Base       *secreturl.SecretURL
 	HTTPClient *http.Client
+
+	sessMu   sync.Mutex
+	sessions map[string]*wsSession
+	dialing  map[string]*wsDialCall
 }
 
 type ExecResult struct {
@@ -144,18 +148,20 @@ func (c *Client) EnsureKernel(ctx context.Context) (string, error) {
 	return created.ID, nil
 }
 
-// DeleteKernel sends DELETE /api/kernels/{id}.
+// DeleteKernel sends DELETE /api/kernels/{id} and closes any cached WebSocket session.
 func (c *Client) DeleteKernel(ctx context.Context, kernelID string) error {
 	if strings.TrimSpace(kernelID) == "" {
 		return errors.New("empty kernel id")
 	}
+	defer c.closeKernelSession(kernelID)
 	path := "/api/kernels/" + url.PathEscape(kernelID)
 	_, _, err := c.apiCall(ctx, http.MethodDelete, path, "")
 	return err
 }
 
-// ShutdownServer sends POST /api/shutdown to terminate the Jupyter server.
+// ShutdownServer sends POST /api/shutdown to terminate the Jupyter server and closes all cached sessions.
 func (c *Client) ShutdownServer(ctx context.Context) error {
+	defer func() { _ = c.Close() }()
 	_, _, err := c.apiCall(ctx, http.MethodPost, "/api/shutdown", "")
 	return err
 }
@@ -194,8 +200,9 @@ func (c *Client) ExecShell(ctx context.Context, kernelID, script string, timeout
 	return res, err
 }
 
-// ExecPython executes Python code over the Jupyter channels WebSocket,
-// demuxing iopub stream/error and shell execute_reply strictly by parent_header.msg_id and channel.
+// ExecPython executes Python code over a persistent per-kernel Jupyter channels
+// WebSocket, demuxing iopub stream/error and shell execute_reply strictly by
+// parent_header.msg_id and channel.
 func (c *Client) ExecPython(ctx context.Context, kernelID, code string, timeout time.Duration) (*ExecResult, error) {
 	if c.Base == nil {
 		return nil, errors.New("nil SecretURL")
@@ -218,35 +225,29 @@ func (c *Client) ExecPython(ctx context.Context, kernelID, code string, timeout 
 		defer cancel()
 	}
 
-	sid, mid := randHex(8), randHex(16)
-	wsKey := base64.StdEncoding.EncodeToString(randBytes(16))
-	res := &ExecResult{KernelID: kernelID}
-	var st wsExecState
-	var stdoutBuf, stderrBuf strings.Builder
-	subPath := "/api/kernels/" + url.PathEscape(kernelID) + "/channels?session_id=" + sid
-
-	var sessionExpired bool
-	err := c.Base.WithTarget(subPath, func(scheme, host, reqURI string) error {
-		conn, br, err := dialWSConn(ctx, scheme, host, reqURI, wsKey)
-		if err != nil {
-			if errors.Is(err, ErrSessionExpired) {
-				sessionExpired = true
-			}
-			return err
+	var (
+		sess    *wsSession
+		reused  bool
+		p       *wsPending
+		execErr error
+	)
+	for attempt := 0; attempt < 2; attempt++ {
+		if err := ctx.Err(); err != nil {
+			execErr = err
+			break
 		}
-		defer conn.Close()
-		stopClose := context.AfterFunc(ctx, func() { _ = conn.Close() })
-		defer stopClose()
-
-		var writeMu sync.Mutex
-		wsWrite := func(op byte, payload []byte) error {
-			writeMu.Lock()
-			defer writeMu.Unlock()
-			return writeMaskedFrame(conn, op, payload)
+		sess, reused, execErr = c.getOrDialSession(ctx, kernelID)
+		if execErr != nil {
+			break
 		}
-
+		mid := randHex(16)
+		p = &wsPending{
+			msgID: mid,
+			res:   &ExecResult{KernelID: kernelID},
+			done:  make(chan error, 1),
+		}
 		reqMsg := map[string]any{
-			"header":        map[string]any{"msg_id": mid, "username": "kgrun", "session": sid, "msg_type": "execute_request", "version": "5.3"},
+			"header":        map[string]any{"msg_id": mid, "username": "kgrun", "session": sess.sid, "msg_type": "execute_request", "version": "5.3"},
 			"parent_header": map[string]any{},
 			"metadata":      map[string]any{},
 			"content": map[string]any{
@@ -255,72 +256,62 @@ func (c *Client) ExecPython(ctx context.Context, kernelID, code string, timeout 
 			},
 			"channel": "shell",
 		}
-		pl, err := json.Marshal(reqMsg)
-		if err != nil {
-			return err
+		pl, merr := json.Marshal(reqMsg)
+		if merr != nil {
+			execErr = merr
+			break
 		}
-		if err := wsWrite(0x1, pl); err != nil {
-			return err
-		}
-
-		var frag []byte
-		for {
-			op, fin, data, err := readFrame(br)
-			if err != nil {
-				var ne net.Error
-				if ctx.Err() != nil {
-					return ctx.Err()
-				}
-				if errors.As(err, &ne) && ne.Timeout() {
-					return context.DeadlineExceeded
-				}
-				if st.gotReply && (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) {
-					return st.replyErr
-				}
-				return err
+		if werr := sess.registerAndSend(ctx, p, pl); werr != nil {
+			c.evictSession(kernelID, sess)
+			sess.failAll(werr, false)
+			if reused && attempt == 0 && ctx.Err() == nil && !errors.Is(werr, ErrSessionExpired) {
+				continue
 			}
-			switch op {
-			case 0x8:
-				if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(ctx.Err(), context.Canceled) {
-					return ctx.Err()
-				}
-				if st.gotReply {
-					return st.replyErr
-				}
-				return errors.New("websocket closed before execute_reply")
-			case 0x9:
-				if err := wsWrite(0xA, data); err != nil {
-					return fmt.Errorf("pong write failed: %w", err)
-				}
-			case 0x0, 0x1, 0x2:
-				frag = append(frag, data...)
-				if len(frag) > maxWSFrameBytes {
-					return errors.New("websocket message too large")
-				}
-				if !fin {
-					continue
-				}
-				done := handleWSMessage(frag, mid, &stdoutBuf, &stderrBuf, res, &st)
-				frag = frag[:0]
-				if done {
-					_ = wsWrite(0x8, nil)
-					return st.replyErr
-				}
-			}
+			execErr = werr
+			break
 		}
-	})
+		select {
+		case execErr = <-p.done:
+			if execErr != nil && reused && attempt == 0 && !p.receivedAny && ctx.Err() == nil && isIdleDropError(execErr) {
+				c.evictSession(kernelID, sess)
+				sess.failAll(execErr, false)
+				continue
+			}
+		case <-ctx.Done():
+			execErr = ctx.Err()
+			sess.cancelPending(mid)
+			c.evictSession(kernelID, sess)
+			sess.closeGraceful()
+		}
+		break
+	}
 
-	res.Stdout = c.Base.Scrub(stdoutBuf.String())
-	res.Stderr = c.Base.Scrub(stderrBuf.String())
+	var res *ExecResult
+	if p != nil {
+		res = p.res
+		res.Stdout = c.Base.Scrub(p.stdoutBuf.String())
+		res.Stderr = c.Base.Scrub(p.stderrBuf.String())
+	} else {
+		res = &ExecResult{KernelID: kernelID}
+	}
 
-	if sessionExpired {
+	if errors.Is(execErr, ErrSessionExpired) {
 		return res, ErrSessionExpired
 	}
 
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || ctx.Err() != nil {
+	var ne net.Error
+	if errors.As(execErr, &ne) && ne.Timeout() {
+		execErr = context.DeadlineExceeded
+	}
+
+	if errors.Is(execErr, context.DeadlineExceeded) || errors.Is(execErr, context.Canceled) || ctx.Err() != nil {
 		res.TimedOut = true
 		if res.ExitCode == 0 {
 			res.ExitCode = -1
+		}
+		if sess != nil {
+			c.evictSession(kernelID, sess)
+			sess.closeGraceful()
 		}
 		intTO := interruptGrace
 		if dl, ok := callerCtx.Deadline(); ok {
@@ -331,10 +322,10 @@ func (c *Client) ExecPython(ctx context.Context, kernelID, code string, timeout 
 			defer intCancel()
 			_ = c.InterruptKernel(intCtx, kernelID)
 		}
-		return res, c.Base.ScrubError(cmp.Or(err, ctx.Err()))
+		return res, c.Base.ScrubError(cmp.Or(execErr, ctx.Err()))
 	}
-	if err != nil {
-		return res, c.Base.ScrubError(err)
+	if execErr != nil {
+		return res, c.Base.ScrubError(execErr)
 	}
 	return res, nil
 }

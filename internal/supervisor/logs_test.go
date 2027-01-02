@@ -123,28 +123,29 @@ func TestFetchEngineLogsFollowByteOffsetPollingAndCancel(t *testing.T) {
 	execFn := func(ctx context.Context, kernelID, script string, timeout time.Duration) (*jws.ExecResult, error) {
 		mu.Lock()
 		defer mu.Unlock()
-		if strings.Contains(script, "tail -c +") {
-			// Extract offset from `tail -c +<N>` and cap by head -c <chunk>.
-			var startOneBased int
-			var chunk int
-			_, _ = fmt.Sscanf(script[strings.Index(script, "tail -c +"):], "tail -c +%d \"$f\" | head -c %d", &startOneBased, &chunk)
-			off := max(0, startOneBased-1)
+		if strings.Contains(script, "off=") && strings.Contains(script, "head -c ") {
+			pollCount++
+			if pollCount == 1 {
+				remoteContent += "follow-1 secret_tok\nfollow-2 ok\n"
+			}
+			var off, chunk int
+			_, _ = fmt.Sscanf(script[strings.Index(script, "off="):], "off=%d", &off)
+			_, _ = fmt.Sscanf(script[strings.Index(script, "head -c "):], "head -c %d", &chunk)
+			if len(remoteContent) < off {
+				off = 0
+			}
 			if off >= len(remoteContent) {
-				return &jws.ExecResult{Stdout: "KGRUN_DATA:\n"}, nil
+				return &jws.ExecResult{Stdout: fmt.Sprintf("KGRUN_SIZE:%d\n", len(remoteContent))}, nil
 			}
 			end := min(len(remoteContent), off+chunk)
 			return &jws.ExecResult{
-				Stdout: fmt.Sprintf("KGRUN_DATA:%s\n", encodeURLB64(remoteContent[off:end])),
+				Stdout: fmt.Sprintf("KGRUN_SIZE:%d\nKGRUN_DATA:%s\n", len(remoteContent), encodeURLB64(remoteContent[off:end])),
 			}, nil
 		}
 		if strings.Contains(script, "KGRUN_DATA:") {
 			return &jws.ExecResult{
 				Stdout: fmt.Sprintf("KGRUN_SIZE:%d\nKGRUN_DATA:%s\n", len(remoteContent), encodeURLB64(remoteContent)),
 			}, nil
-		}
-		pollCount++
-		if pollCount == 1 {
-			remoteContent += "follow-1 secret_tok\nfollow-2 ok\n"
 		}
 		return &jws.ExecResult{Stdout: fmt.Sprintf("KGRUN_SIZE:%d\n", len(remoteContent))}, nil
 	}
@@ -182,5 +183,94 @@ func TestFetchEngineLogsFollowByteOffsetPollingAndCancel(t *testing.T) {
 	got := out.String()
 	if !strings.Contains(got, "boot-0") || !strings.Contains(got, "follow-1 [REDACTED]") || !strings.Contains(got, "follow-2 ok") || strings.Contains(got, "secret_tok") {
 		t.Fatalf("unexpected follow output: %q", got)
+	}
+}
+
+func TestFetchEngineLogsRejectsNonRegularAndHandlesShrinkAndBoundaryScrub(t *testing.T) {
+	t.Parallel()
+	// Non-regular target is rejected.
+	var out bytes.Buffer
+	err := FetchEngineLogs(context.Background(), nil, "k-1", LogOptions{
+		Exec: func(ctx context.Context, kernelID, script string, timeout time.Duration) (*jws.ExecResult, error) {
+			return &jws.ExecResult{Stdout: "KGRUN_ERR:nonregular\n"}, nil
+		},
+	}, &out)
+	if err == nil || !strings.Contains(err.Error(), "non-regular") {
+		t.Fatalf("expected non-regular error, got %v", err)
+	}
+
+	// Follow mode: secret straddling a 12-byte chunk boundary is scrubbed, and
+	// size < offset truncation resets offset and streams rotated content in one poll.
+	var mu sync.Mutex
+	content := "init-line\n"
+	step := 0
+	execFn := func(ctx context.Context, kernelID, script string, timeout time.Duration) (*jws.ExecResult, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if strings.Contains(script, "off=") && strings.Contains(script, "head -c ") {
+			step++
+			switch step {
+			case 1:
+				// Append line whose secret straddles the 12-byte chunk boundary.
+				content += "pre SECRET_TOKEN_1234 post\n"
+			case 5:
+				// Truncate/rotate log smaller than current offset.
+				content = "rotated-ok\n"
+			}
+			var off, chunk int
+			_, _ = fmt.Sscanf(script[strings.Index(script, "off="):], "off=%d", &off)
+			_, _ = fmt.Sscanf(script[strings.Index(script, "head -c "):], "head -c %d", &chunk)
+			if len(content) < off {
+				off = 0
+			}
+			if off >= len(content) {
+				return &jws.ExecResult{Stdout: fmt.Sprintf("KGRUN_SIZE:%d\n", len(content))}, nil
+			}
+			end := min(len(content), off+chunk)
+			return &jws.ExecResult{
+				Stdout: fmt.Sprintf("KGRUN_SIZE:%d\nKGRUN_DATA:%s\n", len(content), encodeURLB64(content[off:end])),
+			}, nil
+		}
+		return &jws.ExecResult{
+			Stdout: fmt.Sprintf("KGRUN_SIZE:%d\nKGRUN_DATA:%s\n", len(content), encodeURLB64(content)),
+		}, nil
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var followOut syncBuf
+	done := make(chan error, 1)
+	go func() {
+		done <- FetchEngineLogs(ctx, nil, "k-1", LogOptions{
+			TailLines:    10,
+			TailSet:      true,
+			MaxBytes:     12,
+			Follow:       true,
+			PollInterval: 10 * time.Millisecond,
+			Exec:         execFn,
+			Scrub:        func(s string) string { return strings.ReplaceAll(s, "SECRET_TOKEN_1234", "[REDACTED]") },
+		}, &followOut)
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && !strings.Contains(followOut.String(), "rotated-ok") {
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("expected clean exit, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for FetchEngineLogs cancel")
+	}
+
+	got := followOut.String()
+	if strings.Contains(got, "SECRET_TOKEN_1234") {
+		t.Fatalf("secret straddling chunk boundary leaked: %q", got)
+	}
+	if !strings.Contains(got, "pre [REDACTED] post") || !strings.Contains(got, "rotated-ok") {
+		t.Fatalf("missing expected scrubbed/rotated lines: %q", got)
 	}
 }

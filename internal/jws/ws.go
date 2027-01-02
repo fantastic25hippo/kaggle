@@ -74,6 +74,11 @@ func dialWSConn(ctx context.Context, scheme, host, reqURI, wsKey string) (net.Co
 		_ = conn.Close()
 		return nil, nil, fmt.Errorf("websocket upgrade failed: %d", resp.StatusCode)
 	}
+	if !stopClose() {
+		_ = conn.Close()
+		return nil, nil, cmp.Or(ctx.Err(), errors.New("websocket upgrade canceled"))
+	}
+	_ = conn.SetDeadline(time.Time{})
 	return conn, br, nil
 }
 

@@ -122,6 +122,7 @@ func runLogsWithContext(ctx context.Context, fullArgs, args []string, out io.Wri
 	}
 	hc := sec.HTTPClient(nil, 20*time.Second)
 	jc := jws.New(sec, hc)
+	defer jc.Close()
 	kid, err := jc.EnsureKernel(ctx)
 	if err != nil {
 		if ctx.Err() != nil {

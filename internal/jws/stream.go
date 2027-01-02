@@ -49,7 +49,7 @@ var errDetachedNoVerifiedKill = errors.New("refusing PGID kill: pid_starttime un
 // boundary and leak at Flush.
 const detachedChunkHoldbackBytes = 32 << 10
 
-// chunkLineScrubber buffers streamed log bytes by newline and scrubs only
+// LineScrubber buffers streamed log bytes by newline and scrubs only
 // complete lines (plus a bounded holdback tail for over-long lines, flushed
 // at EOF). Scrubbing per ChunkBytes chunk is unsafe: a secret straddling a
 // chunk boundary (e.g. "/k/9999" in one chunk, "/<JWE>/proxy" in the next)
@@ -57,13 +57,26 @@ const detachedChunkHoldbackBytes = 32 << 10
 // either half and would leak to stderr via OnChunk. Per-line scrubbing is
 // equivalent to whole-output scrubbing because no secret pattern (URL path,
 // JWE segment, or /k/ regex segment) can contain a newline.
-type chunkLineScrubber struct {
+type LineScrubber struct {
 	scrub   func(string) string
 	emit    func(string)
 	pending string
 }
 
-func (s *chunkLineScrubber) Write(chunk []byte) {
+// NewLineScrubber constructs a line-buffered scrubber that passes each
+// complete line (or bounded whitespace-aligned holdback chunk) through scrub
+// before invoking emit.
+func NewLineScrubber(scrub func(string) string, emit func(string)) *LineScrubber {
+	if scrub == nil {
+		scrub = func(s string) string { return s }
+	}
+	if emit == nil {
+		emit = func(string) {}
+	}
+	return &LineScrubber{scrub: scrub, emit: emit}
+}
+
+func (s *LineScrubber) Write(chunk []byte) {
 	if s == nil || len(chunk) == 0 {
 		return
 	}
@@ -89,12 +102,103 @@ func (s *chunkLineScrubber) Write(chunk []byte) {
 }
 
 // Flush emits the scrubbed holdback remainder (final line without newline).
-func (s *chunkLineScrubber) Flush() {
+func (s *LineScrubber) Flush() {
 	if s == nil || s.pending == "" {
 		return
 	}
 	s.emit(s.scrub(s.pending))
 	s.pending = ""
+}
+
+// Reset discards any buffered partial line (e.g. after remote log truncation).
+func (s *LineScrubber) Reset() {
+	if s == nil {
+		return
+	}
+	s.pending = ""
+}
+
+// TailPollRequest configures one combined remote file-tail poll+chunk call.
+type TailPollRequest struct {
+	// Path is the absolute remote file path to inspect and read.
+	Path string
+	// RCPath is an optional absolute path to a detached job.rc file.
+	RCPath string
+	// Offset is the current 0-based byte offset for incremental draining.
+	Offset int64
+	// ChunkBytes bounds bytes returned per incremental poll (default 256 KiB).
+	ChunkBytes int
+	// TailLastBytes, when > 0, reads the trailing N bytes (`tail -c N`)
+	// instead of draining incrementally from Offset.
+	TailLastBytes int
+	// ResetOnShrink, when true and remote file size < Offset, resets the
+	// remote read offset to 0 in the same call and sets Shrank=true.
+	ResetOnShrink bool
+}
+
+// TailPollResult holds the parsed result of one combined remote poll+chunk call.
+type TailPollResult struct {
+	Size    int64
+	Chunk   []byte
+	Missing bool
+	RC      int
+	RCFound bool
+	Shrank  bool
+}
+
+// PollRemoteFile checks remote file guards (rejecting symlinks and non-regular
+// files), reads wc -c size, checks optional RCPath, and emits one bounded
+// URL-safe base64 chunk in a single ExecShell call.
+func PollRemoteFile(ctx context.Context, exec ShellExecFunc, kernelID string, req TailPollRequest, timeout time.Duration) (*TailPollResult, error) {
+	if exec == nil {
+		return nil, errors.New("nil shell exec function")
+	}
+	if strings.TrimSpace(kernelID) == "" {
+		return nil, errors.New("empty kernel id")
+	}
+	if err := ValidateRemoteDir(req.Path); err != nil {
+		return nil, err
+	}
+	if req.RCPath != "" {
+		if err := ValidateRemoteDir(req.RCPath); err != nil {
+			return nil, err
+		}
+	}
+	if req.Offset < 0 {
+		return nil, fmt.Errorf("invalid negative offset %d", req.Offset)
+	}
+	if req.TailLastBytes <= 0 && req.ChunkBytes <= 0 {
+		req.ChunkBytes = defaultDetachedChunkBytes
+	}
+	res, err := exec(ctx, kernelID, tailPollScript(req), timeout)
+	if err != nil {
+		return nil, err
+	}
+	if res == nil {
+		return nil, errors.New("nil jws exec result")
+	}
+	if res.ExitCode != 0 {
+		return nil, fmt.Errorf("remote log poll exited %d: %s", res.ExitCode, strings.TrimSpace(res.Stderr))
+	}
+	rc, rcFound, size, encoded, missing, err := parseTailPollOutput(res.Stdout, req.Path)
+	if err != nil {
+		return nil, err
+	}
+	var chunk []byte
+	if encoded != "" {
+		chunk, err = base64.URLEncoding.DecodeString(encoded)
+		if err != nil {
+			return nil, fmt.Errorf("decode remote log chunk at offset %d: %w", req.Offset, err)
+		}
+	}
+	return &TailPollResult{
+		Size:    size,
+		Chunk:   chunk,
+		Missing: missing,
+		RC:      rc,
+		RCFound: rcFound,
+		Shrank:  !missing && req.TailLastBytes <= 0 && size < req.Offset,
+	}, nil
 }
 
 // ShellExecFunc runs one remote shell script in the kernel. The default is
@@ -258,9 +362,9 @@ func (c *Client) RunDetached(ctx context.Context, kernelID, script string, opts 
 	}
 	res := &DetachedResult{JobID: job.id, RemoteDir: job.dir, KernelID: kernelID}
 	var output strings.Builder
-	var streamer *chunkLineScrubber
+	var streamer *LineScrubber
 	if opts.OnChunk != nil {
-		streamer = &chunkLineScrubber{scrub: c.Base.Scrub, emit: opts.OnChunk}
+		streamer = NewLineScrubber(c.Base.Scrub, opts.OnChunk)
 	}
 
 	run := func(callCtx context.Context, remoteScript string, timeout time.Duration) (string, error) {
@@ -300,44 +404,46 @@ func (c *Client) RunDetached(ctx context.Context, kernelID, script string, opts 
 	var offset int64
 	started := time.Now()
 	lastActivity := started
+	logPath := job.dir + "/job.log"
+	rcPath := job.dir + "/job.rc"
 	for {
 		if ctx.Err() != nil {
 			return fail(ctx.Err())
 		}
-		pollOut, err := run(ctx, detachedPollScript(job.dir), opts.PollTimeout)
+		poll, err := PollRemoteFile(ctx, exec, kernelID, TailPollRequest{
+			Path:       logPath,
+			RCPath:     rcPath,
+			Offset:     offset,
+			ChunkBytes: opts.ChunkBytes,
+		}, opts.PollTimeout)
 		if err != nil {
 			return fail(err)
 		}
-		rc, rcFound, size, err := parsePollOutput(pollOut)
-		if err != nil {
-			return fail(err)
+		if poll.Missing && offset > 0 {
+			return fail(fmt.Errorf("detached log size 0 shrank below offset %d", offset))
 		}
-		if size < offset {
-			return fail(fmt.Errorf("detached log size %d shrank below offset %d", size, offset))
+		if poll.Shrank {
+			return fail(fmt.Errorf("detached log size %d shrank below offset %d", poll.Size, offset))
 		}
-		for offset < size {
-			if ctx.Err() != nil {
-				return fail(ctx.Err())
+		if !poll.Missing && poll.Size > offset {
+			if len(poll.Chunk) == 0 {
+				return fail(fmt.Errorf("empty detached log chunk at offset %d (size %d)", offset, poll.Size))
 			}
-			chunk, err := fetchDetachedChunk(ctx, run, job.dir, offset, opts.ChunkBytes, opts.PollTimeout)
-			if err != nil {
-				return fail(err)
-			}
-			if len(chunk) == 0 {
-				return fail(fmt.Errorf("empty detached log chunk at offset %d (size %d)", offset, size))
-			}
-			if int64(output.Len())+int64(len(chunk)) > opts.MaxOutputBytes {
+			if int64(output.Len())+int64(len(poll.Chunk)) > opts.MaxOutputBytes {
 				return fail(fmt.Errorf("detached output exceeds %d bytes", opts.MaxOutputBytes))
 			}
-			output.Write(chunk)
-			offset += int64(len(chunk))
+			output.Write(poll.Chunk)
+			offset += int64(len(poll.Chunk))
 			lastActivity = time.Now()
-			streamer.Write(chunk)
+			streamer.Write(poll.Chunk)
+			if offset < poll.Size {
+				continue
+			}
 		}
-		if rcFound {
+		if poll.RCFound {
 			streamer.Flush()
-			res.ExitCode = rc
-			res.TimedOut = rc == 124 || rc == 137
+			res.ExitCode = poll.RC
+			res.TimedOut = poll.RC == 124 || poll.RC == 137
 			res.Output = c.Base.Scrub(output.String())
 			res.Bytes = int64(output.Len())
 			return res, nil
@@ -352,48 +458,6 @@ func (c *Client) RunDetached(ctx context.Context, kernelID, script string, opts 
 		case <-time.After(opts.PollInterval):
 		}
 	}
-}
-
-func parsePollOutput(out string) (rc int, rcFound bool, size int64, err error) {
-	size = -1
-	for _, line := range strings.Split(out, "\n") {
-		line = strings.TrimSpace(line)
-		switch {
-		case strings.HasPrefix(line, detachedRCMarker):
-			v, verr := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(line, detachedRCMarker)))
-			if verr != nil {
-				return 0, false, 0, fmt.Errorf("bad detached rc marker %q", line)
-			}
-			rc, rcFound = v, true
-		case strings.HasPrefix(line, detachedSizeMarker):
-			v, verr := strconv.ParseInt(strings.TrimSpace(strings.TrimPrefix(line, detachedSizeMarker)), 10, 64)
-			if verr != nil {
-				return 0, false, 0, fmt.Errorf("bad detached size marker %q", line)
-			}
-			size = v
-		}
-	}
-	if size < 0 {
-		return 0, false, 0, errors.New("detached poll missing KGRUN_SIZE marker")
-	}
-	return rc, rcFound, size, nil
-}
-
-func fetchDetachedChunk(ctx context.Context, run func(context.Context, string, time.Duration) (string, error), dir string, offset int64, chunkBytes int, timeout time.Duration) ([]byte, error) {
-	out, err := run(ctx, detachedChunkScript(dir, offset, chunkBytes), timeout)
-	if err != nil {
-		return nil, err
-	}
-	enc := strings.TrimSpace(out)
-	if enc == "" {
-		return nil, nil
-	}
-	// Padded base64.URLEncoding, matching internal/qualify nsys_fetch.
-	decoded, err := base64.URLEncoding.DecodeString(enc)
-	if err != nil {
-		return nil, fmt.Errorf("decode detached log chunk at offset %d: %w", offset, err)
-	}
-	return decoded, nil
 }
 
 // killDetachedJob runs the bounded WithoutCancel cleanup in one remote shell

@@ -93,35 +93,30 @@ func detChunkHandler(f *fakeDetachedExec, content []byte, rc int, statStart uint
 			return "4242\n", nil
 		case strings.Contains(script, "cat /proc/4242/stat"):
 			return detStatLine(4242, statStart), nil
-		case strings.Contains(script, "KGRUN_SIZE"):
-			f.mu.Lock()
-			f.polls++
-			p := f.polls
-			f.mu.Unlock()
-			if p == 1 {
-				return fmt.Sprintf("KGRUN_SIZE:%d\n", len(content)), nil
-			}
-			return fmt.Sprintf("KGRUN_RC:%d\nKGRUN_SIZE:%d\n", rc, len(content)), nil
-		case strings.Contains(script, "tail -c +"):
+		case strings.Contains(script, "KGRUN_SIZE") && strings.Contains(script, "tail -c +"):
 			offPlus1, n := parseTailHead(script)
 			off := offPlus1 - 1
 			f.mu.Lock()
+			f.polls++
+			p := f.polls
 			f.chunkOffs = append(f.chunkOffs, off)
 			f.mu.Unlock()
-			if off >= int64(len(content)) {
-				return "", nil
+			var b strings.Builder
+			if p > 1 {
+				fmt.Fprintf(&b, "KGRUN_RC:%d\n", rc)
 			}
-			end := off + n
-			if end > int64(len(content)) {
-				end = int64(len(content))
+			fmt.Fprintf(&b, "KGRUN_SIZE:%d\n", len(content))
+			if off < int64(len(content)) {
+				end := min(off+n, int64(len(content)))
+				enc := base64.URLEncoding.EncodeToString(content[off:end]) // padded
+				if strings.HasSuffix(enc, "=") {
+					f.mu.Lock()
+					f.sawPad = true
+					f.mu.Unlock()
+				}
+				fmt.Fprintf(&b, "KGRUN_DATA:%s\n", enc)
 			}
-			enc := base64.URLEncoding.EncodeToString(content[off:end]) // padded
-			if strings.HasSuffix(enc, "=") {
-				f.mu.Lock()
-				f.sawPad = true
-				f.mu.Unlock()
-			}
-			return enc + "\n", nil
+			return b.String(), nil
 		}
 		return "", fmt.Errorf("unexpected script: %s", script)
 	}

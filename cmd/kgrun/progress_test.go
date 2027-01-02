@@ -87,15 +87,13 @@ func TestRunExecDetachedStreamsScrubbedChunksAndHeartbeats(t *testing.T) {
 			mu.Unlock()
 			switch {
 			case p == 1:
-				return &jws.ExecResult{Stdout: fmt.Sprintf("KGRUN_SIZE:%d\n", len(payload))}, nil
+				return &jws.ExecResult{Stdout: fmt.Sprintf("KGRUN_SIZE:%d\nKGRUN_DATA:%s\n", len(payload), base64.URLEncoding.EncodeToString(payload))}, nil
 			case p < 4:
 				time.Sleep(10 * time.Millisecond)
 				return &jws.ExecResult{Stdout: fmt.Sprintf("KGRUN_SIZE:%d\n", len(payload))}, nil
 			default:
 				return &jws.ExecResult{Stdout: fmt.Sprintf("KGRUN_RC:0\nKGRUN_SIZE:%d\n", len(payload))}, nil
 			}
-		case strings.Contains(script, "tail -c +"):
-			return &jws.ExecResult{Stdout: base64.URLEncoding.EncodeToString(payload) + "\n"}, nil
 		}
 		return nil, fmt.Errorf("unexpected script: %s", script)
 	}

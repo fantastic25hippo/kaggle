@@ -271,6 +271,7 @@ func runUp(args []string) int {
 		eng, engOK := bundle.Engines[cmp.Or(*engine, bundle.Defaults.DefaultEngine)]
 		hc := sec.HTTPClient(nil, 30*time.Second)
 		jc := jws.New(sec, hc)
+		defer jc.Close()
 		tPhase = prog.phaseStart("ensure_kernel")
 		kid, err := jc.EnsureKernel(ctx)
 		resp.UpTimingsMS.EnsureKernelMS = time.Since(tPhase).Milliseconds()

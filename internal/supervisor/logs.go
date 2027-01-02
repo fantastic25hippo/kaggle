@@ -3,17 +3,14 @@ package supervisor
 import (
 	"cmp"
 	"context"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
 	"path"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/fantastic25hippo/kaggle/internal/jws"
-	"github.com/fantastic25hippo/kaggle/internal/shellquote"
 )
 
 const (
@@ -41,12 +38,13 @@ type remoteLogTarget struct {
 	label      string
 	remotePath string
 	offset     int64
-	pending    string
+	scrubber   *jws.LineScrubber
+	writeErr   error
 }
 
 // FetchEngineLogs reads and optionally follows remote engine logs over JWS
-// using bounded byte-offset polling, refusing remote symlinks and scrubbing
-// every output line before writing to out.
+// using the shared combined poll+chunk tailer, refusing remote symlinks and
+// scrubbing every output line before writing to out.
 func FetchEngineLogs(ctx context.Context, client *jws.Client, kernelID string, opts LogOptions, out io.Writer) error {
 	execFn := opts.Exec
 	if execFn == nil {
@@ -94,27 +92,44 @@ func FetchEngineLogs(ctx context.Context, client *jws.Client, kernelID string, o
 	}
 	targets := buildRemoteLogTargets(baseDir, stream)
 	prefix := len(targets) > 1
+	for _, tgt := range targets {
+		pfx := targetPrefix(prefix, tgt.label)
+		tgt.scrubber = jws.NewLineScrubber(scrub, func(s string) {
+			if tgt.writeErr != nil {
+				return
+			}
+			if strings.HasSuffix(s, "\n") {
+				line := strings.TrimSuffix(strings.TrimSuffix(s, "\n"), "\r")
+				_, tgt.writeErr = fmt.Fprintln(out, pfx+line)
+				return
+			}
+			_, tgt.writeErr = io.WriteString(out, pfx+s)
+		})
+	}
 
 	foundAny := false
 	var firstMissingErr error
 	for _, tgt := range targets {
-		sz, data, missing, err := fetchRemoteTail(ctx, execFn, kernelID, tgt.remotePath, maxBytes, pollTimeout)
+		res, err := jws.PollRemoteFile(ctx, execFn, kernelID, jws.TailPollRequest{
+			Path:          tgt.remotePath,
+			TailLastBytes: maxBytes,
+		}, pollTimeout)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil
 			}
 			return err
 		}
-		if missing {
+		if res.Missing {
 			if firstMissingErr == nil {
 				firstMissingErr = fmt.Errorf("remote engine log not found: %s", tgt.remotePath)
 			}
 			continue
 		}
 		foundAny = true
-		tgt.offset = sz
-		if tailLines > 0 && len(data) > 0 {
-			if err := WriteTailLines(out, data, tailLines, targetPrefix(prefix, tgt.label), scrub); err != nil {
+		tgt.offset = res.Size
+		if tailLines > 0 && len(res.Chunk) > 0 {
+			if err := WriteTailLines(out, res.Chunk, tailLines, targetPrefix(prefix, tgt.label), scrub); err != nil {
 				return err
 			}
 		}
@@ -135,7 +150,7 @@ func FetchEngineLogs(ctx context.Context, client *jws.Client, kernelID string, o
 		case <-ticker.C:
 		}
 		for _, tgt := range targets {
-			if err := pollRemoteTarget(ctx, execFn, kernelID, tgt, maxBytes, pollTimeout, targetPrefix(prefix, tgt.label), scrub, out); err != nil {
+			if err := pollRemoteTarget(ctx, execFn, kernelID, tgt, maxBytes, pollTimeout); err != nil {
 				if ctx.Err() != nil {
 					return nil
 				}
@@ -168,153 +183,29 @@ func targetPrefix(enabled bool, label string) string {
 	return "[" + label + "] "
 }
 
-func fetchRemoteTail(ctx context.Context, execFn jws.ShellExecFunc, kernelID, remotePath string, maxBytes int, timeout time.Duration) (int64, []byte, bool, error) {
-	script := fmt.Sprintf(
-		"f=%s; if [ -L \"$f\" ]; then echo 'KGRUN_ERR:symlink'; exit 0; fi; "+
-			"if [ ! -e \"$f\" ]; then echo 'KGRUN_ERR:missing'; exit 0; fi; "+
-			"if [ ! -f \"$f\" ]; then echo 'KGRUN_ERR:nonregular'; exit 0; fi; "+
-			"sz=$(wc -c < \"$f\" | tr -d ' '); printf 'KGRUN_SIZE:%%s\\n' \"$sz\"; "+
-			"printf 'KGRUN_DATA:'; tail -c %d \"$f\" | base64 -w 0 | tr '+/' '-_'; printf '\\n'",
-		shellquote.Quote(remotePath), maxBytes,
-	)
-	res, err := execFn(ctx, kernelID, script, timeout)
-	if err != nil {
-		return 0, nil, false, err
-	}
-	if res == nil {
-		return 0, nil, false, errors.New("nil jws exec result")
-	}
-	if res.ExitCode != 0 {
-		return 0, nil, false, fmt.Errorf("remote log tail exited %d: %s", res.ExitCode, strings.TrimSpace(res.Stderr))
-	}
-	size, encoded, errCode, err := parseRemoteLogEnvelope(res.Stdout)
-	if err != nil {
-		return 0, nil, false, err
-	}
-	switch errCode {
-	case "symlink":
-		return 0, nil, false, fmt.Errorf("refusing remote symlink log target: %s", remotePath)
-	case "nonregular":
-		return 0, nil, false, fmt.Errorf("refusing non-regular remote log target: %s", remotePath)
-	case "missing":
-		return 0, nil, true, nil
-	}
-	if encoded == "" {
-		return size, nil, false, nil
-	}
-	raw, err := base64.URLEncoding.DecodeString(encoded)
-	if err != nil {
-		return 0, nil, false, fmt.Errorf("decode remote log tail: %w", err)
-	}
-	return size, raw, false, nil
-}
-
-func pollRemoteTarget(ctx context.Context, execFn jws.ShellExecFunc, kernelID string, tgt *remoteLogTarget, chunkBytes int, timeout time.Duration, prefix string, scrub func(string) string, out io.Writer) error {
-	sizeScript := fmt.Sprintf(
-		"f=%s; if [ -L \"$f\" ]; then echo 'KGRUN_ERR:symlink'; exit 0; fi; "+
-			"if [ ! -e \"$f\" ]; then echo 'KGRUN_ERR:missing'; exit 0; fi; "+
-			"if [ ! -f \"$f\" ]; then echo 'KGRUN_ERR:nonregular'; exit 0; fi; "+
-			"printf 'KGRUN_SIZE:%%s\\n' \"$(wc -c < \"$f\" | tr -d ' ')\"",
-		shellquote.Quote(tgt.remotePath),
-	)
-	res, err := execFn(ctx, kernelID, sizeScript, timeout)
+func pollRemoteTarget(ctx context.Context, execFn jws.ShellExecFunc, kernelID string, tgt *remoteLogTarget, chunkBytes int, timeout time.Duration) error {
+	res, err := jws.PollRemoteFile(ctx, execFn, kernelID, jws.TailPollRequest{
+		Path:          tgt.remotePath,
+		Offset:        tgt.offset,
+		ChunkBytes:    chunkBytes,
+		ResetOnShrink: true,
+	}, timeout)
 	if err != nil {
 		return err
 	}
-	if res == nil {
-		return errors.New("nil jws exec result")
-	}
-	if res.ExitCode != 0 {
-		return fmt.Errorf("remote log poll exited %d: %s", res.ExitCode, strings.TrimSpace(res.Stderr))
-	}
-	size, _, errCode, err := parseRemoteLogEnvelope(res.Stdout)
-	if err != nil {
-		return err
-	}
-	switch errCode {
-	case "symlink":
-		return fmt.Errorf("refusing remote symlink log target: %s", tgt.remotePath)
-	case "nonregular":
-		return fmt.Errorf("refusing non-regular remote log target: %s", tgt.remotePath)
-	case "missing":
+	if res.Missing {
 		return nil
 	}
-	if size < tgt.offset {
+	if res.Shrank {
 		tgt.offset = 0
-		tgt.pending = ""
+		tgt.scrubber.Reset()
 	}
-	if size == tgt.offset {
+	if len(res.Chunk) == 0 {
 		return nil
 	}
-	// Bounded byte-offset drain per poll cycle (reusing jws/stream.go pattern).
-	chunkScript := fmt.Sprintf(
-		"f=%s; if [ -L \"$f\" ]; then echo 'KGRUN_ERR:symlink'; exit 0; fi; "+
-			"printf 'KGRUN_DATA:'; tail -c +%d \"$f\" | head -c %d | base64 -w 0 | tr '+/' '-_'; printf '\\n'",
-		shellquote.Quote(tgt.remotePath), tgt.offset+1, chunkBytes,
-	)
-	cres, err := execFn(ctx, kernelID, chunkScript, timeout)
-	if err != nil {
-		return err
-	}
-	if cres == nil {
-		return errors.New("nil jws chunk result")
-	}
-	if cres.ExitCode != 0 {
-		return fmt.Errorf("remote log chunk exited %d: %s", cres.ExitCode, strings.TrimSpace(cres.Stderr))
-	}
-	_, encoded, cerrCode, err := parseRemoteLogEnvelope(cres.Stdout)
-	if err != nil {
-		return err
-	}
-	if cerrCode == "symlink" {
-		return fmt.Errorf("refusing remote symlink log target: %s", tgt.remotePath)
-	}
-	if encoded == "" {
-		return nil
-	}
-	chunk, err := base64.URLEncoding.DecodeString(encoded)
-	if err != nil {
-		return fmt.Errorf("decode remote log chunk at offset %d: %w", tgt.offset, err)
-	}
-	tgt.offset += int64(len(chunk))
-	tgt.pending += string(chunk)
-	for {
-		idx := strings.IndexByte(tgt.pending, '\n')
-		if idx < 0 {
-			break
-		}
-		line := strings.TrimSuffix(tgt.pending[:idx], "\r")
-		tgt.pending = tgt.pending[idx+1:]
-		if _, err := fmt.Fprintln(out, prefix+scrub(line)); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func parseRemoteLogEnvelope(stdout string) (size int64, encoded string, errCode string, err error) {
-	size = -1
-	hasData := false
-	for _, rawLine := range strings.Split(stdout, "\n") {
-		line := strings.TrimSpace(rawLine)
-		switch {
-		case strings.HasPrefix(line, "KGRUN_ERR:"):
-			return 0, "", strings.TrimSpace(strings.TrimPrefix(line, "KGRUN_ERR:")), nil
-		case strings.HasPrefix(line, "KGRUN_SIZE:"):
-			v, perr := strconv.ParseInt(strings.TrimSpace(strings.TrimPrefix(line, "KGRUN_SIZE:")), 10, 64)
-			if perr != nil || v < 0 {
-				return 0, "", "", fmt.Errorf("invalid remote log size marker %q", line)
-			}
-			size = v
-		case strings.HasPrefix(line, "KGRUN_DATA:"):
-			encoded = strings.TrimSpace(strings.TrimPrefix(line, "KGRUN_DATA:"))
-			hasData = true
-		}
-	}
-	if size < 0 && !hasData {
-		return 0, "", "", errors.New("remote log response missing KGRUN_SIZE/KGRUN_DATA markers")
-	}
-	return size, encoded, "", nil
+	tgt.offset += int64(len(res.Chunk))
+	tgt.scrubber.Write(res.Chunk)
+	return tgt.writeErr
 }
 
 // WriteTailLines writes the last tailLines lines of data to out, trimming
