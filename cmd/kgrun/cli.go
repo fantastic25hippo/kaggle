@@ -226,10 +226,10 @@ func requireJSONOnly(asJSON bool) int {
 }
 
 type serveFlags struct {
-	listen, servedModel, pidfile *string
-	kaInt, cInt, idleTimeout     *time.Duration
-	readStdin                    *bool
-	aliases                      *modelAliasFlag
+	listen, servedModel, pidfile, readyFile, readyNonce *string
+	kaInt, cInt, idleTimeout                            *time.Duration
+	readStdin                                           *bool
+	aliases                                             *modelAliasFlag
 }
 
 func buildServeFlagSet() (*flag.FlagSet, serveFlags) {
@@ -241,6 +241,8 @@ func buildServeFlagSet() (*flag.FlagSet, serveFlags) {
 		cInt:        fs.Duration("keepalive-comment-interval", proxy.DefaultKeepAliveCommentInterval, "SSE comment interval"),
 		idleTimeout: fs.Duration("idle-timeout", 0, "stop remote engine and exit after this duration of inference inactivity (0 disables)"),
 		pidfile:     fs.String("pidfile", defaultRuntimeFile("kgrun.pid", "/tmp/kgrun.pid"), "local proxy pidfile path"),
+		readyFile:   fs.String("ready-file", "", "optional path to atomically write readiness JSON after bind"),
+		readyNonce:  fs.String("ready-nonce", "", "optional launch nonce written into --ready-file"),
 		readStdin:   fs.Bool("read-stdin", false, "read Kaggle URL from stdin"),
 		servedModel: fs.String("served-model", "", "active served model ID for request rewriting"),
 		aliases:     &aliases,

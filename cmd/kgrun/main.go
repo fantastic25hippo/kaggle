@@ -173,6 +173,16 @@ func runServe(fullArgs, args []string) int {
 		_ = ln.Close()
 		return die(1, secret.ScrubError(err))
 	}
+	if rf := strings.TrimSpace(*f.readyFile); rf != "" {
+		if err := writeServeReadyFile(rf, serveReadyPayload{
+			PID:    os.Getpid(),
+			Listen: ln.Addr().String(),
+			Nonce:  strings.TrimSpace(*f.readyNonce),
+		}); err != nil {
+			_ = ln.Close()
+			return die(1, fmt.Sprintf("write ready file: %v", secret.ScrubError(err)))
+		}
+	}
 	srv, kaDone, idleDone := &http.Server{Handler: h}, make(chan struct{}), make(chan struct{})
 	go func() { defer close(kaDone); keeper.Run(ctx) }()
 	go func() { defer close(idleDone); idleWatcher.Run(ctx) }()
