@@ -76,3 +76,41 @@ func TestRewriteRequestSkipsMarshalWhenUnchanged(t *testing.T) {
 		t.Fatal("expected /health body returned verbatim without parsing")
 	}
 }
+
+func TestRewriteRequestCompletionsConstantAllocs(t *testing.T) {
+	h := &Handler{
+		servedModelID: "served-default",
+		aliasMap:      map[string]string{"alias-a": "mapped-a"},
+	}
+
+	var buf bytes.Buffer
+	buf.WriteString(`{"model":"alias-a","stream":true,"stream_options":{"include_usage":true},"prompt":"`)
+	buf.WriteString(strings.Repeat(`func step() {}\n`, 10000))
+	buf.WriteString(`","suffix":"`)
+	buf.WriteString(strings.Repeat(`// end\n`, 5000))
+	buf.WriteString(`"}`)
+	payload := buf.Bytes()
+
+	out, stream := h.rewriteRequest(http.MethodPost, "/v1/completions", payload)
+	if !stream {
+		t.Fatal("expected stream=true for /v1/completions")
+	}
+	if !bytes.Contains(out, []byte(`"cache_prompt":true`)) ||
+		!bytes.Contains(out, []byte(`"model":"mapped-a"`)) ||
+		!bytes.Contains(out, []byte(`"stream":false`)) ||
+		bytes.Contains(out, []byte(`"stream_options"`)) ||
+		!bytes.Contains(out, []byte(`"suffix":"`)) {
+		t.Fatalf("unexpected rewritten /v1/completions payload: %s", out[:min(len(out), 256)])
+	}
+
+	allocs := testing.AllocsPerRun(5, func() {
+		got, isStream := h.rewriteRequest(http.MethodPost, "/v1/completions", payload)
+		if !isStream || len(got) == 0 {
+			t.Fatal("unexpected rewriteRequest result")
+		}
+	})
+	if allocs > 200 {
+		t.Fatalf("expected O(1) allocations for /v1/completions (<=200), got %.0f", allocs)
+	}
+	t.Logf("rewriteRequest /v1/completions (%d bytes): %.0f allocs/op", len(payload), allocs)
+}

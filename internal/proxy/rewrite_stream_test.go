@@ -31,6 +31,10 @@ func TestRewriteStreamingNonStreamingAndNestedPreservation(t *testing.T) {
 		lastPath = r.URL.Path
 		lastBody, _ = io.ReadAll(r.Body)
 		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/v1/completions") {
+			_, _ = w.Write([]byte(`{"id":"cmpl-1","object":"text_completion","created":1700000000,"model":"mapped-a","choices":[{"index":0,"text":"  return a + b","logprobs":{"tokens":["  return"],"token_logprobs":[-0.1]},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":4,"total_tokens":14}}`))
+			return
+		}
 		_, _ = w.Write([]byte(`{"id":"chatcmpl-1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`))
 	}))
 	defer srv.Close()
@@ -141,28 +145,101 @@ func TestRewriteStreamingNonStreamingAndNestedPreservation(t *testing.T) {
 		}
 	})
 
-	t.Run("completions_route_does_not_force_stream_false", func(t *testing.T) {
-		payload := `{"model":"alias-a","stream":true,"stream_options":{"include_usage":true},"prompt":"hello"}`
+	t.Run("streaming_completions_rewrites_stream_strips_stream_options_preserves_fim_suffix_and_emits_text_completion_sse", func(t *testing.T) {
+		payload := `{"model":"alias-a","stream":true,"stream_options":{"include_usage":true},"prompt":"func add(a, b int) int {\n","suffix":"\n}"}`
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, jsonPostReq("/v1/completions", strings.NewReader(payload)))
 		if rec.Code != http.StatusOK {
-			t.Fatalf("expected 200, got %d", rec.Code)
+			t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
 		}
-		if strings.Contains(rec.Header().Get("Content-Type"), "text/event-stream") {
-			t.Fatalf("expected non-SSE for /v1/completions")
+		if !strings.Contains(rec.Header().Get("Content-Type"), "text/event-stream") {
+			t.Fatalf("expected SSE content-type, got %q", rec.Header().Get("Content-Type"))
 		}
+		if gotCC := rec.Header().Get("Cache-Control"); gotCC != "no-cache" {
+			t.Fatalf("expected Cache-Control no-cache, got %q", gotCC)
+		}
+
 		var got map[string]json.RawMessage
 		if err := json.Unmarshal(lastBody, &got); err != nil {
 			t.Fatalf("invalid JSON: %v", err)
 		}
-		if string(got["stream"]) != "true" {
-			t.Fatalf("expected stream true preserved on /v1/completions, got %s", got["stream"])
+		if string(got["stream"]) != "false" {
+			t.Fatalf("expected stream false upstream on /v1/completions, got %s", got["stream"])
 		}
-		if _, has := got["stream_options"]; !has {
-			t.Fatalf("expected stream_options preserved on /v1/completions")
+		if _, has := got["stream_options"]; has {
+			t.Fatalf("expected stream_options deleted upstream on /v1/completions, got %s", got["stream_options"])
 		}
 		if string(got["model"]) != `"mapped-a"` || string(got["cache_prompt"]) != "true" {
 			t.Fatalf("expected model and cache_prompt rewritten on /v1/completions, got %s", lastBody)
+		}
+		if string(got["prompt"]) != `"func add(a, b int) int {\n"` {
+			t.Fatalf("expected prompt preserved, got %s", got["prompt"])
+		}
+		if string(got["suffix"]) != `"\n}"` {
+			t.Fatalf("expected FIM suffix preserved, got %s", got["suffix"])
+		}
+
+		var dataFrames []string
+		for _, line := range strings.Split(rec.Body.String(), "\n") {
+			if strings.HasPrefix(line, "data: ") {
+				dataFrames = append(dataFrames, strings.TrimPrefix(line, "data: "))
+			}
+		}
+		if len(dataFrames) != 3 || dataFrames[2] != "[DONE]" {
+			t.Fatalf("expected 2 JSON frames + [DONE], got %d frames: %q", len(dataFrames), rec.Body.String())
+		}
+
+		var contentFrame map[string]any
+		if err := json.Unmarshal([]byte(dataFrames[0]), &contentFrame); err != nil {
+			t.Fatalf("invalid content frame JSON: %v (%s)", err, dataFrames[0])
+		}
+		if contentFrame["object"] != "text_completion" {
+			t.Fatalf("content frame object=%v, want text_completion", contentFrame["object"])
+		}
+		if _, hasUsage := contentFrame["usage"]; hasUsage {
+			t.Fatalf("content frame must not include usage: %s", dataFrames[0])
+		}
+		choices, ok := contentFrame["choices"].([]any)
+		if !ok || len(choices) != 1 {
+			t.Fatalf("content frame choices=%v, want 1 choice", contentFrame["choices"])
+		}
+		ch0 := choices[0].(map[string]any)
+		if ch0["index"] != float64(0) || ch0["text"] != "  return a + b" || ch0["finish_reason"] != nil || ch0["logprobs"] == nil {
+			t.Fatalf("unexpected content frame choice: %#v", ch0)
+		}
+
+		var finalFrame map[string]any
+		if err := json.Unmarshal([]byte(dataFrames[1]), &finalFrame); err != nil {
+			t.Fatalf("invalid final frame JSON: %v (%s)", err, dataFrames[1])
+		}
+		if finalFrame["object"] != "text_completion" {
+			t.Fatalf("final frame object=%v, want text_completion", finalFrame["object"])
+		}
+		fChoices := finalFrame["choices"].([]any)
+		fch0 := fChoices[0].(map[string]any)
+		if fch0["index"] != float64(0) || fch0["text"] != "" || fch0["finish_reason"] != "stop" {
+			t.Fatalf("unexpected final frame choice: %#v", fch0)
+		}
+		usage, ok := finalFrame["usage"].(map[string]any)
+		if !ok || usage["total_tokens"] != float64(14) {
+			t.Fatalf("expected usage forwarded on final frame, got %#v", finalFrame["usage"])
+		}
+	})
+
+	t.Run("non_streaming_and_non_boolean_stream_completions_unchanged", func(t *testing.T) {
+		for _, streamVal := range []string{`false`, `"true"`, `1`, `null`, `{}`} {
+			payload := fmt.Sprintf(`{"model":"served-default","cache_prompt":false,"stream":%s,"stream_options":{"include_usage":true},"prompt":"hello","suffix":"world"}`, streamVal)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, jsonPostReq("/v1/completions", strings.NewReader(payload)))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("stream=%s: expected 200, got %d", streamVal, rec.Code)
+			}
+			if strings.Contains(rec.Header().Get("Content-Type"), "text/event-stream") {
+				t.Fatalf("stream=%s: unexpected SSE response on /v1/completions", streamVal)
+			}
+			if string(lastBody) != payload {
+				t.Fatalf("stream=%s: expected body unchanged:\ngot:  %s\nwant: %s", streamVal, lastBody, payload)
+			}
 		}
 	})
 

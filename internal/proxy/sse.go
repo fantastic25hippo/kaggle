@@ -79,7 +79,15 @@ func (h *Handler) serveSSE(w http.ResponseWriter, r *http.Request, body []byte, 
 				msg = "data: " + formatSSEErrorJSON(st, scrubbed) + "\n\n"
 				break
 			}
-			db, fb, ce := buildChunks(b)
+			var (
+				db, fb []byte
+				ce     error
+			)
+			if r.URL.Path == "/v1/completions" {
+				db, fb, ce = buildCompletionChunks(b)
+			} else {
+				db, fb, ce = buildChunks(b)
+			}
 			if ce != nil {
 				h.log.Warn("upstream_error", "status", http.StatusBadGateway, "code", "invalid_upstream_json", "stream", true, "path", h.s.Scrub(r.URL.Path), "upstream_status", st, "headers_sent", *wrote, "err", h.s.Scrub(ce.Error()))
 				if !*wrote {
