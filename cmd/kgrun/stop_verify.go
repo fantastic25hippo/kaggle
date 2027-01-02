@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -116,14 +117,23 @@ func executeStop(parent context.Context, secret *secreturl.SecretURL, opts stopO
 	hc := secret.HTTPClient(nil, opts.timeout)
 	jc := jws.New(secret, hc)
 	out := stopResult{KeptProxy: opts.keepProxy, KernelKept: opts.keepKernel}
-	stopProxy := func() {
-		if !opts.keepProxy {
-			out.StoppedProxy, _ = stopLocalProxy(opts.pidPath)
+	var proxyDone chan bool
+	if !opts.keepProxy {
+		proxyDone = make(chan bool, 1)
+		go func() {
+			stopped, _ := stopLocalProxy(opts.pidPath)
+			proxyDone <- stopped
+		}()
+	}
+	waitProxy := func() {
+		if proxyDone != nil {
+			out.StoppedProxy = <-proxyDone
+			proxyDone = nil
 		}
 	}
 	fail := func(err error) stopResult {
 		out.Error = secret.ScrubError(err).Error()
-		stopProxy()
+		waitProxy()
 		return out
 	}
 	remTO := func(capD time.Duration) time.Duration {
@@ -143,7 +153,10 @@ func executeStop(parent context.Context, secret *secreturl.SecretURL, opts stopO
 	}
 	var pidAbsent, vramOK bool
 	out.KilledEngine, out.KilledDmon, out.RefusedMismatch, pidAbsent, out.VRAMUsedMiB, vramOK = parseStopAtomicOutput(stopRes.Stdout, nonce, opts)
-	if pidAbsent {
+	localHealthKnown, localHealthDown := parseStopAtomicHealth(stopRes.Stdout, nonce)
+	if localHealthKnown && localHealthDown {
+		out.HealthDown = true
+	} else if pidAbsent {
 		out.HealthDown = checkHealthDown(ctx, secret, hc)
 	} else {
 		dl := time.Now().Add(opts.vramTimeout)
@@ -157,7 +170,6 @@ func executeStop(parent context.Context, secret *secreturl.SecretURL, opts stopO
 			}
 		}
 	}
-	stopProxy()
 	kernelTeardownOK := true
 	if !opts.keepKernel {
 		if vramOK && out.HealthDown && !out.RefusedMismatch {
@@ -166,6 +178,7 @@ func executeStop(parent context.Context, secret *secreturl.SecretURL, opts stopO
 			kernelTeardownOK = false
 		}
 	}
+	waitProxy()
 	out.Stopped = vramOK && out.HealthDown && !out.RefusedMismatch && kernelTeardownOK
 	if !out.Stopped && out.Error == "" {
 		if out.RefusedMismatch {
@@ -183,12 +196,36 @@ func teardownJupyter(ctx context.Context, jc *jws.Client, secret *secreturl.Secr
 		out.Error = secret.ScrubError(err).Error()
 		return false
 	}
-	for _, k := range kernels {
-		if err := jc.DeleteKernel(ctx, k.ID); err != nil {
-			out.Error = secret.ScrubError(err).Error()
+	if len(kernels) > 0 {
+		var (
+			wg       sync.WaitGroup
+			mu       sync.Mutex
+			firstErr error
+			deleted  int
+		)
+		for _, k := range kernels {
+			wg.Add(1)
+			go func(id string) {
+				defer wg.Done()
+				if err := jc.DeleteKernel(ctx, id); err != nil {
+					mu.Lock()
+					if firstErr == nil {
+						firstErr = err
+					}
+					mu.Unlock()
+					return
+				}
+				mu.Lock()
+				deleted++
+				mu.Unlock()
+			}(k.ID)
+		}
+		wg.Wait()
+		out.KernelsDeleted = deleted
+		if firstErr != nil {
+			out.Error = secret.ScrubError(firstErr).Error()
 			return false
 		}
-		out.KernelsDeleted++
 	}
 	remaining, err := jc.ListKernels(ctx)
 	if err != nil {

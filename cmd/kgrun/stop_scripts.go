@@ -81,12 +81,8 @@ check_and_kill() {
   printf '%%s' "$cur_cmd" | grep -qF -- "$kwant_cmd" || return 3
   if [ "$kis_grp" = "1" ] && [ -n "$kpgid" ] && [ "$kpgid" -gt 0 ] 2>/dev/null; then
     kill -TERM -"$kpgid" 2>/dev/null || kill -TERM "$kpid" 2>/dev/null || true
-    sleep 1
-    kill -0 "$kpid" 2>/dev/null && (kill -KILL -"$kpgid" 2>/dev/null || kill -KILL "$kpid" 2>/dev/null || true)
   else
     kill -TERM "$kpid" 2>/dev/null || true
-    sleep 1
-    kill -0 "$kpid" 2>/dev/null && kill -KILL "$kpid" 2>/dev/null || true
   fi
   return 0
 }
@@ -98,6 +94,23 @@ if [ "$pid" -le 0 ] 2>/dev/null && [ "$dpid" -le 0 ] 2>/dev/null; then
 else
   check_and_kill "$pid" "$pgid" "$want_st" "$want_cmd" 1; ec_e=$?
   check_and_kill "$dpid" 0 "$dst" "$dcmd" 0; ec_d=$?
+  if [ "$ec_e" = "0" ] || [ "$ec_d" = "0" ]; then
+    w=0
+    while [ "$w" -lt 20 ]; do
+      alive=0
+      if [ "$ec_e" = "0" ] && kill -0 "$pid" 2>/dev/null; then alive=1; fi
+      if [ "$ec_d" = "0" ] && kill -0 "$dpid" 2>/dev/null; then alive=1; fi
+      if [ "$alive" = "0" ]; then break; fi
+      w=$((w + 1))
+      sleep 0.05
+    done
+    if [ "$ec_e" = "0" ] && kill -0 "$pid" 2>/dev/null; then
+      kill -KILL -"$pgid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
+    fi
+    if [ "$ec_d" = "0" ] && kill -0 "$dpid" 2>/dev/null; then
+      kill -KILL "$dpid" 2>/dev/null || true
+    fi
+  fi
   rm -f /tmp/kgrun/state/dmon.pid 2>/dev/null || true
   if [ "$ec_e" = "2" ] && [ "$ec_d" = "2" ]; then pid_absent=1; fi
 fi
@@ -131,7 +144,37 @@ else
   done
 fi
 printf '%[6]sVRAM_BEGIN\n%%s\n%[6]sVRAM_END\n' "$vram_out"
+hrc=0
+hcode=$(curl -sS --max-time 2 -o /dev/null -w '%%{http_code}' http://127.0.0.1:8080/health 2>/dev/null) || hrc=$?
+printf '%[6]sHEALTH:%%s:%%s\n' "$hrc" "$hcode"
 `, pyEOF, stopBootReadPython, opts.baselineMiB, allowEmpty, steps, pfx)
+}
+
+func parseStopAtomicHealth(stdout, nonce string) (known, down bool) {
+	pfx := stopSectionPrefix(nonce) + "HEALTH:"
+	for _, line := range strings.Split(stdout, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if !strings.HasPrefix(trimmed, pfx) {
+			continue
+		}
+		parts := strings.Split(strings.TrimPrefix(trimmed, pfx), ":")
+		if len(parts) != 2 {
+			continue
+		}
+		rc, code := strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1])
+		switch {
+		case rc == "7":
+			// curl CURLE_COULDNT_CONNECT (connection refused): loopback engine is down.
+			return true, true
+		case rc == "0" && len(code) == 3:
+			return true, code != "200"
+		default:
+			// Timeout (rc=28), missing curl (rc=127), or unexpected error: fail closed
+			// and let caller verify remotely via checkHealthDown.
+			return false, false
+		}
+	}
+	return false, false
 }
 
 func parseStopAtomicOutput(stdout, nonce string, opts stopOptions) (killedEngine, killedDmon, refusedMismatch, pidAbsent bool, vram []int, vramOK bool) {

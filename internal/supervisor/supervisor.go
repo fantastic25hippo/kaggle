@@ -30,6 +30,7 @@ const (
 	MaxEngineStderrBytes    = 65536
 	truncationMarker        = "\n... [truncated] ...\n"
 	reusedMarker            = "__KGRUN_REUSED__"
+	v1ModelsMarker          = "__KGRUN_V1_MODELS__"
 )
 
 //go:embed supervisor.sh
@@ -60,6 +61,7 @@ type StageConfig struct {
 	// supervisor_start transitions without changing the ExecShell protocol.
 	OnPhase     func(phase string)
 	vmBinRemote string
+	vmBinSHA    string
 }
 
 func (c StageConfig) reportPhase(phase string) {
@@ -112,12 +114,16 @@ type BootState struct {
 	Error             string    `json:"error,omitempty"`
 	StderrTail        string    `json:"stderr_tail,omitempty"`
 	Reused            bool      `json:"-"`
+	V1ModelsJSON      string    `json:"-"`
 }
 
 type stagedFile struct{ name, mode, b64, sha string }
 
 // StageAndStart stages supervisor.sh, plan.env, argv, and plan.json in a single
 // idempotent JWS ExecShell call (falling back to chunked writes when totalB64 > ChunkBytes).
+// When a local kgrun-vm binary is available, its cache check is folded into the
+// reuse preamble (zero extra ExecShell dials on cache hit / noop) and REST
+// finalization is folded into the StageAndStart script on cache miss.
 func StageAndStart(ctx context.Context, client *jws.Client, kernelID string, p *plan.RunPlan, bundle *config.Bundle, cfg StageConfig) (*BootState, error) {
 	if client == nil || p == nil || bundle == nil {
 		return nil, errors.New("nil jws client, run plan, or config bundle")
@@ -134,10 +140,9 @@ func StageAndStart(ctx context.Context, client *jws.Client, kernelID string, p *
 	if !ok {
 		return nil, fmt.Errorf("unknown model %q in bundle", p.ModelID)
 	}
-	// Stage kgrun-vm first (when available/configured) so the reuse check in
-	// the preamble can require the staged binary, and plan.env can export
-	// KGRUN_VM_BIN=<remote path> for supervisor.sh. Missing binary during
-	// the transition is not an error: supervisor.sh falls back cleanly.
+	// Resolve local kgrun-vm (when available/configured) so plan.env exports
+	// KGRUN_VM_BIN and the preamble checks its executable + SHA-256 in-band
+	// without opening a separate pre-check ExecShell dial.
 	vmLocal := cfg.VMBinPath
 	if vmLocal == "" {
 		if located, lokErr := LocateVMBin(); lokErr == nil {
@@ -145,14 +150,15 @@ func StageAndStart(ctx context.Context, client *jws.Client, kernelID string, p *
 		}
 	}
 	if vmLocal != "" {
-		cfg.reportPhase("stage_vm_bin")
-		staged, serr := StageVMBin(ctx, client, kernelID, vmLocal, VMBinStageOptions{
-			RemoteDir: cfg.RemoteDir, ChunkBytes: cmp.Or(cfg.VMBinChunkBytes, cfg.ChunkBytes),
-		})
-		if serr != nil {
-			return nil, fmt.Errorf("stage kgrun-vm: %w", serr)
+		if _, err := checkExecutable(vmLocal); err != nil {
+			return nil, fmt.Errorf("stage kgrun-vm: %w", err)
 		}
-		cfg.vmBinRemote = staged
+		vmSHA, err := sha256FileHex(vmLocal)
+		if err != nil {
+			return nil, fmt.Errorf("stage kgrun-vm: hash %s: %w", vmLocal, err)
+		}
+		cfg.vmBinRemote = RemoteVMBinPath(cfg.RemoteDir, vmSHA)
+		cfg.vmBinSHA = vmSHA
 	}
 	planJSON, err := json.MarshalIndent(p, "", "  ")
 	if err != nil {
@@ -170,37 +176,103 @@ func StageAndStart(ctx context.Context, client *jws.Client, kernelID string, p *
 		files = append(files, stagedFile{r.name, r.mode, b64, hex.EncodeToString(sum[:])})
 		totalB64 += len(b64)
 	}
-	startCmd := fmt.Sprintf("KGRUN_REMOTE_DIR=%s bash %s start", shellquote.Quote(cfg.RemoteDir), shellquote.Quote(path.Join(cfg.RemoteDir, "supervisor.sh")))
-	startTimeout, preamble := time.Duration(cfg.HealthTimeoutSec+60)*time.Second, preambleScript(cfg, p, eng)
+	v1Capture := v1ModelsCaptureSnippet(cfg.EnginePort)
+	startCmd := fmt.Sprintf("KGRUN_REMOTE_DIR=%s bash %s start && %s", shellquote.Quote(cfg.RemoteDir), shellquote.Quote(path.Join(cfg.RemoteDir, "supervisor.sh")), v1Capture)
+	startTimeout := time.Duration(cfg.HealthTimeoutSec+60) * time.Second
+	preamble := preambleScript(cfg, p, eng)
+
+	uploadVMBin := func(forceChunked bool) (string, error) {
+		cfg.reportPhase("stage_vm_bin")
+		vmOpts := VMBinStageOptions{
+			RemoteDir:  cfg.RemoteDir,
+			ChunkBytes: cmp.Or(cfg.VMBinChunkBytes, cfg.ChunkBytes),
+		}.withDefaults()
+		if !forceChunked {
+			if putter, ok := any(client).(contentsPutter); ok {
+				if err := putVMBinREST(ctx, putter, vmLocal, cfg.vmBinRemote); err == nil {
+					return vmBinRESTFinalizeSnippet(cfg.vmBinRemote, cfg.vmBinSHA), nil
+				}
+			}
+		}
+		if _, err := execShellOK(ctx, client, kernelID, "mkdir -p "+shellquote.Quote(path.Dir(cfg.vmBinRemote)), vmOpts.Timeout, "mkdir vm bin dir"); err != nil {
+			return "", fmt.Errorf("stage kgrun-vm: %w", err)
+		}
+		if err := uploadVMBinChunked(ctx, client, kernelID, vmLocal, cfg.vmBinRemote, vmOpts); err != nil {
+			return "", err
+		}
+		if err := verifyStagedVMBin(ctx, client, kernelID, cfg.vmBinRemote, cfg.vmBinSHA, vmOpts.Timeout); err != nil {
+			return "", err
+		}
+		return "", nil
+	}
+
 	if totalB64 <= cfg.ChunkBytes {
-		cfg.reportPhase("stage_files")
-		var sb strings.Builder
-		sb.WriteString(preamble)
+		var body strings.Builder
 		for _, f := range files {
 			rp := path.Join(cfg.RemoteDir, f.name)
-			fmt.Fprintf(&sb, "printf '%%s' %s | base64 -d > %s && chmod %s %s && [ \"$(sha256sum %s | cut -d' ' -f1)\" = %s ] || exit 1\n",
+			fmt.Fprintf(&body, "printf '%%s' %s | base64 -d > %s && chmod %s %s && [ \"$(sha256sum %s | cut -d' ' -f1)\" = %s ] || exit 1\n",
 				shellquote.Quote(f.b64), shellquote.Quote(rp), f.mode, shellquote.Quote(rp), shellquote.Quote(rp), shellquote.Quote(f.sha))
 		}
-		sb.WriteString(startCmd + "\n")
-		cfg.reportPhase("supervisor_start")
-		tStart := time.Now()
-		res, err := client.ExecShell(ctx, kernelID, sb.String(), startTimeout)
-		if err != nil {
-			return nil, fmt.Errorf("exec supervisor start: %w", err)
+		body.WriteString(startCmd + "\n")
+		vmFinalize := ""
+		for attempt := 0; attempt < 3; attempt++ {
+			cfg.reportPhase("stage_files")
+			cfg.reportPhase("supervisor_start")
+			tStart := time.Now()
+			res, err := client.ExecShell(ctx, kernelID, vmFinalize+preamble+body.String(), startTimeout)
+			if err != nil {
+				return nil, fmt.Errorf("exec supervisor start: %w", err)
+			}
+			out := strings.TrimSpace(res.Stdout)
+			if vmLocal != "" && out == vmMissingMarker && attempt == 0 {
+				vmFinalize, err = uploadVMBin(false)
+				if err != nil {
+					return nil, err
+				}
+				continue
+			}
+			if vmLocal != "" && out == vmRESTFailMarker && vmFinalize != "" {
+				vmFinalize, err = uploadVMBin(true)
+				if err != nil {
+					return nil, err
+				}
+				continue
+			}
+			return parseBootResponse(res, 0, time.Since(tStart).Milliseconds())
 		}
-		return parseBootResponse(res, 0, time.Since(tStart).Milliseconds())
+		return nil, errors.New("stage kgrun-vm: exceeded upload retries")
 	}
-	cfg.reportPhase("stage_files")
+
+	vmFinalize := ""
 	tStage := time.Now()
-	preRes, err := client.ExecShell(ctx, kernelID, preamble, 30*time.Second)
-	if err != nil {
-		return nil, fmt.Errorf("mkdir remote dir: %w", err)
-	}
-	if preRes.ExitCode != 0 {
-		return nil, fmt.Errorf("mkdir remote dir exited %d: %s", preRes.ExitCode, strings.TrimSpace(preRes.Stderr))
-	}
-	if strings.HasPrefix(strings.TrimSpace(preRes.Stdout), reusedMarker) {
-		return parseBootResponse(preRes, time.Since(tStage).Milliseconds(), 0)
+	for attempt := 0; attempt < 3; attempt++ {
+		cfg.reportPhase("stage_files")
+		preRes, err := client.ExecShell(ctx, kernelID, vmFinalize+preamble, 30*time.Second)
+		if err != nil {
+			return nil, fmt.Errorf("mkdir remote dir: %w", err)
+		}
+		if preRes.ExitCode != 0 {
+			return nil, fmt.Errorf("mkdir remote dir exited %d: %s", preRes.ExitCode, strings.TrimSpace(preRes.Stderr))
+		}
+		trimmed := strings.TrimSpace(preRes.Stdout)
+		if vmLocal != "" && trimmed == vmMissingMarker && attempt == 0 {
+			vmFinalize, err = uploadVMBin(false)
+			if err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if vmLocal != "" && trimmed == vmRESTFailMarker && vmFinalize != "" {
+			vmFinalize, err = uploadVMBin(true)
+			if err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if strings.HasPrefix(trimmed, reusedMarker) {
+			return parseBootResponse(preRes, time.Since(tStage).Milliseconds(), 0)
+		}
+		break
 	}
 	for _, f := range files {
 		if err := stageFile(ctx, client, kernelID, path.Join(cfg.RemoteDir, f.name), f, cfg.ChunkBytes); err != nil {
@@ -216,9 +288,22 @@ func StageAndStart(ctx context.Context, client *jws.Client, kernelID string, p *
 	return parseBootResponse(res, stageMS, time.Since(tStart).Milliseconds())
 }
 
+func v1ModelsCaptureSnippet(enginePort int) string {
+	v1ModelsURL := fmt.Sprintf("http://127.0.0.1:%d/v1/models", enginePort)
+	return fmt.Sprintf("{ printf '\\n%s\\n'; curl -sS -f --max-time 2 %s 2>/dev/null || true; }", v1ModelsMarker, shellquote.Quote(v1ModelsURL))
+}
+
 func preambleScript(cfg StageConfig, p *plan.RunPlan, eng config.Engine) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "RD=%s\nBOOT=\"$RD/state/boot.json\"\n", shellquote.Quote(cfg.RemoteDir))
+	if cfg.vmBinRemote != "" {
+		if cfg.vmBinSHA != "" {
+			fmt.Fprintf(&b, "vm_ok=0; if [ -x %s ] && [ \"$(sha256sum %s 2>/dev/null | cut -d' ' -f1)\" = %s ]; then vm_ok=1; fi\n",
+				shellquote.Quote(cfg.vmBinRemote), shellquote.Quote(cfg.vmBinRemote), shellquote.Quote(cfg.vmBinSHA))
+		} else {
+			fmt.Fprintf(&b, "vm_ok=0; if [ -x %s ]; then vm_ok=1; fi\n", shellquote.Quote(cfg.vmBinRemote))
+		}
+	}
 	if !cfg.Force {
 		healthURL := fmt.Sprintf("http://127.0.0.1:%d%s", cfg.EnginePort, cmp.Or(eng.Runtime.HealthPath, "/health"))
 		b.WriteString("hurl=" + shellquote.Quote(healthURL) + "\n")
@@ -228,9 +313,12 @@ func preambleScript(cfg StageConfig, p *plan.RunPlan, eng config.Engine) string 
 		cond := fmt.Sprintf(`[[ -f "$BOOT" ]] && grep -Fq '"state":"READY"' "$BOOT" && grep -Fq %s "$BOOT" && [ "$hok" = "1" ]`,
 			shellquote.Quote(fmt.Sprintf(`"plan_sha256":"%s"`, p.PlanSHA256)))
 		if cfg.vmBinRemote != "" {
-			cond += fmt.Sprintf(" && [ -x %s ]", shellquote.Quote(cfg.vmBinRemote))
+			cond += ` && [ "$vm_ok" = "1" ]`
 		}
-		fmt.Fprintf(&b, "if %s; then printf '%s\\n'; cat \"$BOOT\"; exit 0; fi\n", cond, reusedMarker)
+		fmt.Fprintf(&b, "if %s; then printf '%s\\n'; cat \"$BOOT\"; %s; exit 0; fi\n", cond, reusedMarker, v1ModelsCaptureSnippet(cfg.EnginePort))
+	}
+	if cfg.vmBinRemote != "" {
+		fmt.Fprintf(&b, "if [ \"$vm_ok\" != \"1\" ]; then printf '%s\\n'; exit 0; fi\n", vmMissingMarker)
 	}
 	return b.String() + "mkdir -p \"$RD/state\"\n"
 }
@@ -241,11 +329,16 @@ func parseBootResponse(res *jws.ExecResult, stageMS, startMS int64) (*BootState,
 	if reused {
 		out = strings.TrimSpace(after)
 	}
+	var v1ModelsJSON string
+	if before, v1Part, found := strings.Cut(out, v1ModelsMarker); found {
+		out = strings.TrimSpace(before)
+		v1ModelsJSON = strings.TrimSpace(v1Part)
+	}
 	var bs BootState
 	if err := json.Unmarshal([]byte(out), &bs); err != nil {
 		return nil, fmt.Errorf("invalid supervisor boot.json (exit=%d): %w (stderr=%s)", res.ExitCode, err, strings.TrimSpace(res.Stderr))
 	}
-	bs.Reused, bs.StageFilesMS, bs.SupervisorStartMS = reused, stageMS, startMS
+	bs.Reused, bs.StageFilesMS, bs.SupervisorStartMS, bs.V1ModelsJSON = reused, stageMS, startMS, v1ModelsJSON
 	if res.ExitCode != 0 || bs.State == "FAILED" {
 		return &bs, fmt.Errorf("supervisor start failed: %s", cmp.Or(bs.Error, fmt.Sprintf("supervisor exited %d", res.ExitCode)))
 	}

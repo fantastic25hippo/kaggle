@@ -3,8 +3,10 @@ package probe
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/fantastic25hippo/kaggle/internal/httpbody"
@@ -14,6 +16,7 @@ import (
 
 const (
 	DefaultTimeout = 15 * time.Second
+	maxKernelsBody = 1 << 20
 
 	ClassOK                  = "ok"
 	ClassTransport           = "transport"
@@ -45,11 +48,24 @@ type Report struct {
 	Boot    *BootState  `json:"boot,omitempty"`
 }
 
-func Run(ctx context.Context, s *secreturl.SecretURL, c *http.Client) Report {
+func parseFirstKernelID(body []byte) string {
+	var kernels []jws.Kernel
+	if err := json.Unmarshal(body, &kernels); err != nil {
+		return ""
+	}
+	for _, k := range kernels {
+		if id := strings.TrimSpace(k.ID); id != "" {
+			return id
+		}
+	}
+	return ""
+}
+
+func run(ctx context.Context, s *secreturl.SecretURL, c *http.Client) (Report, string) {
 	if c == nil {
 		c = s.HTTPClient(nil, DefaultTimeout)
 	}
-	check := func(p string, isHealth bool) CheckResult {
+	check := func(p string, isHealth bool) (CheckResult, string) {
 		req, err := s.NewRequest(ctx, http.MethodGet, p, "", nil)
 		var resp *http.Response
 		if err == nil {
@@ -59,23 +75,31 @@ func Run(ctx context.Context, s *secreturl.SecretURL, c *http.Client) Report {
 			return CheckResult{
 				Class: ClassTransport,
 				Error: s.ScrubError(err).Error(),
-			}
+			}, ""
 		}
-		defer httpbody.DrainAndClose(resp.Body)
+		var body []byte
+		if !isHealth && resp.StatusCode == http.StatusOK && !secreturl.IsSessionExpired(resp) {
+			body, _ = io.ReadAll(io.LimitReader(resp.Body, maxKernelsBody))
+		}
+		httpbody.DrainAndClose(resp.Body)
 		if secreturl.IsSessionExpired(resp) {
 			return CheckResult{
 				Status:         resp.StatusCode,
 				Class:          ClassSessionExpired,
 				SessionExpired: true,
 				Error:          "session expired",
-			}
+			}, ""
 		}
 		if resp.StatusCode == http.StatusOK {
+			kid := ""
+			if !isHealth && len(body) > 0 {
+				kid = parseFirstKernelID(body)
+			}
 			return CheckResult{
 				OK:     true,
 				Status: resp.StatusCode,
 				Class:  ClassOK,
-			}
+			}, kid
 		}
 		cls := ClassUpstreamUnavailable
 		if !isHealth && resp.StatusCode >= 500 {
@@ -85,11 +109,26 @@ func Run(ctx context.Context, s *secreturl.SecretURL, c *http.Client) Report {
 			Status: resp.StatusCode,
 			Class:  cls,
 			Error:  http.StatusText(resp.StatusCode),
-		}
+		}, ""
 	}
 
-	k := check("/api/kernels", false)
-	h := check("/proxy/8080/health", true)
+	var (
+		wg  sync.WaitGroup
+		k   CheckResult
+		h   CheckResult
+		kid string
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		k, kid = check("/api/kernels", false)
+	}()
+	go func() {
+		defer wg.Done()
+		h, _ = check("/proxy/8080/health", true)
+	}()
+	wg.Wait()
+
 	rep := Report{
 		OK:      k.OK && h.OK,
 		Kernels: k,
@@ -105,17 +144,23 @@ func Run(ctx context.Context, s *secreturl.SecretURL, c *http.Client) Report {
 	default:
 		rep.Class = h.Class
 	}
+	return rep, kid
+}
+
+func Run(ctx context.Context, s *secreturl.SecretURL, c *http.Client) Report {
+	rep, _ := run(ctx, s, c)
 	return rep
 }
 
 // RunWithBoot runs the standard HTTP probe and, when /api/kernels is healthy and
-// a JWS client is provided, fetches /tmp/kgrun/state/boot.json for state & plan_sha256.
+// a JWS client is provided, fetches /tmp/kgrun/state/boot.json for state & plan_sha256
+// reusing the kernel ID parsed from /api/kernels without a duplicate GET /api/kernels.
 func RunWithBoot(ctx context.Context, s *secreturl.SecretURL, c *http.Client, jc *jws.Client) Report {
-	rep := Run(ctx, s, c)
-	if !rep.Kernels.OK || jc == nil {
+	rep, kid := run(ctx, s, c)
+	if !rep.Kernels.OK || jc == nil || kid == "" {
 		return rep
 	}
-	bs, err := QueryBootState(ctx, jc)
+	bs, err := QueryBootStateForKernel(ctx, jc, kid)
 	if err != nil {
 		errMsg := err.Error()
 		if s != nil {
@@ -140,7 +185,15 @@ func QueryBootState(ctx context.Context, jc *jws.Client) (*BootState, error) {
 	if err != nil || kid == "" {
 		return nil, err
 	}
-	res, err := jc.ExecShell(ctx, kid, "cat /tmp/kgrun/state/boot.json 2>/dev/null || true", DefaultTimeout)
+	return QueryBootStateForKernel(ctx, jc, kid)
+}
+
+// QueryBootStateForKernel reads /tmp/kgrun/state/boot.json from kernelID via JWS.
+func QueryBootStateForKernel(ctx context.Context, jc *jws.Client, kernelID string) (*BootState, error) {
+	if jc == nil || strings.TrimSpace(kernelID) == "" {
+		return nil, nil
+	}
+	res, err := jc.ExecShell(ctx, kernelID, "cat /tmp/kgrun/state/boot.json 2>/dev/null || true", DefaultTimeout)
 	if err != nil {
 		return nil, err
 	}
