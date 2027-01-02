@@ -158,9 +158,13 @@ func validateModel(m Model) error {
 	if len(m.Artifact.Files) == 0 {
 		return fmt.Errorf("artifact.files must be non-empty")
 	}
+	zeroSHA256 := strings.Repeat("0", 64)
 	for _, af := range m.Artifact.Files {
 		if af.Path == "" || !sha256Re.MatchString(af.SHA256) {
 			return fmt.Errorf("artifact file %q has invalid path or sha256", af.Path)
+		}
+		if m.Status == "active" && af.SHA256 == zeroSHA256 {
+			return fmt.Errorf("active model %q artifact file %q cannot use all-zero placeholder sha256", m.ID, af.Path)
 		}
 		if af.SizeBytes < 0 || (af.SizeBytes == 0 && (m.Status != "archived" || m.Artifact.VerifyMode == "fast_size_magic")) {
 			return fmt.Errorf("artifact file %q size_bytes must be positive", af.Path)
