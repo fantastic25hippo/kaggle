@@ -1,17 +1,16 @@
 package main
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
-	"errors"
 	"flag"
 	"fmt"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -55,68 +54,6 @@ func writeFileNoFollow(path string, data []byte, perm os.FileMode) error {
 		return err
 	}
 	return f.Chmod(perm)
-}
-
-func clipIO(clearTool string) (string, string, bool, error) {
-	if clearTool != "" {
-		cl := map[string][]string{"xclip": {"xclip", "-i", "-selection", "clipboard"}, "xsel": {"xsel", "-bc"}, "wl-paste": {"wl-copy", "--clear"}}[clearTool]
-		cc := exec.Command(cl[0], cl[1:]...)
-		cc.Stdin = bytes.NewReader(nil)
-		return "", "", true, cc.Run()
-	}
-	for _, c := range map[bool][][]string{false: {{"xclip", "-o", "-selection", "clipboard"}, {"xsel", "-ob"}, {"wl-paste", "--no-newline"}}, true: {{"wl-paste", "--no-newline"}, {"xclip", "-o", "-selection", "clipboard"}, {"xsel", "-ob"}}}[os.Getenv("WAYLAND_DISPLAY") != ""] {
-		if _, e := exec.LookPath(c[0]); e == nil {
-			out, oe := exec.Command(c[0], c[1:]...).Output()
-			return string(out), c[0], true, oe
-		}
-	}
-	return "", "", false, nil
-}
-
-func runSaveURL(args []string) int {
-	fs := buildSaveURLFlagSet()
-	helped, err := parseKgrunFlags(fs, args, "kgrun save-url", "Save Kaggle proxy URL from stdin or clipboard to runtime file")
-	if helped {
-		return 0
-	}
-	if err != nil || fs.NArg() != 0 {
-		return die(2, "usage: kgrun save-url")
-	}
-	urlPath := secreturl.RuntimeURLPath()
-	if urlPath == "" {
-		return die(1, "KGRUN_URL_FILE or XDG_RUNTIME_DIR not set")
-	}
-	fi, fe := os.Stdin.Stat()
-	sec, err := secreturl.Resolve(secreturl.ResolveOptions{
-		ReadStdin: fe == nil && fi.Mode()&os.ModeCharDevice == 0,
-		Stdin:     os.Stdin,
-		SkipFile:  true,
-	})
-	var clipTool string
-	if errors.Is(err, secreturl.ErrMissingEnvVar) {
-		raw, t, ok, ce := clipIO("")
-		if !ok {
-			return die(1, "no clipboard CLI found")
-		}
-		if ce != nil {
-			return die(1, "clipboard read failed")
-		}
-		sec, err = secreturl.Parse(raw)
-		if err != nil {
-			return die(1, err)
-		}
-		clipTool = t
-	} else if err != nil {
-		return die(1, err)
-	}
-	if err := secreturl.SaveFile(urlPath, sec); err != nil {
-		return die(1, err)
-	}
-	if clipTool != "" {
-		_, _, _, _ = clipIO(clipTool)
-	}
-	fmt.Println(`{"saved":true}`)
-	return 0
 }
 
 type upResponse struct {
@@ -196,11 +133,13 @@ func runUp(args []string) int {
 		return die(2, err)
 	}
 	resolvedConfigsDir := config.ResolveConfigsDir(*configsDir)
+	sigCtx, stopSig := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stopSig()
 	var clipTool string
 	var clipFn func() (*secreturl.SecretURL, error)
 	if *fromClip {
 		clipFn = func() (*secreturl.SecretURL, error) {
-			raw, t, ok, ce := clipIO("")
+			raw, t, ok, ce := clipIO(sigCtx, "")
 			if !ok || ce != nil {
 				return nil, nil
 			}
@@ -213,6 +152,7 @@ func runUp(args []string) int {
 		}
 	}
 	sec, err := secreturl.Resolve(secreturl.ResolveOptions{
+		Context:   sigCtx,
 		Clipboard: clipFn,
 		ReadStdin: *readStdin,
 		Stdin:     os.Stdin,
@@ -226,7 +166,7 @@ func runUp(args []string) int {
 		}
 	}
 	if clipTool != "" {
-		_, _, _, _ = clipIO(clipTool)
+		_, _, _, _ = clipIO(sigCtx, clipTool)
 	}
 	started, runID := time.Now(), time.Now().UTC().Format("20060102T150405.000000Z")
 	var engineLog, expectedModelID, defaultIdleTimeout string
@@ -257,7 +197,7 @@ func runUp(args []string) int {
 	resp := upResponse{Listen: *listen}
 	flog.Info("up_start", "event", "up_start", "listen", *listen, "model", modelVal, "ctx", *ctxSize, "kv_type", kvVal, "reconfigure", *force || *reconf, "force", *force || *reconf, "skip_bootstrap", *skipBoot)
 	if !*skipBoot {
-		ctx, cancel := context.WithTimeout(context.Background(), *bootTO)
+		ctx, cancel := context.WithTimeout(sigCtx, *bootTO)
 		defer cancel()
 		tPhase := prog.phaseStart("config_load")
 		bundle, err := config.Load(resolvedConfigsDir, config.LoadOptions{})

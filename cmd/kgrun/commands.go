@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -18,6 +19,7 @@ import (
 	"github.com/fantastic25hippo/kaggle/internal/jws"
 	"github.com/fantastic25hippo/kaggle/internal/probe"
 	"github.com/fantastic25hippo/kaggle/internal/secreturl"
+	"github.com/fantastic25hippo/kaggle/internal/stdinread"
 )
 
 const tightPollInterval = 10 * time.Millisecond
@@ -85,7 +87,10 @@ func runProbe(fullArgs, args []string) int {
 		return code
 	}
 	timeout, readStdin := f.timeout, f.readStdin
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
 	secret, err := secreturl.Resolve(secreturl.ResolveOptions{
+		Context:   ctx,
 		Args:      fullArgs,
 		ReadStdin: *readStdin,
 		Stdin:     os.Stdin,
@@ -93,8 +98,6 @@ func runProbe(fullArgs, args []string) int {
 	if err != nil {
 		return die(1, err)
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
 	hc := secret.HTTPClient(nil, *timeout)
 	jc := jws.New(secret, hc)
 	rep := probe.RunWithBoot(ctx, secret, hc, jc)
@@ -130,11 +133,22 @@ func runExec(fullArgs, args []string) int {
 		return die(2, "usage: kgrun exec [--timeout 60s] [--json] [--stdin] [--detach --remote-timeout 15m] [-- <cmd...>]")
 	}
 	timeout, asJSON, fromStdin, detach, remoteTimeout := f.timeout, f.asJSON, f.fromStdin, f.detach, f.remoteTimeout
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
 	var script string
 	if *fromStdin {
-		raw, err := io.ReadAll(io.LimitReader(os.Stdin, 4<<20))
+		stdinCtx, stdinCancel := context.WithTimeout(ctx, *timeout)
+		raw, err := stdinread.ReadAll(stdinCtx, os.Stdin, 4<<20, 0)
+		stdinCancel()
 		if err != nil {
-			return die(1, err)
+			if errors.Is(err, context.DeadlineExceeded) {
+				return die(1, "timed out reading script from stdin")
+			}
+			if errors.Is(err, context.Canceled) {
+				return die(1, "interrupted reading script from stdin")
+			}
+			var zero secreturl.SecretURL
+			return die(1, zero.ScrubError(err))
 		}
 		script = string(raw)
 	} else {
@@ -147,12 +161,10 @@ func runExec(fullArgs, args []string) int {
 	if strings.TrimSpace(script) == "" {
 		return die(2, "empty command")
 	}
-	secret, err := secreturl.Resolve(secreturl.ResolveOptions{})
+	secret, err := secreturl.Resolve(secreturl.ResolveOptions{Context: ctx})
 	if err != nil {
 		return die(1, err)
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
 	hc := secret.HTTPClient(nil, *timeout+5*time.Second)
 	jc := jws.New(secret, hc)
 	kid, err := jc.EnsureKernel(ctx)

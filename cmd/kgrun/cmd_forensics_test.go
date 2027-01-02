@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 func fxCmdLayer(t *testing.T, il int, tgHist, ppHist map[int]int64, tgCalls int64, extra map[string]int64) map[string]any {
@@ -200,5 +201,49 @@ func TestRunForensicsPrefixedInput(t *testing.T) {
 	code, out, _ := fxRunForensics(nil, "captured stderr line\nT4X2_FORENSICS "+fxCmdText(t))
 	if code != 0 || out != fxSkewedHuman {
 		t.Fatalf("code=%d out=%q", code, out)
+	}
+}
+
+func TestRunForensicsRejectsInteractiveTTY(t *testing.T) {
+	_, slave := openTestPTY(t)
+	var stdout, stderr bytes.Buffer
+	start := time.Now()
+	code := runForensicsIO(nil, slave, &stdout, &stderr)
+	elapsed := time.Since(start)
+	if code != 2 {
+		t.Fatalf("code=%d want 2 (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
+	}
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("TTY rejection took %v", elapsed)
+	}
+	if !strings.Contains(stderr.String(), "interactive TTY") {
+		t.Fatalf("stderr=%q missing interactive TTY error", stderr.String())
+	}
+}
+
+func TestRunForensicsOpenIdlePipeTimesOut(t *testing.T) {
+	prev := forensicsStdinTimeout
+	forensicsStdinTimeout = 80 * time.Millisecond
+	t.Cleanup(func() { forensicsStdinTimeout = prev })
+
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pr.Close()
+	defer pw.Close()
+
+	var stdout, stderr bytes.Buffer
+	start := time.Now()
+	code := runForensicsIO(nil, pr, &stdout, &stderr)
+	elapsed := time.Since(start)
+	if code != 2 {
+		t.Fatalf("code=%d want 2 (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
+	}
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("open pipe timeout took %v", elapsed)
+	}
+	if !strings.Contains(stderr.String(), "timed out") {
+		t.Fatalf("stderr=%q missing timeout message", stderr.String())
 	}
 }

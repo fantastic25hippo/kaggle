@@ -142,3 +142,296 @@ func TestCLIServeReadsSavedRuntimeFileWithOpenStdinPipe(t *testing.T) {
 		t.Fatalf("clean shutdown failed: %v", err)
 	}
 }
+
+func TestCLIBoundedDeadlinesOnOpenPipeAndClipboard(t *testing.T) {
+	t.Parallel()
+	bin := buildKgrun(t)
+	const mockURL = "https://example.invalid/k/12345/sent1.sent2.sent3.sent4.sent5/proxy"
+
+	withPathPrefix := func(baseEnv []string, dir string) []string {
+		out := make([]string, 0, len(baseEnv)+2)
+		foundPath := false
+		for _, kv := range baseEnv {
+			if strings.HasPrefix(kv, "WAYLAND_DISPLAY=") {
+				continue
+			}
+			if strings.HasPrefix(kv, "PATH=") {
+				out = append(out, "PATH="+dir+string(os.PathListSeparator)+strings.TrimPrefix(kv, "PATH="))
+				foundPath = true
+				continue
+			}
+			out = append(out, kv)
+		}
+		if !foundPath {
+			out = append(out, "PATH="+dir)
+		}
+		return out
+	}
+
+	t.Run("probe_read_stdin_open_pipe_times_out", func(t *testing.T) {
+		t.Parallel()
+		pr, pw, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pr.Close()
+		defer pw.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, bin, "probe", "--read-stdin")
+		cmd.Env = baseEnvWithoutURL()
+		cmd.Stdin = pr
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &stdout, &stderr
+
+		err = cmd.Run()
+		if ctx.Err() != nil {
+			t.Fatalf("probe --read-stdin hung on open pipe (stdout=%q stderr=%q)", stdout.String(), stderr.String())
+		}
+		ee, ok := err.(*exec.ExitError)
+		if !ok || ee.ExitCode() != 1 {
+			t.Fatalf("probe --read-stdin err=%v want exit 1 (stderr=%q)", err, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "missing KAGGLE_JUPYTER_URL") {
+			t.Fatalf("stderr=%q missing KAGGLE_JUPYTER_URL", stderr.String())
+		}
+	})
+
+	t.Run("save_url_open_pipe_falls_back_to_clipboard", func(t *testing.T) {
+		t.Parallel()
+		tmp := t.TempDir()
+		urlFile := filepath.Join(tmp, "kgrun.url")
+		clipDir := filepath.Join(tmp, "bin")
+		if err := os.MkdirAll(clipDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		mockXclip := filepath.Join(clipDir, "xclip")
+		script := "#!/bin/sh\nif [ \"$1\" = \"-o\" ]; then printf '%s\\n' '" + mockURL + "'; fi\n"
+		if err := os.WriteFile(mockXclip, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		pr, pw, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pr.Close()
+		defer pw.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, bin, "save-url")
+		cmd.Env = append(withPathPrefix(baseEnvWithoutURL(), clipDir), "KGRUN_URL_FILE="+urlFile)
+		cmd.Stdin = pr
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &stdout, &stderr
+
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("save-url failed: %v (stdout=%q stderr=%q)", err, stdout.String(), stderr.String())
+		}
+		if !strings.Contains(stdout.String(), `{"saved":true}`) {
+			t.Fatalf("stdout=%q want saved:true", stdout.String())
+		}
+		saved, err := os.ReadFile(urlFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.TrimSpace(string(saved)) != mockURL {
+			t.Fatalf("saved URL mismatch")
+		}
+	})
+
+	t.Run("save_url_piped_stdin_still_works", func(t *testing.T) {
+		t.Parallel()
+		urlFile := filepath.Join(t.TempDir(), "kgrun.url")
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, bin, "save-url")
+		cmd.Env = append(baseEnvWithoutURL(), "KGRUN_URL_FILE="+urlFile)
+		cmd.Stdin = strings.NewReader(mockURL + "\n")
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &stdout, &stderr
+
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("piped save-url failed: %v (stdout=%q stderr=%q)", err, stdout.String(), stderr.String())
+		}
+		if !strings.Contains(stdout.String(), `{"saved":true}`) {
+			t.Fatalf("stdout=%q want saved:true", stdout.String())
+		}
+	})
+
+	t.Run("save_url_stalled_clipboard_times_out", func(t *testing.T) {
+		t.Parallel()
+		tmp := t.TempDir()
+		urlFile := filepath.Join(tmp, "kgrun.url")
+		clipDir := filepath.Join(tmp, "bin")
+		if err := os.MkdirAll(clipDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(clipDir, "xclip"), []byte("#!/bin/sh\nsleep 30\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		pr, pw, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pr.Close()
+		defer pw.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, bin, "save-url")
+		cmd.Env = append(withPathPrefix(baseEnvWithoutURL(), clipDir), "KGRUN_URL_FILE="+urlFile)
+		cmd.Stdin = pr
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &stdout, &stderr
+
+		err = cmd.Run()
+		if ctx.Err() != nil {
+			t.Fatalf("save-url hung on stalled clipboard (stdout=%q stderr=%q)", stdout.String(), stderr.String())
+		}
+		ee, ok := err.(*exec.ExitError)
+		if !ok || ee.ExitCode() != 1 {
+			t.Fatalf("save-url err=%v want exit 1 (stderr=%q)", err, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "clipboard read timed out") {
+			t.Fatalf("stderr=%q missing clipboard read timed out", stderr.String())
+		}
+	})
+
+	t.Run("up_from_clipboard_stalled_falls_through", func(t *testing.T) {
+		t.Parallel()
+		tmp := t.TempDir()
+		clipDir := filepath.Join(tmp, "bin")
+		if err := os.MkdirAll(clipDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(clipDir, "xclip"), []byte("#!/bin/sh\nsleep 30\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, bin, "up", "--from-clipboard", "--skip-bootstrap", "--listen", "127.0.0.1:0", "--pidfile", filepath.Join(tmp, "up.pid"), "--log", filepath.Join(tmp, "up.log"))
+		cmd.Env = withPathPrefix(baseEnvWithoutURL(), clipDir)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &stdout, &stderr
+
+		err := cmd.Run()
+		if ctx.Err() != nil {
+			t.Fatalf("up --from-clipboard hung on stalled clipboard (stderr=%q)", stderr.String())
+		}
+		ee, ok := err.(*exec.ExitError)
+		if !ok || ee.ExitCode() != 1 {
+			t.Fatalf("up err=%v want exit 1 (stderr=%q)", err, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "missing KAGGLE_JUPYTER_URL") {
+			t.Fatalf("stderr=%q missing KAGGLE_JUPYTER_URL fallthrough", stderr.String())
+		}
+	})
+
+	t.Run("forensics_open_pipe_times_out", func(t *testing.T) {
+		t.Parallel()
+		pr, pw, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pr.Close()
+		defer pw.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, bin, "forensics")
+		cmd.Env = baseEnvWithoutURL()
+		cmd.Stdin = pr
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &stdout, &stderr
+
+		err = cmd.Run()
+		if ctx.Err() != nil {
+			t.Fatalf("forensics hung on open pipe (stderr=%q)", stderr.String())
+		}
+		ee, ok := err.(*exec.ExitError)
+		if !ok || ee.ExitCode() != 2 {
+			t.Fatalf("forensics err=%v want exit 2 (stderr=%q)", err, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "timed out") {
+			t.Fatalf("stderr=%q missing timed out", stderr.String())
+		}
+	})
+
+	t.Run("exec_stdin_timeout_on_open_pipe", func(t *testing.T) {
+		t.Parallel()
+		pr, pw, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pr.Close()
+		defer pw.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, bin, "exec", "--stdin", "--timeout", "250ms")
+		cmd.Env = baseEnvWithoutURL()
+		cmd.Stdin = pr
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &stdout, &stderr
+
+		err = cmd.Run()
+		if ctx.Err() != nil {
+			t.Fatalf("exec --stdin hung on open pipe (stderr=%q)", stderr.String())
+		}
+		ee, ok := err.(*exec.ExitError)
+		if !ok || ee.ExitCode() != 1 {
+			t.Fatalf("exec --stdin err=%v want exit 1 (stderr=%q)", err, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "timed out reading script from stdin") {
+			t.Fatalf("stderr=%q missing timeout message", stderr.String())
+		}
+	})
+
+	for _, sig := range []struct {
+		name string
+		sig  syscall.Signal
+	}{
+		{"sigint", syscall.SIGINT},
+		{"sigterm", syscall.SIGTERM},
+	} {
+		sig := sig
+		t.Run("exec_stdin_"+sig.name+"_on_open_pipe", func(t *testing.T) {
+			t.Parallel()
+			pr, pw, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer pr.Close()
+			defer pw.Close()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, bin, "exec", "--stdin", "--timeout", "5s")
+			cmd.Env = baseEnvWithoutURL()
+			cmd.Stdin = pr
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			// Give the process a moment to start and register signal handlers.
+			time.Sleep(150 * time.Millisecond)
+			if err := cmd.Process.Signal(sig.sig); err != nil {
+				t.Fatalf("signal %s: %v", sig.name, err)
+			}
+			err = cmd.Wait()
+			if ctx.Err() != nil {
+				t.Fatalf("exec --stdin hung after %s (stderr=%q)", sig.name, stderr.String())
+			}
+			if err == nil {
+				t.Fatalf("expected non-zero exit after %s", sig.name)
+			}
+		})
+	}
+}
