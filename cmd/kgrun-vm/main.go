@@ -18,13 +18,13 @@ const usage = `usage: kgrun-vm <prewarm|probe-sys|bench-suite|qualify-vm|health-
 subcommands:
   prewarm <path>          pre-read a /kaggle/input file into page cache (fail-open)
   probe-sys [--input-root dir]
-                          RLIMIT_MEMLOCK + input read benchmarks as JSON (fail-open)
+                          memory lock limit and input read benchmarks as JSON (fail-open)
   bench-suite [--config path] [--base-url url]
                           cold/warm/tool/soak chat bench as JSON (config JSON on stdin by default)
   qualify-vm [--config path] [--base-url url]
                           /completion parity probe or dual-backend lifecycle as JSON
   health-check <url> <pid>
-                          exit 0 iff HTTP 200 + JSON content-type/body and pid alive
+                          exit 0 if and only if HTTP 200, JSON response, and process is alive
   version                 print version
 `
 

@@ -18,7 +18,7 @@ import (
 	"github.com/fantastic25hippo/kaggle/internal/secreturl"
 )
 
-const buildUsage = "usage: kgrun build [--engine id] [--compile-only] [--require-cache] [--remote-timeout 30m] [--patch-path path] [--allow-unpatched] [--configs-dir configs] [--json]"
+const buildUsage = "usage: kgrun build [--engine id] [--compile-only] [--require-cache] [--remote-timeout 30m] [--patch-path path] [--allow-unpatched] [--configs-dir configs] [--read-stdin] [--from-clipboard] [--json]"
 
 // jwsDetachedRunner adapts the Jupyter WS client to build.DetachedRunner at
 // integration time; build.Run only depends on the small interface.
@@ -93,6 +93,7 @@ type buildFlags struct {
 	engineID, configsDir, patchPath                   *string
 	compileOnly, requireCache, allowUnpatched, asJSON *bool
 	remoteTimeout                                     *time.Duration
+	urlInput                                          urlInputFlags
 }
 
 func buildBuildFlagSet() (*flag.FlagSet, buildFlags) {
@@ -106,11 +107,12 @@ func buildBuildFlagSet() (*flag.FlagSet, buildFlags) {
 		patchPath:      fs.String("patch-path", "", "remote VM path to the TP MoE cache patch (required for cold compile unless --allow-unpatched)"),
 		allowUnpatched: fs.Bool("allow-unpatched", false, "permit a cold compile without the TP MoE cache patch"),
 		asJSON:         fs.Bool("json", false, "emit JSON result"),
+		urlInput:       registerURLInputFlags(fs),
 	}
 }
 
 func runBuild(args []string) int {
-	return runBuildWithIO(args, nil, cliStdout, os.Stderr)
+	return runBuildWithIO(args, nil, stdoutWriter(), os.Stderr)
 }
 
 func runBuildWith(args []string, runner build.DetachedRunner, stdout io.Writer) int {
@@ -153,10 +155,12 @@ func runBuildWithIO(args []string, runner build.DetachedRunner, stdout, stderr i
 	}
 	var sec *secreturl.SecretURL
 	if runner == nil {
-		sec, err = secreturl.Resolve(secreturl.ResolveOptions{})
+		var clipTool string
+		sec, clipTool, err = resolveSecretURL(nil, f.urlInput)
 		if err != nil {
 			return die(1, err)
 		}
+		clearClipboardIfUsed(clipTool)
 		runner = newJWSDetachedRunner(sec, stderr)
 	}
 	prog := newProgressReporter(stderr, sec, "kgrun build")

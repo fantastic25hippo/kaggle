@@ -68,3 +68,24 @@ func TestLoadJSONConfigCLI(t *testing.T) {
 		}
 	})
 }
+
+func TestKgrunVMHelpNoInternalJargon(t *testing.T) {
+	t.Parallel()
+	cases := [][]string{
+		{"--help"},
+		{"qualify-vm", "--help"},
+	}
+	forbidden := []string{"RLIMIT_MEMLOCK", "QualifyVMRequest", " iff "}
+	for _, args := range cases {
+		var out, errb bytes.Buffer
+		code := run(args, &out, &errb)
+		if code != 0 || errb.Len() != 0 {
+			t.Fatalf("run(%v) code=%d err=%q", args, code, errb.String())
+		}
+		for _, term := range forbidden {
+			if strings.Contains(out.String(), term) {
+				t.Errorf("kgrun-vm %v help contains forbidden term %q:\n%s", args, term, out.String())
+			}
+		}
+	}
+}

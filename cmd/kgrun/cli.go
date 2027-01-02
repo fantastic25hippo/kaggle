@@ -11,11 +11,19 @@ import (
 
 	"github.com/fantastic25hippo/kaggle/internal/keepalive"
 	"github.com/fantastic25hippo/kaggle/internal/proxy"
+	"github.com/fantastic25hippo/kaggle/internal/secreturl"
 )
 
-var cliStdout io.Writer = os.Stdout
+var cliStdout io.Writer
 
-const jsonOnlyFlagUsage = "output JSON (JSON-only; --json=false is unsupported)"
+func stdoutWriter() io.Writer {
+	if cliStdout != nil {
+		return cliStdout
+	}
+	return os.Stdout
+}
+
+const jsonFlagUsage = "output JSON (set --json=false for readable text)"
 
 type cliCommand struct {
 	name        string
@@ -52,8 +60,8 @@ func kgrunCommands() []cliCommand {
 		{
 			name:       "save-url",
 			summary:    "Save Kaggle proxy URL from stdin or clipboard to runtime file",
-			usage:      "kgrun save-url",
-			newFlagSet: buildSaveURLFlagSet,
+			usage:      "kgrun save-url [flags]",
+			newFlagSet: func() *flag.FlagSet { fs, _ := buildSaveURLFlagSet(); return fs },
 			run:        func(_, args []string) int { return runSaveURL(args) },
 		},
 		{
@@ -124,7 +132,7 @@ func kgrunCommands() []cliCommand {
 			name:       "forensics",
 			summary:    "Analyze T4X2_OBS_FORENSICS JSONL dumps",
 			usage:      "kgrun forensics [flags] [path]",
-			newFlagSet: buildForensicsFlagSet,
+			newFlagSet: func() *flag.FlagSet { fs, _ := buildForensicsFlagSet(); return fs },
 			run:        func(_, args []string) int { return runForensics(args) },
 		},
 		{
@@ -203,7 +211,7 @@ func printCommandUsage(w io.Writer, usage, summary string, fs *flag.FlagSet) {
 }
 
 func parseKgrunFlags(fs *flag.FlagSet, args []string, usage, summary string) (bool, error) {
-	return parseKgrunFlagsTo(cliStdout, fs, args, usage, summary)
+	return parseKgrunFlagsTo(stdoutWriter(), fs, args, usage, summary)
 }
 
 func parseKgrunFlagsTo(w io.Writer, fs *flag.FlagSet, args []string, usage, summary string) (bool, error) {
@@ -218,17 +226,89 @@ func parseKgrunFlagsTo(w io.Writer, fs *flag.FlagSet, args []string, usage, summ
 	return false, nil
 }
 
-func requireJSONOnly(asJSON bool) int {
-	if !asJSON {
-		return die(2, "--json=false is not supported: this command only outputs JSON")
+type urlInputFlags struct {
+	readStdin     *bool
+	fromClipboard *bool
+}
+
+func registerURLInputFlags(fs *flag.FlagSet) urlInputFlags {
+	return urlInputFlags{
+		readStdin:     fs.Bool("read-stdin", false, "read Kaggle URL from stdin"),
+		fromClipboard: fs.Bool("from-clipboard", false, "read Kaggle URL from clipboard"),
 	}
-	return 0
+}
+
+func resolveSecretURL(fullArgs []string, u urlInputFlags) (*secreturl.SecretURL, string, error) {
+	var clipTool string
+	var clipFn func() (*secreturl.SecretURL, error)
+	if u.fromClipboard != nil && *u.fromClipboard {
+		clipFn = func() (*secreturl.SecretURL, error) {
+			raw, t, ok, ce := clipIO("")
+			if !ok || ce != nil {
+				return nil, nil
+			}
+			parsed, pe := secreturl.Parse(raw)
+			if pe != nil {
+				return nil, nil
+			}
+			clipTool = t
+			return parsed, nil
+		}
+	}
+	readStdin := u.readStdin != nil && *u.readStdin
+	sec, err := secreturl.Resolve(secreturl.ResolveOptions{
+		Args:      fullArgs,
+		Clipboard: clipFn,
+		ReadStdin: readStdin,
+		Stdin:     os.Stdin,
+	})
+	return sec, clipTool, err
+}
+
+func clearClipboardIfUsed(clipTool string) {
+	if clipTool != "" {
+		_, _, _, _ = clipIO(clipTool)
+	}
+}
+
+// reorderFlagArgs moves flag tokens ahead of positional arguments so stdlib
+// flag.FlagSet can parse invocations such as "kgrun forensics path --json".
+func reorderFlagArgs(fs *flag.FlagSet, args []string) []string {
+	flags := make([]string, 0, len(args))
+	positionals := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			positionals = append(positionals, args[i:]...)
+			break
+		}
+		if !strings.HasPrefix(arg, "-") || arg == "-" {
+			positionals = append(positionals, arg)
+			continue
+		}
+		flags = append(flags, arg)
+		if strings.Contains(arg, "=") {
+			continue
+		}
+		name := strings.TrimPrefix(arg, "-")
+		name = strings.TrimPrefix(name, "-")
+		if fl := fs.Lookup(name); fl != nil {
+			type boolFlagger interface{ IsBoolFlag() bool }
+			if bf, ok := fl.Value.(boolFlagger); !ok || !bf.IsBoolFlag() {
+				if i+1 < len(args) {
+					i++
+					flags = append(flags, args[i])
+				}
+			}
+		}
+	}
+	return append(flags, positionals...)
 }
 
 type serveFlags struct {
 	listen, servedModel, pidfile *string
 	kaInt, cInt, idleTimeout     *time.Duration
-	readStdin                    *bool
+	urlInput                     urlInputFlags
 	aliases                      *modelAliasFlag
 }
 
@@ -241,7 +321,7 @@ func buildServeFlagSet() (*flag.FlagSet, serveFlags) {
 		cInt:        fs.Duration("keepalive-comment-interval", proxy.DefaultKeepAliveCommentInterval, "SSE comment interval"),
 		idleTimeout: fs.Duration("idle-timeout", 0, "stop remote engine and exit after this duration of inference inactivity (0 disables)"),
 		pidfile:     fs.String("pidfile", defaultRuntimeFile("kgrun.pid", "/tmp/kgrun.pid"), "local proxy pidfile path"),
-		readStdin:   fs.Bool("read-stdin", false, "read Kaggle URL from stdin"),
+		urlInput:    registerURLInputFlags(fs),
 		servedModel: fs.String("served-model", "", "active served model ID for request rewriting"),
 		aliases:     &aliases,
 	}
@@ -249,13 +329,21 @@ func buildServeFlagSet() (*flag.FlagSet, serveFlags) {
 	return fs, f
 }
 
-func buildSaveURLFlagSet() *flag.FlagSet {
-	return flag.NewFlagSet("save-url", flag.ContinueOnError)
+type saveURLFlags struct {
+	asJSON *bool
+}
+
+func buildSaveURLFlagSet() (*flag.FlagSet, saveURLFlags) {
+	fs := flag.NewFlagSet("save-url", flag.ContinueOnError)
+	return fs, saveURLFlags{
+		asJSON: fs.Bool("json", true, jsonFlagUsage),
+	}
 }
 
 type upFlags struct {
 	listen, configsDir, logPath, pidPath        *string
-	fromClip, skipBoot, readStdin               *bool
+	urlInput                                    urlInputFlags
+	skipBoot                                    *bool
 	bootTO                                      *time.Duration
 	model, engine, hardware, suite, kvType      *string
 	ctxSize                                     *int
@@ -278,11 +366,10 @@ func buildUpFlagSet() (*flag.FlagSet, upFlags) {
 		configsDir:  fs.String("configs-dir", "", "path to configs directory (default $KGRUN_CONFIGS_DIR or discovered configs)"),
 		logPath:     fs.String("log", defaultRuntimeFile("kgrun.log", "/tmp/kgrun.log"), "local proxy log path"),
 		pidPath:     fs.String("pidfile", defaultRuntimeFile("kgrun.pid", "/tmp/kgrun.pid"), "local proxy pidfile path"),
-		fromClip:    fs.Bool("from-clipboard", false, "read Kaggle URL from clipboard"),
+		urlInput:    registerURLInputFlags(fs),
 		skipBoot:    fs.Bool("skip-bootstrap", false, "skip remote probe/bootstrap"),
-		readStdin:   fs.Bool("read-stdin", false, "read Kaggle URL from stdin"),
 		bootTO:      fs.Duration("bootstrap-timeout", 3*time.Minute, "remote bootstrap timeout"),
-		model:       fs.String("model", "", "model cartridge id"),
+		model:       fs.String("model", "", "model config ID"),
 		engine:      fs.String("engine", "", "engine config id"),
 		hardware:    fs.String("hardware", "", "hardware config id"),
 		suite:       fs.String("suite", "", "suite config id"),
@@ -290,11 +377,11 @@ func buildUpFlagSet() (*flag.FlagSet, upFlags) {
 		ctxSize:     &ctxSize,
 		installPi:   fs.Bool("install-pi", false, "sync Pi and T3 models.json during bring-up"),
 		piDir:       &piDir,
-		force:       fs.Bool("force", false, "force restart even if plan_sha256 matches"),
+		force:       fs.Bool("force", false, "force restart even if the current configuration already matches"),
 		reconf:      fs.Bool("reconfigure", false, "legacy alias for --force"),
 		collectGPU:  fs.Bool("collect-gpu", false, "collect remote GPU/host telemetry during up"),
 		saveStderr:  fs.Bool("save-stderr", false, "fetch engine stderr snippet even on clean READY"),
-		json:        fs.Bool("json", true, jsonOnlyFlagUsage),
+		json:        fs.Bool("json", true, jsonFlagUsage),
 		idleTimeout: fs.Duration("idle-timeout", 0, "stop remote engine and exit after this duration of inference inactivity (0 disables)"),
 	}
 }
@@ -302,6 +389,7 @@ func buildUpFlagSet() (*flag.FlagSet, upFlags) {
 type modelsExportPiFlags struct {
 	configsDir      *string
 	includeArchived *bool
+	asJSON          *bool
 }
 
 func buildModelsExportPiFlagSet() (*flag.FlagSet, modelsExportPiFlags) {
@@ -309,14 +397,23 @@ func buildModelsExportPiFlagSet() (*flag.FlagSet, modelsExportPiFlags) {
 	return fs, modelsExportPiFlags{
 		configsDir:      fs.String("configs-dir", "", "path to configs directory (default $KGRUN_CONFIGS_DIR or discovered configs)"),
 		includeArchived: fs.Bool("include-archived", false, "include archived models"),
+		asJSON:          fs.Bool("json", true, jsonFlagUsage),
 	}
 }
 
-func buildForensicsFlagSet() *flag.FlagSet {
+type forensicsFlags struct {
+	cap20NHot  *int
+	minGainPct *float64
+	asJSON     *bool
+	remote     *string
+}
+
+func buildForensicsFlagSet() (*flag.FlagSet, forensicsFlags) {
 	fs := flag.NewFlagSet("forensics", flag.ContinueOnError)
-	_ = fs.Int("cap20-n-hot", 0, "optional Cap20 hot-slot budget for oracle/pp-ranked coverage")
-	_ = fs.Float64("min-gain-pct", 10.0, "falsification gate threshold in percentage points")
-	_ = fs.Bool("json", false, "emit machine-readable JSON instead of the human summary")
-	_ = fs.String("remote", "", "captured remote forensics log path (alias for path)")
-	return fs
+	return fs, forensicsFlags{
+		cap20NHot:  fs.Int("cap20-n-hot", 0, "optional Cap20 hot-slot budget for oracle/pp-ranked coverage"),
+		minGainPct: fs.Float64("min-gain-pct", 10.0, "falsification gate threshold in percentage points"),
+		asJSON:     fs.Bool("json", false, "emit machine-readable JSON instead of the human summary"),
+		remote:     fs.String("remote", "", "captured remote forensics log path (alias for path)"),
+	}
 }
