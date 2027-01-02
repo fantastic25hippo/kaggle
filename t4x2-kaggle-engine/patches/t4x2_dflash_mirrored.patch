@@ -1,0 +1,19 @@
+diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
+index a4b063c..d1f7a2e 100644
+--- a/ggml/src/ggml-backend-meta.cpp
++++ b/ggml/src/ggml-backend-meta.cpp
+@@ -560,6 +560,15 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+         const struct ggml_tensor * tensor, const bool is_src) {
+     GGML_ASSERT(tensor != nullptr);
+ 
++    // T4X2 DFlash MIRRORED handoff (mirrors Trap A1 in t4x2_traps_a1_c.patch):
++    // Resolve draft-dflash hidden-state handoff tensors as MIRRORED before
++    // handle_per_row (ggml-backend-meta.cpp:587) asserts
++    // GGML_ASSERT(src_ss[0].axis != GGML_BACKEND_SPLIT_AXIS_0).
++    if (tensor->name[0] != '\0' && strstr(tensor->name, "dflash") != nullptr) {
++        return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
++    }
++
+     if (tensor->op == GGML_OP_NONE) {
+         return ggml_backend_meta_get_leaf_split_state(tensor);
+     }
