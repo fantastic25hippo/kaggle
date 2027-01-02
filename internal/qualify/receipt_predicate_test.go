@@ -1,6 +1,7 @@
 package qualify_test
 
 import (
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -262,6 +263,41 @@ func TestClause1LogprobBoundFailClosed(t *testing.T) {
 		p3["max_abs_chosen_logprob_diff"] = 0.0
 		p3["logprob_ok"] = false
 		assertClauseFail(t, r3, "clause1_parity", "clause1", "")
+
+		// Valid finite value within limitLP without logprob_ok must still pass
+		// (matches NormalizeCommittedV1Receipt shape).
+		rValid := passingReceipt(tc.mode, "phase3", true, 40)
+		pValid := receiptPrompt(rValid, 0)
+		pValid["max_abs_chosen_logprob_diff"] = tc.limit
+		delete(pValid, "logprob_ok")
+		if !evalReceipt(t, rValid, "") {
+			t.Fatalf("%s valid finite logprob diff without logprob_ok must pass: %v", tc.mode, rValid["failure_reasons"])
+		}
+
+		// Omitted, nil, NaN, and infinite values must fail closed regardless of logprob_ok.
+		badCases := []struct {
+			name   string
+			mutate func(map[string]any)
+		}{
+			{"omitted", func(p map[string]any) { delete(p, "max_abs_chosen_logprob_diff") }},
+			{"nil", func(p map[string]any) { p["max_abs_chosen_logprob_diff"] = nil }},
+			{"nan", func(p map[string]any) { p["max_abs_chosen_logprob_diff"] = math.NaN() }},
+			{"pos_inf", func(p map[string]any) { p["max_abs_chosen_logprob_diff"] = math.Inf(1) }},
+			{"neg_inf", func(p map[string]any) { p["max_abs_chosen_logprob_diff"] = math.Inf(-1) }},
+		}
+		for _, bc := range badCases {
+			for _, withLogprobOK := range []bool{true, false} {
+				rb := passingReceipt(tc.mode, "phase3", true, 40)
+				pb := receiptPrompt(rb, 0)
+				bc.mutate(pb)
+				if withLogprobOK {
+					pb["logprob_ok"] = true
+				} else {
+					delete(pb, "logprob_ok")
+				}
+				assertClauseFail(t, rb, "clause1_parity", "missing or non-finite max_abs_chosen_logprob_diff", "")
+			}
+		}
 	}
 }
 

@@ -63,8 +63,12 @@ func clause1Parity(receipt map[string]any, isFull bool) (bool, string) {
 		if len(actList) != len(expList) {
 			return false, fmt.Sprintf("clause1 governing parity: prompt %s token count %d != %d", pyStr(pid), len(actList), len(expList))
 		}
-		mx := Fnum(p["max_abs_chosen_logprob_diff"])
-		if (mx != nil && *mx > limitLP) || p["logprob_ok"] == false {
+		rawMX := p["max_abs_chosen_logprob_diff"]
+		mx := Fnum(rawMX)
+		if mx == nil {
+			return false, fmt.Sprintf("clause1 governing parity: prompt %s missing or non-finite max_abs_chosen_logprob_diff (value=%s)", pyStr(pid), pyRepr(rawMX))
+		}
+		if *mx > limitLP || p["logprob_ok"] == false {
 			return false, fmt.Sprintf("clause1 governing parity: prompt %s chosen-logprob max_abs %s > %s", pyStr(pid), pyRepr(fval(mx)), pyRepr(limitLP))
 		}
 		margins := orPick(p["margins"], p["actual_margins"])

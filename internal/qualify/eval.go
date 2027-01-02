@@ -3,6 +3,7 @@ package qualify
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
@@ -84,8 +85,12 @@ func EvaluateToolCall(tc ToolCase, resp ToolResponse) ToolEvalResult {
 		return failToolCall(tc, resp, "finish_reason",
 			fmt.Sprintf("finish_reason=%q, want %q", resp.FinishReason, wantFinish))
 	}
-	if len(resp.ToolCalls) == 0 {
-		return failToolCall(tc, resp, "schema", "missing tool_calls")
+	if len(resp.ToolCalls) != 1 {
+		if len(resp.ToolCalls) == 0 {
+			return failToolCall(tc, resp, "schema", "missing tool_calls")
+		}
+		return failToolCall(tc, resp, "schema",
+			fmt.Sprintf("expected 1 tool call, got %d", len(resp.ToolCalls)))
 	}
 	call := resp.ToolCalls[0]
 	if call.Name != tc.ExpectedTool {
@@ -169,9 +174,12 @@ func matchesSchemaType(val any, wantType string) bool {
 	case "string":
 		_, ok := val.(string)
 		return ok
-	case "number", "integer":
-		_, ok := val.(float64)
-		return ok
+	case "number":
+		v, ok := val.(float64)
+		return ok && !math.IsNaN(v) && !math.IsInf(v, 0)
+	case "integer":
+		v, ok := val.(float64)
+		return ok && !math.IsNaN(v) && !math.IsInf(v, 0) && math.Trunc(v) == v
 	case "boolean", "bool":
 		_, ok := val.(bool)
 		return ok
@@ -182,7 +190,7 @@ func matchesSchemaType(val any, wantType string) bool {
 		_, ok := val.([]any)
 		return ok
 	default:
-		return true
+		return false
 	}
 }
 
