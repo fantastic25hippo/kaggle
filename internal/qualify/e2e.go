@@ -45,6 +45,7 @@ type E2EOptions struct {
 	VMBinPath                 string // staged kgrun-vm for qualify-vm
 	ConfigsDir                string // configs root (physics lookup)
 	OracleDirs                []string
+	PriorWeeklyGPUHours       float64 // cumulative GPU-hours consumed earlier in current Kaggle week
 }
 
 // DefaultE2EOptions mirrors parse_args defaults without hardcoding a model ID.
