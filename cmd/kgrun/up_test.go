@@ -222,3 +222,117 @@ func TestRunUpHelp(t *testing.T) {
 		})
 	}
 }
+
+func TestClipIOPbpasteAndPbcopy(t *testing.T) {
+	tmp := t.TempDir()
+	stateFile := tmp + "/pb.txt"
+	const sampleURL = "https://kkb.kaggle.net/k/123/a.b.c.d.e/proxy"
+	if err := os.WriteFile(stateFile, []byte(sampleURL), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pbpaste := "#!/bin/sh\ncat \"" + stateFile + "\"\n"
+	pbcopy := "#!/bin/sh\ncat > \"" + stateFile + "\"\n"
+	if err := os.WriteFile(tmp+"/pbpaste", []byte(pbpaste), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tmp+"/pbcopy", []byte(pbcopy), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("WAYLAND_DISPLAY", "")
+	t.Setenv("PATH", tmp+":/bin:/usr/bin")
+
+	raw, tool, ok, err := clipIO("")
+	if !ok || err != nil {
+		t.Fatalf("clipIO read failed: ok=%v err=%v", ok, err)
+	}
+	if tool != "pbpaste" {
+		t.Fatalf("tool=%q, want pbpaste", tool)
+	}
+	if raw != sampleURL {
+		t.Fatalf("raw=%q, want %q", raw, sampleURL)
+	}
+	if _, _, cleared, cerr := clipIO(tool); !cleared || cerr != nil {
+		t.Fatalf("clipIO clear failed: cleared=%v err=%v", cleared, cerr)
+	}
+	after, err := os.ReadFile(stateFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(string(after)) != "" {
+		t.Fatalf("expected pbcopy to clear clipboard, got %q", string(after))
+	}
+}
+
+func TestClipboardMissingAndReadFailureRecoveryHints(t *testing.T) {
+	emptyDir := t.TempDir()
+	urlFile := emptyDir + "/kgrun.url"
+
+	t.Run("save_url_missing_clipboard_tool", func(t *testing.T) {
+		t.Setenv("PATH", emptyDir)
+		t.Setenv("KAGGLE_JUPYTER_URL", "")
+		t.Setenv("KGRUN_URL_FILE", urlFile)
+		var logBuf bytes.Buffer
+		origLog := stderrLog
+		stderrLog = newLogger(&logBuf)
+		t.Cleanup(func() { stderrLog = origLog })
+
+		// Ensure stdin is not treated as piped input by using /dev/null? No, /dev/null is char device!
+		origStdin := os.Stdin
+		devNull, err := os.Open(os.DevNull)
+		if err != nil {
+			t.Fatal(err)
+		}
+		os.Stdin = devNull
+		t.Cleanup(func() {
+			os.Stdin = origStdin
+			_ = devNull.Close()
+		})
+
+		code := runSaveURL(nil)
+		if code != 1 {
+			t.Fatalf("runSaveURL exited %d, want 1 (log=%q)", code, logBuf.String())
+		}
+		for _, want := range []string{"pbpaste", "xclip", "xsel", "wl-paste", "kgrun save-url", "kgrun up --read-stdin"} {
+			if !strings.Contains(logBuf.String(), want) {
+				t.Fatalf("save-url missing hint %q in %q", want, logBuf.String())
+			}
+		}
+	})
+
+	t.Run("up_from_clipboard_missing_clipboard_tool", func(t *testing.T) {
+		t.Setenv("PATH", emptyDir)
+		t.Setenv("KAGGLE_JUPYTER_URL", "")
+		t.Setenv("KGRUN_URL_FILE", "")
+		t.Setenv("XDG_RUNTIME_DIR", "")
+		code, logOut, _ := captureRunUp(t, []string{"--from-clipboard", "--skip-bootstrap"})
+		if code != 1 {
+			t.Fatalf("runUp exited %d, want 1 (log=%q)", code, logOut)
+		}
+		for _, want := range []string{"pbpaste", "xclip", "xsel", "wl-paste", "kgrun save-url", "kgrun up --read-stdin"} {
+			if !strings.Contains(logOut, want) {
+				t.Fatalf("up --from-clipboard missing hint %q in %q", want, logOut)
+			}
+		}
+	})
+
+	t.Run("up_from_clipboard_read_failure", func(t *testing.T) {
+		failBin := t.TempDir()
+		if err := os.WriteFile(failBin+"/pbpaste", []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("WAYLAND_DISPLAY", "")
+		t.Setenv("PATH", failBin)
+		t.Setenv("KAGGLE_JUPYTER_URL", "")
+		t.Setenv("KGRUN_URL_FILE", "")
+		t.Setenv("XDG_RUNTIME_DIR", "")
+		code, logOut, _ := captureRunUp(t, []string{"--from-clipboard", "--skip-bootstrap"})
+		if code != 1 {
+			t.Fatalf("runUp exited %d, want 1 (log=%q)", code, logOut)
+		}
+		for _, want := range []string{"clipboard read failed via pbpaste", "kgrun save-url", "kgrun up --read-stdin"} {
+			if !strings.Contains(logOut, want) {
+				t.Fatalf("up --from-clipboard read failure missing hint %q in %q", want, logOut)
+			}
+		}
+	})
+}

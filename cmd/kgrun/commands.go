@@ -186,7 +186,8 @@ func runExec(fullArgs, args []string) int {
 
 func runModels(args []string) int {
 	if len(args) < 1 {
-		return die(2, "usage: kgrun models <list|ls|export-pi|sync-pi> [...]")
+		printModelsUsage(cliStderr)
+		return 2
 	}
 	if isHelpArg(args[0]) {
 		printModelsUsage(cliStdout)

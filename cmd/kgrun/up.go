@@ -57,14 +57,25 @@ func writeFileNoFollow(path string, data []byte, perm os.FileMode) error {
 	return f.Chmod(perm)
 }
 
+func clipboardMissingErr() error {
+	return errors.New("no clipboard CLI found (checked pbpaste, xclip, xsel, wl-paste); install xclip/xsel/wl-clipboard (Linux) or use pbpaste (macOS), or pass the URL via stdin: 'kgrun save-url' or 'kgrun up --read-stdin'")
+}
+
+func clipboardReadErr(tool string, err error) error {
+	return fmt.Errorf("clipboard read failed via %s (%v); pass the URL via stdin instead: 'kgrun save-url' or 'kgrun up --read-stdin'", tool, err)
+}
+
 func clipIO(clearTool string) (string, string, bool, error) {
 	if clearTool != "" {
-		cl := map[string][]string{"xclip": {"xclip", "-i", "-selection", "clipboard"}, "xsel": {"xsel", "-bc"}, "wl-paste": {"wl-copy", "--clear"}}[clearTool]
+		cl := map[string][]string{"pbpaste": {"pbcopy"}, "xclip": {"xclip", "-i", "-selection", "clipboard"}, "xsel": {"xsel", "-bc"}, "wl-paste": {"wl-copy", "--clear"}}[clearTool]
+		if len(cl) == 0 {
+			return "", "", false, nil
+		}
 		cc := exec.Command(cl[0], cl[1:]...)
 		cc.Stdin = bytes.NewReader(nil)
 		return "", "", true, cc.Run()
 	}
-	for _, c := range map[bool][][]string{false: {{"xclip", "-o", "-selection", "clipboard"}, {"xsel", "-ob"}, {"wl-paste", "--no-newline"}}, true: {{"wl-paste", "--no-newline"}, {"xclip", "-o", "-selection", "clipboard"}, {"xsel", "-ob"}}}[os.Getenv("WAYLAND_DISPLAY") != ""] {
+	for _, c := range map[bool][][]string{false: {{"pbpaste"}, {"xclip", "-o", "-selection", "clipboard"}, {"xsel", "-ob"}, {"wl-paste", "--no-newline"}}, true: {{"wl-paste", "--no-newline"}, {"xclip", "-o", "-selection", "clipboard"}, {"xsel", "-ob"}, {"pbpaste"}}}[os.Getenv("WAYLAND_DISPLAY") != ""] {
 		if _, e := exec.LookPath(c[0]); e == nil {
 			out, oe := exec.Command(c[0], c[1:]...).Output()
 			return string(out), c[0], true, oe
@@ -96,10 +107,10 @@ func runSaveURL(args []string) int {
 	if errors.Is(err, secreturl.ErrMissingEnvVar) {
 		raw, t, ok, ce := clipIO("")
 		if !ok {
-			return die(1, "no clipboard CLI found")
+			return die(1, clipboardMissingErr())
 		}
 		if ce != nil {
-			return die(1, "clipboard read failed")
+			return die(1, clipboardReadErr(t, ce))
 		}
 		sec, err = secreturl.Parse(raw)
 		if err != nil {
@@ -201,8 +212,11 @@ func runUp(args []string) int {
 	if *fromClip {
 		clipFn = func() (*secreturl.SecretURL, error) {
 			raw, t, ok, ce := clipIO("")
-			if !ok || ce != nil {
-				return nil, nil
+			if !ok {
+				return nil, clipboardMissingErr()
+			}
+			if ce != nil {
+				return nil, clipboardReadErr(t, ce)
 			}
 			u, pe := secreturl.Parse(raw)
 			if pe != nil {
