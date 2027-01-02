@@ -31,7 +31,15 @@ func runExecDetachedWithIO(ctx context.Context, jc *jws.Client, secret *secretur
 		Exec: execFn,
 	})
 	if err != nil {
-		stderrLog.Error("kgrun exec detach failed", "err", secret.ScrubError(err))
+		if res != nil {
+			stderrLog.Error("kgrun exec detach failed",
+				"err", secret.ScrubError(err),
+				"job_id", secret.Scrub(res.JobID),
+				"remote_dir", secret.Scrub(res.RemoteDir),
+			)
+		} else {
+			stderrLog.Error("kgrun exec detach failed", "err", secret.ScrubError(err))
+		}
 	}
 	if res != nil {
 		if asJSON {

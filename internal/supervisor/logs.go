@@ -17,24 +17,47 @@ import (
 )
 
 const (
-	DefaultLogTailLines    = 200
-	DefaultMaxLogBytes     = 256 << 10
-	defaultLogPollInterval = time.Second
-	defaultLogPollTimeout  = 15 * time.Second
+	DefaultLogTailLines       = 200
+	DefaultMaxLogBytes        = 256 << 10
+	defaultLogPollInterval    = time.Second
+	defaultLogPollTimeout     = 15 * time.Second
+	defaultLogMaxPollRetries  = 5
+	defaultLogRetryBackoff    = 500 * time.Millisecond
+	defaultLogRetryMaxBackoff = 8 * time.Second
 )
+
+type transientPollError struct{ err error }
+
+func (e *transientPollError) Error() string { return e.err.Error() }
+func (e *transientPollError) Unwrap() error { return e.err }
+
+func logRetryBackoffDelay(base, maxDelay time.Duration, attempt int) time.Duration {
+	if attempt < 1 {
+		attempt = 1
+	}
+	capDelay := max(maxDelay, base)
+	shift := min(attempt-1, 10)
+	d := base << shift
+	if d <= 0 || d > capDelay {
+		return capDelay
+	}
+	return d
+}
 
 // LogOptions configures FetchEngineLogs over Kaggle Jupyter WebSocket.
 type LogOptions struct {
-	RemoteDir    string
-	Stream       string // "stderr", "stdout", or "both"
-	TailLines    int
-	TailSet      bool
-	MaxBytes     int
-	Follow       bool
-	PollInterval time.Duration
-	PollTimeout  time.Duration
-	Exec         jws.ShellExecFunc
-	Scrub        func(string) string
+	RemoteDir      string
+	Stream         string // "stderr", "stdout", or "both"
+	TailLines      int
+	TailSet        bool
+	MaxBytes       int
+	Follow         bool
+	PollInterval   time.Duration
+	PollTimeout    time.Duration
+	MaxPollRetries int
+	RetryBackoff   time.Duration
+	Exec           jws.ShellExecFunc
+	Scrub          func(string) string
 }
 
 type remoteLogTarget struct {
@@ -84,6 +107,14 @@ func FetchEngineLogs(ctx context.Context, client *jws.Client, kernelID string, o
 	if pollTimeout <= 0 {
 		pollTimeout = defaultLogPollTimeout
 	}
+	maxPollRetries := opts.MaxPollRetries
+	if maxPollRetries <= 0 {
+		maxPollRetries = defaultLogMaxPollRetries
+	}
+	retryBackoff := opts.RetryBackoff
+	if retryBackoff <= 0 {
+		retryBackoff = defaultLogRetryBackoff
+	}
 	scrub := opts.Scrub
 	if scrub == nil {
 		scrub = func(s string) string { return s }
@@ -126,21 +157,36 @@ func FetchEngineLogs(ctx context.Context, client *jws.Client, kernelID string, o
 		return nil
 	}
 
-	ticker := time.NewTicker(pollInterval)
-	defer ticker.Stop()
+	wait := pollInterval
+	consecutiveErrs := 0
 	for {
+		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return nil
-		case <-ticker.C:
+		case <-timer.C:
 		}
+		wait = pollInterval
 		for _, tgt := range targets {
-			if err := pollRemoteTarget(ctx, execFn, kernelID, tgt, maxBytes, pollTimeout, targetPrefix(prefix, tgt.label), scrub, out); err != nil {
-				if ctx.Err() != nil {
-					return nil
-				}
+			err := pollRemoteTarget(ctx, execFn, kernelID, tgt, maxBytes, pollTimeout, targetPrefix(prefix, tgt.label), scrub, out)
+			if err == nil {
+				consecutiveErrs = 0
+				continue
+			}
+			if ctx.Err() != nil {
+				return nil
+			}
+			var tErr *transientPollError
+			if !errors.As(err, &tErr) {
 				return err
 			}
+			consecutiveErrs++
+			if consecutiveErrs > maxPollRetries {
+				return tErr.err
+			}
+			wait = logRetryBackoffDelay(retryBackoff, defaultLogRetryMaxBackoff, consecutiveErrs)
+			break
 		}
 	}
 }
@@ -219,10 +265,10 @@ func pollRemoteTarget(ctx context.Context, execFn jws.ShellExecFunc, kernelID st
 	)
 	res, err := execFn(ctx, kernelID, sizeScript, timeout)
 	if err != nil {
-		return err
+		return &transientPollError{err: err}
 	}
 	if res == nil {
-		return errors.New("nil jws exec result")
+		return &transientPollError{err: errors.New("nil jws exec result")}
 	}
 	if res.ExitCode != 0 {
 		return fmt.Errorf("remote log poll exited %d: %s", res.ExitCode, strings.TrimSpace(res.Stderr))
@@ -254,10 +300,10 @@ func pollRemoteTarget(ctx context.Context, execFn jws.ShellExecFunc, kernelID st
 	)
 	cres, err := execFn(ctx, kernelID, chunkScript, timeout)
 	if err != nil {
-		return err
+		return &transientPollError{err: err}
 	}
 	if cres == nil {
-		return errors.New("nil jws chunk result")
+		return &transientPollError{err: errors.New("nil jws chunk result")}
 	}
 	if cres.ExitCode != 0 {
 		return fmt.Errorf("remote log chunk exited %d: %s", cres.ExitCode, strings.TrimSpace(cres.Stderr))

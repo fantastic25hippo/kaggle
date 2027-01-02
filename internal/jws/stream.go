@@ -32,10 +32,42 @@ const (
 	defaultDetachedCleanup           = 5 * time.Second
 	defaultDetachedTermGrace         = time.Second
 	defaultDetachedMaxOutput         = 64 << 20
+	defaultDetachedMaxPollRetries    = 5
+	defaultDetachedRetryBaseBackoff  = 500 * time.Millisecond
+	defaultDetachedRetryMaxBackoff   = 8 * time.Second
 
 	detachedRCMarker   = "KGRUN_RC:"
 	detachedSizeMarker = "KGRUN_SIZE:"
 )
+
+type detachedDecodeError struct{ err error }
+
+func (e *detachedDecodeError) Error() string { return e.err.Error() }
+func (e *detachedDecodeError) Unwrap() error { return e.err }
+
+func detachedBackoffDelay(base, maxDelay time.Duration, attempt int) time.Duration {
+	if attempt < 1 {
+		attempt = 1
+	}
+	capDelay := max(maxDelay, base)
+	shift := min(attempt-1, 10)
+	d := base << shift
+	if d <= 0 || d > capDelay {
+		return capDelay
+	}
+	return d
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
 
 var errDetachedNoVerifiedKill = errors.New("refusing PGID kill: pid_starttime unverified")
 
@@ -126,6 +158,12 @@ type DetachedOptions struct {
 	// HeartbeatInterval controls how often OnHeartbeat fires while no new
 	// log bytes arrive (default 15s).
 	HeartbeatInterval time.Duration
+	// MaxPollRetries caps consecutive transient poll/chunk exec retries
+	// before failing (default 5).
+	MaxPollRetries int
+	// RetryBackoff is the initial exponential backoff delay between transient
+	// poll/chunk retries (default 500ms, capped at 8s).
+	RetryBackoff time.Duration
 	// OnChunk, if non-nil, receives each scrubbed log chunk as polls drain it.
 	OnChunk func(chunk string)
 	// OnHeartbeat, if non-nil, fires during silent poll intervals with
@@ -195,6 +233,12 @@ func normalizeDetachedOptions(opts DetachedOptions) (DetachedOptions, error) {
 	}
 	if opts.HeartbeatInterval <= 0 {
 		opts.HeartbeatInterval = defaultDetachedHeartbeatInterval
+	}
+	if opts.MaxPollRetries <= 0 {
+		opts.MaxPollRetries = defaultDetachedMaxPollRetries
+	}
+	if opts.RetryBackoff <= 0 {
+		opts.RetryBackoff = defaultDetachedRetryBaseBackoff
 	}
 	return opts, nil
 }
@@ -298,6 +342,7 @@ func (c *Client) RunDetached(ctx context.Context, kernelID, script string, opts 
 	}
 
 	var offset int64
+	consecutiveErrs := 0
 	started := time.Now()
 	lastActivity := started
 	for {
@@ -306,8 +351,19 @@ func (c *Client) RunDetached(ctx context.Context, kernelID, script string, opts 
 		}
 		pollOut, err := run(ctx, detachedPollScript(job.dir), opts.PollTimeout)
 		if err != nil {
-			return fail(err)
+			if ctx.Err() != nil {
+				return fail(ctx.Err())
+			}
+			consecutiveErrs++
+			if consecutiveErrs > opts.MaxPollRetries {
+				return fail(err)
+			}
+			if serr := sleepWithContext(ctx, detachedBackoffDelay(opts.RetryBackoff, defaultDetachedRetryMaxBackoff, consecutiveErrs)); serr != nil {
+				return fail(serr)
+			}
+			continue
 		}
+		consecutiveErrs = 0
 		rc, rcFound, size, err := parsePollOutput(pollOut)
 		if err != nil {
 			return fail(err)
@@ -321,8 +377,23 @@ func (c *Client) RunDetached(ctx context.Context, kernelID, script string, opts 
 			}
 			chunk, err := fetchDetachedChunk(ctx, run, job.dir, offset, opts.ChunkBytes, opts.PollTimeout)
 			if err != nil {
-				return fail(err)
+				if ctx.Err() != nil {
+					return fail(ctx.Err())
+				}
+				var decErr *detachedDecodeError
+				if errors.As(err, &decErr) {
+					return fail(decErr.err)
+				}
+				consecutiveErrs++
+				if consecutiveErrs > opts.MaxPollRetries {
+					return fail(err)
+				}
+				if serr := sleepWithContext(ctx, detachedBackoffDelay(opts.RetryBackoff, defaultDetachedRetryMaxBackoff, consecutiveErrs)); serr != nil {
+					return fail(serr)
+				}
+				continue
 			}
+			consecutiveErrs = 0
 			if len(chunk) == 0 {
 				return fail(fmt.Errorf("empty detached log chunk at offset %d (size %d)", offset, size))
 			}
@@ -346,10 +417,8 @@ func (c *Client) RunDetached(ctx context.Context, kernelID, script string, opts 
 			opts.OnHeartbeat(time.Since(started), offset)
 			lastActivity = time.Now()
 		}
-		select {
-		case <-ctx.Done():
-			return fail(ctx.Err())
-		case <-time.After(opts.PollInterval):
+		if serr := sleepWithContext(ctx, opts.PollInterval); serr != nil {
+			return fail(serr)
 		}
 	}
 }
@@ -391,7 +460,7 @@ func fetchDetachedChunk(ctx context.Context, run func(context.Context, string, t
 	// Padded base64.URLEncoding, matching internal/qualify nsys_fetch.
 	decoded, err := base64.URLEncoding.DecodeString(enc)
 	if err != nil {
-		return nil, fmt.Errorf("decode detached log chunk at offset %d: %w", offset, err)
+		return nil, &detachedDecodeError{err: fmt.Errorf("decode detached log chunk at offset %d: %w", offset, err)}
 	}
 	return decoded, nil
 }

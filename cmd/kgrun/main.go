@@ -158,6 +158,7 @@ func runServe(fullArgs, args []string) int {
 		}),
 	)
 	writeIdleState(*f.pidfile, *f.idleTimeout, idleWatcher.LastActivity())
+	defer removeIdleState(*f.pidfile)
 	h, err := proxy.New(proxy.Config{
 		Secret:                   secret,
 		KeepAliveCommentInterval: *f.cInt,

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -182,5 +183,163 @@ func TestFetchEngineLogsFollowByteOffsetPollingAndCancel(t *testing.T) {
 	got := out.String()
 	if !strings.Contains(got, "boot-0") || !strings.Contains(got, "follow-1 [REDACTED]") || !strings.Contains(got, "follow-2 ok") || strings.Contains(got, "secret_tok") {
 		t.Fatalf("unexpected follow output: %q", got)
+	}
+}
+
+func TestFetchEngineLogsFollowTransientRetriesAndFailFast(t *testing.T) {
+	t.Parallel()
+
+	t.Run("recovers_without_duplicates", func(t *testing.T) {
+		t.Parallel()
+		var mu sync.Mutex
+		remoteContent := "boot-0\n"
+		sizeFails := 0
+		chunkFails := 0
+		sizeSuccesses := 0
+
+		execFn := func(ctx context.Context, kernelID, script string, timeout time.Duration) (*jws.ExecResult, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			if strings.Contains(script, "tail -c +") {
+				if sizeSuccesses >= 2 && chunkFails < 2 {
+					chunkFails++
+					return nil, errors.New("transient chunk exec error")
+				}
+				var startOneBased, chunk int
+				_, _ = fmt.Sscanf(script[strings.Index(script, "tail -c +"):], "tail -c +%d \"$f\" | head -c %d", &startOneBased, &chunk)
+				off := max(0, startOneBased-1)
+				if off >= len(remoteContent) {
+					return &jws.ExecResult{Stdout: "KGRUN_DATA:\n"}, nil
+				}
+				end := min(len(remoteContent), off+chunk)
+				return &jws.ExecResult{
+					Stdout: fmt.Sprintf("KGRUN_DATA:%s\n", encodeURLB64(remoteContent[off:end])),
+				}, nil
+			}
+			if strings.Contains(script, "KGRUN_DATA:") {
+				return &jws.ExecResult{
+					Stdout: fmt.Sprintf("KGRUN_SIZE:%d\nKGRUN_DATA:%s\n", len(remoteContent), encodeURLB64(remoteContent)),
+				}, nil
+			}
+			if sizeFails < 2 {
+				sizeFails++
+				return nil, errors.New("transient size poll error")
+			}
+			sizeSuccesses++
+			if sizeSuccesses == 1 {
+				remoteContent += "after-blip-1\n"
+			} else if sizeSuccesses == 2 {
+				remoteContent += "after-blip-2\n"
+			}
+			return &jws.ExecResult{Stdout: fmt.Sprintf("KGRUN_SIZE:%d\n", len(remoteContent))}, nil
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		var out syncBuf
+		done := make(chan error, 1)
+		go func() {
+			done <- FetchEngineLogs(ctx, nil, "k-1", LogOptions{
+				TailLines:      10,
+				TailSet:        true,
+				Follow:         true,
+				PollInterval:   5 * time.Millisecond,
+				MaxPollRetries: 2,
+				RetryBackoff:   2 * time.Millisecond,
+				Exec:           execFn,
+			}, &out)
+		}()
+
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) && !strings.Contains(out.String(), "after-blip-2") {
+			time.Sleep(5 * time.Millisecond)
+		}
+		cancel()
+
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("expected clean exit on cancel after recovery, got %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for FetchEngineLogs")
+		}
+
+		got := out.String()
+		if strings.Count(got, "after-blip-1") != 1 || strings.Count(got, "after-blip-2") != 1 {
+			t.Fatalf("expected each followed line once without duplicates, got:\n%q", got)
+		}
+	})
+
+	t.Run("fails_when_retries_exhausted", func(t *testing.T) {
+		t.Parallel()
+		var mu sync.Mutex
+		pollCalls := 0
+		execFn := func(ctx context.Context, kernelID, script string, timeout time.Duration) (*jws.ExecResult, error) {
+			if strings.Contains(script, "KGRUN_DATA:") {
+				return &jws.ExecResult{Stdout: "KGRUN_SIZE:5\nKGRUN_DATA:" + encodeURLB64("init\n") + "\n"}, nil
+			}
+			mu.Lock()
+			pollCalls++
+			mu.Unlock()
+			return nil, errors.New("persistent transport outage")
+		}
+		var out bytes.Buffer
+		err := FetchEngineLogs(context.Background(), nil, "k-1", LogOptions{
+			TailLines:      10,
+			TailSet:        true,
+			Follow:         true,
+			PollInterval:   2 * time.Millisecond,
+			MaxPollRetries: 2,
+			RetryBackoff:   2 * time.Millisecond,
+			Exec:           execFn,
+		}, &out)
+		if err == nil || !strings.Contains(err.Error(), "persistent transport outage") {
+			t.Fatalf("expected transport outage error, got %v", err)
+		}
+		if pollCalls != 3 {
+			t.Fatalf("pollCalls=%d, want 3 (1 initial + 2 retries)", pollCalls)
+		}
+	})
+
+	permanentCases := []struct {
+		name     string
+		response string
+		wantErr  string
+	}{
+		{name: "symlink", response: "KGRUN_ERR:symlink\n", wantErr: "symlink"},
+		{name: "nonregular", response: "KGRUN_ERR:nonregular\n", wantErr: "non-regular"},
+		{name: "malformed_envelope", response: "unexpected garbage\n", wantErr: "missing KGRUN_SIZE/KGRUN_DATA"},
+	}
+	for _, tc := range permanentCases {
+		t.Run("fail_fast_"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			var mu sync.Mutex
+			pollCalls := 0
+			execFn := func(ctx context.Context, kernelID, script string, timeout time.Duration) (*jws.ExecResult, error) {
+				if strings.Contains(script, "KGRUN_DATA:") {
+					return &jws.ExecResult{Stdout: "KGRUN_SIZE:5\nKGRUN_DATA:" + encodeURLB64("init\n") + "\n"}, nil
+				}
+				mu.Lock()
+				pollCalls++
+				mu.Unlock()
+				return &jws.ExecResult{Stdout: tc.response}, nil
+			}
+			var out bytes.Buffer
+			err := FetchEngineLogs(context.Background(), nil, "k-1", LogOptions{
+				TailLines:      10,
+				TailSet:        true,
+				Follow:         true,
+				PollInterval:   2 * time.Millisecond,
+				MaxPollRetries: 5,
+				RetryBackoff:   time.Second,
+				Exec:           execFn,
+			}, &out)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected %q error, got %v", tc.wantErr, err)
+			}
+			if pollCalls != 1 {
+				t.Fatalf("pollCalls=%d, want 1 (fail-fast without retries)", pollCalls)
+			}
+		})
 	}
 }

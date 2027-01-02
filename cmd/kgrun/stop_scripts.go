@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -191,11 +192,15 @@ func parseStatusAtomicOutput(stdout, nonce string) (boot, gpu json.RawMessage) {
 	return boot, gpu
 }
 
-func fetchRemoteStatus(ctx context.Context, jc *jws.Client, kid string, timeout time.Duration) (boot, gpu json.RawMessage) {
+func fetchRemoteStatus(ctx context.Context, jc *jws.Client, kid string, timeout time.Duration) (boot, gpu json.RawMessage, err error) {
 	nonce := jws.ScriptNonce()
 	res, err := jc.ExecShell(ctx, kid, statusAtomicScript(nonce), timeout)
-	if err != nil || res == nil {
-		return nil, nil
+	if err != nil {
+		return nil, nil, err
 	}
-	return parseStatusAtomicOutput(res.Stdout, nonce)
+	if res == nil {
+		return nil, nil, errors.New("nil remote status exec result")
+	}
+	boot, gpu = parseStatusAtomicOutput(res.Stdout, nonce)
+	return boot, gpu, nil
 }

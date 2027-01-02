@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -377,4 +378,65 @@ func TestRunStatusFailureExitCodes(t *testing.T) {
 			t.Fatalf("secret leaked in remote_error: %q", rep.RemoteErr)
 		}
 	})
+
+	t.Run("remote_status_exec_error_sets_remote_err_and_exits_1", func(t *testing.T) {
+		xdg := t.TempDir()
+		t.Setenv("XDG_RUNTIME_DIR", xdg)
+		t.Setenv("KGRUN_URL_FILE", "")
+		t.Setenv(secreturl.EnvVar, "")
+		pid := startFakeKgrunProc(t)
+		_ = os.WriteFile(filepath.Join(xdg, "kgrun.pid"), []byte(fmt.Sprintf("%d\n", pid)), 0o600)
+		remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodGet && r.URL.Path == secPath+"/api/kernels" {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`[{"id":"kid-err"}]`))
+				return
+			}
+			// Fail WS upgrade for ExecShell in fetchRemoteStatus.
+			w.WriteHeader(http.StatusBadGateway)
+		}))
+		defer remote.Close()
+		sec, _ := secreturl.Parse(remote.URL + secPath)
+		_ = secreturl.SaveFile(filepath.Join(xdg, "kgrun.url"), sec)
+
+		rep, code := executeStatus(context.Background(), []string{"kgrun", "status"}, statusOptions{
+			pidPath: filepath.Join(xdg, "kgrun.pid"),
+			listen:  liveAddr,
+			timeout: 3 * time.Second,
+		})
+		if code != 1 {
+			t.Fatalf("expected exit code 1 on fetchRemoteStatus failure, got %d (rep=%+v)", code, rep)
+		}
+		if rep.RemoteKernelsCount != 1 {
+			t.Fatalf("RemoteKernelsCount=%d, want 1", rep.RemoteKernelsCount)
+		}
+		if rep.RemoteErr == "" {
+			t.Fatalf("expected non-empty rep.RemoteErr on fetchRemoteStatus failure, got rep=%+v", rep)
+		}
+		if strings.Contains(rep.RemoteErr, jwe) || strings.Contains(rep.RemoteErr, secPath) {
+			t.Fatalf("secret leaked in remote_error: %q", rep.RemoteErr)
+		}
+	})
+}
+
+func TestProbeLocalProxyOmitsIdleMetadataWhenDead(t *testing.T) {
+	dir := t.TempDir()
+	pidPath := filepath.Join(dir, "kgrun.pid")
+	if err := os.WriteFile(pidPath, []byte("999999\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeIdleState(pidPath, 20*time.Minute, time.Now())
+
+	liveProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer liveProxy.Close()
+
+	st := probeLocalProxy(context.Background(), pidPath, strings.TrimPrefix(liveProxy.URL, "http://"), 2*time.Second)
+	if st.Alive {
+		t.Fatalf("expected st.Alive=false for dead pid, got %+v", st)
+	}
+	if st.IdleTimeout != "" || st.LastActivity != "" {
+		t.Fatalf("expected idle metadata omitted for dead proxy, got idle_timeout=%q last_activity=%q", st.IdleTimeout, st.LastActivity)
+	}
 }

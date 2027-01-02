@@ -25,6 +25,7 @@ const buildUsage = "usage: kgrun build [--engine id] [--compile-only] [--require
 type jwsDetachedRunner struct {
 	client   *jws.Client
 	progress *progressReporter
+	execFn   jws.ShellExecFunc
 	mu       sync.Mutex
 	kernelID string
 }
@@ -67,9 +68,14 @@ func (r *jwsDetachedRunner) RunDetached(ctx context.Context, script string, time
 		OnHeartbeat: func(elapsed time.Duration, bytes int64) {
 			r.progress.logf("status=running elapsed=%s bytes=%d", elapsed.Truncate(time.Millisecond), bytes)
 		},
+		Exec: r.execFn,
 	})
 	if err != nil {
-		r.progress.phaseFail("detached_build", tRun, err)
+		if res != nil {
+			r.progress.phaseFailDetail("detached_build", tRun, fmt.Sprintf("job_id=%s remote_dir=%s", res.JobID, res.RemoteDir), err)
+		} else {
+			r.progress.phaseFail("detached_build", tRun, err)
+		}
 	} else if res != nil {
 		r.progress.phaseDone("detached_build", tRun, fmt.Sprintf("exit_code=%d bytes=%d", res.ExitCode, res.Bytes))
 	}
