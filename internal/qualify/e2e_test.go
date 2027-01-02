@@ -451,3 +451,28 @@ func TestE2ELiveQualifyVMFailureAppendsImpossible(t *testing.T) {
 		t.Fatalf("IMPOSSIBLE.md=%s", raw)
 	}
 }
+
+func TestDefaultE2EOptionsModelAgnosticAndDefaultsFallback(t *testing.T) {
+	if got := qualify.DefaultE2EOptions().Model; got != "" {
+		t.Fatalf("DefaultE2EOptions().Model=%q, want empty", got)
+	}
+	o := qualify.DefaultE2EOptions()
+	o.DryRun = true
+	o.ConfigsDir = t.TempDir() // no defaults.json
+	if _, code, err := qualify.RunE2E(context.Background(), o, nil); err == nil || code != 2 {
+		t.Fatalf("missing model+defaults.json: code=%d err=%v", code, err)
+	}
+	root := qualifyRepoRoot(t)
+	o.ConfigsDir = filepath.Join(root, "configs")
+	o.OracleDir = filepath.Join(root, "t4x2-kaggle-engine", "oracles")
+	o.ObsDir = t.TempDir()
+	o.Out = filepath.Join(o.ObsDir, "receipt.json")
+	receipt, code, err := qualify.RunE2E(context.Background(), o, nil)
+	if err != nil || code != 1 {
+		t.Fatalf("defaults.json dry-run: code=%d err=%v", code, err)
+	}
+	wantModel, err := qualify.ResolveDefaultModel(o.ConfigsDir)
+	if err != nil || receipt["model"] != wantModel {
+		t.Fatalf("resolved model=%v want=%q err=%v", receipt["model"], wantModel, err)
+	}
+}
