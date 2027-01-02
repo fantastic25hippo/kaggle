@@ -58,14 +58,33 @@ func stopLocalProxy(pidPath string) (bool, error) {
 	return true, nil
 }
 
-func runProbe(fullArgs, args []string) int {
+type probeFlags struct {
+	asJSON, readStdin *bool
+	timeout           *time.Duration
+}
+
+func buildProbeFlagSet() (*flag.FlagSet, probeFlags) {
 	fs := flag.NewFlagSet("probe", flag.ContinueOnError)
-	_ = fs.Bool("json", true, "output JSON")
-	timeout := fs.Duration("timeout", probe.DefaultTimeout, "probe timeout")
-	readStdin := fs.Bool("read-stdin", false, "read Kaggle URL from stdin")
-	if err := fs.Parse(args); err != nil || fs.NArg() > 0 || *timeout <= 0 {
+	return fs, probeFlags{
+		asJSON:    fs.Bool("json", true, jsonOnlyFlagUsage),
+		timeout:   fs.Duration("timeout", probe.DefaultTimeout, "probe timeout"),
+		readStdin: fs.Bool("read-stdin", false, "read Kaggle URL from stdin"),
+	}
+}
+
+func runProbe(fullArgs, args []string) int {
+	fs, f := buildProbeFlagSet()
+	helped, err := parseKgrunFlags(fs, args, "kgrun probe [flags]", "Probe Kaggle session health and remote environment")
+	if helped {
+		return 0
+	}
+	if err != nil || fs.NArg() > 0 || *f.timeout <= 0 {
 		return die(2, "usage: kgrun probe [--json] [--timeout 15s] [--read-stdin]")
 	}
+	if code := requireJSONOnly(*f.asJSON); code != 0 {
+		return code
+	}
+	timeout, readStdin := f.timeout, f.readStdin
 	secret, err := secreturl.Resolve(secreturl.ResolveOptions{
 		Args:      fullArgs,
 		ReadStdin: *readStdin,
@@ -85,16 +104,32 @@ func runProbe(fullArgs, args []string) int {
 	return 0
 }
 
-func runExec(fullArgs, args []string) int {
+type execFlags struct {
+	timeout, remoteTimeout    *time.Duration
+	asJSON, fromStdin, detach *bool
+}
+
+func buildExecFlagSet() (*flag.FlagSet, execFlags) {
 	fs := flag.NewFlagSet("exec", flag.ContinueOnError)
-	timeout := fs.Duration("timeout", 60*time.Second, "command timeout")
-	asJSON := fs.Bool("json", false, "output JSON ExecResult")
-	fromStdin := fs.Bool("stdin", false, "read shell script from stdin")
-	detach := fs.Bool("detach", false, "run detached remotely (setsid) and drain output by byte offset")
-	remoteTimeout := fs.Duration("remote-timeout", 15*time.Minute, "mandatory remote timeout for --detach (must be > 0)")
-	if err := fs.Parse(args); err != nil || *timeout <= 0 || (*detach && *remoteTimeout <= 0) {
+	return fs, execFlags{
+		timeout:       fs.Duration("timeout", 60*time.Second, "command timeout"),
+		asJSON:        fs.Bool("json", false, "output JSON ExecResult"),
+		fromStdin:     fs.Bool("stdin", false, "read shell script from stdin"),
+		detach:        fs.Bool("detach", false, "run detached remotely (setsid) and drain output by byte offset"),
+		remoteTimeout: fs.Duration("remote-timeout", 15*time.Minute, "mandatory remote timeout for --detach (must be > 0)"),
+	}
+}
+
+func runExec(fullArgs, args []string) int {
+	fs, f := buildExecFlagSet()
+	helped, err := parseKgrunFlags(fs, args, "kgrun exec [flags] [-- <cmd...>]", "Execute a shell command on the remote Kaggle kernel")
+	if helped {
+		return 0
+	}
+	if err != nil || *f.timeout <= 0 || (*f.detach && *f.remoteTimeout <= 0) {
 		return die(2, "usage: kgrun exec [--timeout 60s] [--json] [--stdin] [--detach --remote-timeout 15m] [-- <cmd...>]")
 	}
+	timeout, asJSON, fromStdin, detach, remoteTimeout := f.timeout, f.asJSON, f.fromStdin, f.detach, f.remoteTimeout
 	var script string
 	if *fromStdin {
 		raw, err := io.ReadAll(io.LimitReader(os.Stdin, 4<<20))
@@ -153,26 +188,36 @@ func runModels(args []string) int {
 	if len(args) < 1 {
 		return die(2, "usage: kgrun models <list|ls|export-pi|sync-pi> [...]")
 	}
+	if isHelpArg(args[0]) {
+		printModelsUsage(cliStdout)
+		return 0
+	}
 	switch args[0] {
 	case "list", "ls":
 		return runModelsList(args[1:])
 	case "sync-pi":
 		return runModelsSyncPi(args[1:])
 	case "export-pi":
+		return runModelsExportPi(args[1:])
 	default:
 		return die(2, "usage: kgrun models <list|ls|export-pi|sync-pi> [...]")
 	}
-	fs := flag.NewFlagSet("models export-pi", flag.ContinueOnError)
-	configsDir := fs.String("configs-dir", "configs", "path to configs directory")
-	includeArchived := fs.Bool("include-archived", false, "include archived models")
-	if err := fs.Parse(args[1:]); err != nil || fs.NArg() > 0 {
+}
+
+func runModelsExportPi(args []string) int {
+	fs, f := buildModelsExportPiFlagSet()
+	helped, err := parseKgrunFlags(fs, args, "kgrun models export-pi [flags]", "Export Pi provider JSON to stdout")
+	if helped {
+		return 0
+	}
+	if err != nil || fs.NArg() > 0 {
 		return die(2, "usage: kgrun models export-pi [--configs-dir configs] [--include-archived]")
 	}
-	bundle, err := config.Load(*configsDir, config.LoadOptions{IncludeArchived: *includeArchived})
+	bundle, err := config.Load(config.ResolveConfigsDir(*f.configsDir), config.LoadOptions{IncludeArchived: *f.includeArchived})
 	if err != nil {
 		return die(1, err)
 	}
-	exported, err := config.ExportPiProvider(bundle, config.PiExportOptions{IncludeArchived: *includeArchived})
+	exported, err := config.ExportPiProvider(bundle, config.PiExportOptions{IncludeArchived: *f.includeArchived})
 	if err != nil {
 		return die(1, err)
 	}

@@ -183,11 +183,11 @@ func TestRepoHygiene(t *testing.T) {
 
 	// Kept invariants: `kgrun status` command exists and the b13710 engine
 	// config is present and self-identifying.
-	mainGo, err := os.ReadFile(filepath.Join(root, "cmd", "kgrun", "main.go"))
+	cliGo, err := os.ReadFile(filepath.Join(root, "cmd", "kgrun", "cli.go"))
 	if err != nil {
-		t.Fatalf("read cmd/kgrun/main.go: %v", err)
+		t.Fatalf("read cmd/kgrun/cli.go: %v", err)
 	}
-	if !strings.Contains(string(mainGo), `case "status":`) {
+	if !strings.Contains(string(cliGo), `"status"`) || !strings.Contains(string(cliGo), "runStatus") {
 		t.Fatalf("cmd/kgrun must keep the status command")
 	}
 	engineJSON, err := os.ReadFile(filepath.Join(root, "configs", "engines", "llamacpp-t4-b13710.json"))

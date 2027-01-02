@@ -8,7 +8,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"os"
@@ -76,7 +75,12 @@ func clipIO(clearTool string) (string, string, bool, error) {
 }
 
 func runSaveURL(args []string) int {
-	if len(args) != 0 {
+	fs := buildSaveURLFlagSet()
+	helped, err := parseKgrunFlags(fs, args, "kgrun save-url", "Save Kaggle proxy URL from stdin or clipboard to runtime file")
+	if helped {
+		return 0
+	}
+	if err != nil || fs.NArg() != 0 {
 		return die(2, "usage: kgrun save-url")
 	}
 	urlPath := secreturl.RuntimeURLPath()
@@ -129,6 +133,7 @@ type upResponse struct {
 	LocalBound    bool                  `json:"local_bound"`
 	UpstreamReady bool                  `json:"upstream_ready"`
 	V1ModelsReady bool                  `json:"v1_models_ready,omitempty"`
+	PiSynced      bool                  `json:"pi_synced,omitempty"`
 	UpTimingsMS   upTimingsMS           `json:"up_timings_ms"`
 	Boot          *collect.BootArtifact `json:"boot,omitempty"`
 	GPU           *collect.GPUArtifact  `json:"gpu,omitempty"`
@@ -157,29 +162,30 @@ func populateModelLoadStats(ba *collect.BootArtifact, bundle *config.Bundle, mod
 }
 
 func runUp(args []string) int {
-	fs := flag.NewFlagSet("up", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	listen, configsDir := fs.String("listen", "127.0.0.1:18080", "loopback listen address"), fs.String("configs-dir", "configs", "path to configs directory")
-	logPath, pidPath := fs.String("log", defaultRuntimeFile("kgrun.log", "/tmp/kgrun.log"), "local proxy log path"), fs.String("pidfile", defaultRuntimeFile("kgrun.pid", "/tmp/kgrun.pid"), "local proxy pidfile path")
-	fromClip, skipBoot := fs.Bool("from-clipboard", false, "read Kaggle URL from clipboard"), fs.Bool("skip-bootstrap", false, "skip remote probe/bootstrap")
-	readStdin := fs.Bool("read-stdin", false, "read Kaggle URL from stdin")
-	bootTO := fs.Duration("bootstrap-timeout", 3*time.Minute, "remote bootstrap timeout")
-	model, engine := fs.String("model", "", "model cartridge id"), fs.String("engine", "", "engine config id")
-	hardware, suite := fs.String("hardware", "", "hardware config id"), fs.String("suite", "", "suite config id")
-	kvType, ctxSize := fs.String("kv-type", "", "KV cache dtype override"), fs.Int("ctx", 0, "context size override")
-	force, reconf := fs.Bool("force", false, "force restart even if plan_sha256 matches"), fs.Bool("reconfigure", false, "legacy alias for --force")
-	collectGPU, saveStderr := fs.Bool("collect-gpu", false, "collect remote GPU/host telemetry during up"), fs.Bool("save-stderr", false, "fetch engine stderr snippet even on clean READY")
-	_ = fs.Bool("json", true, "output JSON")
-	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			fs.SetOutput(os.Stderr)
-			fs.Usage()
-			return 0
-		}
+	fs, f := buildUpFlagSet()
+	helped, err := parseKgrunFlags(fs, args, "kgrun up [flags]", "Bootstrap remote engine and start local proxy")
+	if helped {
+		return 0
+	}
+	if err != nil {
 		return die(2, err)
 	}
+	if code := requireJSONOnly(*f.json); code != 0 {
+		return code
+	}
+	listen, configsDir, logPath, pidPath := f.listen, f.configsDir, f.logPath, f.pidPath
+	fromClip, skipBoot, readStdin, bootTO := f.fromClip, f.skipBoot, f.readStdin, f.bootTO
+	model, engine, hardware, suite := f.model, f.engine, f.hardware, f.suite
+	kvType, ctxSize, force, reconf := f.kvType, f.ctxSize, f.force, f.reconf
+	collectGPU, saveStderr := f.collectGPU, f.saveStderr
+	installPi, piDir := f.installPi, f.piDir
 	if fs.NArg() > 0 {
 		return die(2, "unexpected positional arguments")
+	}
+	visited := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
+	if (visited["pi-dir"] || visited["agent-dir"]) && strings.TrimSpace(*piDir) == "" {
+		return die(2, "kgrun up: --pi-dir/--agent-dir requires a path")
 	}
 	if err := secreturl.ValidateLoopbackListen(*listen); err != nil {
 		return die(2, err)
@@ -187,6 +193,7 @@ func runUp(args []string) int {
 	if err := validateUpFlags(*model, *ctxSize, *kvType, *skipBoot, *reconf || *force); err != nil {
 		return die(2, err)
 	}
+	resolvedConfigsDir := config.ResolveConfigsDir(*configsDir)
 	var clipTool string
 	var clipFn func() (*secreturl.SecretURL, error)
 	if *fromClip {
@@ -251,7 +258,7 @@ func runUp(args []string) int {
 		ctx, cancel := context.WithTimeout(context.Background(), *bootTO)
 		defer cancel()
 		tPhase := prog.phaseStart("config_load")
-		bundle, err := config.Load(*configsDir, config.LoadOptions{})
+		bundle, err := config.Load(resolvedConfigsDir, config.LoadOptions{})
 		resp.UpTimingsMS.ConfigLoadMS = time.Since(tPhase).Milliseconds()
 		if err != nil {
 			prog.phaseFail("config_load", tPhase, err)
@@ -398,9 +405,15 @@ func runUp(args []string) int {
 			resp.V1ModelsReady = checkV1ModelsReady(*listen, expectedModelID)
 			resp.UpTimingsMS.V1ModelsReadyMS = time.Since(tV1).Milliseconds()
 			resp.Ready, resp.UpTimingsMS.TotalMS = resp.LocalBound && resp.UpstreamReady && resp.V1ModelsReady, time.Since(started).Milliseconds()
+			if *installPi && resp.Ready {
+				if _, serr := syncPiOnUp(resolvedConfigsDir, *piDir, syncPiModelID(*model, resp.ModelID), *ctxSize, *kvType, flog, prog); serr != nil {
+					return fail("up_sync_pi_failed", launcher, sec.ScrubError(serr).Error(), serr)
+				}
+				resp.PiSynced = true
+			}
 			prog.logf("phase=ready status=done ready=%t duration_ms=%d", resp.Ready, resp.UpTimingsMS.TotalMS)
 			timingsJSON, _ := json.Marshal(resp.UpTimingsMS)
-			flog.Info("up_ready", "event", "up_ready", "ready", resp.Ready, "listen", *listen, "model", cmp.Or(resp.ModelID, modelVal), "ctx", *ctxSize, "kv_type", kvVal, "plan_sha256", resp.PlanSHA256, "bootstrapped", resp.Bootstrapped, "noop", resp.Noop, "launcher", launcher, "v1_models_ready", resp.V1ModelsReady, "up_timings_ms", string(timingsJSON), "duration_ms", resp.UpTimingsMS.TotalMS)
+			flog.Info("up_ready", "event", "up_ready", "ready", resp.Ready, "listen", *listen, "model", cmp.Or(resp.ModelID, modelVal), "ctx", *ctxSize, "kv_type", kvVal, "plan_sha256", resp.PlanSHA256, "bootstrapped", resp.Bootstrapped, "noop", resp.Noop, "launcher", launcher, "v1_models_ready", resp.V1ModelsReady, "pi_synced", resp.PiSynced, "up_timings_ms", string(timingsJSON), "duration_ms", resp.UpTimingsMS.TotalMS)
 			if runsDir, rerr := resolveRunsDir(); rerr != nil {
 				flog.Warn("runlog_dir_failed", "event", "runlog_dir_failed", "err", sec.ScrubError(rerr))
 			} else if _, serr := saveRunArtifacts(runsDir, runID, sec, resp, engineLog); serr != nil {
@@ -471,22 +484,4 @@ func buildServeArgs(listen, servedModelID string, aliases map[string]string) []s
 		}
 	}
 	return args
-}
-
-func validateUpFlags(model string, ctxSize int, kvType string, skipBoot, reconf bool) error {
-	if model != "" && strings.IndexFunc(model, func(r rune) bool {
-		return !strings.ContainsRune("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-", r)
-	}) >= 0 {
-		return errors.New("invalid --model: must contain only [A-Za-z0-9._-]")
-	}
-	if ctxSize < 0 || (ctxSize > 0 && ctxSize < 512) {
-		return errors.New("invalid --ctx: must be 0 or >= 512")
-	}
-	if kvType != "" && kvType != "f16" {
-		return errors.New("invalid --kv-type: only f16 is supported")
-	}
-	if skipBoot && (reconf || model != "" || ctxSize > 0 || kvType != "") {
-		return errors.New("--skip-bootstrap cannot be combined with --model, --ctx, --kv-type, --force, or --reconfigure")
-	}
-	return nil
 }

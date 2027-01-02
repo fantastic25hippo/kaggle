@@ -64,6 +64,30 @@ func TestRunModelsSyncPiBasicAndDryRun(t *testing.T) {
 	if _, err := os.Stat(dry); err != nil {
 		t.Fatalf("pi-dir target missing: %v", err)
 	}
+	aliasDir := t.TempDir()
+	if ec := runModelsSyncPi([]string{"--configs-dir", cfg, "--agent-dir", aliasDir, "--context-length", "32768"}); ec != 0 {
+		t.Fatalf("agent-dir/context-length alias ec=%d", ec)
+	}
+	aliasRaw, err := os.ReadFile(filepath.Join(aliasDir, "models.json"))
+	if err != nil {
+		t.Fatalf("agent-dir target missing: %v", err)
+	}
+	if string(aliasRaw) == "" || !containsSubstr(string(aliasRaw), "32768") {
+		t.Fatalf("context-length alias not applied: %s", string(aliasRaw))
+	}
+}
+
+func containsSubstr(s, sub string) bool {
+	return len(sub) == 0 || (len(s) >= len(sub) && indexSubstr(s, sub) >= 0)
+}
+
+func indexSubstr(s, sub string) int {
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if s[i:i+len(sub)] == sub {
+			return i
+		}
+	}
+	return -1
 }
 
 func TestRunModelsSyncPiFlagErrors(t *testing.T) {

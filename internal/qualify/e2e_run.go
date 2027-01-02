@@ -129,7 +129,14 @@ func RunE2E(ctx context.Context, o E2EOptions, vm QualifyVMRunner) (map[string]a
 		}
 		o.Model = m
 	}
-	hwCfg, err := LoadHardwareConfig(o.HardwareConfig)
+	hwPath := o.HardwareConfig
+	if hwPath == "" && o.ConfigsDir != "" {
+		cand := filepath.Join(o.ConfigsDir, "hardware", "t4x2.json")
+		if _, statErr := os.Stat(cand); statErr == nil {
+			hwPath = cand
+		}
+	}
+	hwCfg, err := LoadHardwareConfig(hwPath)
 	if err != nil {
 		return nil, 2, err
 	}
@@ -142,6 +149,11 @@ func RunE2E(ctx context.Context, o E2EOptions, vm QualifyVMRunner) (map[string]a
 	dirs := o.OracleDirs
 	if len(dirs) == 0 {
 		dirs = []string{filepath.Join("t4x2-kaggle-engine", "oracles"), "oracles"}
+		if o.ConfigsDir != "" {
+			if absCfg, aerr := filepath.Abs(o.ConfigsDir); aerr == nil {
+				dirs = append(dirs, filepath.Join(filepath.Dir(absCfg), "t4x2-kaggle-engine", "oracles"))
+			}
+		}
 	}
 	oracle, err := FindOracle(o.Model, o.OraclePath, o.OracleDir, dirs)
 	if err != nil {
@@ -163,7 +175,7 @@ func RunE2E(ctx context.Context, o E2EOptions, vm QualifyVMRunner) (map[string]a
 		outPath = filepath.Join(obsDir, "receipt.json")
 	}
 	candCap := CandidateCapMiB(o)
-	modelsDir := filepath.Join(filepath.Dir(o.ConfigsDir), "configs", "models")
+	modelsDir := filepath.Join(o.ConfigsDir, "models")
 	physics := LoadModelPhysics(o.ActiveBytesGBPerToken, o.FlopsPerToken, o.Model, oracle.Data, modelsDir)
 	var launchA, launchB *Launch
 	if o.T4X2Engine != "" {

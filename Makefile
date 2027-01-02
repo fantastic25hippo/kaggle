@@ -7,7 +7,7 @@ KGRUN_VM_BIN ?= $(BIN_DIR)/kgrun-vm
 
 install:
 	mkdir -p "$(BIN_DIR)"
-	go build -o "$(KGRUN_BIN)" ./cmd/kgrun
+	go build -ldflags="-X 'github.com/fantastic25hippo/kaggle/internal/config.InstalledConfigsDir=$(CURDIR)/configs'" -o "$(KGRUN_BIN)" ./cmd/kgrun
 	chmod 0755 "$(KGRUN_BIN)"
 	test -x "$(KGRUN_BIN)"
 	("$(KGRUN_BIN)" 2>&1 || true) | grep -q "kgrun"
