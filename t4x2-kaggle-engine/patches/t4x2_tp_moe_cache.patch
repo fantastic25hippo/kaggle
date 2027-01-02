@@ -88,12 +88,40 @@ index 478668a..a4b063c 100644
                      split_state = {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
                  } else {
                      split_state = handle_generic(src_ss, /*scalar_only =*/ true);
-@@ -2416,59 +2419,73 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+@@ -2416,59 +2419,109 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
              };
  
              // AllReduce(a) + AllReduce(b) == AllReduce(a + b) for independent partial branches.
-+            // Chain-fuse: keep absorbing further PARTIAL branches (hit + miss1 + ... + missK)
-+            // into one delayed AllReduce instead of stopping after the first pair.
++            // Chain-fuse: keep absorbing further PARTIAL branches (hot + cold0 + ... + coldK + shared)
++            // into one delayed AllReduce instead of stopping after the first pair or breaking on
++            // intervening T4X2 staging/cache internal ops.
++            auto is_t4x2_staging_op = [](const ggml_tensor * t) -> bool {
++                if (t == nullptr || t->op != GGML_OP_CUSTOM) {
++                    return false;
++                }
++                const char * id = ggml_internal_op_id(t);
++                if (id == nullptr) {
++                    return false;
++                }
++                return strcmp(id, "ggml_internal_t4x2_stage_cold") == 0 ||
++                       strcmp(id, "ggml_internal_host_call") == 0 ||
++                       strcmp(id, "ggml_internal_cache_fill") == 0 ||
++                       strcmp(id, "ggml_internal_t4x2_map_cold") == 0 ||
++                       strcmp(id, "ggml_internal_t4x2_map_hot") == 0 ||
++                       strcmp(id, "ggml_internal_cache_assign") == 0 ||
++                       strcmp(id, "ggml_internal_cache_book") == 0;
++            };
++            auto uses_tensor = [](const ggml_tensor * t, const ggml_tensor * target) -> bool {
++                if (t->view_src == target) {
++                    return true;
++                }
++                for (int s = 0; s < GGML_MAX_SRC; s++) {
++                    if (t->src[s] == target) {
++                        return true;
++                    }
++                }
++                return false;
++            };
              auto get_i_delayed = [&](const int i) -> int {
 -                const int i_delayed = get_i_delayed_branch(i);
 -                ggml_tensor * node = cgraph->nodes[i_delayed];
@@ -119,13 +147,8 @@ index 478668a..a4b063c 100644
 +                    bool fused = false;
 +                    for (int id = cur_idx + 1; id < cgraph->n_nodes; id++) {
 +                        ggml_tensor * next = cgraph->nodes[id];
-+                        if (next->view_src == node) {
++                        if (uses_tensor(next, node)) {
 +                            return cur_idx;
-+                        }
-+                        for (int s = 0; s < GGML_MAX_SRC; s++) {
-+                            if (next->src[s] == node) {
-+                                return cur_idx;
-+                            }
                          }
 -                    }
  
@@ -135,6 +158,9 @@ index 478668a..a4b063c 100644
 -                    if (ggml_backend_meta_get_split_state(next, false).axis != GGML_BACKEND_SPLIT_AXIS_PARTIAL) {
 -                        continue;
 -                    }
++                        if (is_t4x2_staging_op(next)) {
++                            continue;
++                        }
 +                        if (next->view_src != nullptr && next->view_src->op == GGML_OP_NONE && ggml_backend_buffer_is_host(next->view_src->buffer)) {
 +                            continue;
 +                        }
@@ -163,7 +189,17 @@ index 478668a..a4b063c 100644
 -                            ggml_backend_meta_get_split_state(sum, false).axis != GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
 -                        return i_delayed;
 -                    }
-+                        ggml_tensor * sum = cgraph->nodes[i_other_delayed + 1];
++                        // Allow intervening T4X2 staging/cache prefetch ops between i_other_delayed
++                        // and the combining GGML_OP_ADD as long as they do not read node or other.
++                        int sum_idx = i_other_delayed + 1;
++                        while (sum_idx < cgraph->n_nodes && is_t4x2_staging_op(cgraph->nodes[sum_idx]) &&
++                                !uses_tensor(cgraph->nodes[sum_idx], node) && !uses_tensor(cgraph->nodes[sum_idx], other)) {
++                            sum_idx++;
++                        }
++                        if (sum_idx >= cgraph->n_nodes) {
++                            return cur_idx;
++                        }
++                        ggml_tensor * sum = cgraph->nodes[sum_idx];
 +                        if (sum->op != GGML_OP_ADD ||
 +                                !ggml_are_same_shape(node, other) || node->type != other->type || sum->type != node->type ||
 +                                !((sum->src[0] == node && sum->src[1] == other) ||
@@ -191,7 +227,7 @@ index 478668a..a4b063c 100644
 +                        if (!same_compute) {
 +                            return cur_idx;
 +                        }
-+                        cur_idx = get_i_delayed_branch(i_other_delayed + 1);
++                        cur_idx = get_i_delayed_branch(sum_idx);
 +                        fused = true;
 +                        break;
 +                    }
@@ -208,7 +244,15 @@ diff --git a/ggml/src/ggml-cuda/internal-ops.cu b/ggml/src/ggml-cuda/internal-op
 index a3f41a8..a671b69 100644
 --- a/ggml/src/ggml-cuda/internal-ops.cu
 +++ b/ggml/src/ggml-cuda/internal-ops.cu
-@@ -81,7 +81,7 @@ static void ggml_cuda_internal_saxpy(ggml_backend_cuda_context & ctx, ggml_tenso
+@@ -22,6 +22,7 @@ struct t4x2_nvtx_scope { t4x2_nvtx_scope(const char * n) { nvtxRangePushA(n); }
+ #endif
+ 
+ #define T4X2_HOST_ARGS_DIRECT 0x40000000 // T4X2 Trap B: bit 30 of host_stride selects direct-exec
++#define T4X2_HOST_ARGS_BUF_IDX 0x20000000 // T4X2 v2: bit 29 of host_stride selects double-buffer half (il & 1)
+ 
+ #if defined(__x86_64__) || defined(_M_X64)
+ #include <emmintrin.h>
+@@ -81,7 +82,7 @@ static void ggml_cuda_internal_saxpy(ggml_backend_cuda_context & ctx, ggml_tenso
  #define GGML_CUDA_INTERNAL_CACHE_OPS
  
  #define CUDA_CACHE_BLOCK_SIZE 256
@@ -217,7 +261,7 @@ index a3f41a8..a671b69 100644
  #define CUDA_CACHE_FILL_STREAMS 3 // side streams of the copies, the one after them is for the book ops, the last one for the host calls
  #define CUDA_CACHE_MAX_SMEM (32*1024)
  #define CUDA_CACHE_SHARE_MAX_TOKENS 8 // tokens of an assign with a share
-@@ -157,7 +157,14 @@ static bool cache_state_supported(
+@@ -157,7 +158,14 @@ static bool cache_state_supported(
          ggml_nelements(lru) >= 4*n_slots + 2*n_class + 4;
  }
  
@@ -232,7 +276,7 @@ index a3f41a8..a671b69 100644
      const int from = st.list_of[s];
      if (from == c && s == st.tail[from]) {
          return;
-@@ -243,7 +250,8 @@ static __device__ int32_t cache_victim(const cache_state & st, const int il, con
+@@ -243,7 +251,8 @@ static __device__ int32_t cache_victim(const cache_state & st, const int il, con
  static __global__ void cache_assign(
          const int32_t * ids_ptr, int32_t * dst_ptr, int32_t * carry, const cache_state st,
          const int il, const int n_ids, const int n_tokens, const uint32_t share_q, const int n_zero,
@@ -242,7 +286,7 @@ index a3f41a8..a671b69 100644
      const int32_t * GGML_CUDA_RESTRICT ids = ids_ptr;
      int32_t       * GGML_CUDA_RESTRICT dst = dst_ptr;
  
-@@ -429,6 +437,28 @@ static __global__ void cache_assign(
+@@ -429,6 +438,28 @@ static __global__ void cache_assign(
          st.log[1] = n_miss - n_host;
          st.log[2] = n_tokens;
      }
@@ -271,7 +315,7 @@ index a3f41a8..a671b69 100644
      // T4X2 Phase 0.5b Run 1b: fused assign -> host_call doorbell trigger at the very end of cache_assign.
      __syncthreads();
      if (threadIdx.x == 0 && t4x2_db != nullptr) {
-@@ -438,6 +468,7 @@ static __global__ void cache_assign(
+@@ -438,6 +469,7 @@ static __global__ void cache_assign(
          }
          if (n_copy > 0) {
              ((int32_t *) t4x2_host)[0] = n_copy;
@@ -279,8 +323,14 @@ index a3f41a8..a671b69 100644
              for (int i = 0; i < n_ids * 4; ++i) {
                  ((int32_t *) (t4x2_host + 64))[i] = dst[i];
              }
-@@ -531,17 +562,25 @@ static void ggml_cuda_internal_cache_assign(ggml_backend_cuda_context & ctx, ggm
+@@ -531,17 +563,31 @@ static void ggml_cuda_internal_cache_assign(ggml_backend_cuda_context & ctx, ggm
          t4x2_req_id = bit->second.req_id;
++        // Wait on prior cache_fill for this double-buffer half before reusing it (zero host sync).
++        const int buf_idx = bit->second.buf_idx & 1;
++        if (as.t4x2_fill_done_pending[buf_idx] && as.t4x2_fill_done[buf_idx] != nullptr) {
++            CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(), as.t4x2_fill_done[buf_idx], 0));
++            as.t4x2_fill_done_pending[buf_idx] = false;
++        }
      }
  
 +    unsigned long long fx_addr = 0;
@@ -307,7 +357,7 @@ index a3f41a8..a671b69 100644
      const int32_t * GGML_CUDA_RESTRICT fills = fills_ptr;
      const char    * GGML_CUDA_RESTRICT host  = host_ptr;
      char          * GGML_CUDA_RESTRICT dst   = dst_ptr;
-@@ -553,10 +592,16 @@ static __global__ void cache_fill(
+@@ -553,10 +599,16 @@ static __global__ void cache_fill(
      const int64_t di = (int64_t) gridDim.x*blockDim.x;
  
      for (int k = 0; k < n; ++k) {
@@ -325,43 +375,75 @@ index a3f41a8..a671b69 100644
          const char * s = host + src_row*row_size;
          char       * d = dst  + fills[k]*row_size;
  
-@@ -650,10 +695,12 @@ static cudaStream_t cache_side_stream(ggml_cuda_internal_async & as, const int i
+@@ -650,10 +702,36 @@ static cudaStream_t cache_side_stream(ggml_cuda_internal_async & as, const int i
  
++static void cache_join_fills_buf(ggml_backend_cuda_context & ctx, const int buf_idx) {
++    ggml_cuda_internal_async & as = *ctx.internal_async;
++    const int b = buf_idx & 1;
++    if (as.t4x2_fill_done[b] != nullptr && as.t4x2_fill_done_pending[b]) {
++        CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(), as.t4x2_fill_done[b], 0));
++    } else if (as.streams[b] != nullptr) {
++        cache_stream_wait(as, ctx.stream(), as.streams[b]);
++    }
++    as.fills.erase(
++        std::remove_if(as.fills.begin(), as.fills.end(), [&](const ggml_tensor * f) {
++            return (f->op_params[GGML_INTERNAL_OP_PARAMS + 7] & 1) == b;
++        }),
++        as.fills.end());
++    as.t4x2_fused_fills_active[b] = false;
++    as.t4x2_fill_done_pending[b] = false;
++}
++
  static void cache_join_fills(ggml_backend_cuda_context & ctx) {
      ggml_cuda_internal_async & as = *ctx.internal_async;
 -    for (int i = 0; i < std::min<int>(as.fills.size(), CUDA_CACHE_FILL_STREAMS); ++i) {
-+    const int n_streams = as.fills.empty() ? 0 : (as.t4x2_fused_fills_active ? 1 : std::min<int>(as.fills.size(), CUDA_CACHE_FILL_STREAMS));
-+    for (int i = 0; i < n_streams; ++i) {
-         cache_stream_wait(as, ctx.stream(), as.streams[i]);
+-        cache_stream_wait(as, ctx.stream(), as.streams[i]);
++    if (as.t4x2_fused_fills_active[0] || as.t4x2_fused_fills_active[1]) {
++        for (int b = 0; b < 2; ++b) {
++            if (as.t4x2_fused_fills_active[b] || as.t4x2_fill_done_pending[b]) {
++                cache_join_fills_buf(ctx, b);
++            }
++        }
++        as.fills.clear();
++        return;
      }
++    for (int i = 0; i < std::min<int>(as.fills.size(), CUDA_CACHE_FILL_STREAMS); ++i) {
++        cache_stream_wait(as, ctx.stream(), as.streams[i]);
++    }
      as.fills.clear();
-+    as.t4x2_fused_fills_active = false;
  }
  
  // the copies run on side streams next to the nodes after them, until a node takes the result of one of them:
-@@ -674,7 +721,12 @@ static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_
+@@ -674,14 +752,24 @@ static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_
          }
      }
  
 -    cudaStream_t side = cache_side_stream(as, as.fills.size() % CUDA_CACHE_FILL_STREAMS);
-+    // T4X2 fused multi-fill serialization: once the single doorbell wait fires on
-+    // side0, every subsequent fill of this fused group also runs on side0 behind it
-+    // (half-duplex PCIe H2D saturates on one stream; zero cross-stream race).
-+    cudaStream_t side = (as.t4x2_wait_pending || as.t4x2_fused_fills_active)
-+        ? cache_side_stream(as, 0)
++    // T4X2 v2 double-buffered multi-fill serialization: each double-buffer half
++    // (buf_idx = il & 1) runs on its own side copy stream (side0 / side1) so layer il+1
++    // staging and cache_fill overlap with layer il Phase A compute without cross-buffer stalls.
++    const int buf_idx = dst->op_params[GGML_INTERNAL_OP_PARAMS + 7] & 1;
++    const bool t4x2_fused = as.t4x2_wait_pending[buf_idx] || as.t4x2_fused_fills_active[buf_idx];
++    cudaStream_t side = t4x2_fused
++        ? cache_side_stream(as, buf_idx)
 +        : cache_side_stream(as, as.fills.size() % CUDA_CACHE_FILL_STREAMS);
      cache_stream_wait(as, side, ctx.stream());
      bool t4x2_waited = false;
  #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-@@ -682,6 +734,7 @@ static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_
-         CUresult cr = cuStreamWaitValue32((CUstream) side, (CUdeviceptr) (as.t4x2_db_dev + sizeof(uint32_t)), 1u, CU_STREAM_WAIT_VALUE_EQ);
+-    if (as.t4x2_wait_pending) {
+-        CUresult cr = cuStreamWaitValue32((CUstream) side, (CUdeviceptr) (as.t4x2_db_dev + sizeof(uint32_t)), 1u, CU_STREAM_WAIT_VALUE_EQ);
++    if (as.t4x2_wait_pending[buf_idx]) {
++        CUresult cr = cuStreamWaitValue32((CUstream) side,
++            (CUdeviceptr) (as.t4x2_db_dev + (unsigned long long) (buf_idx * 2 + 1) * sizeof(uint32_t)),
++            1u, CU_STREAM_WAIT_VALUE_EQ);
          if (cr != CUDA_SUCCESS) fprintf(stderr, "[T4X2] fused cuStreamWaitValue32 failed (%d)\n", (int) cr);
-         as.t4x2_wait_pending = false;
-+        as.t4x2_fused_fills_active = true;
+-        as.t4x2_wait_pending = false;
++        as.t4x2_wait_pending[buf_idx] = false;
++        as.t4x2_fused_fills_active[buf_idx] = true;
          t4x2_waited = true;
      }
  #endif
-@@ -692,9 +745,16 @@ static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_
+@@ -692,9 +780,25 @@ static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_
      as.fills.push_back(dst);
  
      // the result is the list, in place
@@ -376,10 +458,94 @@ index a3f41a8..a671b69 100644
      ggml_cuda_kernel_launch(cache_fill, launch_params,
 -        (const int32_t *) dst->data, host, (char *) rows->data, (int) dst->ne[0], (int64_t) rows->nb[dim]);
 +        (const int32_t *) dst->data, host, (char *) rows->data, (int) dst->ne[0], (int64_t) rows->nb[dim], row_map);
++    // Record graph-capturable CUDA event on side stream so consumers and buf_idx reuse
++    // synchronize via cudaStreamWaitEvent with zero host-side cudaEventSynchronize.
++    if (as.t4x2_fused_fills_active[buf_idx]) {
++        if (as.t4x2_fill_done[buf_idx] == nullptr) {
++            CUDA_CHECK(cudaEventCreateWithFlags(&as.t4x2_fill_done[buf_idx], cudaEventDisableTiming));
++        }
++        CUDA_CHECK(cudaEventRecord(as.t4x2_fill_done[buf_idx], side));
++        as.t4x2_fill_done_pending[buf_idx] = true;
++    }
  }
  
  // ggml_internal_cache_book: the part of ggml_internal_cache_assign that its result does not need, in place on lru:
-@@ -1306,7 +1366,8 @@ void ggml_cuda_internal_t4x2_bind(ggml_backend_cuda_context & ctx, const ggml_cg
+@@ -909,28 +1013,32 @@ static void t4x2_memop_worker(ggml_cuda_internal_async * as) {
+     using clk = std::chrono::steady_clock;
+     clk::time_point last = clk::now();
+     while (!as->t4x2_stop.load(std::memory_order_acquire)) {
+-        uint32_t id = __atomic_load_n((uint32_t *) &db[0], __ATOMIC_ACQUIRE);
+-        if (id != 0) {
+-            __atomic_store_n((uint32_t *) &db[0], 0u, __ATOMIC_RELAXED);
+-            ggml_cuda_internal_async::host_request * req = nullptr;
+-            { std::lock_guard<std::mutex> lk(as->t4x2_mtx); if (id <= as->requests.size()) req = as->requests[id - 1].get(); }
+-            if (req != nullptr) { T4X2_NVTX_SCOPE("t4x2_host_call_cb"); host_call_run(req); }
+-            __atomic_thread_fence(__ATOMIC_RELEASE);
+-            __atomic_store_n((uint32_t *) &db[1], 1u, __ATOMIC_RELEASE);
+-            last = clk::now();
+-            continue;
++        bool did_work = false;
++        for (int b = 0; b < 2; ++b) {
++            uint32_t id = __atomic_load_n((uint32_t *) &db[b * 2], __ATOMIC_ACQUIRE);
++            if (id != 0) {
++                __atomic_store_n((uint32_t *) &db[b * 2], 0u, __ATOMIC_RELAXED);
++                ggml_cuda_internal_async::host_request * req = nullptr;
++                { std::lock_guard<std::mutex> lk(as->t4x2_mtx); if (id <= as->requests.size()) req = as->requests[id - 1].get(); }
++                if (req != nullptr) { T4X2_NVTX_SCOPE("t4x2_host_call_cb"); host_call_run(req); }
++                __atomic_thread_fence(__ATOMIC_RELEASE);
++                __atomic_store_n((uint32_t *) &db[b * 2 + 1], 1u, __ATOMIC_RELEASE);
++                last = clk::now();
++                did_work = true;
++            }
+         }
++        if (did_work) continue;
+         if (clk::now() - last < std::chrono::milliseconds(1)) { host_call_relax(); continue; }
+         std::this_thread::sleep_for(std::chrono::microseconds(200));
+     }
+ }
+ 
+ static bool t4x2_memop_alloc(ggml_cuda_internal_async & as) {
+ #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+     if (as.t4x2_db_host == nullptr) {
+         void * hp = nullptr;
+-        if (cudaHostAlloc(&hp, 2 * sizeof(uint32_t), cudaHostAllocPortable | cudaHostAllocMapped) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+-        uint32_t * db = (uint32_t *) hp; db[0] = 0u; db[1] = 1u;
++        if (cudaHostAlloc(&hp, 4 * sizeof(uint32_t), cudaHostAllocPortable | cudaHostAllocMapped) != cudaSuccess) { (void) cudaGetLastError(); return false; }
++        uint32_t * db = (uint32_t *) hp; db[0] = 0u; db[1] = 1u; db[2] = 0u; db[3] = 1u;
+         void * dp = nullptr;
+         if (cudaHostGetDevicePointer(&dp, hp, 0) != cudaSuccess) { (void) cudaGetLastError(); (void) cudaFreeHost(hp); return false; }
+         as.t4x2_db_host = db;
+@@ -1063,13 +1171,14 @@ static void ggml_cuda_internal_host_call(ggml_backend_cuda_context & ctx, ggml_t
+     const int32_t hraw = dst->op_params[GGML_INTERNAL_OP_PARAMS + 6];
+     const int32_t ustride = dst->op_params[GGML_INTERNAL_OP_PARAMS + 7];
+     const bool direct = (hraw & T4X2_HOST_ARGS_DIRECT) != 0;
++    const int buf_idx = (hraw & T4X2_HOST_ARGS_BUF_IDX) != 0 ? 1 : 0;
+     const char * t4x2_mode_env = getenv("T4X2_HOST_CALL_MODE");
+     const bool t4x2_memop_mode = !(t4x2_mode_env != nullptr && strcmp(t4x2_mode_env, "cond") == 0);
+     if (direct && t4x2_memop_mode && dst->src[0] != nullptr &&
+             as.t4x2_bound_assign.find(dst->src[0]) != as.t4x2_bound_assign.end()) {
+-        as.t4x2_wait_pending = true;
++        as.t4x2_wait_pending[buf_idx] = true;
+         t4x2_set_active_mode("memop_fused");
+         return;
+     }
+-    char * host = (char *) ggml_cuda_internal_address(dst, 0) + (intptr_t) ctx.device * (hraw & ~T4X2_HOST_ARGS_DIRECT);
++    char * host = (char *) ggml_cuda_internal_address(dst, 0) + (intptr_t) ctx.device * (hraw & ~(T4X2_HOST_ARGS_DIRECT | T4X2_HOST_ARGS_BUF_IDX));
+     GGML_ASSERT(host != nullptr);
+@@ -1290,7 +1399,11 @@ void ggml_cuda_internal_t4x2_bind(ggml_backend_cuda_context & ctx, const ggml_cg
+ #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+     ggml_cuda_internal_async & as = *ctx.internal_async;
+     as.t4x2_bound_assign.clear();
+-    as.t4x2_wait_pending = false;
++    for (int b = 0; b < 2; ++b) {
++        as.t4x2_wait_pending[b] = false;
++        as.t4x2_fused_fills_active[b] = false;
++        as.t4x2_fill_done_pending[b] = false;
++    }
+     const char * em = getenv("T4X2_HOST_CALL_MODE");
+     if (em != nullptr && strcmp(em, "cond") == 0) {
+         return;
+@@ -1306,11 +1419,13 @@ void ggml_cuda_internal_t4x2_bind(ggml_backend_cuda_context & ctx, const ggml_cg
              continue;
          }
          const char * aid = ggml_internal_op_id(hc->src[0]);
@@ -389,24 +555,100 @@ index a3f41a8..a671b69 100644
              continue;
          }
          const int32_t ustride = hc->op_params[GGML_INTERNAL_OP_PARAMS + 7];
-@@ -1708,6 +1769,229 @@ static bool ggml_cuda_internal_top_k_rows_supported(const ggml_tensor * op) {
+-        char * host = (char *) ggml_cuda_internal_address(hc, 0) + (intptr_t) ctx.device * (hraw & ~T4X2_HOST_ARGS_DIRECT);
++        const int buf_idx = (hraw & T4X2_HOST_ARGS_BUF_IDX) != 0 ? 1 : 0;
++        char * host = (char *) ggml_cuda_internal_address(hc, 0) + (intptr_t) ctx.device * (hraw & ~(T4X2_HOST_ARGS_DIRECT | T4X2_HOST_ARGS_BUF_IDX));
+         if (host == nullptr) {
+             continue;
+         }
+@@ -1337,7 +1452,8 @@ void ggml_cuda_internal_t4x2_bind(ggml_backend_cuda_context & ctx, const ggml_cg
+             as.t4x2_stop.store(false, std::memory_order_release);
+             as.t4x2_worker = std::thread(t4x2_memop_worker, &as);
+         }
+-        as.t4x2_bound_assign[hc->src[0]] = { host, as.t4x2_db_dev, req_id };
++        const unsigned long long db_dev_slot = as.t4x2_db_dev + (unsigned long long) buf_idx * 2 * sizeof(uint32_t);
++        as.t4x2_bound_assign[hc->src[0]] = { host, db_dev_slot, req_id, buf_idx };
+     }
+ #else
+     (void) ctx; (void) cgraph;
+@@ -1361,6 +1477,12 @@ ggml_cuda_internal_async::~ggml_cuda_internal_async() {
+     if (event_post_host != nullptr) {
+         CUDA_CHECK(cudaEventDestroy(event_post_host));
+     }
++    for (int b = 0; b < 2; ++b) {
++        if (t4x2_fill_done[b] != nullptr) {
++            CUDA_CHECK(cudaEventDestroy(t4x2_fill_done[b]));
++            t4x2_fill_done[b] = nullptr;
++        }
++    }
+     for (cudaStream_t stream : streams) {
+         if (stream != nullptr) {
+             CUDA_CHECK(cudaStreamDestroy(stream));
+@@ -1383,12 +1505,35 @@ void ggml_cuda_internal_async_join(ggml_backend_cuda_context & ctx, const ggml_t
+     host_call_serve(as);
+ 
+     // T4X2 Phase 0.5b Run 1b safety: fused host_call without a following cache_fill waits on the caller stream.
+-    if (as.t4x2_wait_pending && (node == nullptr || !cache_is_fill(node))) {
++    if (node == nullptr || !cache_is_fill(node)) {
++        for (int b = 0; b < 2; ++b) {
++            if (!as.t4x2_wait_pending[b]) continue;
+ #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+-        if (as.t4x2_db_dev != 0) {
+-            CUresult cr = cuStreamWaitValue32((CUstream) ctx.stream(), (CUdeviceptr) (as.t4x2_db_dev + sizeof(uint32_t)), 1u, CU_STREAM_WAIT_VALUE_EQ);
+-            if (cr != CUDA_SUCCESS) fprintf(stderr, "[T4X2] join cuStreamWaitValue32 failed (%d)\n", (int) cr);
+-        }
++            if (as.t4x2_db_dev != 0) {
++                CUresult cr = cuStreamWaitValue32((CUstream) ctx.stream(),
++                    (CUdeviceptr) (as.t4x2_db_dev + (unsigned long long) (b * 2 + 1) * sizeof(uint32_t)),
++                    1u, CU_STREAM_WAIT_VALUE_EQ);
++                if (cr != CUDA_SUCCESS) fprintf(stderr, "[T4X2] join cuStreamWaitValue32 failed (%d)\n", (int) cr);
++            }
+ #endif
+-        as.t4x2_wait_pending = false;
++            as.t4x2_wait_pending[b] = false;
++        }
++    }
++    // T4X2 v2 selective per-buffer event join: only join the double-buffer half (buf_idx)
++    // whose staged slots or bank are read by node, keeping the other half's prefetch overlapped.
++    if (node != nullptr && !as.fills.empty() && (as.t4x2_fused_fills_active[0] || as.t4x2_fused_fills_active[1])) {
++        bool need_buf[2] = { false, false };
++        for (const ggml_tensor * f : as.fills) {
++            const int b = f->op_params[GGML_INTERNAL_OP_PARAMS + 7] & 1;
++            for (int s = 0; s < GGML_MAX_SRC; ++s) {
++                const ggml_tensor * src = node->src[s];
++                if (src == nullptr) continue;
++                if (src == f || src->view_src == f || cache_overlap(src, f->src[1])) {
++                    need_buf[b] = true;
++                }
++            }
++        }
++        for (int b = 0; b < 2; ++b) {
++            if (need_buf[b]) cache_join_fills_buf(ctx, b);
++        }
+     }
+@@ -1708,6 +1853,264 @@ static bool ggml_cuda_internal_top_k_rows_supported(const ggml_tensor * op) {
          (op->type == GGML_TYPE_I32 || op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32);
  }
  
 +// ggml_internal_t4x2_map_hot: dst[i] = (0 <= map[ids[i]] < n_hot) ? map[ids[i]] : -1
++// Permutation-safe: preserves any expert e with 0 <= map[e] < n_hot regardless of expert ID,
++// resets only staging entries (map[e] >= n_hot), and always records per-layer pp_hist[e].
 +static __global__ void t4x2_map_hot_kernel(const int32_t * GGML_CUDA_RESTRICT ids,
 +                                           int32_t * GGML_CUDA_RESTRICT map,
 +                                           int32_t * GGML_CUDA_RESTRICT dst,
 +                                           const int n, const int n_hot, const int n_exp_map,
 +                                           int32_t * GGML_CUDA_RESTRICT lru, const int n_slots, const int n_class,
++                                           int32_t * GGML_CUDA_RESTRICT pp_hist,
 +                                           const unsigned long long fx_addr, const int fx_il) {
 +    // Invalidate staging state from prior requests in the same kernel launch (block 0 only).
-+    // Race-free: this kernel only tests (0 <= map[e] < n_hot); hot entries [0, n_hot) are
-+    // never written here, and cold entries are -1 or >= n_hot either way, so resetting
-+    // them to -1 cannot change any dst value other blocks compute.
++    // Race-free: hot entries satisfy 0 <= map[e] < n_hot and are never written here;
++    // cold/staging entries are -1 or >= n_hot either way, so resetting them to -1 cannot
++    // change any dst value other blocks compute.
 +    if (blockIdx.x == 0) {
-+        for (int e = n_hot + (int) threadIdx.x; e < n_exp_map; e += (int) blockDim.x) {
-+            map[e] = -1;
++        for (int e = (int) threadIdx.x; e < n_exp_map; e += (int) blockDim.x) {
++            if (map[e] >= n_hot) {
++                map[e] = -1;
++            }
 +        }
 +        int32_t * key_of  = lru;
 +        int32_t * prev    = key_of + n_slots;
@@ -440,6 +682,10 @@ index a3f41a8..a671b69 100644
 +    const int32_t e = ids[i];
 +    const int32_t v = (e >= 0 && e < n_exp_map) ? map[e] : -1;
 +    dst[i] = (v >= 0 && v < n_hot) ? v : -1;
++    // Always record per-layer prefill router histogram for prefill-to-decode hot-bank re-seeding.
++    if (pp_hist != nullptr && e >= 0 && e < n_exp_map) {
++        atomicAdd(&pp_hist[e], 1);
++    }
 +    // T4X2 forensics: pp histogram over ALL valid selections (dev0 only).
 +    if (fx_addr != 0 && fx_il >= 0 && e >= 0 && e < n_exp_map) {
 +        const t4x2_fx_desc * fx = (const t4x2_fx_desc *) (uintptr_t) fx_addr;
@@ -457,6 +703,7 @@ index a3f41a8..a671b69 100644
 +    const ggml_tensor * map = op->src[1];
 +    return ids != nullptr && map != nullptr && op->src[2] != nullptr && op->src[2]->type == GGML_TYPE_I32 &&
 +           ggml_is_contiguous(op->src[2]) &&
++           op->src[3] != nullptr && op->src[3]->type == GGML_TYPE_I32 && ggml_is_contiguous(op->src[3]) &&
 +           ids->type == GGML_TYPE_I32 && map->type == GGML_TYPE_I32 &&
 +           ggml_is_contiguous(ids) && ggml_is_contiguous(map) && op->type == GGML_TYPE_I32 && ggml_is_contiguous(op) &&
 +           op->ne[0] == ids->ne[0] && op->ne[1] == ids->ne[1];
@@ -475,25 +722,30 @@ index a3f41a8..a671b69 100644
 +        (const int32_t *) dst->src[0]->data, (int32_t *) dst->src[1]->data, (int32_t *) dst->data,
 +        n, (int) dst->op_params[GGML_INTERNAL_OP_PARAMS + 0], (int) dst->src[1]->ne[0],
 +        (int32_t *) dst->src[2]->data, (int) dst->op_params[GGML_INTERNAL_OP_PARAMS + 1],
-+        (int) dst->op_params[GGML_INTERNAL_OP_PARAMS + 2], fx_addr, fx_il);
++        (int) dst->op_params[GGML_INTERNAL_OP_PARAMS + 2], (int32_t *) dst->src[3]->data, fx_addr, fx_il);
 +}
 +
-+// ggml_internal_t4x2_map_cold: dst[i] = cold expert in [e_lo, e_lo+cnt) ? n_hot + (e - e_lo) : -1
-+// src[2] = the cache_fill result that staged the batch (dependency only; join via cache_reads_fill)
++// ggml_internal_t4x2_map_cold: dst[i] = cold expert with cold_idx[e] in [c_lo, c_lo+cnt) ? n_hot + (c - c_lo) : -1
++// src[2] = the cache_fill result that staged the batch (dependency only; join via selective event join)
++// src[3] = cold_idx [n_expert] mapping logical expert ID -> cold index [0, n_cold) or -1 if hot
 +static __global__ void t4x2_map_cold_kernel(const int32_t * GGML_CUDA_RESTRICT ids,
 +                                            const int32_t * GGML_CUDA_RESTRICT map,
++                                            const int32_t * GGML_CUDA_RESTRICT cold_idx,
 +                                            int32_t * GGML_CUDA_RESTRICT dst,
-+                                            const int n, const int e_lo, const int cnt, const int n_hot, const int n_exp_map) {
++                                            const int n, const int c_lo, const int cnt, const int n_hot, const int n_exp_map) {
 +    const int i = blockIdx.x * blockDim.x + threadIdx.x;
 +    if (i >= n) {
 +        return;
 +    }
 +    const int32_t e = ids[i];
 +    int32_t out = -1;
-+    if (e >= e_lo && e < e_lo + cnt && e >= 0 && e < n_exp_map) {
-+        const int32_t v = map[e];
-+        if (v < 0 || v >= n_hot) {
-+            out = n_hot + (e - e_lo);
++    if (e >= 0 && e < n_exp_map) {
++        const int32_t c = cold_idx[e];
++        if (c >= c_lo && c < c_lo + cnt) {
++            const int32_t v = map[e];
++            if (v < 0 || v >= n_hot) {
++                out = n_hot + (c - c_lo);
++            }
 +        }
 +    }
 +    dst[i] = out;
@@ -503,6 +755,7 @@ index a3f41a8..a671b69 100644
 +    const ggml_tensor * ids = op->src[0];
 +    const ggml_tensor * map = op->src[1];
 +    return ids != nullptr && map != nullptr && op->src[2] != nullptr &&
++           op->src[3] != nullptr && op->src[3]->type == GGML_TYPE_I32 && ggml_is_contiguous(op->src[3]) &&
 +           ids->type == GGML_TYPE_I32 && map->type == GGML_TYPE_I32 &&
 +           ggml_is_contiguous(ids) && ggml_is_contiguous(map) && op->type == GGML_TYPE_I32 && ggml_is_contiguous(op) &&
 +           op->ne[0] == ids->ne[0] && op->ne[1] == ids->ne[1];
@@ -512,21 +765,24 @@ index a3f41a8..a671b69 100644
 +    const int n = (int) ggml_nelements(dst);
 +    const ggml_cuda_kernel_launch_params launch_params(dim3((n + 255) / 256), dim3(256), 0, ctx.stream());
 +    ggml_cuda_kernel_launch(t4x2_map_cold_kernel, launch_params,
-+        (const int32_t *) dst->src[0]->data, (const int32_t *) dst->src[1]->data, (int32_t *) dst->data,
++        (const int32_t *) dst->src[0]->data, (const int32_t *) dst->src[1]->data,
++        (const int32_t *) dst->src[3]->data, (int32_t *) dst->data,
 +        n, (int) dst->op_params[GGML_INTERNAL_OP_PARAMS + 0], (int) dst->op_params[GGML_INTERNAL_OP_PARAMS + 1],
 +        (int) dst->op_params[GGML_INTERNAL_OP_PARAMS + 2], (int) dst->src[1]->ne[0]);
 +}
 +
-+// ggml_internal_t4x2_stage_cold: dst [cnt, 4] fills for expert range [e_lo, e_lo+cnt):
-+// plane0[k] = n_hot + k, plane1[k] = copied ? e_lo+k : -1, plane2 = -1,
++// ggml_internal_t4x2_stage_cold: dst [cnt, 4] fills for logical cold range [c_lo, c_lo+cnt):
++// plane0[k] = n_hot + k, plane1[k] = copied ? cold_exp[c_lo+k] : -1, plane2 = -1,
 +// plane3[k] = copied ? n_hot + k : -1. Fused doorbell trigger like cache_assign.
 +static __global__ void t4x2_stage_cold_kernel(const int32_t * GGML_CUDA_RESTRICT ids,
 +                                              const int32_t * GGML_CUDA_RESTRICT map,
++                                              const int32_t * GGML_CUDA_RESTRICT cold_idx,
++                                              const int32_t * GGML_CUDA_RESTRICT cold_exp,
 +                                              int32_t * GGML_CUDA_RESTRICT dst,
-+                                              const int n_ids, const int cnt, const int e_lo, const int n_hot, const int n_exp_map,
++                                              const int n_ids, const int cnt, const int c_lo, const int n_hot, const int n_exp_map,
 +                                              char * t4x2_host, uint32_t * t4x2_db, const uint32_t t4x2_req_id,
 +                                              const unsigned long long fx_addr, const int fx_bytes, const int fx_il) {
-+    // Parallel presence scan: 256 threads build a shared bitmask over [e_lo, e_lo+cnt)
++    // Parallel presence scan: 256 threads build a shared bitmask over cold indices [c_lo, c_lo+cnt)
 +    // (cnt <= 128 by supported()), then thread 0 materializes dst + doorbell.
 +    __shared__ uint32_t s_present[4];
 +    if (threadIdx.x < 4) {
@@ -536,12 +792,15 @@ index a3f41a8..a671b69 100644
 +    const t4x2_fx_desc * fx = fx_addr != 0 ? (const t4x2_fx_desc *) (uintptr_t) fx_addr : nullptr;
 +    for (int i = threadIdx.x; i < n_ids; i += blockDim.x) {
 +        const int32_t e = ids[i];
-+        if (e >= e_lo && e < e_lo + cnt) {
-+            atomicOr(&s_present[(e - e_lo) >> 5], 1u << ((e - e_lo) & 31));
-+            if (fx != nullptr && fx_il >= 0) {
-+                const int32_t v = (e >= 0 && e < n_exp_map) ? map[e] : -1;
-+                if (v < 0 || v >= n_hot) {
-+                    atomicAdd(t4x2_fx_cnt(fx, fx_il, 1, 4), 1ull);
++        if (e >= 0 && e < n_exp_map) {
++            const int32_t c = cold_idx[e];
++            if (c >= c_lo && c < c_lo + cnt) {
++                atomicOr(&s_present[(c - c_lo) >> 5], 1u << ((c - c_lo) & 31));
++                if (fx != nullptr && fx_il >= 0) {
++                    const int32_t v = map[e];
++                    if (v < 0 || v >= n_hot) {
++                        atomicAdd(t4x2_fx_cnt(fx, fx_il, 1, 4), 1ull);
++                    }
 +                }
 +            }
 +        }
@@ -552,10 +811,10 @@ index a3f41a8..a671b69 100644
 +    }
 +    int n_copy = 0;
 +    for (int k = 0; k < cnt; ++k) {
-+        const int e = e_lo + k;
++        const int32_t e = cold_exp[c_lo + k];
 +        const bool present = ((s_present[k >> 5] >> (k & 31)) & 1u) != 0u;
 +        const int32_t v = (e >= 0 && e < n_exp_map) ? map[e] : -1;
-+        const bool copied = present && (v < 0 || v >= n_hot);
++        const bool copied = present && (e >= 0 && e < n_exp_map) && (v < 0 || v >= n_hot);
 +        dst[k]             = n_hot + k;
 +        dst[cnt + k]       = copied ? e : -1;
 +        dst[2 * cnt + k]   = -1;
@@ -582,10 +841,15 @@ index a3f41a8..a671b69 100644
 +static bool ggml_cuda_internal_t4x2_stage_cold_supported(const ggml_tensor * op) {
 +    const ggml_tensor * ids = op->src[0];
 +    const ggml_tensor * map = op->src[1];
++    const ggml_tensor * cidx = op->src[2];
++    const ggml_tensor * cexp = op->src[3];
 +    const int64_t cnt = op->op_params[GGML_INTERNAL_OP_PARAMS + 1];
-+    return ids != nullptr && map != nullptr && cnt > 0 && cnt <= 128 &&
++    return ids != nullptr && map != nullptr && cidx != nullptr && cexp != nullptr && cnt > 0 && cnt <= 128 &&
 +           ids->type == GGML_TYPE_I32 && map->type == GGML_TYPE_I32 &&
-+           ggml_is_contiguous(ids) && ggml_is_contiguous(map) && op->type == GGML_TYPE_I32 && ggml_is_contiguous(op) &&
++           cidx->type == GGML_TYPE_I32 && cexp->type == GGML_TYPE_I32 &&
++           ggml_is_contiguous(ids) && ggml_is_contiguous(map) &&
++           ggml_is_contiguous(cidx) && ggml_is_contiguous(cexp) &&
++           op->type == GGML_TYPE_I32 && ggml_is_contiguous(op) &&
 +           op->ne[0] == cnt && op->ne[1] == 4;
 +}
 +
@@ -599,6 +863,12 @@ index a3f41a8..a671b69 100644
 +        t4x2_host = bit->second.host;
 +        t4x2_db = (uint32_t *) (uintptr_t) bit->second.db_dev;
 +        t4x2_req_id = bit->second.req_id;
++        // Wait on prior cache_fill for this double-buffer half before reusing it (zero host sync).
++        const int buf_idx = bit->second.buf_idx & 1;
++        if (as.t4x2_fill_done_pending[buf_idx] && as.t4x2_fill_done[buf_idx] != nullptr) {
++            CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(), as.t4x2_fill_done[buf_idx], 0));
++            as.t4x2_fill_done_pending[buf_idx] = false;
++        }
 +    }
 +    unsigned long long fx_addr = 0;
 +    int fx_bytes = 0;
@@ -610,7 +880,9 @@ index a3f41a8..a671b69 100644
 +    }
 +    const ggml_cuda_kernel_launch_params launch_params(dim3(1), dim3(256), 0, ctx.stream());
 +    ggml_cuda_kernel_launch(t4x2_stage_cold_kernel, launch_params,
-+        (const int32_t *) dst->src[0]->data, (const int32_t *) dst->src[1]->data, (int32_t *) dst->data,
++        (const int32_t *) dst->src[0]->data, (const int32_t *) dst->src[1]->data,
++        (const int32_t *) dst->src[2]->data, (const int32_t *) dst->src[3]->data,
++        (int32_t *) dst->data,
 +        (int) ggml_nelements(dst->src[0]), (int) dst->op_params[GGML_INTERNAL_OP_PARAMS + 1],
 +        (int) dst->op_params[GGML_INTERNAL_OP_PARAMS + 0], (int) dst->op_params[GGML_INTERNAL_OP_PARAMS + 2],
 +        (int) dst->src[1]->ne[0], t4x2_host, t4x2_db, t4x2_req_id, fx_addr, fx_bytes, fx_il);
@@ -619,7 +891,7 @@ index a3f41a8..a671b69 100644
  struct ggml_cuda_internal_op {
      const char * id;
      bool (*supported)(const ggml_tensor * op);
-@@ -1721,6 +2005,9 @@ static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
+@@ -1721,6 +2124,9 @@ static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
      { "ggml_internal_cache_assign", ggml_cuda_internal_cache_assign_supported, ggml_cuda_internal_cache_assign },
      { "ggml_internal_cache_book",   ggml_cuda_internal_cache_book_supported,   ggml_cuda_internal_cache_book   },
      { "ggml_internal_cache_fill",   ggml_cuda_internal_cache_fill_supported,   ggml_cuda_internal_cache_fill   },
@@ -633,11 +905,15 @@ diff --git a/ggml/src/ggml-cuda/internal-ops.cuh b/ggml/src/ggml-cuda/internal-o
 index 57f61b5..fc18557 100644
 --- a/ggml/src/ggml-cuda/internal-ops.cuh
 +++ b/ggml/src/ggml-cuda/internal-ops.cuh
-@@ -54,6 +54,7 @@ struct ggml_cuda_internal_async {
-     struct t4x2_host_bind { char * host; unsigned long long db_dev; uint32_t req_id; };
+@@ -54,6 +54,9 @@ struct ggml_cuda_internal_async {
+-    struct t4x2_host_bind { char * host; unsigned long long db_dev; uint32_t req_id; };
++    struct t4x2_host_bind { char * host; unsigned long long db_dev; uint32_t req_id; int buf_idx; };
      std::unordered_map<const ggml_tensor *, t4x2_host_bind> t4x2_bound_assign;
-     bool t4x2_wait_pending = false;
-+    bool t4x2_fused_fills_active = false; // multi-fill side0 serialization until join
+-    bool t4x2_wait_pending = false;
++    bool t4x2_wait_pending[2] = {false, false};
++    bool t4x2_fused_fills_active[2] = {false, false}; // double-buffered side0/side1 serialization
++    bool t4x2_fill_done_pending[2] = {false, false};
++    cudaEvent_t t4x2_fill_done[2] = {nullptr, nullptr}; // graph-capturable completion events
      bool t4x2_has_non_direct = false;
  
      ~ggml_cuda_internal_async();
@@ -1171,7 +1447,7 @@ new file mode 100644
 index 0000000..4816ee1
 --- /dev/null
 +++ b/src/t4x2-tp-moe-cache.cpp
-@@ -0,0 +1,1740 @@
+@@ -0,0 +1,2132 @@
 +#include "t4x2-tp-moe-cache.h"
 +
 +#include "llama-impl.h"
@@ -1181,6 +1457,7 @@ index 0000000..4816ee1
 +#include "ggml.h"
 +#include "ggml-alloc.h"
 +#include "ggml-backend.h"
++#include "gguf.h"
 +
 +#include <algorithm>
 +#include <atomic>
@@ -1216,6 +1493,7 @@ index 0000000..4816ee1
 +constexpr int      T4X2_N_LRU_DECAY   = 8192;
 +constexpr float    T4X2_CRF_HALF_LIFE = 128.0f;
 +constexpr uint32_t T4X2_DIRECT_FLAG   = 0x40000000u;
++constexpr uint32_t T4X2_BUF_IDX_FLAG  = 0x20000000u;
 +
 +bool ends_with(const std::string & s, const char * suffix) {
 +    const size_t n = std::strlen(suffix);
@@ -1273,6 +1551,13 @@ index 0000000..4816ee1
 +    int32_t n_expert = 0;
 +    int32_t n_roles = 0;
 +    ggml_tensor * bank[4] = {nullptr, nullptr, nullptr, nullptr}; // allocated in boot_load (VRAM)
++    // Per-layer expert permutation tables (Requirements 2 & 3):
++    // hot_slot[e] in [0, n_hot) if resident in VRAM hot bank, -1 if cold.
++    // cold_index[e] in [0, n_cold) if resident in DDR4 cold pool, -1 if hot.
++    // cold_experts[c] = logical expert ID stored at DDR4 cold index c.
++    std::vector<int32_t> hot_slot;
++    std::vector<int32_t> cold_index;
++    std::vector<int32_t> cold_experts;
 +};
 +
 +struct t4x2_model_state {
@@ -1293,6 +1578,7 @@ index 0000000..4816ee1
 +    int32_t n_slots_total = 0;
 +    int32_t n_hot = 0;
 +    int32_t n_stage = 0;
++    std::string hot_policy = "prefix_0_n_hot";
 +    ggml_context * bank_ctx = nullptr;
 +    ggml_backend_buffer_t bank_buf = nullptr;
 +    std::atomic<uint64_t> reads{0};
@@ -1357,11 +1643,11 @@ index 0000000..4816ee1
 +    GGML_UNUSED(tsz);
 +}
 +
-+// Split scatter for boot: experts [0, n_hot) go raw-full into the VRAM staging buf
-+// (ggml_backend_tensor_set on the META bank expects unsplit expert rows); experts
-+// [n_hot, n_expert) scatter into the DDR4 cold shards at cold index (e - n_hot).
++// Split scatter for boot using per-layer expert permutation tables:
++// hot experts (hot_slot[e] >= 0) go raw-full into hot_buf at slot hot_slot[e];
++// cold experts (cold_index[e] >= 0) scatter into DDR4 cold shards at cold_index[e].
 +void scatter_split_chunk(const t4x2_tensor_info & ti, size_t tensor_off, const uint8_t * src, size_t len,
-+                         uint8_t * hot_buf, const int32_t n_hot) {
++                         uint8_t * hot_buf, const int32_t * hot_slot, const int32_t * cold_index) {
 +    const size_t exp_full = (size_t) ti.ne[1] * ti.row_full;
 +    for (size_t done = 0; done < len; ) {
 +        const size_t o = tensor_off + done;
@@ -1369,18 +1655,23 @@ index 0000000..4816ee1
 +        const size_t rem = o % exp_full;
 +        const size_t row = rem / ti.row_full;
 +        const size_t inrow = rem % ti.row_full;
++        const int32_t hs = hot_slot[e];
++        const int32_t ci = cold_index[e];
 +        size_t take;
 +        uint8_t * dst;
-+        if ((int32_t) e < n_hot) {
++        if (hs >= 0) {
++            GGML_ASSERT(hot_buf != nullptr);
 +            take = std::min(len - done, ti.row_full - inrow);
-+            dst = hot_buf + e * exp_full + rem;
++            dst = hot_buf + (size_t) hs * exp_full + rem;
 +        } else if (ti.axis == 1) {
++            GGML_ASSERT(ci >= 0);
 +            const size_t rows0 = (size_t) ti.ne_dev[0];
 +            const int dev = row < rows0 ? 0 : 1;
 +            const size_t row_local = dev == 0 ? row : row - rows0;
 +            take = std::min(len - done, ti.row_full - inrow);
-+            dst = ti.cold_shard[dev] + (e - (size_t) n_hot) * ti.shard_bytes[dev] + row_local * ti.row_full + inrow;
++            dst = ti.cold_shard[dev] + (size_t) ci * ti.shard_bytes[dev] + row_local * ti.row_full + inrow;
 +        } else if (ti.axis == 0) {
++            GGML_ASSERT(ci >= 0);
 +            const size_t slice0 = ti.row_dev[0];
 +            int dev = 0;
 +            size_t start = 0, slen = slice0;
@@ -1390,7 +1681,7 @@ index 0000000..4816ee1
 +                slen = ti.row_dev[1];
 +            }
 +            take = std::min(len - done, start + slen - inrow);
-+            dst = ti.cold_shard[dev] + (e - (size_t) n_hot) * ti.shard_bytes[dev] + row * slen + (inrow - start);
++            dst = ti.cold_shard[dev] + (size_t) ci * ti.shard_bytes[dev] + row * slen + (inrow - start);
 +        } else {
 +            GGML_ABORT("T4X2 TP cache: unsupported routed expert split axis %d for %s", ti.axis, ti.name.c_str());
 +            take = len - done;
@@ -1399,6 +1690,162 @@ index 0000000..4816ee1
 +        std::memcpy(dst, src + done, take);
 +        done += take;
 +    }
++}
++
++// Reassemble one unsplit full expert from DDR4 cold shards at cold index ci (inverse of scatter_cold_expert).
++void gather_cold_expert(const t4x2_tensor_info & ti, const int32_t ci, uint8_t * dst_full) {
++    GGML_ASSERT(ci >= 0);
++    const uint8_t * s0 = ti.cold_shard[0] + (size_t) ci * ti.shard_bytes[0];
++    const uint8_t * s1 = ti.cold_shard[1] + (size_t) ci * ti.shard_bytes[1];
++    if (ti.axis == 1) {
++        std::memcpy(dst_full, s0, ti.shard_bytes[0]);
++        std::memcpy(dst_full + ti.shard_bytes[0], s1, ti.shard_bytes[1]);
++    } else if (ti.axis == 0) {
++        const size_t rows = (size_t) ti.ne[1];
++        for (size_t r = 0; r < rows; ++r) {
++            std::memcpy(dst_full + r * ti.row_full, s0 + r * ti.row_dev[0], ti.row_dev[0]);
++            std::memcpy(dst_full + r * ti.row_full + ti.row_dev[0], s1 + r * ti.row_dev[1], ti.row_dev[1]);
++        }
++    } else {
++        GGML_ABORT("T4X2 TP cache: unsupported routed expert split axis %d for %s", ti.axis, ti.name.c_str());
++    }
++}
++
++// Split one unsplit full expert into DDR4 cold shards at cold index ci (for in-place VRAM<->DDR4 swaps).
++void scatter_cold_expert(const t4x2_tensor_info & ti, const int32_t ci, const uint8_t * src_full) {
++    GGML_ASSERT(ci >= 0);
++    uint8_t * d0 = ti.cold_shard[0] + (size_t) ci * ti.shard_bytes[0];
++    uint8_t * d1 = ti.cold_shard[1] + (size_t) ci * ti.shard_bytes[1];
++    if (ti.axis == 1) {
++        std::memcpy(d0, src_full, ti.shard_bytes[0]);
++        std::memcpy(d1, src_full + ti.shard_bytes[0], ti.shard_bytes[1]);
++    } else if (ti.axis == 0) {
++        const size_t rows = (size_t) ti.ne[1];
++        for (size_t r = 0; r < rows; ++r) {
++            std::memcpy(d0 + r * ti.row_dev[0], src_full + r * ti.row_full, ti.row_dev[0]);
++            std::memcpy(d1 + r * ti.row_dev[1], src_full + r * ti.row_full + ti.row_dev[0], ti.row_dev[1]);
++        }
++    } else {
++        GGML_ABORT("T4X2 TP cache: unsupported routed expert split axis %d for %s", ti.axis, ti.name.c_str());
++    }
++}
++
++// Normalize an arbitrary expert priority ordering into exact bijective hot_slot / cold_index / cold_experts tables.
++void build_layer_permutation(t4x2_layer_info & L, const int32_t n_hot, const std::vector<int32_t> & order_hint) {
++    const int32_t ne = L.n_expert;
++    const int32_t nh = std::min(std::max<int32_t>(0, n_hot), ne);
++    const int32_t nc = std::max<int32_t>(0, ne - nh);
++    std::vector<int32_t> order;
++    order.reserve((size_t) ne);
++    std::vector<uint8_t> seen((size_t) ne, 0);
++    for (int32_t e : order_hint) {
++        if (e >= 0 && e < ne && !seen[e]) {
++            seen[e] = 1;
++            order.push_back(e);
++        }
++    }
++    for (int32_t e = 0; e < ne; ++e) {
++        if (!seen[e]) {
++            order.push_back(e);
++        }
++    }
++    L.hot_slot.assign((size_t) ne, -1);
++    L.cold_index.assign((size_t) ne, -1);
++    L.cold_experts.assign((size_t) nc, -1);
++    for (int32_t s = 0; s < nh; ++s) {
++        L.hot_slot[order[s]] = s;
++    }
++    for (int32_t c = 0; c < nc; ++c) {
++        const int32_t e = order[nh + c];
++        L.cold_index[e] = c;
++        L.cold_experts[c] = e;
++    }
++}
++
++// Try reading a per-layer expert order or frequency array from GGUF metadata (model-agnostic).
++bool load_gguf_layer_order(const gguf_context * meta, const int il, const int32_t ne, std::vector<int32_t> & out_order) {
++    if (meta == nullptr || ne <= 0) return false;
++    char key[128];
++    std::snprintf(key, sizeof(key), "t4x2.blk.%d.hot_order", il);
++    int64_t kid = gguf_find_key(meta, key);
++    if (kid >= 0 && gguf_get_kv_type(meta, kid) == GGUF_TYPE_ARRAY) {
++        const size_t n = gguf_get_arr_n(meta, kid);
++        const gguf_type at = gguf_get_arr_type(meta, kid);
++        const void * data = gguf_get_arr_data(meta, kid);
++        if (data != nullptr && n > 0 && (at == GGUF_TYPE_INT32 || at == GGUF_TYPE_UINT32)) {
++            out_order.clear();
++            out_order.reserve(n);
++            for (size_t i = 0; i < n; ++i) {
++                const int32_t e = at == GGUF_TYPE_INT32 ? ((const int32_t *) data)[i] : (int32_t) ((const uint32_t *) data)[i];
++                out_order.push_back(e);
++            }
++            return !out_order.empty();
++        }
++    }
++    std::snprintf(key, sizeof(key), "t4x2.blk.%d.expert_freq", il);
++    kid = gguf_find_key(meta, key);
++    if (kid >= 0 && gguf_get_kv_type(meta, kid) == GGUF_TYPE_ARRAY) {
++        const size_t n = gguf_get_arr_n(meta, kid);
++        const gguf_type at = gguf_get_arr_type(meta, kid);
++        const void * data = gguf_get_arr_data(meta, kid);
++        if (data != nullptr && n >= (size_t) ne) {
++            std::vector<double> freq((size_t) ne, 0.0);
++            bool ok = true;
++            for (int32_t e = 0; e < ne; ++e) {
++                if (at == GGUF_TYPE_FLOAT32) freq[e] = (double) ((const float *) data)[e];
++                else if (at == GGUF_TYPE_UINT64) freq[e] = (double) ((const uint64_t *) data)[e];
++                else if (at == GGUF_TYPE_INT64) freq[e] = (double) ((const int64_t *) data)[e];
++                else if (at == GGUF_TYPE_UINT32) freq[e] = (double) ((const uint32_t *) data)[e];
++                else if (at == GGUF_TYPE_INT32) freq[e] = (double) ((const int32_t *) data)[e];
++                else { ok = false; break; }
++            }
++            if (ok) {
++                out_order.resize((size_t) ne);
++                for (int32_t e = 0; e < ne; ++e) out_order[e] = e;
++                std::stable_sort(out_order.begin(), out_order.end(), [&](int32_t a, int32_t b) {
++                    return freq[a] > freq[b];
++                });
++                return true;
++            }
++        }
++    }
++    return false;
++}
++
++// Try reading an optional per-layer expert order file from T4X2_HOT_EXPERTS_PATH.
++// Format: lines "<il>: <e0> <e1> ..." or "<il> <e0> <e1> ..." (comments starting with '#').
++bool load_file_hot_orders(const char * path, const int n_layer, std::vector<std::vector<int32_t>> & orders) {
++    if (path == nullptr || *path == '\0') return false;
++    FILE * f = std::fopen(path, "r");
++    if (!f) return false;
++    orders.assign((size_t) n_layer, {});
++    bool any = false;
++    char line[16384];
++    while (std::fgets(line, sizeof(line), f) != nullptr) {
++        char * p = line;
++        while (*p == ' ' || *p == '\t') ++p;
++        if (*p == '\0' || *p == '\n' || *p == '#') continue;
++        char * end = nullptr;
++        long il = std::strtol(p, &end, 10);
++        if (end == p || il < 0 || il >= n_layer) continue;
++        p = end;
++        if (*p == ':' || *p == ',') ++p;
++        std::vector<int32_t> ord;
++        while (*p != '\0') {
++            while (*p == ' ' || *p == '\t' || *p == ',' || *p == '\r' || *p == '\n') ++p;
++            if (*p == '\0' || *p == '#') break;
++            long e = std::strtol(p, &end, 10);
++            if (end == p) break;
++            ord.push_back((int32_t) e);
++            p = end;
++        }
++        if (!ord.empty()) {
++            orders[(size_t) il] = std::move(ord);
++            any = true;
++        }
++    }
++    std::fclose(f);
++    return any;
 +}
 +
 +// Global boot-split job: a contiguous whole-expert range [e_lo, e_hi) of one tensor.
@@ -1475,7 +1922,6 @@ index 0000000..4816ee1
 +    constexpr size_t SLICE   = 8ull * 1024 * 1024;
 +    std::vector<uint8_t> buf;
 +    std::unordered_map<std::string, int> fds;
-+    const int32_t n_hot = st->n_hot;
 +    try {
 +        for (;;) {
 +            if (stop->load(std::memory_order_relaxed)) {
@@ -1522,19 +1968,35 @@ index 0000000..4816ee1
 +                }
 +                done_r += take;
 +            }
-+            const int32_t hot_hi = std::min(j.e_hi, n_hot);
-+            if (j.e_lo < hot_hi) {
-+                ggml_tensor * bank = st->layers[ti.il].bank[ti.role];
-+                GGML_ASSERT(bank != nullptr);
-+                std::lock_guard<std::mutex> lk(*upload_mu);
-+                ggml_backend_tensor_set(bank, buf.data(), (size_t) j.e_lo * ti.full_expert_bytes,
-+                                        (size_t) (hot_hi - j.e_lo) * ti.full_expert_bytes);
-+            }
-+            const int32_t cold_lo = std::max(j.e_lo, n_hot);
-+            if (cold_lo < j.e_hi) {
-+                scatter_split_chunk(ti, (size_t) cold_lo * ti.full_expert_bytes,
-+                                    buf.data() + (size_t) (cold_lo - j.e_lo) * ti.full_expert_bytes,
-+                                    (size_t) (j.e_hi - cold_lo) * ti.full_expert_bytes, nullptr, n_hot);
++            const t4x2_layer_info & L = st->layers[ti.il];
++            ggml_tensor * bank = L.bank[ti.role];
++            // Route each expert in [j.e_lo, j.e_hi) via per-layer hot_slot / cold_index permutation.
++            // Coalesce contiguous hot runs (consecutive e -> consecutive hs) into single uploads.
++            for (int32_t e = j.e_lo; e < j.e_hi; ) {
++                const int32_t hs = L.hot_slot[e];
++                if (hs >= 0) {
++                    int32_t run_end = e + 1;
++                    while (run_end < j.e_hi && L.hot_slot[run_end] == hs + (run_end - e)) {
++                        run_end++;
++                    }
++                    GGML_ASSERT(bank != nullptr);
++                    std::lock_guard<std::mutex> lk(*upload_mu);
++                    ggml_backend_tensor_set(bank,
++                                            buf.data() + (size_t) (e - j.e_lo) * ti.full_expert_bytes,
++                                            (size_t) hs * ti.full_expert_bytes,
++                                            (size_t) (run_end - e) * ti.full_expert_bytes);
++                    e = run_end;
++                } else {
++                    int32_t run_end = e + 1;
++                    while (run_end < j.e_hi && L.hot_slot[run_end] < 0) {
++                        run_end++;
++                    }
++                    scatter_split_chunk(ti, (size_t) e * ti.full_expert_bytes,
++                                        buf.data() + (size_t) (e - j.e_lo) * ti.full_expert_bytes,
++                                        (size_t) (run_end - e) * ti.full_expert_bytes,
++                                        nullptr, L.hot_slot.data(), L.cold_index.data());
++                    e = run_end;
++                }
 +            }
 +            (void) ::posix_fadvise(fd, (off_t) base_off, (off_t) len, POSIX_FADV_DONTNEED);
 +            st->reads.fetch_add(len, std::memory_order_relaxed);
@@ -1611,12 +2073,17 @@ index 0000000..4816ee1
 +        ggml_tensor * last_use = nullptr;
 +        ggml_tensor * clock = nullptr;
 +        ggml_tensor * decay = nullptr;
++        ggml_tensor * pp_hist = nullptr;  // [n_expert] I32 per-layer prefill router histogram
++        ggml_tensor * cold_idx = nullptr; // [n_expert] I32 expert -> cold index or -1 if hot
++        ggml_tensor * cold_exp = nullptr; // [max(1, n_cold)] I32 cold index -> expert ID
 +        int32_t n_expert = 0;
 +        int32_t n_slots = 0;
 +        int32_t n_hot = 0;
++        int32_t n_cold = 0;
 +        int32_t n_stage = 0;
 +        int32_t n_log = 0;
 +        int32_t max_chunk_tokens = 1;
++        mutable std::vector<uint64_t> host_freq; // decayed online router frequency per expert
 +    };
 +
 +    struct host_cb_ctx {
@@ -1666,10 +2133,13 @@ index 0000000..4816ee1
 +    uint8_t * args_base = nullptr;
 +    uint8_t * rowmap_base = nullptr;
 +    size_t half_ring = 0;
++    size_t buf_stride = 0; // double-buffer half per device: half_ring / 2 (indexed by il & 1)
 +    size_t args_slot = 0;
 +    size_t ring_mib = 0;
 +    size_t guard_mib = 13887;
 +    int32_t n_layers = 0;
++    mutable bool pp_hist_dirty = false;
++    bool reseed_enabled = true;
 +    std::vector<built_layer> layers;
 +    mutable std::vector<host_cb_ctx> cb_ctxs; // [dev * n_layers + il] (assign mode)
 +    mutable std::vector<host_cb_ctx> cb_ctxs_stage; // [dev * n_layers + il] (stage_cold mode)
@@ -1708,8 +2178,10 @@ index 0000000..4816ee1
 +    ggml_tensor * make_book(ggml_context * ctx, const built_layer & bl, ggml_tensor * assign) const;
 +    ggml_tensor * make_host_call_stage(ggml_context * ctx, const built_layer & bl, ggml_tensor * fills) const;
 +    ggml_tensor * make_map_hot(ggml_context * ctx, ggml_tensor * ids, const built_layer & bl) const;
-+    ggml_tensor * make_stage_cold(ggml_context * ctx, ggml_tensor * ids, const built_layer & bl, int32_t e_lo, int32_t cnt) const;
-+    ggml_tensor * make_map_cold(ggml_context * ctx, ggml_tensor * ids, const built_layer & bl, ggml_tensor * filled, int32_t e_lo, int32_t cnt) const;
++    ggml_tensor * make_stage_cold(ggml_context * ctx, ggml_tensor * ids, const built_layer & bl, int32_t c_lo, int32_t cnt) const;
++    ggml_tensor * make_map_cold(ggml_context * ctx, ggml_tensor * ids, const built_layer & bl, ggml_tensor * filled, int32_t c_lo, int32_t cnt) const;
++    void upload_layer_state(int32_t il) const;
++    void reseed_hot_banks_from_pp_hist() const;
 +    llama_moe_cache_lookup build_lookup_impl(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts) const;
 +    ggml_tensor * build_experts_impl(const llm_graph_context & g, const llama_moe_cache_lookup & lookup,
 +            ggml_tensor * cur, ggml_tensor * selected_experts,
@@ -1883,7 +2355,8 @@ index 0000000..4816ee1
 +        n_stage = 0;
 +        n_hot = n_expert_max;
 +    } else {
-+        const size_t role_cap_rows_est = ((ring_mib * 1024ull * 1024ull / 2) / (size_t) max_roles_per_layer) / max_shard;
++        // Double-buffered bounce ring: 2 devices x 2 halves (il & 1) = / 4 per buffer.
++        const size_t role_cap_rows_est = ((ring_mib * 1024ull * 1024ull / 4) / (size_t) max_roles_per_layer) / max_shard;
 +        n_stage = std::min<int>({ 96, (int) std::min<size_t>(role_cap_rows_est, (size_t) INT32_MAX),
 +                                  std::max(n_used_max + 4, n_slots_total / 3) });
 +        n_stage = std::min<int>(n_stage, std::max(0, n_slots_total - 1));
@@ -1893,6 +2366,28 @@ index 0000000..4816ee1
 +    st->n_slots_total = n_slots_total;
 +    st->n_hot = n_hot;
 +    st->n_stage = n_stage;
++    // Build per-layer expert permutation tables (file override -> GGUF metadata -> identity fallback).
++    {
++        std::vector<std::vector<int32_t>> file_orders;
++        const bool has_file = load_file_hot_orders(getenv("T4X2_HOT_EXPERTS_PATH"), n_layer, file_orders);
++        bool used_file = false;
++        bool used_gguf = false;
++        for (int il = 0; il < n_layer; ++il) {
++            auto & L = st->layers[il];
++            if (L.n_roles == 0 || L.n_expert <= 0) continue;
++            std::vector<int32_t> hint;
++            if (has_file && il < (int) file_orders.size() && !file_orders[il].empty()) {
++                hint = file_orders[il];
++                used_file = true;
++            } else if (load_gguf_layer_order(ml.meta, il, L.n_expert, hint)) {
++                used_gguf = true;
++            }
++            build_layer_permutation(L, n_hot, hint);
++        }
++        if (used_file) st->hot_policy = "permuted_file";
++        else if (used_gguf) st->hot_policy = "permuted_gguf";
++        else st->hot_policy = "prefix_0_n_hot";
++    }
 +    auto cleanup_boot = [&]() {
 +        if (st->cold_base != nullptr) {
 +            ::munmap(st->cold_base, st->cold_bytes);
@@ -2112,6 +2607,11 @@ index 0000000..4816ee1
 +    }
 +    const size_t ring_bytes = ring_mib * 1024ull * 1024ull;
 +    half_ring = ring_bytes / 2;
++    buf_stride = half_ring / 2; // double-buffered halves per device (64 MiB each for 256 MiB ring)
++    {
++        const char * e_reseed = getenv("T4X2_RESEED_ENABLE");
++        reseed_enabled = !(e_reseed && *e_reseed && std::atoi(e_reseed) == 0);
++    }
 +    ggml_backend_buffer_type_t host_buft = ggml_backend_dev_host_buffer_type(meta_dev);
 +    if (host_buft == nullptr) {
 +        throw std::runtime_error("T4X2 TP cache: META device has no shared host buffer type");
@@ -2198,10 +2698,10 @@ index 0000000..4816ee1
 +        max_roles_per_layer = std::max(max_roles_per_layer, L.n_roles);
 +    }
 +    max_roles_per_layer = std::max(1, max_roles_per_layer);
-+    // Full bounce-ring capacity per role (~42 MiB/role for 3 roles at 256 MiB ring).
-+    const size_t role_cap_bytes = (half_ring / (size_t) max_roles_per_layer) & ~(size_t) 255;
-+    if (role_cap_bytes == 0 || role_cap_bytes * (size_t) max_roles_per_layer > half_ring) {
-+        throw std::runtime_error("T4X2 TP cache: ring half too small for per-role windows");
++    // Double-buffered bounce-ring capacity per role (~21.3 MiB/role for 3 roles at 256 MiB ring).
++    const size_t role_cap_bytes = (buf_stride / (size_t) max_roles_per_layer) & ~(size_t) 255;
++    if (role_cap_bytes == 0 || role_cap_bytes * (size_t) max_roles_per_layer > buf_stride) {
++        throw std::runtime_error("T4X2 TP cache: double-buffered ring half too small for per-role windows");
 +    }
 +    build_decay_tables(decay_tables);
 +    // Slot budget + VRAM banks come from boot_load (state), computed there from
@@ -2238,10 +2738,12 @@ index 0000000..4816ee1
 +        bl.il = il;
 +        bl.n_expert = L.n_expert;
 +        bl.n_slots = n_slots_total;
-+        bl.n_hot = n_hot;
++        bl.n_hot = std::min(n_hot, L.n_expert);
++        bl.n_cold = std::max(0, L.n_expert - bl.n_hot);
 +        bl.n_stage = n_stage;
 +        bl.n_log = std::max<int>(L.n_expert, n_slots_total);
 +        bl.max_chunk_tokens = 1; // B>1 prefill no longer token-chunked (expert-range partitioning)
++        bl.host_freq.assign((size_t) L.n_expert, 0);
 +        for (int r = 0; r < 4; ++r) {
 +            if (L.ti_role[r] < 0) continue;
 +            bl.bank[r] = state->layers[il].bank[r]; // VRAM banks allocated+filled by boot_load
@@ -2254,10 +2756,16 @@ index 0000000..4816ee1
 +        bl.last_use = ggml_new_tensor_2d(bank_ctx, GGML_TYPE_I64, L.n_expert, 1);
 +        bl.clock = ggml_new_tensor_1d(bank_ctx, GGML_TYPE_I64, 3);
 +        bl.decay = ggml_new_tensor_1d(bank_ctx, GGML_TYPE_F32, (int64_t) decay_tables.size());
++        bl.pp_hist = ggml_new_tensor_1d(bank_ctx, GGML_TYPE_I32, L.n_expert);
++        bl.cold_idx = ggml_new_tensor_1d(bank_ctx, GGML_TYPE_I32, L.n_expert);
++        bl.cold_exp = ggml_new_tensor_1d(bank_ctx, GGML_TYPE_I32, std::max<int32_t>(1, bl.n_cold));
 +        const char * name_fmt = "t4x2.blk.%d.%s";
 +        ggml_format_name(bl.map, name_fmt, il, "map"); ggml_format_name(bl.lru, name_fmt, il, "lru");
 +        ggml_format_name(bl.crf, name_fmt, il, "crf"); ggml_format_name(bl.last_use, name_fmt, il, "last_use");
 +        ggml_format_name(bl.clock, name_fmt, il, "clock"); ggml_format_name(bl.decay, name_fmt, il, "decay");
++        ggml_format_name(bl.pp_hist, name_fmt, il, "pp_hist");
++        ggml_format_name(bl.cold_idx, name_fmt, il, "cold_idx");
++        ggml_format_name(bl.cold_exp, name_fmt, il, "cold_exp");
 +    }
 +    meta_buf = ggml_backend_alloc_ctx_tensors_from_buft(bank_ctx, meta_buft);
 +    if (!meta_buf) {
@@ -2267,54 +2775,10 @@ index 0000000..4816ee1
 +    ggml_backend_buffer_clear(meta_buf, 0);
 +    bank_buf = state->bank_buf; // borrowed; freed by forget(), never by impl dtor
 +    bank_owned = false;
-+    // init state + prefill hot slots
-+    std::vector<int32_t> fbuf;
-+    std::vector<float> ff_buf;
-+    std::vector<int64_t> i64_buf;
++    // init per-layer permuted state + cold lookup tables + zeroed prefill histograms
 +    for (int il = 0; il < n_layers; ++il) {
-+        const auto & L = state->layers[il];
-+        built_layer & bl = layers[il];
-+        if (L.n_roles == 0 || bl.map == nullptr) continue;
-+        // state init
-+        std::vector<int32_t> map(L.n_expert, -1);
-+        for (int e = 0; e < std::min(n_hot, L.n_expert); ++e) map[e] = e;
-+        std::vector<int32_t> lru(4 * n_slots_total + 2 * T4X2_N_LRU_CLASS + 4 + 2 * bl.n_log, 0);
-+        int32_t * lr = lru.data();
-+        int32_t * key_of = lr; int32_t * prev = key_of + n_slots_total; int32_t * next = prev + n_slots_total;
-+        int32_t * list_of = next + n_slots_total; int32_t * head = list_of + n_slots_total; int32_t * tail = head + T4X2_N_LRU_CLASS;
-+        int32_t * n_filled = tail + T4X2_N_LRU_CLASS;
-+        for (int c = 0; c < T4X2_N_LRU_CLASS; ++c) { head[c] = -1; tail[c] = -1; }
-+        for (int s = 0; s < n_slots_total; ++s) {
-+            key_of[s] = -1; prev[s] = -1; next[s] = -1; list_of[s] = 0;
-+        }
-+        // Pinned hot slots [0, n_hot): list_of=-1, linked into NO LRU list (never evicted).
-+        // Dynamic staging slots [n_hot, n_slots_total) are the only class-0 list members.
-+        for (int s = 0; s < std::min(n_hot, n_slots_total); ++s) {
-+            key_of[s] = s; list_of[s] = -1;
-+            prev[s] = -1; next[s] = -1;
-+        }
-+        if (n_slots_total > n_hot) {
-+            head[0] = n_hot; tail[0] = n_slots_total - 1;
-+            for (int s = n_hot; s < n_slots_total; ++s) {
-+                list_of[s] = 0; prev[s] = s > n_hot ? s - 1 : -1; next[s] = s + 1 < n_slots_total ? s + 1 : -1;
-+            }
-+        }
-+        GGML_ASSERT(n_slots_total <= n_hot || prev[n_hot] == -1);
-+        if (n_slots_total > n_hot) {
-+            GGML_ASSERT(next[n_slots_total - 1] == -1);
-+        }
-+        *n_filled = std::min(n_hot, L.n_expert);
-+        std::vector<float> crf(L.n_expert, 0.0f);
-+        for (int e = 0; e < std::min(n_hot, L.n_expert); ++e) crf[e] = 256.0f;
-+        std::vector<int64_t> last_use(L.n_expert, -1);
-+        for (int e = 0; e < std::min(n_hot, L.n_expert); ++e) last_use[e] = 0;
-+        std::vector<int64_t> clock(3, 0);
-+        ggml_backend_tensor_set(bl.map, map.data(), 0, ggml_nbytes(bl.map));
-+        ggml_backend_tensor_set(bl.lru, lru.data(), 0, ggml_nbytes(bl.lru));
-+        ggml_backend_tensor_set(bl.crf, crf.data(), 0, ggml_nbytes(bl.crf));
-+        ggml_backend_tensor_set(bl.last_use, last_use.data(), 0, ggml_nbytes(bl.last_use));
-+        ggml_backend_tensor_set(bl.clock, clock.data(), 0, ggml_nbytes(bl.clock));
-+        ggml_backend_tensor_set(bl.decay, decay_tables.data(), 0, ggml_nbytes(bl.decay));
++        if (state->layers[il].n_roles == 0 || layers[il].map == nullptr) continue;
++        upload_layer_state(il);
 +    }
 +    // arg slots and per-layer callback contexts
 +    cb_ctxs.resize((size_t) 2 * n_layers);
@@ -2325,7 +2789,7 @@ index 0000000..4816ee1
 +            c.il = il;
 +            c.dev = dev;
 +            c.args = args_base + (size_t) dev * n_layers * args_slot + (size_t) il * args_slot;
-+            c.ring_half = ring_base + (size_t) dev * half_ring;
++            c.ring_half = ring_base + (size_t) dev * half_ring + (size_t) (il & 1) * buf_stride;
 +            c.rowmap_dev = rowmap_base + t4x2_rowmap_offset(il, 0, dev, (size_t) std::max(1, (int) model.hparams.n_expert));
 +        }
 +    }
@@ -2338,7 +2802,7 @@ index 0000000..4816ee1
 +            c.dev = dev;
 +            c.stage_mode = 1;
 +            c.args = args_base + (size_t) dev * n_layers * args_slot + (size_t) il * args_slot;
-+            c.ring_half = ring_base + (size_t) dev * half_ring;
++            c.ring_half = ring_base + (size_t) dev * half_ring + (size_t) (il & 1) * buf_stride;
 +            c.rowmap_dev = rowmap_base + t4x2_rowmap_offset(il, 0, dev, (size_t) std::max(1, (int) model.hparams.n_expert));
 +        }
 +    }
@@ -2449,6 +2913,162 @@ index 0000000..4816ee1
 +    return res;
 +}
 +
++void t4x2_tp_moe_cache::impl::upload_layer_state(const int32_t il) const {
++    const auto & L = state->layers[il];
++    const built_layer & bl = layers[il];
++    if (L.n_roles == 0 || bl.map == nullptr) return;
++    const int32_t n_slots_total = bl.n_slots;
++    const int32_t n_hot = bl.n_hot;
++    std::vector<int32_t> map(L.n_expert, -1);
++    std::vector<int32_t> lru(4 * n_slots_total + 2 * T4X2_N_LRU_CLASS + 4 + 2 * bl.n_log, 0);
++    int32_t * lr = lru.data();
++    int32_t * key_of = lr;
++    int32_t * prev = key_of + n_slots_total;
++    int32_t * next = prev + n_slots_total;
++    int32_t * list_of = next + n_slots_total;
++    int32_t * head = list_of + n_slots_total;
++    int32_t * tail = head + T4X2_N_LRU_CLASS;
++    int32_t * n_filled = tail + T4X2_N_LRU_CLASS;
++    for (int c = 0; c < T4X2_N_LRU_CLASS; ++c) { head[c] = -1; tail[c] = -1; }
++    for (int s = 0; s < n_slots_total; ++s) {
++        key_of[s] = -1; prev[s] = -1; next[s] = -1; list_of[s] = 0;
++    }
++    std::vector<float> crf(L.n_expert, 0.0f);
++    std::vector<int64_t> last_use(L.n_expert, -1);
++    // Pinned hot slots [0, n_hot): list_of=-1, linked into NO LRU list (never evicted).
++    // Mapped via per-layer permutation L.hot_slot[e] (zero e < n_hot assumptions).
++    for (int32_t e = 0; e < L.n_expert; ++e) {
++        const int32_t hs = L.hot_slot[e];
++        if (hs >= 0) {
++            map[e] = hs;
++            key_of[hs] = e;
++            list_of[hs] = -1;
++            prev[hs] = -1;
++            next[hs] = -1;
++            crf[e] = 256.0f;
++            last_use[e] = 0;
++        }
++    }
++    if (n_slots_total > n_hot) {
++        head[0] = n_hot; tail[0] = n_slots_total - 1;
++        for (int s = n_hot; s < n_slots_total; ++s) {
++            list_of[s] = 0;
++            prev[s] = s > n_hot ? s - 1 : -1;
++            next[s] = s + 1 < n_slots_total ? s + 1 : -1;
++        }
++    }
++    GGML_ASSERT(n_slots_total <= n_hot || prev[n_hot] == -1);
++    if (n_slots_total > n_hot) {
++        GGML_ASSERT(next[n_slots_total - 1] == -1);
++    }
++    *n_filled = n_hot;
++    std::vector<int64_t> clock(3, 0);
++    std::vector<int32_t> zeros(L.n_expert, 0);
++    std::vector<int32_t> cexp_pad(std::max<size_t>(1, L.cold_experts.size()), -1);
++    for (size_t c = 0; c < L.cold_experts.size(); ++c) cexp_pad[c] = L.cold_experts[c];
++    ggml_backend_tensor_set(bl.map, map.data(), 0, ggml_nbytes(bl.map));
++    ggml_backend_tensor_set(bl.lru, lru.data(), 0, ggml_nbytes(bl.lru));
++    ggml_backend_tensor_set(bl.crf, crf.data(), 0, ggml_nbytes(bl.crf));
++    ggml_backend_tensor_set(bl.last_use, last_use.data(), 0, ggml_nbytes(bl.last_use));
++    ggml_backend_tensor_set(bl.clock, clock.data(), 0, ggml_nbytes(bl.clock));
++    ggml_backend_tensor_set(bl.decay, decay_tables.data(), 0, ggml_nbytes(bl.decay));
++    ggml_backend_tensor_set(bl.pp_hist, zeros.data(), 0, ggml_nbytes(bl.pp_hist));
++    ggml_backend_tensor_set(bl.cold_idx, L.cold_index.data(), 0, ggml_nbytes(bl.cold_idx));
++    ggml_backend_tensor_set(bl.cold_exp, cexp_pad.data(), 0, ggml_nbytes(bl.cold_exp));
++}
++
++// Re-seed VRAM hot banks at prefill-to-decode boundaries using per-layer prefill router
++// histograms. Swaps promoted cold experts and demoted hot experts in-place between VRAM
++// and the boot-once anonymous DDR4 cold pool (zero post-boot GGUF I/O, zero extra RAM/VRAM).
++void t4x2_tp_moe_cache::impl::reseed_hot_banks_from_pp_hist() const {
++    pp_hist_dirty = false;
++    if (!reseed_enabled || state->cold_base == nullptr || state->cold_bytes == 0) {
++        return;
++    }
++    bool cold_rw = false;
++    auto ensure_cold_rw = [&]() {
++        if (!cold_rw && state->cold_ro) {
++            if (::mprotect(state->cold_base, state->cold_bytes, PROT_READ | PROT_WRITE) != 0) {
++                return false;
++            }
++            cold_rw = true;
++        }
++        return true;
++    };
++    std::vector<uint8_t> tmp_out;
++    std::vector<uint8_t> tmp_in;
++    size_t total_swaps = 0;
++    for (int32_t il = 0; il < n_layers; ++il) {
++        auto & L = state->layers[il];
++        const built_layer & bl = layers[il];
++        if (L.n_roles == 0 || bl.map == nullptr || bl.pp_hist == nullptr || bl.n_hot <= 0 || bl.n_hot >= bl.n_expert) {
++            continue;
++        }
++        std::vector<int32_t> hist(bl.n_expert, 0);
++        ggml_backend_tensor_get(bl.pp_hist, hist.data(), 0, ggml_nbytes(bl.pp_hist));
++        std::vector<int32_t> zeros(bl.n_expert, 0);
++        ggml_backend_tensor_set(bl.pp_hist, zeros.data(), 0, ggml_nbytes(bl.pp_hist));
++        uint64_t hist_sum = 0;
++        for (int32_t e = 0; e < bl.n_expert; ++e) {
++            const uint64_t h = hist[e] > 0 ? (uint64_t) hist[e] : 0ull;
++            hist_sum += h;
++            bl.host_freq[e] = (bl.host_freq[e] >> 1) + h;
++        }
++        if (hist_sum == 0) continue;
++        std::vector<int32_t> ranked(bl.n_expert);
++        for (int32_t e = 0; e < bl.n_expert; ++e) ranked[e] = e;
++        std::stable_sort(ranked.begin(), ranked.end(), [&](int32_t a, int32_t b) {
++            if (bl.host_freq[a] != bl.host_freq[b]) return bl.host_freq[a] > bl.host_freq[b];
++            const bool ha = L.hot_slot[a] >= 0;
++            const bool hb = L.hot_slot[b] >= 0;
++            if (ha != hb) return ha;
++            return a < b;
++        });
++        std::vector<uint8_t> want_hot(bl.n_expert, 0);
++        for (int32_t i = 0; i < bl.n_hot; ++i) want_hot[ranked[i]] = 1;
++        std::vector<int32_t> to_promote;
++        std::vector<int32_t> to_demote;
++        for (int32_t e = 0; e < bl.n_expert; ++e) {
++            if (want_hot[e] && L.hot_slot[e] < 0) to_promote.push_back(e);
++            if (!want_hot[e] && L.hot_slot[e] >= 0) to_demote.push_back(e);
++        }
++        const size_t n_swaps = std::min(to_promote.size(), to_demote.size());
++        if (n_swaps == 0) continue;
++        if (!ensure_cold_rw()) break;
++        for (size_t k = 0; k < n_swaps; ++k) {
++            const int32_t e_in = to_promote[k];
++            const int32_t e_out = to_demote[k];
++            const int32_t hs = L.hot_slot[e_out];
++            const int32_t ci = L.cold_index[e_in];
++            if (hs < 0 || ci < 0) continue;
++            for (int r = 0; r < 4; ++r) {
++                if (L.ti_role[r] < 0) continue;
++                const auto & ti = state->tensors[L.ti_role[r]];
++                ggml_tensor * bank = bl.bank[r];
++                tmp_out.resize(ti.full_expert_bytes);
++                tmp_in.resize(ti.full_expert_bytes);
++                ggml_backend_tensor_get(bank, tmp_out.data(), (size_t) hs * ti.full_expert_bytes, ti.full_expert_bytes);
++                gather_cold_expert(ti, ci, tmp_in.data());
++                ggml_backend_tensor_set(bank, tmp_in.data(), (size_t) hs * ti.full_expert_bytes, ti.full_expert_bytes);
++                scatter_cold_expert(ti, ci, tmp_out.data());
++            }
++            L.hot_slot[e_in] = hs;
++            L.cold_index[e_in] = -1;
++            L.hot_slot[e_out] = -1;
++            L.cold_index[e_out] = ci;
++            L.cold_experts[ci] = e_out;
++            total_swaps++;
++        }
++        upload_layer_state(il);
++    }
++    if (cold_rw && state->cold_ro) {
++        (void) ::mprotect(state->cold_base, state->cold_bytes, PROT_READ);
++    }
++    if (total_swaps > 0) {
++        state->hot_policy = "permuted_pp_reseed";
++    }
++}
++
 +ggml_tensor * t4x2_tp_moe_cache::impl::make_host_call(ggml_context * ctx, const built_layer & bl, ggml_tensor * assign) const {
 +    ggml_tensor * args[] = { assign };
 +    ggml_tensor * res = ggml_custom_4d(ctx, GGML_TYPE_I32, 1, 1, 1, 1, args, 1, nullptr, 1, (void *) "ggml_internal_host_call");
@@ -2458,7 +3078,8 @@ index 0000000..4816ee1
 +    char * base_args = (char *) args_base + (size_t) bl.il * args_slot;
 +    const int64_t addr[3] = { (intptr_t) base_args, (intptr_t) &t4x2_host_cb_entry, (intptr_t) base_cb };
 +    memcpy(&res->op_params[GGML_INTERNAL_OP_PARAMS], addr, sizeof(addr));
-+    res->op_params[GGML_INTERNAL_OP_PARAMS + 6] = (int32_t) hstride | (int32_t) T4X2_DIRECT_FLAG;
++    const uint32_t buf_flag = (bl.il & 1) ? T4X2_BUF_IDX_FLAG : 0u;
++    res->op_params[GGML_INTERNAL_OP_PARAMS + 6] = (int32_t) hstride | (int32_t) T4X2_DIRECT_FLAG | (int32_t) buf_flag;
 +    res->op_params[GGML_INTERNAL_OP_PARAMS + 7] = (int32_t) ustride;
 +    return res;
 +}
@@ -2467,13 +3088,14 @@ index 0000000..4816ee1
 +    ggml_tensor * bank = layers[bl.il].bank[ti.role];
 +    ggml_tensor * args[] = { bank };
 +    ggml_tensor * res = ggml_custom_inplace(ctx, prev, args, 1, nullptr, 1, (void *) "ggml_internal_cache_fill");
-+    const int64_t host_addr = (intptr_t) (ring_base + ti.role_off);
++    const int64_t host_addr = (intptr_t) (ring_base + (size_t) (bl.il & 1) * buf_stride + ti.role_off);
 +    memcpy(&res->op_params[GGML_INTERNAL_OP_PARAMS], &host_addr, sizeof(host_addr));
 +    res->op_params[GGML_INTERNAL_OP_PARAMS + 2] = 2;
 +    res->op_params[GGML_INTERNAL_OP_PARAMS + 3] = (int32_t) half_ring;
 +    const int64_t rm_addr = (intptr_t) (rowmap_base + t4x2_rowmap_offset(bl.il, ti.role, 0, (size_t) std::max(1, (int) model.hparams.n_expert)));
 +    memcpy(&res->op_params[GGML_INTERNAL_OP_PARAMS + 4], &rm_addr, sizeof(rm_addr));
 +    res->op_params[GGML_INTERNAL_OP_PARAMS + 6] = (int32_t) ((size_t) std::max(1, (int) model.hparams.n_expert) * sizeof(int32_t));
++    res->op_params[GGML_INTERNAL_OP_PARAMS + 7] = (int32_t) (bl.il & 1);
 +    return res;
 +}
 +
@@ -2486,14 +3108,15 @@ index 0000000..4816ee1
 +    char * base_args = (char *) args_base + (size_t) bl.il * args_slot;
 +    const int64_t addr[3] = { (intptr_t) base_args, (intptr_t) &t4x2_host_cb_entry, (intptr_t) base_cb };
 +    memcpy(&res->op_params[GGML_INTERNAL_OP_PARAMS], addr, sizeof(addr));
-+    res->op_params[GGML_INTERNAL_OP_PARAMS + 6] = (int32_t) hstride | (int32_t) T4X2_DIRECT_FLAG;
++    const uint32_t buf_flag = (bl.il & 1) ? T4X2_BUF_IDX_FLAG : 0u;
++    res->op_params[GGML_INTERNAL_OP_PARAMS + 6] = (int32_t) hstride | (int32_t) T4X2_DIRECT_FLAG | (int32_t) buf_flag;
 +    res->op_params[GGML_INTERNAL_OP_PARAMS + 7] = (int32_t) ustride;
 +    return res;
 +}
 +
 +ggml_tensor * t4x2_tp_moe_cache::impl::make_map_hot(ggml_context * ctx, ggml_tensor * ids, const built_layer & bl) const {
-+    ggml_tensor * args[] = { ids, bl.map, bl.lru };
-+    ggml_tensor * res = ggml_custom_4d(ctx, GGML_TYPE_I32, ids->ne[0], ids->ne[1], 1, 1, args, 3, nullptr, 1, (void *) "ggml_internal_t4x2_map_hot");
++    ggml_tensor * args[] = { ids, bl.map, bl.lru, bl.pp_hist };
++    ggml_tensor * res = ggml_custom_4d(ctx, GGML_TYPE_I32, ids->ne[0], ids->ne[1], 1, 1, args, 4, nullptr, 1, (void *) "ggml_internal_t4x2_map_hot");
 +    res->op_params[GGML_INTERNAL_OP_PARAMS + 0] = bl.n_hot;
 +    res->op_params[GGML_INTERNAL_OP_PARAMS + 1] = bl.n_slots;
 +    res->op_params[GGML_INTERNAL_OP_PARAMS + 2] = T4X2_N_LRU_CLASS;
@@ -2504,10 +3127,10 @@ index 0000000..4816ee1
 +    return res;
 +}
 +
-+ggml_tensor * t4x2_tp_moe_cache::impl::make_stage_cold(ggml_context * ctx, ggml_tensor * ids, const built_layer & bl, int32_t e_lo, int32_t cnt) const {
-+    ggml_tensor * args[] = { ids, bl.map };
-+    ggml_tensor * res = ggml_custom_4d(ctx, GGML_TYPE_I32, cnt, 4, 1, 1, args, 2, nullptr, 1, (void *) "ggml_internal_t4x2_stage_cold");
-+    res->op_params[GGML_INTERNAL_OP_PARAMS + 0] = e_lo;
++ggml_tensor * t4x2_tp_moe_cache::impl::make_stage_cold(ggml_context * ctx, ggml_tensor * ids, const built_layer & bl, int32_t c_lo, int32_t cnt) const {
++    ggml_tensor * args[] = { ids, bl.map, bl.cold_idx, bl.cold_exp };
++    ggml_tensor * res = ggml_custom_4d(ctx, GGML_TYPE_I32, cnt, 4, 1, 1, args, 4, nullptr, 1, (void *) "ggml_internal_t4x2_stage_cold");
++    res->op_params[GGML_INTERNAL_OP_PARAMS + 0] = c_lo;
 +    res->op_params[GGML_INTERNAL_OP_PARAMS + 1] = cnt;
 +    res->op_params[GGML_INTERNAL_OP_PARAMS + 2] = bl.n_hot;
 +    if (forensics_enabled && fx_dev_addr != 0) {
@@ -2518,10 +3141,10 @@ index 0000000..4816ee1
 +    return res;
 +}
 +
-+ggml_tensor * t4x2_tp_moe_cache::impl::make_map_cold(ggml_context * ctx, ggml_tensor * ids, const built_layer & bl, ggml_tensor * filled, int32_t e_lo, int32_t cnt) const {
-+    ggml_tensor * args[] = { ids, bl.map, filled };
-+    ggml_tensor * res = ggml_custom_4d(ctx, GGML_TYPE_I32, ids->ne[0], ids->ne[1], 1, 1, args, 3, nullptr, 1, (void *) "ggml_internal_t4x2_map_cold");
-+    res->op_params[GGML_INTERNAL_OP_PARAMS + 0] = e_lo;
++ggml_tensor * t4x2_tp_moe_cache::impl::make_map_cold(ggml_context * ctx, ggml_tensor * ids, const built_layer & bl, ggml_tensor * filled, int32_t c_lo, int32_t cnt) const {
++    ggml_tensor * args[] = { ids, bl.map, filled, bl.cold_idx };
++    ggml_tensor * res = ggml_custom_4d(ctx, GGML_TYPE_I32, ids->ne[0], ids->ne[1], 1, 1, args, 4, nullptr, 1, (void *) "ggml_internal_t4x2_map_cold");
++    res->op_params[GGML_INTERNAL_OP_PARAMS + 0] = c_lo;
 +    res->op_params[GGML_INTERNAL_OP_PARAMS + 1] = cnt;
 +    res->op_params[GGML_INTERNAL_OP_PARAMS + 2] = bl.n_hot;
 +    return res;
@@ -2565,15 +3188,16 @@ index 0000000..4816ee1
 +            int32_t * rm_this = (int32_t *) (rowmap_base + t4x2_rowmap_offset(il, r, c->dev, n_exp));
 +            for (int k = 0; k < cnt; ++k) {
 +                const int32_t e = raw[cnt + k];
-+                if (e < bl.n_hot) {
++                if (e < 0 || e >= n_expert) continue;
++                const int32_t ci = L.cold_index[e];
++                if (ci < 0) {
 +                    // A staging copy must never target a pinned hot slot.
 +                    hot_eviction_on_miss_count.fetch_add(1, std::memory_order_relaxed);
-+                    GGML_ASSERT(e >= bl.n_hot);
++                    GGML_ASSERT(ci >= 0);
 +                    continue;
 +                }
-+                if (e >= n_expert) continue;
 +                rm_this[e] = (int32_t) k;
-+                std::memcpy(ring_dev_role + (size_t) k * shard, ti.cold_shard[c->dev] + (size_t) (e - bl.n_hot) * shard, shard);
++                std::memcpy(ring_dev_role + (size_t) k * shard, ti.cold_shard[c->dev] + (size_t) ci * shard, shard);
 +                n_bytes += shard;
 +                if (!counted_role) n_copied++;
 +            }
@@ -2632,9 +3256,10 @@ index 0000000..4816ee1
 +        int32_t * rm_this = (int32_t *) (rowmap_base + t4x2_rowmap_offset(il, r, c->dev, n_exp));
 +        for (size_t k = 0; k < uniq.size(); ++k) {
 +            const int32_t e = uniq[k];
-+            if (e < bl.n_hot) continue; // pinned hot expert: resident in VRAM bank, no ring copy
++            const int32_t ci = L.cold_index[e];
++            if (ci < 0) continue; // pinned hot expert: resident in VRAM bank, no ring copy
 +            rm_this[e] = (int32_t) k;
-+            std::memcpy(ring_dev_role + k * shard, ti.cold_shard[c->dev] + (size_t) (e - bl.n_hot) * shard, shard);
++            std::memcpy(ring_dev_role + k * shard, ti.cold_shard[c->dev] + (size_t) ci * shard, shard);
 +            c->miss_bytes.fetch_add(shard, std::memory_order_relaxed);
 +        }
 +    }
@@ -2682,6 +3307,11 @@ index 0000000..4816ee1
 +        res.il = il;
 +        return res; // prefill chunks handled in build_experts_impl
 +    }
++    // Prefill-to-decode boundary: re-seed VRAM hot banks from prefill router histograms
++    // (runs on host during graph build, outside META Split 1, zero post-boot GGUF I/O).
++    if (pp_hist_dirty) {
++        reseed_hot_banks_from_pp_hist();
++    }
 +    ggml_context * ctx = g.ctx0;
 +    ggml_tensor * ids = selected_experts;
 +    if (!ggml_is_contiguous(ids)) ids = ggml_cont(ctx, ids);
@@ -2706,8 +3336,15 @@ index 0000000..4816ee1
 +            selected_experts->ne[0] * sizeof(int32_t), k * lookup->nb[1]);
 +    };
 +    res.il = il;
-+    res.slots = plane(filled, 0);
-+    res.slots_miss = nullptr;
++    if (bl.n_stage > 0) {
++        // Phase A (hits) depends only on assign, overlapping with cache_fill on side[il & 1];
++        // Phase B (misses) depends on filled and joins t4x2_fill_done[il & 1] via cudaStreamWaitEvent.
++        res.slots = plane(assign, 2);
++        res.slots_miss = plane(filled, 3);
++    } else {
++        res.slots = plane(filled, 0);
++        res.slots_miss = nullptr;
++    }
 +    return res;
 +}
 +
@@ -2722,35 +3359,66 @@ index 0000000..4816ee1
 +    ggml_context * ctx = g.ctx0;
 +    const int64_t n_tokens = selected_experts->ne[1];
 +    if (n_tokens == 1) {
-+        // Single pass: lookup.slots (filled plane 0) covers hits AND misses.
++        if (lookup.slots_miss != nullptr) {
++            // Phase A: hit-bank compute runs while cache_fill populates staging slots on side[il & 1].
++            ggml_tensor * out_hit = build(cur, selected_experts, lookup.slots, true, user_data);
++            ggml_build_forward_expand(g.gf, out_hit);
++            // Phase B: miss compute joins t4x2_fill_done[il & 1] and accumulates local TP=2 partial sum.
++            ggml_tensor * out_miss = build(cur, selected_experts, lookup.slots_miss, true, user_data);
++            ggml_build_forward_expand(g.gf, out_miss);
++            ggml_tensor * out = ggml_add(ctx, out_hit, out_miss);
++            ggml_build_forward_expand(g.gf, out);
++            return out;
++        }
 +        return build(cur, selected_experts, lookup.slots, true, user_data);
 +    }
 +    // B > 1: expert-range partitioning across ALL tokens at once (no token chunking).
-+    // Pass 0: hot bank in-place. Passes 1..K: stream n_stage cold experts per range
-+    // through the bounce ring into staging slots [n_hot, n_hot+cnt) (hot slots untouched).
++    // Mark prefill router histograms dirty so the next decode boundary re-seeds hot banks.
++    pp_hist_dirty = true;
 +    ggml_tensor * sel_all = ggml_is_contiguous(selected_experts) ? selected_experts : ggml_cont(ctx, selected_experts);
-+    const int32_t n_expert = bl.n_expert;
++    const int32_t n_cold = bl.n_cold;
 +    const int32_t n_stage = std::max<int32_t>(1, bl.n_stage);
 +    ggml_tensor * slots_hot = make_map_hot(ctx, sel_all, bl);
 +    ggml_build_forward_expand(g.gf, slots_hot);
-+    ggml_tensor * out = build(cur, sel_all, slots_hot, true, user_data);
-+    ggml_build_forward_expand(g.gf, out);
-+    for (int32_t e_lo = bl.n_hot; e_lo < n_expert; e_lo += n_stage) { // hot experts done in Pass 0
-+        const int32_t cnt = std::min<int32_t>(n_stage, n_expert - e_lo);
-+        ggml_tensor * stage = make_stage_cold(ctx, sel_all, bl, e_lo, cnt);
-+        ggml_tensor * host_call = make_host_call_stage(ctx, bl, stage);
-+        ggml_tensor * filled = stage;
++    // Prefetch cold chunk 0 on side[il & 1] BEFORE Pass 0 hot compute so H2D overlaps with Phase A!
++    ggml_tensor * filled0 = nullptr;
++    int32_t cnt0 = 0;
++    if (n_cold > 0) {
++        cnt0 = std::min<int32_t>(n_stage, n_cold);
++        ggml_tensor * stage0 = make_stage_cold(ctx, sel_all, bl, 0, cnt0);
++        ggml_tensor * host_call0 = make_host_call_stage(ctx, bl, stage0);
++        filled0 = stage0;
 +        for (int r = 0; r < 4; ++r) {
 +            if (state->layers[il].ti_role[r] < 0) continue;
-+            filled = make_fill(ctx, bl, state->tensors[state->layers[il].ti_role[r]], filled);
++            filled0 = make_fill(ctx, bl, state->tensors[state->layers[il].ti_role[r]], filled0);
 +        }
-+        ggml_build_forward_expand(g.gf, host_call);
-+        ggml_build_forward_expand(g.gf, filled);
-+        ggml_tensor * slots_cold = make_map_cold(ctx, sel_all, bl, filled, e_lo, cnt);
++        ggml_build_forward_expand(g.gf, host_call0);
++        ggml_build_forward_expand(g.gf, filled0);
++    }
++    ggml_tensor * out = build(cur, sel_all, slots_hot, true, user_data);
++    ggml_build_forward_expand(g.gf, out);
++    for (int32_t c_lo = 0; c_lo < n_cold; c_lo += n_stage) {
++        const int32_t cnt = (c_lo == 0) ? cnt0 : std::min<int32_t>(n_stage, n_cold - c_lo);
++        ggml_tensor * filled = filled0;
++        if (c_lo > 0) {
++            ggml_tensor * stage = make_stage_cold(ctx, sel_all, bl, c_lo, cnt);
++            ggml_tensor * host_call = make_host_call_stage(ctx, bl, stage);
++            filled = stage;
++            for (int r = 0; r < 4; ++r) {
++                if (state->layers[il].ti_role[r] < 0) continue;
++                filled = make_fill(ctx, bl, state->tensors[state->layers[il].ti_role[r]], filled);
++            }
++            ggml_build_forward_expand(g.gf, host_call);
++            ggml_build_forward_expand(g.gf, filled);
++        }
++        ggml_tensor * slots_cold = make_map_cold(ctx, sel_all, bl, filled, c_lo, cnt);
 +        ggml_build_forward_expand(g.gf, slots_cold);
 +        ggml_tensor * part = build(cur, sel_all, slots_cold, true, user_data);
 +        ggml_build_forward_expand(g.gf, part);
 +        out = ggml_add(ctx, out, part);
++        // Expand immediately so ggml_backend_meta_graph_compute::get_i_delayed sees
++        // sum = ADD(out, part) right after part and chain-fuses ALL chunks into 1 AllReduce!
++        ggml_build_forward_expand(g.gf, out);
 +    }
 +    return out;
 +}
@@ -2837,7 +3505,7 @@ index 0000000..4816ee1
 +    js += ",\"n_stage\":" + std::to_string(st ? st->n_stage : 0);
 +    js += ",\"n_cold\":" + std::to_string(st ? (int32_t) fx_n_expert_max - st->n_hot : 0);
 +    js += ",\"n_slots\":" + std::to_string(st ? st->n_slots_total : 0);
-+    js += ",\"hot_policy\":\"prefix_0_n_hot\"";
++    js += ",\"hot_policy\":\"" + (st ? st->hot_policy : std::string("prefix_0_n_hot")) + "\"";
 +    js += ",\"boot\":{\"load_ms\":" + std::to_string(st ? st->fx_boot_ms : 0);
 +    js += ",\"read_bytes\":" + std::to_string(st ? st->boot_read_bytes : 0);
 +    js += "},\"layers\":[";

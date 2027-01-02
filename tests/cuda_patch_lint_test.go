@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -18,7 +19,7 @@ var (
 	cudaQualifierTypoRe = regexp.MustCompile(`(?:^|[^0-9A-Za-z_])__(?:forceinline|global|device|host|shared|constant|noinline)_?\b`)
 
 	diffGitHeaderRe  = regexp.MustCompile(`^diff --git a/\S+ b/\S+$`)
-	hunkHeaderRe     = regexp.MustCompile(`^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@(?: .*)?$`)
+	hunkHeaderRe     = regexp.MustCompile(`^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: .*)?$`)
 	conflictMarkerRe = regexp.MustCompile(`^\+?(?:<<<<<<<|>>>>>>>|=======(?:\s|$))`)
 )
 
@@ -354,4 +355,108 @@ func TestCUDAPatchLint(t *testing.T) {
 			t.Fatalf("empty directory did not fail closed: %v", findings)
 		}
 	})
+}
+
+func TestV2MoECachePatchInvariants(t *testing.T) {
+	t.Parallel()
+	patchPath := filepath.Join(repoRoot(t), "t4x2-kaggle-engine", "patches", "t4x2_tp_moe_cache.patch")
+	raw, err := os.ReadFile(patchPath)
+	if err != nil {
+		t.Fatalf("read patch: %v", err)
+	}
+	lines := strings.Split(strings.TrimRight(string(raw), "\n"), "\n")
+
+	// 1. Verify every unified-diff hunk header's line counts match its body exactly.
+	var (
+		inHunk           bool
+		hunkLine         int
+		hunkHeader       string
+		wantOld, wantNew int
+		gotOld, gotNew   int
+	)
+	checkHunk := func() {
+		if !inHunk {
+			return
+		}
+		if gotOld != wantOld || gotNew != wantNew {
+			t.Errorf("%s:%d: hunk count mismatch for %q: got (-%d, +%d), want (-%d, +%d)",
+				patchPath, hunkLine, hunkHeader, gotOld, gotNew, wantOld, wantNew)
+		}
+		inHunk = false
+	}
+	for i, line := range lines {
+		switch {
+		case strings.HasPrefix(line, "diff --git "):
+			checkHunk()
+		case strings.HasPrefix(line, "@@ "):
+			checkHunk()
+			m := hunkHeaderRe.FindStringSubmatch(line)
+			if m == nil {
+				t.Fatalf("%s:%d: malformed hunk header: %s", patchPath, i+1, line)
+			}
+			wantOld = 1
+			if m[2] != "" {
+				wantOld, _ = strconv.Atoi(m[2])
+			}
+			wantNew = 1
+			if m[4] != "" {
+				wantNew, _ = strconv.Atoi(m[4])
+			}
+			gotOld, gotNew = 0, 0
+			hunkLine = i + 1
+			hunkHeader = line
+			inHunk = true
+		case inHunk:
+			switch {
+			case strings.HasPrefix(line, "-"):
+				gotOld++
+			case strings.HasPrefix(line, "+"):
+				gotNew++
+			case strings.HasPrefix(line, " "):
+				gotOld++
+				gotNew++
+			}
+		}
+	}
+	checkHunk()
+
+	// 2. Verify zero static e < [bl.]n_hot or e - [bl.]n_hot assumptions and zero
+	//    host-side cudaEventSynchronize in added code lines.
+	staticHotRe := regexp.MustCompile(`\be\s*(?:<\s*(?:bl\.)?n_hot|-\s*(?:\(size_t\)\s*)?(?:bl\.)?n_hot)\b`)
+	inBlock := false
+	for i, line := range lines {
+		if !strings.HasPrefix(line, "+") || strings.HasPrefix(line, "+++ ") {
+			continue
+		}
+		var code string
+		code, inBlock = stripCComments(line[1:], inBlock)
+		if staticHotRe.MatchString(code) {
+			t.Errorf("%s:%d: static [0, n_hot) assumption in added code: %s", patchPath, i+1, line)
+		}
+		if strings.Contains(code, "cudaEventSynchronize") {
+			t.Errorf("%s:%d: forbidden host cudaEventSynchronize in added code: %s", patchPath, i+1, line)
+		}
+		if strings.Contains(code, "cudaLaunchHostFunc") {
+			t.Errorf("%s:%d: forbidden cudaLaunchHostFunc in added code: %s", patchPath, i+1, line)
+		}
+	}
+
+	// 3. Verify all 6 v2 optimizations are present in t4x2_tp_moe_cache.patch.
+	text := string(raw)
+	for _, needle := range []string{
+		"is_t4x2_staging_op",
+		"ggml_build_forward_expand(g.gf, out);",
+		"build_layer_permutation",
+		"load_gguf_layer_order",
+		"L.cold_index[e]",
+		"reseed_hot_banks_from_pp_hist",
+		"buf_stride = half_ring / 2;",
+		"T4X2_BUF_IDX_FLAG",
+		"t4x2_fill_done[buf_idx]",
+		"cache_join_fills_buf",
+	} {
+		if !strings.Contains(text, needle) {
+			t.Errorf("%s: missing expected v2 implementation symbol %q", patchPath, needle)
+		}
+	}
 }

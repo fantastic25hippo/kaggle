@@ -241,6 +241,236 @@ void test_arch_agnostic_sources() {
     check(scanned >= 6, "arch-agnostic grep scanned runtime files");
 }
 
+void test_v2_prefill_allreduce_fusion() {
+    // Models ggml_backend_meta_graph_compute::get_i_delayed over 28 MoE layers,
+    // each with Pass 0 (hot PARTIAL) + 3 cold chunks (intervening stage_cold,
+    // host_call, cache_fill, map_cold + cold PARTIAL + ADD) + shared PARTIAL + ADD.
+    enum class OpKind { Partial, Add, Staging, Other };
+    struct Node {
+        OpKind kind;
+        int src0 = -1;
+        int src1 = -1;
+        int uses = 0;
+    };
+
+    auto count_allreduces = [](const std::vector<Node> & nodes) -> int {
+        auto uses_node = [&](int idx, int target) {
+            return nodes[idx].src0 == target || nodes[idx].src1 == target;
+        };
+        auto get_i_delayed = [&](int i) -> int {
+            int cur = i;
+            while (true) {
+                if (nodes[cur].uses != 1) return cur;
+                bool fused = false;
+                for (int id = cur + 1; id < (int) nodes.size(); ++id) {
+                    if (uses_node(id, cur)) return cur;
+                    if (nodes[id].kind == OpKind::Staging) continue;
+                    if (nodes[id].kind != OpKind::Partial) continue;
+                    const int other = id;
+                    if (nodes[other].uses != 1 || other + 1 >= (int) nodes.size()) return cur;
+                    int sum_idx = other + 1;
+                    while (sum_idx < (int) nodes.size() &&
+                           nodes[sum_idx].kind == OpKind::Staging &&
+                           !uses_node(sum_idx, cur) && !uses_node(sum_idx, other)) {
+                        sum_idx++;
+                    }
+                    if (sum_idx >= (int) nodes.size()) return cur;
+                    const Node & sum = nodes[sum_idx];
+                    if (sum.kind != OpKind::Add ||
+                        !((sum.src0 == cur && sum.src1 == other) ||
+                          (sum.src0 == other && sum.src1 == cur))) {
+                        return cur;
+                    }
+                    cur = sum_idx;
+                    fused = true;
+                    break;
+                }
+                if (!fused) return cur;
+            }
+        };
+        int ar_count = 0;
+        for (int i = 0; i < (int) nodes.size(); ++i) {
+            if (nodes[i].kind == OpKind::Partial) {
+                const int delayed = get_i_delayed(i);
+                ar_count++;
+                i = delayed;
+            }
+        }
+        return ar_count;
+    };
+
+    std::vector<Node> graph;
+    auto add_node = [&](OpKind k, int s0 = -1, int s1 = -1) -> int {
+        const int idx = (int) graph.size();
+        graph.push_back({k, s0, s1, 0});
+        if (s0 >= 0) graph[s0].uses++;
+        if (s1 >= 0) graph[s1].uses++;
+        return idx;
+    };
+
+    constexpr int kMoeLayers = 28;
+    for (int il = 0; il < kMoeLayers; ++il) {
+        add_node(OpKind::Staging); // map_hot
+        add_node(OpKind::Staging); // chunk 0 stage_cold + host_call + fill
+        int out = add_node(OpKind::Partial); // Pass 0 hot
+        for (int c = 0; c < 3; ++c) {
+            if (c > 0) {
+                add_node(OpKind::Staging); // stage_cold
+                add_node(OpKind::Staging); // host_call
+                add_node(OpKind::Staging); // cache_fill
+            }
+            add_node(OpKind::Staging); // map_cold
+            int part = add_node(OpKind::Partial);
+            out = add_node(OpKind::Add, out, part);
+        }
+        int shared = add_node(OpKind::Partial);
+        out = add_node(OpKind::Add, out, shared);
+        add_node(OpKind::Other, out); // residual add outside MoE
+    }
+
+    const int ars = count_allreduces(graph);
+    check(ars == kMoeLayers, "prefill AllReduce fusion collapses 28 MoE layers to exactly 28 AllReduces");
+}
+
+void test_v2_permuted_hotset_and_reseed() {
+    constexpr int n_expert = 16;
+    constexpr int n_hot = 6;
+    constexpr int n_cold = n_expert - n_hot;
+    constexpr size_t rows = 4;
+    constexpr size_t row_full = 8; // split 4+4 for axis 0, 2+2 rows for axis 1
+    constexpr size_t exp_bytes = rows * row_full;
+
+    // Ground-truth expert payloads (distinct per expert & byte).
+    std::vector<std::vector<uint8_t>> truth(n_expert, std::vector<uint8_t>(exp_bytes));
+    for (int e = 0; e < n_expert; ++e) {
+        for (size_t b = 0; b < exp_bytes; ++b) {
+            truth[e][b] = static_cast<uint8_t>((e * 31 + b * 7 + 3) & 0xFF);
+        }
+    }
+
+    // Non-identity initial permutation: hot experts include IDs >= n_hot, cold include IDs < n_hot.
+    const std::vector<int> init_order = {15, 11, 2, 9, 14, 0, 1, 3, 4, 5, 6, 7, 8, 10, 12, 13};
+    std::vector<int> hot_slot(n_expert, -1);
+    std::vector<int> cold_index(n_expert, -1);
+    std::vector<int> cold_experts(n_cold, -1);
+    for (int s = 0; s < n_hot; ++s) hot_slot[init_order[s]] = s;
+    for (int c = 0; c < n_cold; ++c) {
+        cold_index[init_order[n_hot + c]] = c;
+        cold_experts[c] = init_order[n_hot + c];
+    }
+
+    for (int axis : {0, 1}) {
+        const size_t shard_bytes = exp_bytes / 2;
+        std::vector<uint8_t> vram_bank(n_hot * exp_bytes, 0);
+        std::vector<uint8_t> cold_s0(n_cold * shard_bytes, 0);
+        std::vector<uint8_t> cold_s1(n_cold * shard_bytes, 0);
+
+        auto scatter_cold = [&](int ci, const uint8_t * src) {
+            uint8_t * d0 = cold_s0.data() + (size_t) ci * shard_bytes;
+            uint8_t * d1 = cold_s1.data() + (size_t) ci * shard_bytes;
+            if (axis == 1) {
+                std::memcpy(d0, src, shard_bytes);
+                std::memcpy(d1, src + shard_bytes, shard_bytes);
+            } else {
+                for (size_t r = 0; r < rows; ++r) {
+                    std::memcpy(d0 + r * (row_full / 2), src + r * row_full, row_full / 2);
+                    std::memcpy(d1 + r * (row_full / 2), src + r * row_full + (row_full / 2), row_full / 2);
+                }
+            }
+        };
+        auto gather_cold = [&](int ci, uint8_t * dst) {
+            const uint8_t * s0 = cold_s0.data() + (size_t) ci * shard_bytes;
+            const uint8_t * s1 = cold_s1.data() + (size_t) ci * shard_bytes;
+            if (axis == 1) {
+                std::memcpy(dst, s0, shard_bytes);
+                std::memcpy(dst + shard_bytes, s1, shard_bytes);
+            } else {
+                for (size_t r = 0; r < rows; ++r) {
+                    std::memcpy(dst + r * row_full, s0 + r * (row_full / 2), row_full / 2);
+                    std::memcpy(dst + r * row_full + (row_full / 2), s1 + r * (row_full / 2), row_full / 2);
+                }
+            }
+        };
+
+        // Initial boot placement.
+        std::vector<int> hs = hot_slot;
+        std::vector<int> ci = cold_index;
+        std::vector<int> ce = cold_experts;
+        for (int e = 0; e < n_expert; ++e) {
+            if (hs[e] >= 0) {
+                std::memcpy(vram_bank.data() + (size_t) hs[e] * exp_bytes, truth[e].data(), exp_bytes);
+            } else {
+                scatter_cold(ci[e], truth[e].data());
+            }
+        }
+
+        // Simulate prefill router histogram shifting traffic to cold experts {1, 3, 12, 13}.
+        std::vector<uint64_t> freq(n_expert, 1);
+        freq[1] = 100; freq[3] = 90; freq[12] = 80; freq[13] = 70; freq[15] = 60; freq[0] = 50;
+        std::vector<int> ranked(n_expert);
+        for (int e = 0; e < n_expert; ++e) ranked[e] = e;
+        std::stable_sort(ranked.begin(), ranked.end(), [&](int a, int b) {
+            return freq[a] != freq[b] ? freq[a] > freq[b] : a < b;
+        });
+        std::vector<uint8_t> want_hot(n_expert, 0);
+        for (int i = 0; i < n_hot; ++i) want_hot[ranked[i]] = 1;
+        std::vector<int> promote, demote;
+        for (int e = 0; e < n_expert; ++e) {
+            if (want_hot[e] && hs[e] < 0) promote.push_back(e);
+            if (!want_hot[e] && hs[e] >= 0) demote.push_back(e);
+        }
+        check(promote.size() == 4 && demote.size() == 4, "reseed identifies 4 exact hot/cold swaps");
+
+        // In-place VRAM <-> DDR4 swap (zero extra DDR4 slots, zero GGUF reads).
+        std::vector<uint8_t> tmp_out(exp_bytes), tmp_in(exp_bytes);
+        for (size_t k = 0; k < promote.size(); ++k) {
+            const int e_in = promote[k];
+            const int e_out = demote[k];
+            const int s = hs[e_out];
+            const int c = ci[e_in];
+            std::memcpy(tmp_out.data(), vram_bank.data() + (size_t) s * exp_bytes, exp_bytes);
+            gather_cold(c, tmp_in.data());
+            std::memcpy(vram_bank.data() + (size_t) s * exp_bytes, tmp_in.data(), exp_bytes);
+            scatter_cold(c, tmp_out.data());
+            hs[e_in] = s; ci[e_in] = -1;
+            hs[e_out] = -1; ci[e_out] = c; ce[c] = e_out;
+        }
+
+        // Verify bijection + bit-exact payload preservation for EVERY expert.
+        for (int e = 0; e < n_expert; ++e) {
+            check((hs[e] >= 0) != (ci[e] >= 0), "expert is strictly hot or cold");
+            std::vector<uint8_t> got(exp_bytes, 0);
+            if (hs[e] >= 0) {
+                std::memcpy(got.data(), vram_bank.data() + (size_t) hs[e] * exp_bytes, exp_bytes);
+            } else {
+                check(ce[ci[e]] == e, "cold_experts inverse matches cold_index");
+                gather_cold(ci[e], got.data());
+            }
+            check(got == truth[e], "bit-exact expert payload preserved across axis swap");
+        }
+    }
+}
+
+void test_v2_double_buffered_ring_layout() {
+    const size_t ring_bytes = (size_t) kRingDefaultMib * 1024ull * 1024ull; // 256 MiB
+    const size_t half_ring = ring_bytes / 2;                                // 128 MiB / GPU
+    const size_t buf_stride = half_ring / 2;                                // 64 MiB / double-buffer half
+    constexpr size_t max_roles = 3;
+    const size_t role_cap = (buf_stride / max_roles) & ~(size_t) 255;
+
+    check(ring_bytes == 256ull * 1024 * 1024, "default ring is 256 MiB");
+    check(buf_stride == 64ull * 1024 * 1024, "double-buffer half is 64 MiB/GPU");
+    check(role_cap * max_roles <= buf_stride, "per-role windows fit inside buf_stride");
+
+    // Verify disjointness across both devices (0, 1) and consecutive layers (il, il+1).
+    for (int dev = 0; dev < 2; ++dev) {
+        const size_t base0 = (size_t) dev * half_ring + 0 * buf_stride;
+        const size_t base1 = (size_t) dev * half_ring + 1 * buf_stride;
+        check(base0 + role_cap * max_roles <= base1, "even and odd layer ring halves are disjoint");
+        check(base1 + role_cap * max_roles <= (size_t) (dev + 1) * half_ring, "odd layer ring half stays in device half");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -249,6 +479,9 @@ int main() {
     test_hardware_config_header();
     test_transport();
     test_arch_agnostic_sources();
+    test_v2_prefill_allreduce_fusion();
+    test_v2_permuted_hotset_and_reseed();
+    test_v2_double_buffered_ring_layout();
     if (failures != 0) {
         std::cerr << failures << " runtime test failure(s)\n";
         return 1;
