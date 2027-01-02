@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -18,7 +19,9 @@ var (
 	cudaQualifierTypoRe = regexp.MustCompile(`(?:^|[^0-9A-Za-z_])__(?:forceinline|global|device|host|shared|constant|noinline)_?\b`)
 
 	diffGitHeaderRe  = regexp.MustCompile(`^diff --git a/\S+ b/\S+$`)
-	hunkHeaderRe     = regexp.MustCompile(`^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@(?: .*)?$`)
+	oldFileHeaderRe  = regexp.MustCompile(`^--- (?:a/\S+|/dev/null)(?:\t.*)?$`)
+	newFileHeaderRe  = regexp.MustCompile(`^\+\+\+ (?:b/\S+|/dev/null)(?:\t.*)?$`)
+	hunkHeaderRe     = regexp.MustCompile(`^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: .*)?$`)
 	conflictMarkerRe = regexp.MustCompile(`^\+?(?:<<<<<<<|>>>>>>>|=======(?:\s|$))`)
 )
 
@@ -67,24 +70,47 @@ func lintCUDAPatchFile(path string) []string {
 	diffLine := 0
 	diffHeaderText := ""
 	diffHunks := 0
+	seenOldHeader := false
+	seenNewHeader := false
 	hunkCount := 0
 	inHunk := false
 	hunkLine := 0
 	hunkHeaderText := ""
 	hunkBodyLines := 0
+	hunkOldExpected := 0
+	hunkNewExpected := 0
+	hunkOldSeen := 0
+	hunkNewSeen := 0
 
 	closeHunk := func() {
-		if inHunk && hunkBodyLines == 0 {
-			findings = append(findings, fmt.Sprintf("%s:%d:empty hunk: %s", path, hunkLine, hunkHeaderText))
+		if inHunk {
+			if hunkBodyLines == 0 {
+				findings = append(findings, fmt.Sprintf("%s:%d:empty hunk: %s", path, hunkLine, hunkHeaderText))
+			} else if hunkOldSeen != hunkOldExpected || hunkNewSeen != hunkNewExpected {
+				findings = append(findings, fmt.Sprintf("%s:%d:hunk line count mismatch (header -%d +%d, got -%d +%d): %s",
+					path, hunkLine, hunkOldExpected, hunkNewExpected, hunkOldSeen, hunkNewSeen, hunkHeaderText))
+			}
 		}
 		inHunk = false
 		hunkBodyLines = 0
+		hunkOldExpected = 0
+		hunkNewExpected = 0
+		hunkOldSeen = 0
+		hunkNewSeen = 0
 	}
 
 	closeDiff := func() {
 		closeHunk()
-		if diffCount > 0 && diffHunks == 0 {
-			findings = append(findings, fmt.Sprintf("%s:%d:diff section has no hunks: %s", path, diffLine, diffHeaderText))
+		if diffCount > 0 {
+			if !seenOldHeader {
+				findings = append(findings, fmt.Sprintf("%s:%d:diff section missing --- file header: %s", path, diffLine, diffHeaderText))
+			}
+			if !seenNewHeader {
+				findings = append(findings, fmt.Sprintf("%s:%d:diff section missing +++ file header: %s", path, diffLine, diffHeaderText))
+			}
+			if diffHunks == 0 {
+				findings = append(findings, fmt.Sprintf("%s:%d:diff section has no hunks: %s", path, diffLine, diffHeaderText))
+			}
 		}
 	}
 
@@ -107,27 +133,62 @@ func lintCUDAPatchFile(path string) []string {
 				diffLine = lineNo
 				diffHeaderText = text
 				diffHunks = 0
+				seenOldHeader = false
+				seenNewHeader = false
 				if !diffGitHeaderRe.MatchString(text) {
 					findings = append(findings, fmt.Sprintf("%s:%d:%s", path, lineNo, text))
+				}
+			case !inHunk && strings.HasPrefix(text, "--- "):
+				seenOldHeader = true
+				if !oldFileHeaderRe.MatchString(text) {
+					findings = append(findings, fmt.Sprintf("%s:%d:malformed --- file header: %s", path, lineNo, text))
+				}
+			case !inHunk && strings.HasPrefix(text, "+++ "):
+				seenNewHeader = true
+				if !newFileHeaderRe.MatchString(text) {
+					findings = append(findings, fmt.Sprintf("%s:%d:malformed +++ file header: %s", path, lineNo, text))
 				}
 			case strings.HasPrefix(text, "@@"):
 				closeHunk()
 				if diffCount == 0 {
 					findings = append(findings, fmt.Sprintf("%s:%d:hunk before diff --git header: %s", path, lineNo, text))
 				}
-				if !hunkHeaderRe.MatchString(text) {
+				m := hunkHeaderRe.FindStringSubmatch(text)
+				if m == nil {
 					findings = append(findings, fmt.Sprintf("%s:%d:%s", path, lineNo, text))
 				} else {
+					oldExp := 1
+					if m[2] != "" {
+						oldExp, _ = strconv.Atoi(m[2])
+					}
+					newExp := 1
+					if m[4] != "" {
+						newExp, _ = strconv.Atoi(m[4])
+					}
 					inHunk = true
 					hunkCount++
 					diffHunks++
 					hunkLine = lineNo
 					hunkHeaderText = text
 					hunkBodyLines = 0
+					hunkOldExpected = oldExp
+					hunkNewExpected = newExp
+					hunkOldSeen = 0
+					hunkNewSeen = 0
 				}
 			case inHunk:
-				if strings.HasPrefix(text, "+") || strings.HasPrefix(text, "-") ||
-					strings.HasPrefix(text, " ") || strings.HasPrefix(text, `\ No newline`) {
+				switch {
+				case strings.HasPrefix(text, "+"):
+					hunkBodyLines++
+					hunkNewSeen++
+				case strings.HasPrefix(text, "-"):
+					hunkBodyLines++
+					hunkOldSeen++
+				case strings.HasPrefix(text, " "):
+					hunkBodyLines++
+					hunkOldSeen++
+					hunkNewSeen++
+				case strings.HasPrefix(text, `\ No newline`):
 					hunkBodyLines++
 				}
 			}
@@ -187,7 +248,7 @@ func TestCUDAPatchLint(t *testing.T) {
 			"index 1111111..2222222 100644",
 			"--- a/ggml/src/ggml-cuda/kernel.cu",
 			"+++ b/ggml/src/ggml-cuda/kernel.cu",
-			"@@ -10,4 +10,12 @@ static __device__ void existing() {}",
+			"@@ -10,2 +10,8 @@ static __device__ void existing() {}",
 			" // context with bare __forceinline in unchanged line is ignored",
 			"-static __device void removed_typo() {}",
 			"+static __device__ __forceinline__ int helper(int x) { return x + 1; }",
@@ -230,7 +291,7 @@ func TestCUDAPatchLint(t *testing.T) {
 					"diff --git a/ggml/src/ggml-cuda/kernel.cu b/ggml/src/ggml-cuda/kernel.cu",
 					"--- a/ggml/src/ggml-cuda/kernel.cu",
 					"+++ b/ggml/src/ggml-cuda/kernel.cu",
-					"@@ -1,2 +1,3 @@",
+					"@@ -1,1 +1,2 @@",
 					" int a = 0;",
 					tc.line,
 					"",
@@ -282,8 +343,38 @@ func TestCUDAPatchLint(t *testing.T) {
 			},
 			{
 				name:    "merge_conflict_added_line",
-				content: "diff --git a/foo.cu b/foo.cu\n--- a/foo.cu\n+++ b/foo.cu\n@@ -1,1 +1,4 @@\n+<<<<<<< HEAD\n+int x;\n+=======\n+>>>>>>> branch\n",
+				content: "diff --git a/foo.cu b/foo.cu\n--- a/foo.cu\n+++ b/foo.cu\n@@ -1,0 +1,4 @@\n+<<<<<<< HEAD\n+int x;\n+=======\n+>>>>>>> branch\n",
 				wantSub: ":5:+<<<<<<< HEAD",
+			},
+			{
+				name:    "missing_old_file_header",
+				content: "diff --git a/foo.cu b/foo.cu\n+++ b/foo.cu\n@@ -1,0 +1,1 @@\n+int x;\n",
+				wantSub: "missing --- file header",
+			},
+			{
+				name:    "missing_new_file_header",
+				content: "diff --git a/foo.cu b/foo.cu\n--- a/foo.cu\n@@ -1,0 +1,1 @@\n+int x;\n",
+				wantSub: "missing +++ file header",
+			},
+			{
+				name:    "malformed_old_file_header",
+				content: "diff --git a/foo.cu b/foo.cu\n--- foo.cu\n+++ b/foo.cu\n@@ -1,0 +1,1 @@\n+int x;\n",
+				wantSub: "malformed --- file header",
+			},
+			{
+				name:    "malformed_new_file_header",
+				content: "diff --git a/foo.cu b/foo.cu\n--- a/foo.cu\n+++ foo.cu\n@@ -1,0 +1,1 @@\n+int x;\n",
+				wantSub: "malformed +++ file header",
+			},
+			{
+				name:    "hunk_old_line_count_mismatch",
+				content: "diff --git a/foo.cu b/foo.cu\n--- a/foo.cu\n+++ b/foo.cu\n@@ -1,3 +1,2 @@\n int a;\n+int b;\n",
+				wantSub: "hunk line count mismatch (header -3 +2, got -1 +2)",
+			},
+			{
+				name:    "hunk_new_line_count_mismatch",
+				content: "diff --git a/foo.cu b/foo.cu\n--- a/foo.cu\n+++ b/foo.cu\n@@ -1,1 +1,4 @@\n int a;\n+int b;\n",
+				wantSub: "hunk line count mismatch (header -1 +4, got -1 +2)",
 			},
 		}
 		for _, tc := range cases {
@@ -314,7 +405,7 @@ func TestCUDAPatchLint(t *testing.T) {
 			"diff --git a/foo.cu b/foo.cu",
 			"--- a/foo.cu",
 			"+++ b/foo.cu",
-			"@@ -1,2 +1,3 @@",
+			"@@ -1,0 +1,2 @@",
 			"+" + strings.Repeat("a", 2<<20),
 			"+static __forceinline void after_long() {}",
 			"",

@@ -3,14 +3,20 @@ package supervisor_test
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/fantastic25hippo/kaggle/internal/jws"
+	"github.com/fantastic25hippo/kaggle/internal/secreturl"
 	"github.com/fantastic25hippo/kaggle/internal/supervisor"
 )
 
@@ -186,28 +192,70 @@ func TestStageVMBinProbeUploadHook(t *testing.T) {
 	}
 }
 
-// restBashExec simulates Jupyter REST contents upload by writing the
-// gzipped payload into the process working directory (the fake
-// kernel's `pwd`), exercising uploadVMBinREST end to end.
+// restBashExec wires uploadVMBinREST through a real *jws.Client talking to a
+// loopback httptest server that implements PUT /api/contents/<name>.
 type restBashExec struct {
 	localBashExec
-	putErr error
-	puts   int
+	client *jws.Client
 }
 
-func (e *restBashExec) PutContents(_ context.Context, name string, content []byte) error {
-	e.puts++
-	if e.putErr != nil {
-		return e.putErr
-	}
-	cwd, err := os.Getwd()
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(filepath.Join(cwd, name), content, 0o644)
+func (e *restBashExec) PutContents(ctx context.Context, name string, content []byte) error {
+	return e.client.PutContents(ctx, name, content)
+}
+
+func newLoopbackContentsServer(t *testing.T, workdir string, failStatus int) (*httptest.Server, *atomic.Int32) {
+	t.Helper()
+	const secretPath = "/k/12345678/eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2R0NNIn0..IV01.CT02.TAG03/proxy"
+	var puts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		prefix := secretPath + "/api/contents/"
+		if r.Method != http.MethodPut || !strings.HasPrefix(r.URL.Path, prefix) {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		puts.Add(1)
+		if failStatus != 0 {
+			w.WriteHeader(failStatus)
+			return
+		}
+		if ct := r.Header.Get("Content-Type"); ct != "application/json" {
+			http.Error(w, "unexpected content-type: "+ct, http.StatusBadRequest)
+			return
+		}
+		var env struct {
+			Type    string `json:"type"`
+			Format  string `json:"format"`
+			Content string `json:"content"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&env); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if env.Type != "file" || env.Format != "base64" {
+			http.Error(w, "bad contents envelope", http.StatusBadRequest)
+			return
+		}
+		raw, err := base64.StdEncoding.DecodeString(env.Content)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		name := strings.TrimPrefix(r.URL.Path, prefix)
+		dst := filepath.Join(workdir, filepath.Base(name))
+		if err := os.WriteFile(dst, raw, 0o644); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		t.Cleanup(func() { _ = os.Remove(dst) })
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"name":"` + filepath.Base(name) + `"}`))
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &puts
 }
 
 func TestStageVMBinRESTPrimaryAndFallback(t *testing.T) {
+	const secretPath = "/k/12345678/eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2R0NNIn0..IV01.CT02.TAG03/proxy"
 	root := t.TempDir()
 	content := strings.Repeat("fake-kgrun-vm-binary ", 40)
 	local := writeFakeVMBin(t, filepath.Join(root, "local"), content, 0755)
@@ -216,15 +264,21 @@ func TestStageVMBinRESTPrimaryAndFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 	remoteDir := filepath.Join(root, "remote")
+	cwd := mustGetwd(t)
 
-	// REST primary: one PUT + pwd/gunzip finalize, no chunk writes.
-	exec := &restBashExec{}
+	// REST primary: real jws.Client PUT /api/contents/<name> + pwd/gunzip finalize, no chunk writes.
+	srvOK, putsOK := newLoopbackContentsServer(t, cwd, 0)
+	secOK, err := secreturl.Parse(srvOK.URL + secretPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec := &restBashExec{client: jws.New(secOK, secOK.HTTPClient(nil, 5*time.Second))}
 	remotePath, err := supervisor.StageVMBin(context.Background(), exec, "kid", local, supervisor.VMBinStageOptions{RemoteDir: remoteDir, ChunkBytes: 16})
 	if err != nil {
 		t.Fatalf("StageVMBin REST: %v (calls=%v)", err, exec.calls)
 	}
-	if exec.puts != 1 {
-		t.Fatalf("expected exactly 1 REST PUT, got %d", exec.puts)
+	if got := putsOK.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 REST PUT, got %d", got)
 	}
 	if len(exec.calls) != 2 {
 		t.Fatalf("expected exactly 2 ExecShell dials on REST cache miss (mkdir+check, finalize+verify), got %d: %v", len(exec.calls), exec.calls)
@@ -238,17 +292,25 @@ func TestStageVMBinRESTPrimaryAndFallback(t *testing.T) {
 	if err != nil || string(got) != content {
 		t.Fatalf("REST staged content mismatch: len=%d err=%v", len(got), err)
 	}
-	if _, err := os.Stat(filepath.Join(mustGetwd(t), "kgrun-vm-"+sha+".gz")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(cwd, "kgrun-vm-"+sha+".gz")); !os.IsNotExist(err) {
 		t.Fatalf("REST gz payload should be cleaned up (err=%v)", err)
 	}
 
-	// REST failure falls back to chunked upload.
-	exec2 := &restBashExec{putErr: os.ErrPermission}
+	// REST HTTP 500 failure falls back to chunked upload.
+	srvFail, putsFail := newLoopbackContentsServer(t, cwd, http.StatusInternalServerError)
+	secFail, err := secreturl.Parse(srvFail.URL + secretPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec2 := &restBashExec{client: jws.New(secFail, secFail.HTTPClient(nil, 5*time.Second))}
 	wantPath := supervisor.RemoteVMBinPath(remoteDir, sha)
 	exec2.calls = nil
 	remotePath2, err := supervisor.StageVMBin(context.Background(), exec2, "kid", local, supervisor.VMBinStageOptions{RemoteDir: filepath.Join(root, "remote2"), ChunkBytes: 16})
 	if err != nil {
 		t.Fatalf("StageVMBin fallback: %v (calls=%v)", err, exec2.calls)
+	}
+	if got := putsFail.Load(); got != 1 {
+		t.Fatalf("expected 1 failed REST PUT attempt before fallback, got %d", got)
 	}
 	if remotePath2 != supervisor.RemoteVMBinPath(filepath.Join(root, "remote2"), sha) || wantPath == remotePath2 {
 		t.Fatalf("fallback remote path mismatch: %q vs %q", remotePath2, wantPath)
