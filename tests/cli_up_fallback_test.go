@@ -188,7 +188,7 @@ func TestCLISaveURLAndUpRuntimeFallback(t *testing.T) {
 		t.Fatalf("expected clipboard cleared after save-url, got %q", string(after))
 	}
 
-	// 5) up --from-clipboard with multi-line prompt text falls back to saved file and keeps clipboard intact.
+	// 5) up --from-clipboard with multi-line prompt text fails loudly and keeps clipboard intact.
 	promptText := "Line 1: hello\nLine 2: do not clear me"
 	if err := os.WriteFile(clipState, []byte(promptText), 0600); err != nil {
 		t.Fatal(err)
@@ -198,21 +198,27 @@ func TestCLISaveURLAndUpRuntimeFallback(t *testing.T) {
 	addr := freeLoopbackAddr(t)
 	killPidfileOnCleanup(t, pidfile)
 	stdout, stderr, code = runKgrun(t, bin, plainEnv, "", "up", "--from-clipboard", "--skip-bootstrap", "--listen", addr, "--pidfile", pidfile, "--log", logfile)
-	if code != 0 {
-		t.Fatalf("up --from-clipboard fallback failed code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	if code != 1 {
+		t.Fatalf("up --from-clipboard with invalid clipboard expected exit 1, got code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	if !strings.Contains(stderr, "clipboard URL invalid") {
+		t.Fatalf("expected clipboard parse error in stderr, got %q", stderr)
+	}
+	if strings.Contains(stdout, promptText) || strings.Contains(stderr, promptText) {
+		t.Fatalf("raw clipboard text leaked in output: stdout=%q stderr=%q", stdout, stderr)
 	}
 	if after, _ := os.ReadFile(clipState); string(after) != promptText {
 		t.Fatalf("non-URL clipboard was modified: got %q want %q", string(after), promptText)
 	}
 	assertNoSecretLeak(t, rawURL, stdout, stderr)
-	assertNoFileLeak(t, rawURL, pidfile, logfile)
 
-	// 6) up --from-clipboard with fresh URL overrides stale file and clears clipboard.
+	// 6) up --from-clipboard with fresh URL overrides stale env and saved file and clears clipboard.
 	if err := os.WriteFile(clipState, []byte(freshURL), 0600); err != nil {
 		t.Fatal(err)
 	}
+	staleEnv := envWithOverrides(map[string]string{"KGRUN_URL_FILE": urlFile, "XDG_RUNTIME_DIR": "", "WAYLAND_DISPLAY": "", "PATH": mockBin + ":" + basePath, "KGRUN_NO_SYSTEMD": "1", secreturl.EnvVar: rawURL})
 	addr2 := freeLoopbackAddr(t)
-	stdout, stderr, code = runKgrun(t, bin, plainEnv, "", "up", "--from-clipboard", "--skip-bootstrap", "--listen", addr2, "--pidfile", pidfile, "--log", logfile)
+	stdout, stderr, code = runKgrun(t, bin, staleEnv, "", "up", "--from-clipboard", "--skip-bootstrap", "--listen", addr2, "--pidfile", pidfile, "--log", logfile)
 	if code != 0 {
 		t.Fatalf("up --from-clipboard override failed code=%d stdout=%q stderr=%q", code, stdout, stderr)
 	}
@@ -223,6 +229,7 @@ func TestCLISaveURLAndUpRuntimeFallback(t *testing.T) {
 		t.Fatalf("expected runtime URL file updated to fresh URL")
 	}
 	assertNoSecretLeak(t, freshURL, stdout, stderr)
+	assertNoSecretLeak(t, rawURL, stdout, stderr)
 	assertNoFileLeak(t, freshURL, pidfile, logfile)
 
 	// 7) up without --from-clipboard falls back to saved runtime URL file when env/stdin empty.

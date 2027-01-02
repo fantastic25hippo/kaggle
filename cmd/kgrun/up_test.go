@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/fantastic25hippo/kaggle/internal/secreturl"
 )
 
 func TestValidateUpFlags(t *testing.T) {
@@ -221,4 +224,123 @@ func TestRunUpHelp(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRunUpFromClipboardErrors(t *testing.T) {
+	const (
+		staleEnvURL  = "https://example.invalid/k/111/env1.env2.env3.env4.env5/proxy"
+		savedFileURL = "https://example.invalid/k/222/file1.file2.file3.file4.file5/proxy"
+		secretClip   = "TOP_SECRET_CLIPBOARD_TOKEN_987654321"
+	)
+
+	t.Run("missing_clipboard_tool", func(t *testing.T) {
+		tmp := t.TempDir()
+		urlFile := filepath.Join(tmp, "kgrun.url")
+		if err := os.WriteFile(urlFile, []byte(savedFileURL+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv(secreturl.EnvVar, staleEnvURL)
+		t.Setenv("KGRUN_URL_FILE", urlFile)
+		t.Setenv("XDG_RUNTIME_DIR", "")
+		t.Setenv("WAYLAND_DISPLAY", "")
+		t.Setenv("PATH", t.TempDir())
+
+		code, logOut, rawStderr := captureRunUp(t, []string{"--from-clipboard", "--skip-bootstrap"})
+		if code != 1 {
+			t.Fatalf("exit=%d want 1 (log=%q rawStderr=%q)", code, logOut, rawStderr)
+		}
+		if _, ok := os.LookupEnv(secreturl.EnvVar); ok {
+			t.Fatalf("expected %s to be unset", secreturl.EnvVar)
+		}
+		if !strings.Contains(logOut, "no clipboard CLI found") || !strings.Contains(logOut, "--read-stdin") {
+			t.Fatalf("expected missing clipboard tool error with recovery hint, got %q", logOut)
+		}
+		for _, secret := range []string{staleEnvURL, savedFileURL, "env1.env2", "file1.file2"} {
+			if strings.Contains(logOut, secret) || strings.Contains(rawStderr, secret) {
+				t.Fatalf("leaked secret %q in output (log=%q rawStderr=%q)", secret, logOut, rawStderr)
+			}
+		}
+	})
+
+	t.Run("clipboard_read_failed", func(t *testing.T) {
+		tmp := t.TempDir()
+		urlFile := filepath.Join(tmp, "kgrun.url")
+		if err := os.WriteFile(urlFile, []byte(savedFileURL+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		mockBin := filepath.Join(tmp, "bin")
+		if err := os.MkdirAll(mockBin, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		xclipScript := "#!/bin/sh\necho \"" + secretClip + "\"\necho \"" + secretClip + "\" >&2\nexit 1\n"
+		if err := os.WriteFile(filepath.Join(mockBin, "xclip"), []byte(xclipScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv(secreturl.EnvVar, staleEnvURL)
+		t.Setenv("KGRUN_URL_FILE", urlFile)
+		t.Setenv("XDG_RUNTIME_DIR", "")
+		t.Setenv("WAYLAND_DISPLAY", "")
+		t.Setenv("PATH", mockBin)
+
+		code, logOut, rawStderr := captureRunUp(t, []string{"--from-clipboard", "--skip-bootstrap"})
+		if code != 1 {
+			t.Fatalf("exit=%d want 1 (log=%q rawStderr=%q)", code, logOut, rawStderr)
+		}
+		if _, ok := os.LookupEnv(secreturl.EnvVar); ok {
+			t.Fatalf("expected %s to be unset", secreturl.EnvVar)
+		}
+		if !strings.Contains(logOut, "clipboard read failed") || !strings.Contains(logOut, "--read-stdin") {
+			t.Fatalf("expected clipboard read failed error with recovery hint, got %q", logOut)
+		}
+		for _, secret := range []string{secretClip, staleEnvURL, savedFileURL, "env1.env2", "file1.file2"} {
+			if strings.Contains(logOut, secret) || strings.Contains(rawStderr, secret) {
+				t.Fatalf("leaked secret %q in output (log=%q rawStderr=%q)", secret, logOut, rawStderr)
+			}
+		}
+	})
+
+	t.Run("clipboard_parse_failed_preserves_clipboard_and_redacts", func(t *testing.T) {
+		tmp := t.TempDir()
+		urlFile := filepath.Join(tmp, "kgrun.url")
+		if err := os.WriteFile(urlFile, []byte(savedFileURL+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		clipState := filepath.Join(tmp, "clip.txt")
+		clipText := "not a url: " + secretClip + "\nsecond line"
+		if err := os.WriteFile(clipState, []byte(clipText), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		mockBin := filepath.Join(tmp, "bin")
+		if err := os.MkdirAll(mockBin, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		xclipScript := "#!/bin/sh\nif [ \"$1\" = \"-o\" ]; then\n  cat \"" + clipState + "\"\nelse\n  cat > \"" + clipState + "\"\nfi\n"
+		if err := os.WriteFile(filepath.Join(mockBin, "xclip"), []byte(xclipScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv(secreturl.EnvVar, staleEnvURL)
+		t.Setenv("KGRUN_URL_FILE", urlFile)
+		t.Setenv("XDG_RUNTIME_DIR", "")
+		t.Setenv("WAYLAND_DISPLAY", "")
+		t.Setenv("PATH", mockBin+":"+os.Getenv("PATH"))
+
+		code, logOut, rawStderr := captureRunUp(t, []string{"--from-clipboard", "--skip-bootstrap"})
+		if code != 1 {
+			t.Fatalf("exit=%d want 1 (log=%q rawStderr=%q)", code, logOut, rawStderr)
+		}
+		if _, ok := os.LookupEnv(secreturl.EnvVar); ok {
+			t.Fatalf("expected %s to be unset", secreturl.EnvVar)
+		}
+		if !strings.Contains(logOut, "clipboard URL invalid") {
+			t.Fatalf("expected clipboard parse error, got %q", logOut)
+		}
+		if after, err := os.ReadFile(clipState); err != nil || string(after) != clipText {
+			t.Fatalf("expected clipboard text preserved on parse failure, err=%v got=%q want=%q", err, string(after), clipText)
+		}
+		for _, secret := range []string{secretClip, clipText, staleEnvURL, savedFileURL, "env1.env2", "file1.file2"} {
+			if strings.Contains(logOut, secret) || strings.Contains(rawStderr, secret) {
+				t.Fatalf("leaked secret %q in output (log=%q rawStderr=%q)", secret, logOut, rawStderr)
+			}
+		}
+	})
 }
