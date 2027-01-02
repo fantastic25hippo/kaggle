@@ -123,7 +123,8 @@ STATUS_OUT=""
 STATUS_RC=0
 STATUS_OUT="$(kaggle datasets status "$DATASET" 2>&1)" || STATUS_RC=$?
 if is_auth_error "$STATUS_OUT"; then
-    echo "error: kaggle datasets status authorization failure (rc=$STATUS_RC) for $DATASET: $STATUS_OUT" >&2
+    echo "error: kaggle datasets status authorization failure (HTTP 403, rc=$STATUS_RC) for $DATASET: $STATUS_OUT" >&2
+    echo "remediation: verify Kaggle API token permissions/owner match and dataset privacy settings, then re-run 'kaggle datasets status $DATASET'" >&2
     exit 1
 elif [ "$STATUS_RC" -eq 0 ]; then
     echo "dataset exists: creating new version"
@@ -146,7 +147,8 @@ for ((attempt = 1; attempt <= VERIFY_MAX_ATTEMPTS; attempt++)); do
     POLL_OUT="$(kaggle datasets status "$DATASET" 2>&1)" || POLL_RC=$?
     LAST_POLL_OUT="$POLL_OUT"
     if is_auth_error "$POLL_OUT"; then
-        echo "error: post-upload kaggle datasets status authorization failure (rc=$POLL_RC) for $DATASET: $POLL_OUT" >&2
+        echo "error: post-upload kaggle datasets status authorization failure (HTTP 403, rc=$POLL_RC) for $DATASET: $POLL_OUT" >&2
+        echo "remediation: verify Kaggle API token permissions/owner match and dataset privacy settings, then re-run 'kaggle datasets status $DATASET'" >&2
         exit 1
     fi
     if [ "$POLL_RC" -eq 0 ]; then
@@ -167,14 +169,22 @@ for ((attempt = 1; attempt <= VERIFY_MAX_ATTEMPTS; attempt++)); do
     fi
 done
 if [ "$READY" -ne 1 ]; then
-    echo "error: post-upload dataset $DATASET did not reach ready status after $VERIFY_MAX_ATTEMPTS attempts (last: $LAST_POLL_OUT)" >&2
+    echo "error: timed out waiting for post-upload dataset $DATASET to reach ready status after $VERIFY_MAX_ATTEMPTS attempts (last: $LAST_POLL_OUT)" >&2
+    echo "remediation: run 'kaggle datasets status $DATASET' to check processing state before using this cache" >&2
     exit 1
 fi
 
 # 2. List remote files and confirm both the archive and SHA256SUMS.txt exist.
 FILES_OUT=""
-if ! FILES_OUT="$(kaggle datasets files "$DATASET" 2>&1)"; then
-    echo "error: post-upload kaggle datasets files failed for $DATASET: $FILES_OUT" >&2
+FILES_RC=0
+FILES_OUT="$(kaggle datasets files "$DATASET" 2>&1)" || FILES_RC=$?
+if [ "$FILES_RC" -ne 0 ]; then
+    if is_auth_error "$FILES_OUT"; then
+        echo "error: Kaggle returned HTTP 403 while listing files for $DATASET: $FILES_OUT" >&2
+        echo "remediation: verify Kaggle API credentials have read access to private dataset $DATASET" >&2
+    else
+        echo "error: post-upload kaggle datasets files failed for $DATASET: $FILES_OUT" >&2
+    fi
     exit 1
 fi
 if ! printf '%s\n' "$FILES_OUT" | grep -Fq "$ARCHIVE_NAME"; then

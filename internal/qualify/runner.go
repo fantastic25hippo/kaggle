@@ -151,13 +151,9 @@ func Run(ctx context.Context, deps RunDeps, opts RunOptions) (*VerifyResult, err
 		parallelSlots, _ = config.AsInt(rp.Params["parallel_slots"])
 		planSHA = rp.PlanSHA256
 		res.Boot.PlanSHA256, res.GPU.PlanSHA256, res.Workload.PlanSHA256 = planSHA, planSHA, planSHA
-		bootRaw, berr := fetchRemoteBootJSON(ctx, deps.JWS, deps.KernelID)
+		bootRaw, engineLogTail, berr := fetchRemoteBootAndLog(ctx, deps.JWS, deps.KernelID)
 		if berr != nil {
 			return nil, fmt.Errorf("fetch live boot.json: %w", berr)
-		}
-		engineLogTail := ""
-		if logRes, lerr := deps.JWS.ExecShell(ctx, deps.KernelID, "tail -c 65536 /tmp/kgrun/state/engine.stdout.log 2>/dev/null || true", 15*time.Second); lerr == nil && logRes != nil {
-			engineLogTail = logRes.Stdout
 		}
 		bootArt, aerr := collect.AssembleBoot(rp, []byte(bootRaw), engineLogTail, runID)
 		if aerr != nil {

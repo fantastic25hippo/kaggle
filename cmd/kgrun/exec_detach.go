@@ -16,18 +16,29 @@ import (
 // verification (see internal/jws.RunDetached). JSON goes to stdout; all
 // diagnostics go to scrubbed slog on stderr.
 func runExecDetached(ctx context.Context, jc *jws.Client, secret *secreturl.SecretURL, kernelID, script string, remoteTimeout time.Duration, asJSON bool) int {
-	res, err := jc.RunDetached(ctx, kernelID, script, jws.DetachedOptions{RemoteTimeout: remoteTimeout})
+	return runExecDetachedWithIO(ctx, jc, secret, kernelID, script, remoteTimeout, asJSON, os.Stdout, os.Stderr, nil)
+}
+
+func runExecDetachedWithIO(ctx context.Context, jc *jws.Client, secret *secreturl.SecretURL, kernelID, script string, remoteTimeout time.Duration, asJSON bool, stdout, stderr io.Writer, execFn jws.ShellExecFunc) int {
+	prog := newProgressReporter(stderr, secret, "kgrun exec")
+	res, err := jc.RunDetached(ctx, kernelID, script, jws.DetachedOptions{
+		RemoteTimeout:     remoteTimeout,
+		HeartbeatInterval: prog.heartbeatInterval,
+		OnChunk:           prog.writeChunk,
+		OnHeartbeat:       prog.heartbeat,
+		Exec:              execFn,
+	})
 	if err != nil {
 		stderrLog.Error("kgrun exec detach failed", "err", secret.ScrubError(err))
 	}
 	if res != nil {
 		if asJSON {
-			if werr := writeJSON(res); werr != nil {
+			if werr := writeJSONTo(stdout, res); werr != nil {
 				stderrLog.Error("kgrun exec detach json", "err", secret.ScrubError(werr))
 				return 1
 			}
 		} else if res.Output != "" {
-			_, _ = io.WriteString(os.Stdout, res.Output)
+			_, _ = io.WriteString(stdout, res.Output)
 		}
 	}
 	if err != nil {

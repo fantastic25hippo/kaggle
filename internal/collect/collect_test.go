@@ -204,9 +204,34 @@ func TestAssembleBoot(t *testing.T) {
 	}
 }
 
+func decodeExecShellInner(code string) (inner, marker, gpuPrefix string) {
+	if i := strings.Index(code, "b64decode('"); i >= 0 {
+		rest := code[i+len("b64decode('"):]
+		if j := strings.IndexByte(rest, '\''); j >= 0 {
+			if raw, err := base64.StdEncoding.DecodeString(rest[:j]); err == nil {
+				inner = string(raw)
+			}
+		}
+	}
+	if mi := strings.Index(code, "__KGRUN_EXIT_"); mi >= 0 {
+		if me := strings.Index(code[mi:], ":"); me >= 0 {
+			marker = code[mi : mi+me+1]
+		}
+	}
+	if gi := strings.Index(inner, "__KGRUN_GPU_"); gi >= 0 {
+		rest := inner[gi:]
+		if ge := strings.Index(rest, "SMI"); ge >= 0 {
+			gpuPrefix = rest[:ge]
+		}
+	}
+	return inner, marker, gpuPrefix
+}
+
 func TestCollectGPUAndLiveP2P(t *testing.T) {
+	var dials int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, testPath+"/api/kernels/kid-1/channels") {
+			dials++
 			hj := w.(http.Hijacker)
 			conn, rw, err := hj.Hijack()
 			if err != nil {
@@ -230,15 +255,12 @@ func TestCollectGPUAndLiveP2P(t *testing.T) {
 					} `json:"content"`
 				}
 				_ = json.Unmarshal(rawReq, &req)
-				out := ""
-				if strings.Contains(req.Content.Code, "__KGRUN_EXIT_") {
-					mi := strings.Index(req.Content.Code, "__KGRUN_EXIT_")
-					me := strings.Index(req.Content.Code[mi:], ":")
-					marker := req.Content.Code[mi : mi+me+1]
-					out = "0, Tesla T4, 580.178.04, 00000000:00:04.0, 3, 16, Disabled, 70, 1590, 5001, 1470, 5000, 62, 0x0, Not Active, Not Active\n" + marker + "0\n"
-				} else {
-					out = `{"p2p_matrix":[[true,true],[true,true]],"rlimit_memlock_bytes":67108864}` + "\n"
-				}
+				_, marker, pfx := decodeExecShellInner(req.Content.Code)
+				out := pfx + "SMI\n" +
+					"0, Tesla T4, 580.178.04, 00000000:00:04.0, 3, 16, Disabled, 70, 1590, 5001, 1470, 5000, 62, 0x0, Not Active, Not Active\n" +
+					pfx + "CUDA\n" +
+					`{"p2p_matrix":[[true,true],[true,true]],"rlimit_memlock_bytes":67108864}` + "\n" +
+					pfx + "END\n" + marker + "0\n"
 				_ = writeServerTextFrame(conn, map[string]any{
 					"channel":       "iopub",
 					"header":        map[string]any{"msg_type": "stream"},
@@ -264,6 +286,9 @@ func TestCollectGPUAndLiveP2P(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CollectGPU: %v", err)
 	}
+	if dials != 1 {
+		t.Fatalf("expected exactly 1 WS dial for CollectGPU, got %d", dials)
+	}
 	if art.SchemaVersion != 2 || len(art.GPUs) != 1 || !art.LiveP2P() || !reflect.DeepEqual(art.StartTempC, []int{62}) {
 		t.Fatalf("unexpected GPUArtifact: gpus=%d liveP2P=%v startTempC=%v", len(art.GPUs), art.LiveP2P(), art.StartTempC)
 	}
@@ -271,8 +296,10 @@ func TestCollectGPUAndLiveP2P(t *testing.T) {
 
 func TestCollectGPUUsesCtypesCUDARTProbe(t *testing.T) {
 	var seenProbe string
+	var dials int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, testPath+"/api/kernels/kid-1/channels") {
+			dials++
 			hj := w.(http.Hijacker)
 			conn, rw, err := hj.Hijack()
 			if err != nil {
@@ -295,16 +322,11 @@ func TestCollectGPUUsesCtypesCUDARTProbe(t *testing.T) {
 				} `json:"content"`
 			}
 			_ = json.Unmarshal(rawReq, &req)
-			out := ""
-			if strings.Contains(req.Content.Code, "__KGRUN_EXIT_") {
-				mi := strings.Index(req.Content.Code, "__KGRUN_EXIT_")
-				me := strings.Index(req.Content.Code[mi:], ":")
-				marker := req.Content.Code[mi : mi+me+1]
-				out = marker + "0\n"
-			} else {
-				seenProbe = req.Content.Code
-				out = `{"p2p_matrix":[[true,true],[true,true]],"rlimit_memlock_bytes":67108864,"cuda_pinned_max_mib":512}` + "\n"
-			}
+			inner, marker, pfx := decodeExecShellInner(req.Content.Code)
+			seenProbe = inner
+			out := pfx + "CUDA\n" +
+				`{"p2p_matrix":[[true,true],[true,true]],"rlimit_memlock_bytes":67108864,"cuda_pinned_max_mib":512}` + "\n" +
+				pfx + "END\n" + marker + "0\n"
 			_ = writeServerTextFrame(conn, map[string]any{
 				"channel":       "iopub",
 				"header":        map[string]any{"msg_type": "stream"},
@@ -328,6 +350,9 @@ func TestCollectGPUUsesCtypesCUDARTProbe(t *testing.T) {
 	art, err := collect.CollectGPU(context.Background(), jc, "kid-1", collect.GPUCollectOptions{RunID: "r2", PlanSHA256: "def"})
 	if err != nil {
 		t.Fatalf("CollectGPU: %v", err)
+	}
+	if dials != 1 {
+		t.Fatalf("expected exactly 1 WS dial for CollectGPU, got %d", dials)
 	}
 	if strings.Contains(seenProbe, "import torch") {
 		t.Fatalf("inline probe must not import torch: %s", seenProbe)

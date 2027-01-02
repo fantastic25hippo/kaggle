@@ -26,6 +26,16 @@ import (
 // DefaultInputRoot is the Kaggle VM input mount root.
 const DefaultInputRoot = "/kaggle/input"
 
+// Cache miss reason classifications returned by VerifyCache and parsed from
+// remote build script KGRUN_BUILD_CACHE_MISS markers.
+const (
+	CacheMissNone          = ""
+	CacheMissNotConfigured = "not_configured"
+	CacheMissMissing       = "missing"
+	CacheMissUnsetSHA256   = "unset_sha256"
+	CacheMissSHAMismatch   = "sha256_mismatch"
+)
+
 // DetachedRunner runs a bash script detached on the VM and returns its
 // combined output. It is deliberately independent of any concrete transport
 // (e.g. the Jupyter WS client) so cmd/kgrun can adapt its own runner at
@@ -41,6 +51,8 @@ type CacheStatus struct {
 	Candidates []string
 	SHA256     string // actual SHA-256 of Path when Found
 	Verified   bool   // SHA256 matched the configured archive_sha256
+	MissReason string // "", "not_configured", "missing", "unset_sha256", or "sha256_mismatch"
+	Dataset    string // configured Kaggle dataset slug (owner/slug)
 }
 
 // CacheCandidates returns the mount paths tried for a build-cache archive,
@@ -100,18 +112,22 @@ func SHA256File(path string) (string, error) {
 // cold compile, without an error.
 func VerifyCache(inputRoot string, bc *config.BuildCacheConfig, require bool) (CacheStatus, error) {
 	if bc == nil {
+		st := CacheStatus{MissReason: CacheMissNotConfigured}
 		if require {
-			return CacheStatus{}, fmt.Errorf("build: --require-cache but engine has no build_cache configured")
+			return st, fmt.Errorf("build: --require-cache but engine has no build_cache configured")
 		}
-		return CacheStatus{}, nil
+		return st, nil
 	}
 	st, err := LocateCache(inputRoot, bc)
 	if err != nil {
 		return CacheStatus{}, err
 	}
+	st.Dataset = bc.KaggleDataset
 	if !st.Found {
+		st.MissReason = CacheMissMissing
 		if require {
-			return st, fmt.Errorf("build: --require-cache but build cache archive not found (tried %s)", strings.Join(st.Candidates, ", "))
+			return st, fmt.Errorf("build: --require-cache but build cache archive not found for dataset %s (checked %s); attach the dataset or pass --patch-path / --allow-unpatched for a cold compile",
+				bc.KaggleDataset, strings.Join(st.Candidates, ", "))
 		}
 		return st, nil
 	}
@@ -123,17 +139,20 @@ func VerifyCache(inputRoot string, bc *config.BuildCacheConfig, require bool) (C
 	expected := strings.ToLower(strings.TrimSpace(bc.ArchiveSHA256))
 	switch {
 	case expected == "":
+		st.MissReason = CacheMissUnsetSHA256
 		if require {
-			return st, fmt.Errorf("build: --require-cache but build_cache.archive_sha256 is unset (cannot verify %s)", st.Path)
+			return st, fmt.Errorf("build: --require-cache but build_cache.archive_sha256 is unset for dataset %s (cannot verify %s)", bc.KaggleDataset, st.Path)
 		}
 		return st, nil
 	case !strings.EqualFold(actual, expected):
+		st.MissReason = CacheMissSHAMismatch
 		if require {
-			return st, fmt.Errorf("build: --require-cache but cache SHA-256 mismatch for %s: got %s want %s", st.Path, actual, expected)
+			return st, fmt.Errorf("build: --require-cache but cache SHA-256 mismatch for dataset %s (%s): got %s want %s", bc.KaggleDataset, st.Path, actual, expected)
 		}
 		return st, nil
 	default:
 		st.Verified = true
+		st.MissReason = CacheMissNone
 		return st, nil
 	}
 }

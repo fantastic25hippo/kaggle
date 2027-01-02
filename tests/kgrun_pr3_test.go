@@ -211,10 +211,10 @@ func TestKgrunPR3UpIdempotentNoopAndHotSwap(t *testing.T) {
 			stageCalls++
 			mu.Unlock()
 			return `{"state":"READY","plan_sha256":"staged-beta","hardware_id":"hw-test","engine_id":"eng-test","model_id":"model-beta","stderr_sink":"file","pid":2345,"pgid":2345}` + "\n" + marker + "0\n", "", 0
-		case strings.Contains(script, "check_and_kill"):
-			return "STOP_EC:0:0\n" + marker + "0\n", "", 0
-		case strings.Contains(script, "nvidia-smi --query-gpu=memory.used"):
-			return "128\n128\n" + marker + "0\n", "", 0
+		case strings.Contains(script, "__KGRUN_STOP_"):
+			si := strings.Index(script, "__KGRUN_STOP_")
+			pfx := script[si : si+strings.Index(script[si:], "VRAM_BEGIN")]
+			return "STOP_EC:0:0\n" + pfx + "VRAM_BEGIN\n128\n128\n" + pfx + "VRAM_END\n" + marker + "0\n", "", 0
 		case strings.Contains(script, "nvidia-smi"):
 			return "0, Tesla T4, 580.178.04, 0000:00:04.0, 3, 16, Disabled, 70.00, 1590, 5001, 1590, 5001, 45, 0x0, Not Active, Not Active\n" + marker + "0\n", "", 0
 		default:

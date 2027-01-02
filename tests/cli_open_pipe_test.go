@@ -29,7 +29,7 @@ func TestCLIOperationalCommandsDoNotBlockOnOpenStdinPipe(t *testing.T) {
 		{"probe", []string{"probe"}, 1, false},
 		{"exec", []string{"exec", "--", "echo", "hi"}, 1, false},
 		{"stop", []string{"stop"}, 1, false},
-		{"status", []string{"status", "--pidfile", filepath.Join(tmp, "status.pid")}, 0, true},
+		{"status", []string{"status", "--pidfile", filepath.Join(tmp, "status.pid")}, 1, true}, // #50: unhealthy/missing-secret status exits 1
 		{"serve", []string{"serve", "--listen", "127.0.0.1:0"}, 1, false},
 		{"up", []string{"up", "--skip-bootstrap", "--listen", "127.0.0.1:0", "--pidfile", filepath.Join(tmp, "up.pid"), "--log", filepath.Join(tmp, "up.log")}, 1, false},
 		{"verify", []string{"verify", "--configs-dir", cfgDir}, 1, false},

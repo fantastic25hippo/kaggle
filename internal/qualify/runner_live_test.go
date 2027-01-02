@@ -161,15 +161,29 @@ func TestRunLiveRefreshesDmonAfterBench(t *testing.T) {
 			return marker + "0\n", "", 0
 		case strings.Contains(script, "nohup") && strings.Contains(script, "vram_peak.log"):
 			return marker + "0\n", "", 0
-		case strings.Contains(script, "/tmp/kgrun/state/boot.json"):
+		case strings.Contains(script, "__KGRUN_GPU_"):
+			mu.Lock()
+			dmonReads++
+			mu.Unlock()
+			gi := strings.Index(script, "__KGRUN_GPU_")
+			pfx := script[gi : gi+strings.Index(script[gi:], "SMI")]
+			out := pfx + "SMI\n" +
+				"0, Tesla T4, 580.178.04, 00000000:00:04.0, 3, 16, Disabled, 70.00, 1590, 5001, 1590, 5001, 45, 0x0, Not Active, Not Active\n" +
+				pfx + "CUDA\n" + `{"p2p_matrix":[[true,true],[true,true]],"rlimit_memlock_bytes":67108864}` + "\n" +
+				pfx + "DMON\n" + idleDmon + "\n" +
+				pfx + "END\n"
+			return out + marker + "0\n", "", 0
+		case strings.Contains(script, "__KGRUN_BOOTLOG_"):
 			mu.Lock()
 			bootReads++
 			n := bootReads
 			mu.Unlock()
+			bi := strings.Index(script, "__KGRUN_BOOTLOG_")
+			pfx := script[bi : bi+strings.Index(script[bi:], "BOOT_BEGIN")]
 			if n == 1 {
-				return marker + "0\n", "", 0
+				return pfx + "BOOT_BEGIN\n\n" + pfx + "BOOT_END\n" + pfx + "LOG_BEGIN\n\n" + pfx + "LOG_END\n" + marker + "0\n", "", 0
 			}
-			return `{"state":"READY","engine_source":"kaggle_input","model_source":"kaggle_input","stderr_sink":"file"}` + "\n" + marker + "0\n", "", 0
+			return pfx + "BOOT_BEGIN\n" + `{"state":"READY","engine_source":"kaggle_input","model_source":"kaggle_input","stderr_sink":"file"}` + "\n" + pfx + "BOOT_END\n" + pfx + "LOG_BEGIN\nengine log line\n" + pfx + "LOG_END\n" + marker + "0\n", "", 0
 		case strings.Contains(script, "/tmp/kgrun/state/dmon.log"):
 			mu.Lock()
 			dmonReads++
@@ -273,6 +287,26 @@ func TestFetchRemoteBootJSONRetriesTransientFailure(t *testing.T) {
 	}, "kern-test")
 	if err == nil || calls != 2 {
 		t.Fatalf("expected error after 2 failed boot reads, err=%v calls=%d", err, calls)
+	}
+}
+
+func TestFetchRemoteBootAndLogSingleCall(t *testing.T) {
+	calls := 0
+	exec := func(_ context.Context, _ string, script string, _ time.Duration) (string, error) {
+		calls++
+		bi := strings.Index(script, "__KGRUN_BOOTLOG_")
+		if bi < 0 || !strings.Contains(script, "/tmp/kgrun/state/boot.json") || !strings.Contains(script, "/tmp/kgrun/state/engine.stdout.log") {
+			t.Fatalf("expected batched boot+log script, got: %q", script)
+		}
+		pfx := script[bi : bi+strings.Index(script[bi:], "BOOT_BEGIN")]
+		return pfx + "BOOT_BEGIN\n" + `{"state":"READY"}` + "\n" + pfx + "BOOT_END\n" + pfx + "LOG_BEGIN\nstdout tail\n" + pfx + "LOG_END\n", nil
+	}
+	bootRaw, logTail, err := fetchRemoteBootAndLogWith(context.Background(), exec, "kern-test")
+	if err != nil {
+		t.Fatalf("fetchRemoteBootAndLogWith: %v", err)
+	}
+	if calls != 1 || bootRaw != `{"state":"READY"}` || strings.TrimSpace(logTail) != "stdout tail" {
+		t.Fatalf("calls=%d boot=%q log=%q", calls, bootRaw, logTail)
 	}
 }
 

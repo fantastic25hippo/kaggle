@@ -23,6 +23,7 @@ import (
 
 	"github.com/fantastic25hippo/kaggle/internal/collect"
 	"github.com/fantastic25hippo/kaggle/internal/config"
+	"github.com/fantastic25hippo/kaggle/internal/httpbody"
 	"github.com/fantastic25hippo/kaggle/internal/jws"
 	"github.com/fantastic25hippo/kaggle/internal/plan"
 	"github.com/fantastic25hippo/kaggle/internal/secreturl"
@@ -239,6 +240,7 @@ func runUp(args []string) int {
 		return die(1, "cannot locate executable")
 	}
 	flog, modelVal, kvVal := newLogger(lf), cmp.Or(*model, "default"), cmp.Or(*kvType, "f16")
+	prog := newProgressReporter(os.Stderr, sec, "kgrun up")
 	fail := func(ev, launcher, msg string, e error) int {
 		flog.Error(ev, "event", ev, "listen", *listen, "model", modelVal, "launcher", launcher, "duration_ms", time.Since(started).Milliseconds(), "err", sec.ScrubError(e))
 		return die(1, msg)
@@ -248,40 +250,49 @@ func runUp(args []string) int {
 	if !*skipBoot {
 		ctx, cancel := context.WithTimeout(context.Background(), *bootTO)
 		defer cancel()
-		tPhase := time.Now()
+		tPhase := prog.phaseStart("config_load")
 		bundle, err := config.Load(*configsDir, config.LoadOptions{})
 		resp.UpTimingsMS.ConfigLoadMS = time.Since(tPhase).Milliseconds()
 		if err != nil {
+			prog.phaseFail("config_load", tPhase, err)
 			return fail("up_config_failed", "", sec.ScrubError(err).Error(), err)
 		}
+		prog.phaseDone("config_load", tPhase, "")
 		eng, engOK := bundle.Engines[cmp.Or(*engine, bundle.Defaults.DefaultEngine)]
 		hc := sec.HTTPClient(nil, 30*time.Second)
 		jc := jws.New(sec, hc)
-		tPhase = time.Now()
+		tPhase = prog.phaseStart("ensure_kernel")
 		kid, err := jc.EnsureKernel(ctx)
 		resp.UpTimingsMS.EnsureKernelMS = time.Since(tPhase).Milliseconds()
 		if err != nil {
+			prog.phaseFail("ensure_kernel", tPhase, err)
 			return fail("up_bootstrap_failed", "", sec.ScrubError(err).Error(), err)
 		}
+		prog.phaseDone("ensure_kernel", tPhase, "")
 		if *collectGPU || (engOK && engineNeedsP2P(eng)) {
-			tPhase = time.Now()
+			tPhase = prog.phaseStart("collect_gpu")
 			gpuArt, gpuErr := collect.CollectGPU(ctx, jc, kid, collect.GPUCollectOptions{RunID: runID, Timeout: 30 * time.Second})
 			resp.UpTimingsMS.CollectGPUMS = time.Since(tPhase).Milliseconds()
 			if gpuErr == nil {
 				resp.GPU, resp.LiveP2P = gpuArt, gpuArt.LiveP2P()
+				prog.phaseDone("collect_gpu", tPhase, fmt.Sprintf("live_p2p=%t", resp.LiveP2P))
+			} else {
+				prog.phaseFail("collect_gpu", tPhase, gpuErr)
 			}
 		}
 		req := plan.Request{HardwareID: *hardware, EngineID: *engine, ModelID: *model, SuiteID: *suite, LiveP2P: resp.LiveP2P, CtxOverride: *ctxSize}
 		if *kvType != "" {
 			req.ParamOverrides = map[string]any{"kv_type": *kvType}
 		}
-		tPhase = time.Now()
+		tPhase = prog.phaseStart("plan_compile")
 		rp, err := plan.Compile(bundle, req)
 		resp.UpTimingsMS.PlanCompileMS = time.Since(tPhase).Milliseconds()
 		if err != nil {
+			prog.phaseFail("plan_compile", tPhase, err)
 			return fail("up_plan_failed", "", sec.ScrubError(err).Error(), err)
 		}
 		expectedModelID, modelAliases = deriveModelAliases(bundle, rp)
+		prog.phaseDone("plan_compile", tPhase, fmt.Sprintf("engine=%s model=%s", rp.EngineID, rp.ModelID))
 		resp.PlanSHA256, resp.HardwareID, resp.EngineID, resp.ModelID = rp.PlanSHA256, rp.HardwareID, rp.EngineID, rp.ModelID
 		if resp.GPU != nil {
 			resp.GPU.PlanSHA256 = rp.PlanSHA256
@@ -289,13 +300,18 @@ func runUp(args []string) int {
 		checkUpstreamHealth := func() bool {
 			if hreq, he := sec.NewRequest(ctx, http.MethodGet, "/proxy/8080/health", "", nil); he == nil {
 				if hresp, he := hc.Do(hreq); he == nil {
-					_ = hresp.Body.Close()
+					httpbody.DrainAndClose(hresp.Body)
 					return hresp.StatusCode == http.StatusOK
 				}
 			}
 			return false
 		}
-		bs, be := supervisor.StageAndStart(ctx, jc, kid, rp, bundle, supervisor.StageConfig{Force: *force || *reconf})
+		setPhase, stopHeartbeat := prog.startPhaseHeartbeat(ctx, "")
+		bs, be := supervisor.StageAndStart(ctx, jc, kid, rp, bundle, supervisor.StageConfig{
+			Force:   *force || *reconf,
+			OnPhase: setPhase,
+		})
+		stopHeartbeat()
 		if bs != nil && (*saveStderr || bs.State == "FAILED") {
 			if rawLog, le := supervisor.FetchEngineStderrSnippet(ctx, jc, kid, supervisor.DefaultRemoteDir, supervisor.MaxEngineStderrBytes); le == nil {
 				engineLog = sec.Scrub(rawLog)
@@ -320,7 +336,7 @@ func runUp(args []string) int {
 	} else {
 		resp.UpstreamReady = true
 	}
-	tProxy := time.Now()
+	tProxy := prog.phaseStart("local_proxy")
 	lockFile, le := openNoFollow(*pidPath+".lock", os.O_CREATE|os.O_RDWR, 0o600)
 	if le != nil {
 		return fail("up_lock_failed", "", fmt.Sprintf("cannot open lockfile: %v", le), le)
@@ -377,10 +393,12 @@ func runUp(args []string) int {
 				return fail("up_pidfile_failed", launcher, fmt.Sprintf("cannot write pidfile: %v", err), err)
 			}
 			resp.UpTimingsMS.LocalProxyMS, resp.LocalBound = time.Since(tProxy).Milliseconds(), true
+			prog.phaseDone("local_proxy", tProxy, fmt.Sprintf("listen=%s launcher=%s", *listen, launcher))
 			tV1 := time.Now()
 			resp.V1ModelsReady = checkV1ModelsReady(*listen, expectedModelID)
 			resp.UpTimingsMS.V1ModelsReadyMS = time.Since(tV1).Milliseconds()
 			resp.Ready, resp.UpTimingsMS.TotalMS = resp.LocalBound && resp.UpstreamReady && resp.V1ModelsReady, time.Since(started).Milliseconds()
+			prog.logf("phase=ready status=done ready=%t duration_ms=%d", resp.Ready, resp.UpTimingsMS.TotalMS)
 			timingsJSON, _ := json.Marshal(resp.UpTimingsMS)
 			flog.Info("up_ready", "event", "up_ready", "ready", resp.Ready, "listen", *listen, "model", cmp.Or(resp.ModelID, modelVal), "ctx", *ctxSize, "kv_type", kvVal, "plan_sha256", resp.PlanSHA256, "bootstrapped", resp.Bootstrapped, "noop", resp.Noop, "launcher", launcher, "v1_models_ready", resp.V1ModelsReady, "up_timings_ms", string(timingsJSON), "duration_ms", resp.UpTimingsMS.TotalMS)
 			if runsDir, rerr := resolveRunsDir(); rerr != nil {

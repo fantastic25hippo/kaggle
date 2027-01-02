@@ -26,32 +26,31 @@ func TestKgrunPR2StopStatusProbeAndModels(t *testing.T) {
 	mode := "valid_stop"
 	bootJSON := `{"state":"READY","plan_sha256":"abc123","pid":1111,"pgid":1111,"pid_starttime":"99","cmdline_match":"llama-server","dmon_pid":2222,"dmon_starttime":"100"}`
 	gpuJSON := `{"topology":{"p2p_0_to_1":true}}`
-	pollCount := 0
 
 	srv := newFakeJWSServer(t, func(code string) (string, string, time.Duration) {
 		script, marker := decodeExecShellScript(code)
 		switch {
+		case strings.Contains(script, "__KGRUN_STATUS_"):
+			si := strings.Index(script, "__KGRUN_STATUS_")
+			pfx := script[si : si+strings.Index(script[si:], "BOOT_BEGIN")]
+			out := pfx + "BOOT_BEGIN\n" + bootJSON + "\n" + pfx + "BOOT_END\n" +
+				pfx + "GPU_BEGIN\n" + gpuJSON + "\n" + pfx + "GPU_END\n"
+			return out + marker + "0\n", "", 0
+		case strings.Contains(script, "__KGRUN_STOP_"):
+			si := strings.Index(script, "__KGRUN_STOP_")
+			pfx := script[si : si+strings.Index(script[si:], "VRAM_BEGIN")]
+			stateMu.Lock()
+			m := mode
+			stateMu.Unlock()
+			ecLine := "STOP_EC:0:0\n"
+			if m == "mismatch" {
+				ecLine = "STOP_EC:3:3\n"
+			}
+			return ecLine + pfx + "VRAM_BEGIN\n128\n64\n" + pfx + "VRAM_END\n" + marker + "0\n", "", 0
 		case strings.Contains(script, "cat /tmp/kgrun/state/boot.json"):
 			return bootJSON + "\n" + marker + "0\n", "", 0
 		case strings.Contains(script, "cat /tmp/kgrun/state/gpu.json"):
 			return gpuJSON + "\n" + marker + "0\n", "", 0
-		case strings.Contains(script, "check_and_kill"):
-			stateMu.Lock()
-			m := mode
-			stateMu.Unlock()
-			if m == "mismatch" {
-				return "STOP_EC:3:3\n" + marker + "0\n", "", 0
-			}
-			return "STOP_EC:0:0\n" + marker + "0\n", "", 0
-		case strings.Contains(script, "nvidia-smi"):
-			stateMu.Lock()
-			pollCount++
-			m, pc := mode, pollCount
-			stateMu.Unlock()
-			if m == "valid_stop" && pc == 1 {
-				return "4096\n4096\n" + marker + "0\n", "", 0
-			}
-			return "128\n64\n" + marker + "0\n", "", 0
 		default:
 			return marker + "0\n", "", 0
 		}
@@ -88,10 +87,10 @@ func TestKgrunPR2StopStatusProbeAndModels(t *testing.T) {
 		t.Fatalf("probe 502 expected upstream_unavailable, got ec=%d out=%q", ec, out)
 	}
 
-	// status with local missing + remote boot/gpu
+	// status with local missing + remote boot/gpu exits 1 because local proxy is unhealthy
 	out, errOut, ec = runKgrunCmd(bin, urlFile, "", "status", "--pidfile", pidFile, "--json")
-	if ec != 0 || !strings.Contains(out, `"plan_sha256":"abc123"`) || !strings.Contains(out, `"p2p_0_to_1":true`) {
-		t.Fatalf("status failed ec=%d out=%q err=%q", ec, out, errOut)
+	if ec != 1 || !strings.Contains(out, `"plan_sha256":"abc123"`) || !strings.Contains(out, `"p2p_0_to_1":true`) || !strings.Contains(out, `"remote_kernels_count":1`) {
+		t.Fatalf("status expected ec=1 with remote boot/gpu, got ec=%d out=%q err=%q", ec, out, errOut)
 	}
 
 	// stop mismatch refusal (engine and dmon both mismatched)
@@ -103,13 +102,12 @@ func TestKgrunPR2StopStatusProbeAndModels(t *testing.T) {
 		t.Fatalf("stop mismatch expected refusal, got ec=%d out=%q", ec, out)
 	}
 
-	// stop valid with VRAM poll and --keep-proxy
+	// stop valid with VRAM poll, --keep-proxy, and full Jupyter REST teardown
 	stateMu.Lock()
 	mode = "valid_stop"
-	pollCount = 0
 	stateMu.Unlock()
 	out, errOut, ec = runKgrunCmd(bin, urlFile, "", "stop", "--keep-proxy", "--pidfile", pidFile, "--vram-timeout", "300ms")
-	if ec != 0 || !strings.Contains(out, `"stopped":true`) || !strings.Contains(out, `"kept_proxy":true`) || !strings.Contains(out, `"killed_engine":true`) || !strings.Contains(out, `"killed_dmon":true`) {
+	if ec != 0 || !strings.Contains(out, `"stopped":true`) || !strings.Contains(out, `"kept_proxy":true`) || !strings.Contains(out, `"killed_engine":true`) || !strings.Contains(out, `"killed_dmon":true`) || !strings.Contains(out, `"kernels_deleted":1`) || !strings.Contains(out, `"kernels_remaining":0`) || !strings.Contains(out, `"server_shutdown":true`) || !strings.Contains(out, `"kernel_kept":false`) {
 		t.Fatalf("stop valid failed ec=%d out=%q err=%q", ec, out, errOut)
 	}
 	assertNoLeak(t, "stop", out+errOut)

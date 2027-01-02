@@ -85,45 +85,48 @@ func TestVerifyCacheSHA(t *testing.T) {
 	}
 
 	st, err := build.VerifyCache(root, testBuildCache("a.tar.gz", abcSHA), true)
-	if err != nil || !st.Found || !st.Verified || st.SHA256 != abcSHA {
+	if err != nil || !st.Found || !st.Verified || st.SHA256 != abcSHA || st.MissReason != build.CacheMissNone || st.Dataset != "owner1/cache-slug" {
 		t.Fatalf("match: %+v err=%v", st, err)
 	}
 
 	// Mismatch.
 	st, err = build.VerifyCache(root, testBuildCache("a.tar.gz", strings.Repeat("0", 64)), true)
-	if err == nil {
-		t.Fatal("mismatch with require=true: expected error")
+	if err == nil || st.MissReason != build.CacheMissSHAMismatch || !strings.Contains(err.Error(), "owner1/cache-slug") {
+		t.Fatalf("mismatch with require=true: st=%+v err=%v", st, err)
 	}
 	st, err = build.VerifyCache(root, testBuildCache("a.tar.gz", strings.Repeat("0", 64)), false)
-	if err != nil || !st.Found || st.Verified || st.SHA256 != abcSHA {
+	if err != nil || !st.Found || st.Verified || st.SHA256 != abcSHA || st.MissReason != build.CacheMissSHAMismatch {
 		t.Fatalf("mismatch fallback: %+v err=%v", st, err)
 	}
 
 	// Empty expected SHA.
-	if _, err = build.VerifyCache(root, testBuildCache("a.tar.gz", ""), true); err == nil {
-		t.Fatal("empty SHA with require=true: expected error")
+	st, err = build.VerifyCache(root, testBuildCache("a.tar.gz", ""), true)
+	if err == nil || st.MissReason != build.CacheMissUnsetSHA256 || !strings.Contains(err.Error(), "owner1/cache-slug") {
+		t.Fatalf("empty SHA with require=true: st=%+v err=%v", st, err)
 	}
 	st, err = build.VerifyCache(root, testBuildCache("a.tar.gz", ""), false)
-	if err != nil || !st.Found || st.Verified || st.SHA256 != abcSHA {
+	if err != nil || !st.Found || st.Verified || st.SHA256 != abcSHA || st.MissReason != build.CacheMissUnsetSHA256 {
 		t.Fatalf("empty SHA fallback: %+v err=%v", st, err)
 	}
 }
 
 func TestVerifyCacheMissingAndNil(t *testing.T) {
 	root := t.TempDir()
-	if _, err := build.VerifyCache(root, testBuildCache("a.tar.gz", strings.Repeat("0", 64)), true); err == nil {
-		t.Fatal("missing with require=true: expected error")
+	st, err := build.VerifyCache(root, testBuildCache("a.tar.gz", strings.Repeat("0", 64)), true)
+	if err == nil || st.MissReason != build.CacheMissMissing || !strings.Contains(err.Error(), "owner1/cache-slug") {
+		t.Fatalf("missing with require=true: st=%+v err=%v", st, err)
 	}
-	st, err := build.VerifyCache(root, testBuildCache("a.tar.gz", strings.Repeat("0", 64)), false)
-	if err != nil || st.Found {
+	st, err = build.VerifyCache(root, testBuildCache("a.tar.gz", strings.Repeat("0", 64)), false)
+	if err != nil || st.Found || st.MissReason != build.CacheMissMissing || st.Dataset != "owner1/cache-slug" {
 		t.Fatalf("missing fallback: %+v err=%v", st, err)
 	}
 
-	if _, err := build.VerifyCache(root, nil, true); err == nil {
-		t.Fatal("nil build_cache with require=true: expected error")
+	st, err = build.VerifyCache(root, nil, true)
+	if err == nil || st.MissReason != build.CacheMissNotConfigured {
+		t.Fatalf("nil build_cache with require=true: st=%+v err=%v", st, err)
 	}
 	st, err = build.VerifyCache(root, nil, false)
-	if err != nil || st.Found {
+	if err != nil || st.Found || st.MissReason != build.CacheMissNotConfigured {
 		t.Fatalf("nil fallback: %+v err=%v", st, err)
 	}
 }

@@ -9,8 +9,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/fantastic25hippo/kaggle/internal/shellquote"
 )
 
 // Detached execution (PR-2): the remote command runs under setsid behind a
@@ -27,16 +25,16 @@ import (
 // /proc/<pid>/stat before any PGID kill, so a reused PID is never killed.
 
 const (
-	defaultDetachedPollInterval = time.Second
-	defaultDetachedChunkBytes   = 256 << 10
-	defaultDetachedPollTimeout  = 30 * time.Second
-	defaultDetachedCleanup      = 5 * time.Second
-	defaultDetachedTermGrace    = time.Second
-	defaultDetachedMaxOutput    = 64 << 20
+	defaultDetachedPollInterval      = time.Second
+	defaultDetachedHeartbeatInterval = 15 * time.Second
+	defaultDetachedChunkBytes        = 256 << 10
+	defaultDetachedPollTimeout       = 30 * time.Second
+	defaultDetachedCleanup           = 5 * time.Second
+	defaultDetachedTermGrace         = time.Second
+	defaultDetachedMaxOutput         = 64 << 20
 
 	detachedRCMarker   = "KGRUN_RC:"
 	detachedSizeMarker = "KGRUN_SIZE:"
-	detachedAlive      = "KGRUN_ALIVE"
 )
 
 var errDetachedNoVerifiedKill = errors.New("refusing PGID kill: pid_starttime unverified")
@@ -67,6 +65,14 @@ type DetachedOptions struct {
 	TermGrace time.Duration
 	// MaxOutputBytes caps accumulated drained output (default 64MiB).
 	MaxOutputBytes int64
+	// HeartbeatInterval controls how often OnHeartbeat fires while no new
+	// log bytes arrive (default 15s).
+	HeartbeatInterval time.Duration
+	// OnChunk, if non-nil, receives each scrubbed log chunk as polls drain it.
+	OnChunk func(chunk string)
+	// OnHeartbeat, if non-nil, fires during silent poll intervals with
+	// elapsed job time and total drained bytes.
+	OnHeartbeat func(elapsed time.Duration, bytes int64)
 	// Exec overrides the per-call shell exec (default Client.ExecShell).
 	Exec ShellExecFunc
 }
@@ -128,6 +134,9 @@ func normalizeDetachedOptions(opts DetachedOptions) (DetachedOptions, error) {
 	}
 	if opts.MaxOutputBytes <= 0 {
 		opts.MaxOutputBytes = defaultDetachedMaxOutput
+	}
+	if opts.HeartbeatInterval <= 0 {
+		opts.HeartbeatInterval = defaultDetachedHeartbeatInterval
 	}
 	return opts, nil
 }
@@ -203,20 +212,16 @@ func (c *Client) RunDetached(ctx context.Context, kernelID, script string, opts 
 		return r.Stdout, nil
 	}
 
-	// Launch: fresh per-call WS dial via ExecShell.
+	// Launch: fresh per-call WS dial via ExecShell, emitting pid and starttime atomically.
 	launchOut, err := run(ctx, detachedLaunchScript(job, script, opts.RemoteTimeout), opts.PollTimeout)
 	if err != nil {
 		return nil, err
 	}
-	pid, ok := parseLaunchedPID(launchOut)
+	pid, start, haveStart, ok := parseLaunchOutput(launchOut)
 	if !ok {
 		return nil, errors.New("detached launch did not report a pid")
 	}
-	job.pid = pid
-	// Best-effort expected starttime; unknown starttime later refuses kills.
-	if start, perr := c.fetchProcStat(ctx, run, pid, opts.PollTimeout); perr == nil {
-		job.expectedStart, job.haveStart = start, true
-	}
+	job.pid, job.expectedStart, job.haveStart = pid, start, haveStart
 
 	fail := func(cause error) (*DetachedResult, error) {
 		res.Output = c.Base.Scrub(output.String())
@@ -230,6 +235,8 @@ func (c *Client) RunDetached(ctx context.Context, kernelID, script string, opts 
 	}
 
 	var offset int64
+	started := time.Now()
+	lastActivity := started
 	for {
 		if ctx.Err() != nil {
 			return fail(ctx.Err())
@@ -261,6 +268,10 @@ func (c *Client) RunDetached(ctx context.Context, kernelID, script string, opts 
 			}
 			output.Write(chunk)
 			offset += int64(len(chunk))
+			lastActivity = time.Now()
+			if opts.OnChunk != nil {
+				opts.OnChunk(c.Base.Scrub(string(chunk)))
+			}
 		}
 		if rcFound {
 			res.ExitCode = rc
@@ -269,47 +280,16 @@ func (c *Client) RunDetached(ctx context.Context, kernelID, script string, opts 
 			res.Bytes = int64(output.Len())
 			return res, nil
 		}
+		if opts.OnHeartbeat != nil && time.Since(lastActivity) >= opts.HeartbeatInterval {
+			opts.OnHeartbeat(time.Since(started), offset)
+			lastActivity = time.Now()
+		}
 		select {
 		case <-ctx.Done():
 			return fail(ctx.Err())
 		case <-time.After(opts.PollInterval):
 		}
 	}
-}
-
-func detachedLaunchScript(job *detachedJob, script string, remoteTimeout time.Duration) string {
-	encoded := base64.StdEncoding.EncodeToString([]byte(script))
-	dir := shellquote.Quote(job.dir)
-	return fmt.Sprintf(`mkdir -p %[1]s
-printf %%s '%[2]s' | base64 -d > %[1]s/job.sh
-rm -f %[1]s/job.log %[1]s/job.rc %[1]s/job.rc.tmp %[1]s/job.pid
-setsid bash -c 'timeout --foreground --kill-after=10s %[3]s bash "$1/job.sh" >> "$1/job.log" 2>&1; echo $? > "$1/job.rc.tmp"; mv "$1/job.rc.tmp" "$1/job.rc"' _ %[1]s >/dev/null 2>&1 &
-pid=$!
-echo $pid > %[1]s/job.pid
-echo $pid
-`, dir, encoded, remoteTimeoutString(remoteTimeout))
-}
-
-func detachedPollScript(dir string) string {
-	q := shellquote.Quote(dir)
-	return fmt.Sprintf(`if [ -f %[1]s/job.rc ]; then printf 'KGRUN_RC:%%s\n' "$(cat %[1]s/job.rc)"; fi
-if [ -f %[1]s/job.log ]; then printf 'KGRUN_SIZE:%%s\n' "$(wc -c < %[1]s/job.log | tr -d ' ')"; else printf 'KGRUN_SIZE:0\n'; fi
-`, q)
-}
-
-func detachedChunkScript(dir string, offset int64, chunkBytes int) string {
-	return fmt.Sprintf("tail -c +%d %s/job.log | head -c %d | base64 -w 0 | tr '+/' '-_'",
-		offset+1, shellquote.Quote(dir), chunkBytes)
-}
-
-func parseLaunchedPID(out string) (int, bool) {
-	lines := strings.Split(out, "\n")
-	for i := len(lines) - 1; i >= 0; i-- {
-		if n, err := strconv.Atoi(strings.TrimSpace(lines[i])); err == nil && n > 0 {
-			return n, true
-		}
-	}
-	return 0, false
 }
 
 func parsePollOutput(out string) (rc int, rcFound bool, size int64, err error) {
@@ -354,96 +334,18 @@ func fetchDetachedChunk(ctx context.Context, run func(context.Context, string, t
 	return decoded, nil
 }
 
-// parseProcStat extracts pgrp (field 5) and starttime (field 22) from a
-// /proc/<pid>/stat line, tolerating spaces/parens inside the comm field.
-func parseProcStat(stat string) (pgrp int, startTime uint64, err error) {
-	idx := strings.LastIndex(stat, ")")
-	if idx < 0 {
-		return 0, 0, errors.New("bad /proc stat: no comm terminator")
-	}
-	fields := strings.Fields(stat[idx+1:])
-	// fields[0]=state(3) fields[1]=ppid(4) fields[2]=pgrp(5) fields[19]=starttime(22)
-	if len(fields) < 20 {
-		return 0, 0, fmt.Errorf("bad /proc stat: %d fields after comm", len(fields))
-	}
-	pgrp, err = strconv.Atoi(fields[2])
-	if err != nil {
-		return 0, 0, fmt.Errorf("bad /proc stat pgrp: %w", err)
-	}
-	startTime, err = strconv.ParseUint(fields[19], 10, 64)
-	if err != nil {
-		return 0, 0, fmt.Errorf("bad /proc stat starttime: %w", err)
-	}
-	return pgrp, startTime, nil
-}
-
-func (c *Client) fetchProcStat(ctx context.Context, run func(context.Context, string, time.Duration) (string, error), pid int, timeout time.Duration) (uint64, error) {
-	out, err := run(ctx, fmt.Sprintf("cat /proc/%d/stat", pid), timeout)
-	if err != nil {
-		return 0, err
-	}
-	_, start, err := parseProcStat(out)
-	return start, err
-}
-
-// killDetachedJob runs the bounded WithoutCancel cleanup: re-read pid and
-// /proc/<pid>/stat, verify pid_starttime still matches the launch-time
-// value and pgrp == pid (setsid leader), then TERM the PGID, wait TermGrace,
-// re-verify, and KILL the PGID if the process is still alive.
+// killDetachedJob runs the bounded WithoutCancel cleanup in one remote shell
+// script: verify job.pid and /proc/<pid>/stat (pgrp == pid, starttime match),
+// TERM the PGID, wait TermGrace, re-verify, and KILL the PGID if still alive.
 func (c *Client) killDetachedJob(ctx context.Context, kernelID string, job *detachedJob, run func(context.Context, string, time.Duration) (string, error), opts DetachedOptions) error {
+	if job.pid <= 0 || !job.haveStart {
+		return errDetachedNoVerifiedKill
+	}
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), job.cleanupTimeout)
 	defer cancel()
-	verify := func() (int, uint64, error) {
-		out, err := run(cleanupCtx, fmt.Sprintf("cat %s/job.pid", shellquote.Quote(job.dir)), time.Second)
-		if err != nil {
-			return 0, 0, err
-		}
-		pid, ok := parseLaunchedPID(out)
-		if !ok || pid != job.pid {
-			return 0, 0, fmt.Errorf("pidfile pid does not match launched pid %d", job.pid)
-		}
-		statOut, err := run(cleanupCtx, fmt.Sprintf("cat /proc/%d/stat", pid), time.Second)
-		if err != nil {
-			return 0, 0, err
-		}
-		pgrp, start, err := parseProcStat(statOut)
-		if err != nil {
-			return 0, 0, err
-		}
-		if !job.haveStart || start != job.expectedStart {
-			return 0, 0, errDetachedNoVerifiedKill
-		}
-		if pgrp != pid {
-			return 0, 0, fmt.Errorf("%w: pgrp %d != pid %d", errDetachedNoVerifiedKill, pgrp, pid)
-		}
-		return pgrp, start, nil
-	}
-	pgrp, _, err := verify()
+	out, err := run(cleanupCtx, detachedKillScript(job.dir, job.pid, job.expectedStart, job.termGrace), job.cleanupTimeout)
 	if err != nil {
-		return err
+		return fmt.Errorf("detached teardown failed (refusing blind KILL): %w", err)
 	}
-	if _, err := run(cleanupCtx, fmt.Sprintf("kill -TERM -%d", pgrp), time.Second); err != nil {
-		return err
-	}
-	deadline := time.Now().Add(job.termGrace)
-	for time.Now().Before(deadline) {
-		out, err := run(cleanupCtx, fmt.Sprintf("test -e /proc/%d/stat && echo %s", job.pid, detachedAlive), time.Second)
-		if err != nil {
-			// Transport error: liveness is unknown. Fail closed with a
-			// wrapped error (surfaced by RunDetached) and send no KILL.
-			return fmt.Errorf("alive probe after TERM failed (refusing blind KILL): %w", err)
-		}
-		if !strings.Contains(out, detachedAlive) {
-			return nil // probe succeeded and the process is gone
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	if cleanupCtx.Err() != nil {
-		return cleanupCtx.Err()
-	}
-	if _, _, err := verify(); err != nil {
-		return err // died or reused during grace: do not KILL
-	}
-	_, err = run(cleanupCtx, fmt.Sprintf("kill -KILL -%d", pgrp), time.Second)
-	return err
+	return parseDetachedKillOutput(out)
 }

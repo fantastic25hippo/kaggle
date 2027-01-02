@@ -157,27 +157,39 @@ func StageVMBin(ctx context.Context, exec ShellExecutor, kernelID, localPath str
 	}
 	remotePath := RemoteVMBinPath(opts.RemoteDir, sha)
 	binDir := path.Dir(remotePath)
-	if _, err := execShellOK(ctx, exec, kernelID, "mkdir -p "+shellquote.Quote(binDir), opts.Timeout, "mkdir vm bin dir"); err != nil {
+	// Combined mkdir + cached-stage check: 1 dial on cache hit.
+	check := fmt.Sprintf("mkdir -p %s && if [ -x %s ] && [ \"$(sha256sum %s | cut -d' ' -f1)\" = %s ]; then printf '%%s\\n' %s; fi",
+		shellquote.Quote(binDir), shellquote.Quote(remotePath), shellquote.Quote(remotePath), shellquote.Quote(sha), vmCachedMarker)
+	res, err := execShellOK(ctx, exec, kernelID, check, opts.Timeout, "mkdir and check cached kgrun-vm")
+	if err != nil {
 		return "", err
 	}
-	// Cached-stage check: executable + remote SHA match -> skip upload.
-	check := fmt.Sprintf("if [ -x %s ] && [ \"$(sha256sum %s | cut -d' ' -f1)\" = %s ]; then printf '%%s\\n' %s; fi",
-		shellquote.Quote(remotePath), shellquote.Quote(remotePath), shellquote.Quote(sha), vmCachedMarker)
-	if res, err := execShellOK(ctx, exec, kernelID, check, opts.Timeout, "check cached kgrun-vm"); err == nil && strings.Contains(res.Stdout, vmCachedMarker) {
+	if strings.Contains(res.Stdout, vmCachedMarker) {
 		return remotePath, nil
 	}
+	restVerified := false
 	if opts.ProbeUpload != nil {
 		if err := opts.ProbeUpload(ctx, exec, kernelID, localPath, remotePath, sha, opts.ChunkBytes); err != nil {
 			return "", fmt.Errorf("stage kgrun-vm (probe upload): %w", err)
 		}
-	} else if putter, ok := exec.(contentsPutter); ok && uploadVMBinREST(ctx, exec, kernelID, putter, localPath, remotePath, opts) == nil {
-		// REST PUT succeeded; SHA verification below still applies.
+	} else if putter, ok := exec.(contentsPutter); ok {
+		if gotSHA, rerr := uploadVMBinREST(ctx, exec, kernelID, putter, localPath, remotePath, opts); rerr == nil {
+			if got := strings.ToLower(strings.TrimSpace(gotSHA)); got != sha {
+				return "", fmt.Errorf("stage kgrun-vm: remote sha256 mismatch: got %s want %s", got, sha)
+			}
+			restVerified = true
+		} else if cerr := uploadVMBinChunked(ctx, exec, kernelID, localPath, remotePath, opts); cerr != nil {
+			return "", cerr
+		}
 	} else if err := uploadVMBinChunked(ctx, exec, kernelID, localPath, remotePath, opts); err != nil {
 		return "", err
 	}
-	// Remote verify (both upload paths): executable + SHA match.
+	if restVerified {
+		return remotePath, nil
+	}
+	// Remote verify (probe & chunked fallback paths): executable + SHA match.
 	verify := fmt.Sprintf("test -x %s && sha256sum %s | cut -d' ' -f1", shellquote.Quote(remotePath), shellquote.Quote(remotePath))
-	res, err := execShellOK(ctx, exec, kernelID, verify, opts.Timeout, "verify staged kgrun-vm")
+	res, err = execShellOK(ctx, exec, kernelID, verify, opts.Timeout, "verify staged kgrun-vm")
 	if err != nil {
 		return "", err
 	}
@@ -223,35 +235,34 @@ func uploadVMBinChunked(ctx context.Context, exec ShellExecutor, kernelID, local
 }
 
 // uploadVMBinREST uploads the gzipped binary with a single Jupyter
-// REST PUT /api/contents request, then finalizes it (gunzip + atomic
-// mv + chmod) with one ExecShell call. The contents root is the kernel
-// working directory (live-verified on T4x2), discovered via `pwd`.
-// Any failure returns an error and the caller falls back to chunked.
-func uploadVMBinREST(ctx context.Context, exec ShellExecutor, kernelID string, putter contentsPutter, localPath, remotePath string, opts VMBinStageOptions) error {
+// REST PUT /api/contents request, then finalizes and SHA-verifies it
+// (gunzip + atomic mv + chmod + rm + sha256sum) with one ExecShell call
+// referencing "$PWD" directly (the contents root is the kernel working
+// directory, live-verified on T4x2). Any failure returns an error and
+// the caller falls back to chunked.
+func uploadVMBinREST(ctx context.Context, exec ShellExecutor, kernelID string, putter contentsPutter, localPath, remotePath string, opts VMBinStageOptions) (string, error) {
 	data, err := os.ReadFile(localPath)
 	if err != nil {
-		return err
+		return "", err
 	}
 	var gz bytes.Buffer
 	gw := gzip.NewWriter(&gz)
 	if _, err := gw.Write(data); err != nil {
-		return err
+		return "", err
 	}
 	if err := gw.Close(); err != nil {
-		return err
+		return "", err
 	}
 	name := path.Base(remotePath) + ".gz"
 	if err := putter.PutContents(ctx, name, gz.Bytes()); err != nil {
-		return err
+		return "", err
 	}
-	res, err := execShellOK(ctx, exec, kernelID, "pwd", opts.Timeout, "contents root pwd")
-	if err != nil {
-		return err
-	}
-	gzPath := path.Join(strings.TrimSpace(res.Stdout), name)
 	tmpPath := remotePath + ".tmp"
-	finalize := fmt.Sprintf("gunzip -c %s > %s && mv %s %s && chmod +x %s && rm -f %s",
-		shellquote.Quote(gzPath), shellquote.Quote(tmpPath), shellquote.Quote(tmpPath), shellquote.Quote(remotePath), shellquote.Quote(remotePath), shellquote.Quote(gzPath))
-	_, err = execShellOK(ctx, exec, kernelID, finalize, opts.Timeout, "finalize vm bin (REST)")
-	return err
+	finalize := fmt.Sprintf("gz=\"$PWD\"/%s && gunzip -c \"$gz\" > %s && mv %s %s && chmod +x %s && rm -f \"$gz\" && test -x %s && sha256sum %s | cut -d' ' -f1",
+		shellquote.Quote(name), shellquote.Quote(tmpPath), shellquote.Quote(tmpPath), shellquote.Quote(remotePath), shellquote.Quote(remotePath), shellquote.Quote(remotePath), shellquote.Quote(remotePath))
+	res, err := execShellOK(ctx, exec, kernelID, finalize, opts.Timeout, "finalize and verify vm bin (REST)")
+	if err != nil {
+		return "", err
+	}
+	return res.Stdout, nil
 }

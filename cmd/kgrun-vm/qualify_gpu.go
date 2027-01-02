@@ -1,7 +1,10 @@
 package main
 
 import (
+	"bufio"
 	"context"
+	"io"
+	"os"
 	"os/exec"
 	"sort"
 	"strconv"
@@ -10,30 +13,82 @@ import (
 	"time"
 )
 
-// gpuMonitor ports verify_e2e.py's GpuMonitor: a 50ms polling loop
-// over `nvidia-smi --query-gpu=index,memory.used,memory.total`
-// tracking per-GPU peak MiB and sample count. The query function is
-// injectable for unit tests.
+// gpuMonitor tracks per-GPU peak MiB and sweep sample count. When no
+// custom queryFn is injected, start() streams from a single persistent
+// `nvidia-smi ... -lms 50` child process instead of spawning a new
+// subprocess every 50 ms. queryFn and streamStart are injectable for
+// unit tests.
 type gpuRow struct {
 	UsedMiB  float64 `json:"used_mib"`
 	TotalMiB float64 `json:"total_mib"`
 }
 
+var gpuMonitorSMIArgs = []string{
+	"nvidia-smi",
+	"--query-gpu=index,memory.used,memory.total",
+	"--format=csv,noheader,nounits",
+	"-lms", "50",
+}
+
+type gpuStream struct {
+	stdout    io.ReadCloser
+	interrupt func() error
+	kill      func() error
+	wait      func() error
+}
+
+type gpuStreamStarter func() (*gpuStream, error)
+
+func defaultGPUStreamStarter() (*gpuStream, error) {
+	cmd := exec.Command(gpuMonitorSMIArgs[0], gpuMonitorSMIArgs[1:]...)
+	pr, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	return &gpuStream{
+		stdout:    pr,
+		interrupt: func() error { return cmd.Process.Signal(os.Interrupt) },
+		kill:      func() error { return cmd.Process.Kill() },
+		wait:      cmd.Wait,
+	}, nil
+}
+
 type gpuMonitor struct {
-	available bool
-	queryFn   func() map[int]gpuRow
+	available   bool
+	queryFn     func() map[int]gpuRow
+	streamStart gpuStreamStarter
+	stopTimeout time.Duration
 
 	mu      sync.Mutex
 	peakMiB map[int]float64
 	samples int
 	stopCh  chan struct{}
 	doneCh  chan struct{}
+	stream  *gpuStream
 }
 
 type gpuMonitorResult struct {
 	Available bool               `json:"available"`
 	PeakMiB   map[string]float64 `json:"peak_mib"`
 	Samples   int                `json:"samples"`
+}
+
+// parseSMILine parses one 3-column CSV row ("index, memory.used, memory.total").
+func parseSMILine(line string) (int, gpuRow, bool) {
+	parts := strings.Split(line, ",")
+	if len(parts) < 3 {
+		return 0, gpuRow{}, false
+	}
+	idx, e1 := strconv.Atoi(strings.TrimSpace(parts[0]))
+	used, e2 := strconv.ParseFloat(strings.TrimSpace(parts[1]), 64)
+	total, e3 := strconv.ParseFloat(strings.TrimSpace(parts[2]), 64)
+	if e1 != nil || e2 != nil || e3 != nil {
+		return 0, gpuRow{}, false
+	}
+	return idx, gpuRow{UsedMiB: used, TotalMiB: total}, true
 }
 
 // smiQueryOnce runs one nvidia-smi query (10s timeout, like run_cmd).
@@ -48,17 +103,9 @@ func smiQueryOnce() map[int]gpuRow {
 	}
 	res := map[int]gpuRow{}
 	for _, line := range strings.Split(string(out), "\n") {
-		parts := strings.Split(line, ",")
-		if len(parts) < 3 {
-			continue
+		if idx, row, ok := parseSMILine(line); ok {
+			res[idx] = row
 		}
-		idx, e1 := strconv.Atoi(strings.TrimSpace(parts[0]))
-		used, e2 := strconv.ParseFloat(strings.TrimSpace(parts[1]), 64)
-		total, e3 := strconv.ParseFloat(strings.TrimSpace(parts[2]), 64)
-		if e1 != nil || e2 != nil || e3 != nil {
-			continue
-		}
-		res[idx] = gpuRow{UsedMiB: used, TotalMiB: total}
 	}
 	return res
 }
@@ -67,11 +114,17 @@ func newGPUMonitor(queryFn func() map[int]gpuRow) *gpuMonitor {
 	// Availability mirrors shutil.which("nvidia-smi") for the real
 	// query; an injected query implies availability.
 	available := true
+	var streamStart gpuStreamStarter
 	if queryFn == nil {
-		queryFn = smiQueryOnce
 		available = smiAvailable()
+		streamStart = defaultGPUStreamStarter
 	}
-	return &gpuMonitor{available: available, queryFn: queryFn, peakMiB: map[int]float64{}}
+	return &gpuMonitor{
+		available:   available,
+		queryFn:     queryFn,
+		streamStart: streamStart,
+		peakMiB:     map[int]float64{},
+	}
 }
 
 func smiAvailable() bool {
@@ -82,6 +135,9 @@ func smiAvailable() bool {
 func (m *gpuMonitor) query() map[int]gpuRow {
 	if !m.available {
 		return nil
+	}
+	if m.queryFn == nil {
+		return smiQueryOnce()
 	}
 	return m.queryFn()
 }
@@ -101,13 +157,54 @@ func (m *gpuMonitor) sampleOnce() {
 	}
 }
 
+func (m *gpuMonitor) readStream(stream *gpuStream, doneCh chan struct{}) {
+	defer close(doneCh)
+	scanner := bufio.NewScanner(stream.stdout)
+	seen := map[int]bool{}
+	for scanner.Scan() {
+		idx, row, ok := parseSMILine(scanner.Text())
+		if !ok {
+			continue
+		}
+		m.mu.Lock()
+		if len(seen) == 0 || seen[idx] {
+			m.samples++
+			clear(seen)
+		}
+		seen[idx] = true
+		if row.UsedMiB > m.peakMiB[idx] {
+			m.peakMiB[idx] = row.UsedMiB
+		}
+		m.mu.Unlock()
+	}
+	if stream.wait != nil {
+		_ = stream.wait()
+	} else {
+		_ = stream.stdout.Close()
+	}
+}
+
 func (m *gpuMonitor) start() {
-	if !m.available {
+	if !m.available || m.stopCh != nil {
 		return
 	}
 	m.stopCh = make(chan struct{})
 	m.doneCh = make(chan struct{})
 	stopCh, doneCh := m.stopCh, m.doneCh
+	if m.queryFn == nil {
+		starter := m.streamStart
+		if starter == nil {
+			starter = defaultGPUStreamStarter
+		}
+		stream, err := starter()
+		if err != nil || stream == nil || stream.stdout == nil {
+			close(doneCh)
+			return
+		}
+		m.stream = stream
+		go m.readStream(stream, doneCh)
+		return
+	}
 	go func() {
 		defer close(doneCh)
 		for {
@@ -126,12 +223,46 @@ func (m *gpuMonitor) stop() {
 		return
 	}
 	close(m.stopCh)
-	select {
-	case <-m.doneCh:
-	case <-time.After(2 * time.Second):
-	}
+	doneCh := m.doneCh
+	stream := m.stream
 	m.stopCh = nil
 	m.doneCh = nil
+	m.stream = nil
+
+	timeout := m.stopTimeout
+	if timeout <= 0 {
+		timeout = 2 * time.Second
+	}
+	if stream != nil {
+		select {
+		case <-doneCh:
+			return
+		default:
+		}
+		if stream.interrupt != nil {
+			_ = stream.interrupt()
+		}
+		select {
+		case <-doneCh:
+			return
+		case <-time.After(timeout):
+		}
+		if stream.kill != nil {
+			_ = stream.kill()
+		}
+		select {
+		case <-doneCh:
+		case <-time.After(timeout):
+			_ = stream.stdout.Close()
+			<-doneCh
+		}
+		return
+	}
+
+	select {
+	case <-doneCh:
+	case <-time.After(timeout):
+	}
 }
 
 func (m *gpuMonitor) snapshot() gpuMonitorResult {
