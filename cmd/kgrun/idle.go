@@ -63,6 +63,53 @@ func readIdleState(pidPath string) (idleState, bool) {
 	return st, true
 }
 
+type keepaliveState struct {
+	Mode           string `json:"keepalive_mode,omitempty"`
+	LastSuccess    string `json:"keepalive_last_success,omitempty"`
+	LastResult     string `json:"keepalive_last_result,omitempty"`
+	SessionExpired bool   `json:"keepalive_session_expired,omitempty"`
+	Recovery       string `json:"keepalive_recovery,omitempty"`
+}
+
+func keepaliveStatePath(pidPath string) string {
+	if strings.TrimSpace(pidPath) == "" {
+		return ""
+	}
+	return pidPath + ".keepalive.json"
+}
+
+func writeKeepaliveState(pidPath string, st keepaliveState) {
+	p := keepaliveStatePath(pidPath)
+	if p == "" {
+		return
+	}
+	raw, err := json.Marshal(st)
+	if err != nil {
+		return
+	}
+	_ = writeFileNoFollow(p, append(raw, '\n'), 0o600)
+}
+
+func readKeepaliveState(pidPath string) (keepaliveState, bool) {
+	p := keepaliveStatePath(pidPath)
+	if p == "" {
+		return keepaliveState{}, false
+	}
+	fi, err := os.Lstat(p)
+	if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return keepaliveState{}, false
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return keepaliveState{}, false
+	}
+	var st keepaliveState
+	if err := json.Unmarshal(raw, &st); err != nil {
+		return keepaliveState{}, false
+	}
+	return st, true
+}
+
 func resolveUpIdleTimeout(cliTimeout time.Duration, cliSet bool, defaultStr string) (time.Duration, error) {
 	if cliTimeout < 0 {
 		return 0, fmt.Errorf("invalid --idle-timeout: must be >= 0")

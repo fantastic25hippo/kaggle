@@ -173,3 +173,24 @@ func TestKgrunSecretURLRejectedBeforeHelp(t *testing.T) {
 		t.Fatalf("expected no help output when secret URL is rejected, got %q", out)
 	}
 }
+
+func TestKgrunServeKeepaliveModeHelpAndValidation(t *testing.T) {
+	code, out, errLog := runKgrunCaptured(t, []string{"kgrun", "serve", "--help"})
+	if code != 0 || errLog != "" {
+		t.Fatalf("kgrun serve --help code=%d err=%q", code, errLog)
+	}
+	for _, want := range []string{"-keepalive-mode", "ws", "rest"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("kgrun serve --help missing %q:\n%s", want, out)
+		}
+	}
+
+	for _, bad := range []string{"invalid", "", "websocket"} {
+		t.Run("invalid_"+bad, func(t *testing.T) {
+			code, _, _ := runKgrunCaptured(t, []string{"kgrun", "serve", "--keepalive-mode", bad})
+			if code != 2 {
+				t.Fatalf("kgrun serve --keepalive-mode=%q exited %d, want 2", bad, code)
+			}
+		})
+	}
+}

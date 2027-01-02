@@ -21,15 +21,20 @@ import (
 const statusHealthProbeTimeout = 3 * time.Second
 
 type localProxyStatus struct {
-	PID          int    `json:"pid,omitempty"`
-	PIDFile      string `json:"pidfile"`
-	Listen       string `json:"listen"`
-	Alive        bool   `json:"alive"`
-	Reachable    bool   `json:"reachable"`
-	HealthStatus int    `json:"health_status,omitempty"`
-	IdleTimeout  string `json:"idle_timeout,omitempty"`
-	LastActivity string `json:"last_activity,omitempty"`
-	Error        string `json:"error,omitempty"`
+	PID                     int    `json:"pid,omitempty"`
+	PIDFile                 string `json:"pidfile"`
+	Listen                  string `json:"listen"`
+	Alive                   bool   `json:"alive"`
+	Reachable               bool   `json:"reachable"`
+	HealthStatus            int    `json:"health_status,omitempty"`
+	IdleTimeout             string `json:"idle_timeout,omitempty"`
+	LastActivity            string `json:"last_activity,omitempty"`
+	KeepaliveMode           string `json:"keepalive_mode,omitempty"`
+	KeepaliveLastSuccess    string `json:"keepalive_last_success,omitempty"`
+	KeepaliveLastResult     string `json:"keepalive_last_result,omitempty"`
+	KeepaliveSessionExpired bool   `json:"keepalive_session_expired,omitempty"`
+	KeepaliveRecovery       string `json:"keepalive_recovery,omitempty"`
+	Error                   string `json:"error,omitempty"`
 }
 
 func (s localProxyStatus) healthy() bool {
@@ -55,6 +60,13 @@ func probeLocalProxy(ctx context.Context, pidPath, listen string, timeout time.D
 	if idleSt, ok := readIdleState(pidPath); ok {
 		st.IdleTimeout = idleSt.IdleTimeout
 		st.LastActivity = idleSt.LastActivity
+	}
+	if kaSt, ok := readKeepaliveState(pidPath); ok {
+		st.KeepaliveMode = kaSt.Mode
+		st.KeepaliveLastSuccess = kaSt.LastSuccess
+		st.KeepaliveLastResult = kaSt.LastResult
+		st.KeepaliveSessionExpired = kaSt.SessionExpired
+		st.KeepaliveRecovery = kaSt.Recovery
 	}
 	if b, err := os.ReadFile(pidPath); err == nil {
 		if pid, pe := strconv.Atoi(strings.TrimSpace(string(b))); pe == nil && isKgrunPID(pid) {
@@ -105,6 +117,9 @@ func executeStatus(parent context.Context, fullArgs []string, opts statusOptions
 	}
 	if rep.LocalProxy.Error != "" {
 		rep.LocalProxy.Error = secret.Scrub(rep.LocalProxy.Error)
+	}
+	if rep.LocalProxy.KeepaliveLastResult != "" {
+		rep.LocalProxy.KeepaliveLastResult = secret.Scrub(rep.LocalProxy.KeepaliveLastResult)
 	}
 	hc := secret.HTTPClient(nil, opts.timeout)
 	jc := jws.New(secret, hc)

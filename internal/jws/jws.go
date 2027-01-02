@@ -1,6 +1,7 @@
 package jws
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/base64"
@@ -127,6 +128,29 @@ func (c *Client) FindKernel(ctx context.Context) (string, error) {
 	return kernels[0].ID, nil
 }
 
+// FindKernelStatus returns the first active kernel ID along with the HTTP
+// status code from GET /api/kernels without creating a new kernel.
+// When no kernel is running (including an empty 200 OK body), it returns ("", status, nil).
+func (c *Client) FindKernelStatus(ctx context.Context) (string, int, error) {
+	body, status, err := c.apiCall(ctx, http.MethodGet, "/api/kernels", "")
+	if err != nil {
+		return "", status, err
+	}
+	if len(bytes.TrimSpace(body)) == 0 {
+		return "", status, nil
+	}
+	var raw []Kernel
+	if err := json.Unmarshal(body, &raw); err != nil {
+		return "", status, errors.New("invalid /api/kernels JSON")
+	}
+	for _, k := range raw {
+		if id := strings.TrimSpace(k.ID); id != "" {
+			return id, status, nil
+		}
+	}
+	return "", status, nil
+}
+
 // EnsureKernel returns the first active kernel ID, or starts a new python3 kernel.
 func (c *Client) EnsureKernel(ctx context.Context) (string, error) {
 	kid, err := c.FindKernel(ctx)
@@ -197,6 +221,17 @@ func (c *Client) ExecShell(ctx context.Context, kernelID, script string, timeout
 // ExecPython executes Python code over the Jupyter channels WebSocket,
 // demuxing iopub stream/error and shell execute_reply strictly by parent_header.msg_id and channel.
 func (c *Client) ExecPython(ctx context.Context, kernelID, code string, timeout time.Duration) (*ExecResult, error) {
+	return c.execPython(ctx, kernelID, code, timeout, true)
+}
+
+// ExecPythonNoInterrupt executes Python code over the Jupyter channels WebSocket
+// without sending POST /api/kernels/{id}/interrupt on timeout or cancellation.
+// Intended for non-disruptive probes such as keepalive heartbeats.
+func (c *Client) ExecPythonNoInterrupt(ctx context.Context, kernelID, code string, timeout time.Duration) (*ExecResult, error) {
+	return c.execPython(ctx, kernelID, code, timeout, false)
+}
+
+func (c *Client) execPython(ctx context.Context, kernelID, code string, timeout time.Duration, interruptOnTimeout bool) (*ExecResult, error) {
 	if c.Base == nil {
 		return nil, errors.New("nil SecretURL")
 	}
@@ -322,14 +357,16 @@ func (c *Client) ExecPython(ctx context.Context, kernelID, code string, timeout 
 		if res.ExitCode == 0 {
 			res.ExitCode = -1
 		}
-		intTO := interruptGrace
-		if dl, ok := callerCtx.Deadline(); ok {
-			intTO = min(intTO, time.Until(dl))
-		}
-		if intTO > 0 {
-			intCtx, intCancel := context.WithTimeout(context.WithoutCancel(ctx), intTO)
-			defer intCancel()
-			_ = c.InterruptKernel(intCtx, kernelID)
+		if interruptOnTimeout {
+			intTO := interruptGrace
+			if dl, ok := callerCtx.Deadline(); ok {
+				intTO = min(intTO, time.Until(dl))
+			}
+			if intTO > 0 {
+				intCtx, intCancel := context.WithTimeout(context.WithoutCancel(ctx), intTO)
+				defer intCancel()
+				_ = c.InterruptKernel(intCtx, kernelID)
+			}
 		}
 		return res, c.Base.ScrubError(cmp.Or(err, ctx.Err()))
 	}
