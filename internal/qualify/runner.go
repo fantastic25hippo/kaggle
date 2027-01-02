@@ -370,10 +370,11 @@ func validProxyChatResponse(raw []byte) bool {
 	}
 	for _, line := range strings.Split(string(raw), "\n") {
 		line = strings.TrimSpace(line)
-		if !strings.HasPrefix(line, "data:") {
+		rest, ok := strings.CutPrefix(line, "data:")
+		if !ok {
 			continue
 		}
-		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		data := strings.TrimSpace(rest)
 		if data == "" || data == "[DONE]" {
 			continue
 		}

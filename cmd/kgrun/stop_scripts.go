@@ -138,10 +138,11 @@ func parseStopAtomicOutput(stdout, nonce string, opts stopOptions) (killedEngine
 	sawEC := false
 	for _, line := range strings.Split(stdout, "\n") {
 		trimmed := strings.TrimSpace(line)
-		if !strings.HasPrefix(trimmed, "STOP_EC:") {
+		rest, ok := strings.CutPrefix(trimmed, "STOP_EC:")
+		if !ok {
 			continue
 		}
-		parts := strings.Split(strings.TrimPrefix(trimmed, "STOP_EC:"), ":")
+		parts := strings.Split(rest, ":")
 		if len(parts) != 2 {
 			continue
 		}

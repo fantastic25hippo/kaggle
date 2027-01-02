@@ -335,8 +335,8 @@ func rejectVerifyArgs(args []string) error {
 			i++
 			continue
 		}
-		if strings.HasPrefix(a, "--proxy-url=") {
-			if err := validateLoopbackURL(strings.TrimPrefix(a, "--proxy-url=")); err != nil {
+		if v, ok := strings.CutPrefix(a, "--proxy-url="); ok {
+			if err := validateLoopbackURL(v); err != nil {
 				return err
 			}
 			continue

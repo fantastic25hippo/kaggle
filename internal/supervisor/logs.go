@@ -279,12 +279,12 @@ func pollRemoteTarget(ctx context.Context, execFn jws.ShellExecFunc, kernelID st
 	tgt.offset += int64(len(chunk))
 	tgt.pending += string(chunk)
 	for {
-		idx := strings.IndexByte(tgt.pending, '\n')
-		if idx < 0 {
+		before, after, ok := strings.Cut(tgt.pending, "\n")
+		if !ok {
 			break
 		}
-		line := strings.TrimSuffix(tgt.pending[:idx], "\r")
-		tgt.pending = tgt.pending[idx+1:]
+		line := strings.TrimSuffix(before, "\r")
+		tgt.pending = after
 		if _, err := fmt.Fprintln(out, prefix+scrub(line)); err != nil {
 			return err
 		}
@@ -297,17 +297,16 @@ func parseRemoteLogEnvelope(stdout string) (size int64, encoded string, errCode 
 	hasData := false
 	for _, rawLine := range strings.Split(stdout, "\n") {
 		line := strings.TrimSpace(rawLine)
-		switch {
-		case strings.HasPrefix(line, "KGRUN_ERR:"):
-			return 0, "", strings.TrimSpace(strings.TrimPrefix(line, "KGRUN_ERR:")), nil
-		case strings.HasPrefix(line, "KGRUN_SIZE:"):
-			v, perr := strconv.ParseInt(strings.TrimSpace(strings.TrimPrefix(line, "KGRUN_SIZE:")), 10, 64)
+		if rest, ok := strings.CutPrefix(line, "KGRUN_ERR:"); ok {
+			return 0, "", strings.TrimSpace(rest), nil
+		} else if rest, ok := strings.CutPrefix(line, "KGRUN_SIZE:"); ok {
+			v, perr := strconv.ParseInt(strings.TrimSpace(rest), 10, 64)
 			if perr != nil || v < 0 {
 				return 0, "", "", fmt.Errorf("invalid remote log size marker %q", line)
 			}
 			size = v
-		case strings.HasPrefix(line, "KGRUN_DATA:"):
-			encoded = strings.TrimSpace(strings.TrimPrefix(line, "KGRUN_DATA:"))
+		} else if rest, ok := strings.CutPrefix(line, "KGRUN_DATA:"); ok {
+			encoded = strings.TrimSpace(rest)
 			hasData = true
 		}
 	}

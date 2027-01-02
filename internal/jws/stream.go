@@ -69,12 +69,12 @@ func (s *chunkLineScrubber) Write(chunk []byte) {
 	}
 	s.pending += string(chunk)
 	for {
-		i := strings.IndexByte(s.pending, '\n')
-		if i < 0 {
+		before, after, ok := strings.Cut(s.pending, "\n")
+		if !ok {
 			break
 		}
-		s.emit(s.scrub(s.pending[:i+1]))
-		s.pending = s.pending[i+1:]
+		s.emit(s.scrub(before + "\n"))
+		s.pending = after
 	}
 	for len(s.pending) > detachedChunkHoldbackBytes {
 		cut := len(s.pending) - detachedChunkHoldbackBytes
@@ -358,15 +358,14 @@ func parsePollOutput(out string) (rc int, rcFound bool, size int64, err error) {
 	size = -1
 	for _, line := range strings.Split(out, "\n") {
 		line = strings.TrimSpace(line)
-		switch {
-		case strings.HasPrefix(line, detachedRCMarker):
-			v, verr := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(line, detachedRCMarker)))
+		if rest, ok := strings.CutPrefix(line, detachedRCMarker); ok {
+			v, verr := strconv.Atoi(strings.TrimSpace(rest))
 			if verr != nil {
 				return 0, false, 0, fmt.Errorf("bad detached rc marker %q", line)
 			}
 			rc, rcFound = v, true
-		case strings.HasPrefix(line, detachedSizeMarker):
-			v, verr := strconv.ParseInt(strings.TrimSpace(strings.TrimPrefix(line, detachedSizeMarker)), 10, 64)
+		} else if rest, ok := strings.CutPrefix(line, detachedSizeMarker); ok {
+			v, verr := strconv.ParseInt(strings.TrimSpace(rest), 10, 64)
 			if verr != nil {
 				return 0, false, 0, fmt.Errorf("bad detached size marker %q", line)
 			}

@@ -20,11 +20,10 @@ func requestURIPath(rawURI string) (string, bool) {
 		p, _, _ := strings.Cut(rawURI, "?")
 		return p, true
 	}
-	idx := strings.Index(rawURI, "://")
-	if idx == -1 {
+	_, rest, ok := strings.Cut(rawURI, "://")
+	if !ok {
 		return "", false
 	}
-	rest := rawURI[idx+3:]
 	slash := strings.IndexByte(rest, '/')
 	if slash == -1 {
 		return "", false

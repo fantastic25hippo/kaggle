@@ -254,12 +254,12 @@ func followLocalProxyLog(ctx context.Context, path string, offset int64, maxByte
 				offset += int64(n)
 				pending += string(buf[:n])
 				for {
-					idx := strings.IndexByte(pending, '\n')
-					if idx < 0 {
+					before, after, ok := strings.Cut(pending, "\n")
+					if !ok {
 						break
 					}
-					line := strings.TrimSuffix(pending[:idx], "\r")
-					pending = pending[idx+1:]
+					line := strings.TrimSuffix(before, "\r")
+					pending = after
 					if _, werr := fmt.Fprintln(out, scrubLogLine(sec, line)); werr != nil {
 						_ = f.Close()
 						return werr
