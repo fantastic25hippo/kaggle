@@ -110,21 +110,48 @@ func NormalizeCommittedV1Receipt(data map[string]any, cell string) (string, map[
 	prompts := make([]any, 0, len(promptSrc))
 	for _, pv := range promptSrc {
 		p := asMap(pv)
-		n := intOrZero(p["match_prefix64"])
-		expected := make([]any, n)
-		actual := make([]any, n)
-		margins := make([]any, n)
-		for i := range margins {
-			margins[i] = p["margin_at_first_diff_top1_top2"]
+		expRaw := orPick(p["expected_token_ids"], p["expected_ids"])
+		actRaw := orPick(p["actual_token_ids"], p["actual_ids"], p["generated_token_ids"])
+		expList := asList(expRaw)
+		actList := asList(actRaw)
+		var expected, actual, margins any
+		if expList != nil || actList != nil {
+			expected = expRaw
+			actual = actRaw
+			margins = orPick(p["margins"], p["actual_margins"])
+		} else {
+			n := intOrZero(p["match_prefix64"])
+			expBuf := make([]any, n)
+			actBuf := make([]any, n)
+			marginBuf := make([]any, n)
+			for i := range marginBuf {
+				marginBuf[i] = p["margin_at_first_diff_top1_top2"]
+			}
+			expected = expBuf
+			actual = actBuf
+			margins = marginBuf
 		}
-		prompts = append(prompts, map[string]any{
+		pm := map[string]any{
 			"id":                          p["id"],
 			"expected_token_ids":          expected,
 			"actual_token_ids":            actual,
 			"margins":                     margins,
 			"first_diff":                  p["first_diff"],
-			"max_abs_chosen_logprob_diff": p["max_abs_lp_diff_prefix64"],
-		})
+			"max_abs_chosen_logprob_diff": firstNonNil(p["max_abs_chosen_logprob_diff"], p["max_abs_lp_diff_prefix64"]),
+		}
+		if v, ok := p["expected_margins"]; ok {
+			pm["expected_margins"] = v
+		}
+		if v, ok := p["logprob_ok"]; ok {
+			pm["logprob_ok"] = v
+		}
+		if v, ok := p["eos_reached"]; ok {
+			pm["eos_reached"] = v
+		}
+		if pn := firstNonNil(p["predicted_n"], deepGet(p, "timings", "predicted_n")); pn != nil {
+			pm["predicted_n"] = pn
+		}
+		prompts = append(prompts, pm)
 	}
 	obs := falsyMap(c, "obs_final")
 	cg := falsyMap(c, "cgroup")
@@ -147,9 +174,11 @@ func NormalizeCommittedV1Receipt(data map[string]any, cell string) (string, map[
 	}
 	fdClosedRaw := firstNonNil(c["gguf_fd_closed"], obs["gguf_fd_closed"])
 	postReadBytes := firstNonNil(c["gguf_post_boot_read_bytes"], obs["gguf_post_boot_read_bytes"])
+	countersWired := firstNonNil(obs["counters_wired"], c["counters_wired"], data["counters_wired"]) == true
 	rec := map[string]any{
 		"mode":                      mode,
 		"parity":                    map[string]any{"prompts": prompts, "pass": false, "failures": []any{}},
+		"dump_layer":                firstNonNil(c["dump_layer"], data["dump_layer"]),
 		"gguf_fd_closed":            pyTruthy(fdClosedRaw),
 		"gguf_post_boot_read_bytes": postReadBytes,
 		"rchar_delta":               c["rchar_delta_post_workload"],
@@ -159,19 +188,24 @@ func NormalizeCommittedV1Receipt(data map[string]any, cell string) (string, map[
 			"file_mib":        mib(cg["file_bytes"]),
 			"memory_peak_mib": mib(cg["memory_peak_bytes"]),
 		},
-		"vram_peak_mib":     []any{peak["gpu0"], peak["gpu1"]},
-		"pinned_mib":        c["pinned_mib"],
-		"teardown_vram_mib": c["teardown_vram_mib"],
-		"meta_split1_syncs": obs["sync_counter"],
-		"counters_wired":    false,
+		"vram_peak_mib":          []any{peak["gpu0"], peak["gpu1"]},
+		"ledger_mib":             firstNonNil(c["ledger_mib"], deepGet(c, "vram", "ledger_mib"), data["ledger_mib"], deepGet(data, "vram", "ledger_mib")),
+		"pinned_mib":             c["pinned_mib"],
+		"teardown_vram_mib":      c["teardown_vram_mib"],
+		"meta_split1_syncs":      obs["sync_counter"],
+		"host_call_overhead_pct": firstNonNil(c["host_call_overhead_pct"], obs["host_call_overhead_pct"], data["host_call_overhead_pct"]),
+		"host_call_us_per_layer": firstNonNil(c["host_call_us_per_layer"], obs["host_call_us_per_layer"], data["host_call_us_per_layer"]),
+		"counters_wired":         countersWired,
 		"moe_telemetry": map[string]any{
 			"sync_counter":                      obs["sync_counter"],
 			"graph_recapture_count":             obs["graph_recapture_count"],
 			"spilled_expert_cpu_fallback_count": obs["spilled_expert_cpu_fallback_count"],
 			"hot_eviction_on_miss_count":        obs["hot_eviction_on_miss_count"],
 			"exposed_h2d_ms":                    obs["exposed_h2d_ms"],
-			"counters_wired":                    false,
+			"counters_wired":                    countersWired,
 		},
+		"p2p_matrix": firstNonNil(c["p2p_matrix"], deepGet(c, "launch_b", "p2p"), data["p2p_matrix"], deepGet(data, "launch_b", "p2p")),
+		"ar_count":   firstNonNil(c["ar_count"], deepGet(c, "capacity", "ar_count"), data["ar_count"], deepGet(data, "capacity", "ar_count")),
 		"throughput": map[string]any{
 			"full_decode_tok_s":  fullDecode,
 			"cap20_decode_tok_s": capDecode,
