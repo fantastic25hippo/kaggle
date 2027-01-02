@@ -55,8 +55,8 @@ func TestDeriveModelAliasesAndBuildServeArgs(t *testing.T) {
 		t.Fatalf("served=%q want served-id", served)
 	}
 	wantAliases := map[string]string{
-		"cartridge-id":            "served-id",
-		"Cartridge Display":       "served-id",
+		"cartridge-id":             "served-id",
+		"Cartridge Display":        "served-id",
 		"custom-prov/cartridge-id": "served-id",
 		"custom-prov/served-id":    "served-id",
 	}

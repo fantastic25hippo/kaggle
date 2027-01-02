@@ -27,24 +27,24 @@ type Request struct {
 }
 
 type RunPlan struct {
-	SchemaVersion           int               `json:"schema_version"`
-	HardwareID              string            `json:"hardware_id"`
-	EngineID                string            `json:"engine_id"`
-	EngineKind              string            `json:"engine_kind"`
-	EngineVersion           string            `json:"engine_version"`
-	ModelID                 string            `json:"model_id"`
-	ServedModelID           string            `json:"served_model_id"`
-	SuiteID                 string            `json:"suite_id"`
-	LiveP2P                 bool              `json:"live_p2p"`
-	ArtifactFormat          string            `json:"artifact_format"`
-	ArtifactSHAs            []string          `json:"artifact_shas"`
-	StderrSink              string            `json:"stderr_sink"`
-	VRAMSafetyCeilingMiB    int               `json:"vram_safety_ceiling_mib"`
-	ExperimentalVRAMBarMiB  int               `json:"experimental_vram_bar_mib"`
-	Params                  map[string]any    `json:"params"`
-	Argv                    []string          `json:"argv"`
-	Env                     map[string]string `json:"env"`
-	PlanSHA256              string            `json:"plan_sha256"`
+	SchemaVersion          int               `json:"schema_version"`
+	HardwareID             string            `json:"hardware_id"`
+	EngineID               string            `json:"engine_id"`
+	EngineKind             string            `json:"engine_kind"`
+	EngineVersion          string            `json:"engine_version"`
+	ModelID                string            `json:"model_id"`
+	ServedModelID          string            `json:"served_model_id"`
+	SuiteID                string            `json:"suite_id"`
+	LiveP2P                bool              `json:"live_p2p"`
+	ArtifactFormat         string            `json:"artifact_format"`
+	ArtifactSHAs           []string          `json:"artifact_shas"`
+	StderrSink             string            `json:"stderr_sink"`
+	VRAMSafetyCeilingMiB   int               `json:"vram_safety_ceiling_mib"`
+	ExperimentalVRAMBarMiB int               `json:"experimental_vram_bar_mib"`
+	Params                 map[string]any    `json:"params"`
+	Argv                   []string          `json:"argv"`
+	Env                    map[string]string `json:"env"`
+	PlanSHA256             string            `json:"plan_sha256"`
 }
 
 // Compile resolves hardware, engine, p2p override, model overrides, and CLI overrides

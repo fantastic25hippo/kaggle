@@ -458,3 +458,39 @@ func TestHardwareRooflinesAndModelActiveGeometry(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateArchParamsDraftDflashTensorSplit(t *testing.T) {
+	hw := config.Hardware{Arch: "sm_75"}
+	eng := config.Engine{}
+	badCases := []struct {
+		name   string
+		params map[string]any
+		args   []string
+	}{
+		{"params both", map[string]any{"spec_type": "draft-dflash", "split_mode": "tensor"}, nil},
+		{"param spec + -sm tensor", map[string]any{"spec_type": "draft-dflash"}, []string{"-sm", "tensor"}},
+		{"param tensor + arg draft-dflash", map[string]any{"split_mode": "tensor"}, []string{"--spec-type", "draft-dflash"}},
+		{"args --split-mode tensor", nil, []string{"--spec-type=draft-dflash", "--split-mode", "tensor"}},
+		{"args -sm=tensor", nil, []string{"draft-dflash", "-sm=tensor"}},
+	}
+	for _, tc := range badCases {
+		if err := config.ValidateArchParams(hw, eng, tc.params, tc.args, nil); err == nil || !strings.Contains(err.Error(), "draft-dflash") {
+			t.Fatalf("%s: expected draft-dflash error, got %v", tc.name, err)
+		}
+	}
+	goodCases := []struct {
+		name   string
+		params map[string]any
+		args   []string
+	}{
+		{"draft-dflash + layer param", map[string]any{"spec_type": "draft-dflash", "split_mode": "layer"}, nil},
+		{"draft-dflash + -sm layer", nil, []string{"--spec-type", "draft-dflash", "-sm", "layer"}},
+		{"tensor param alone", map[string]any{"split_mode": "tensor"}, nil},
+		{"-sm tensor alone", nil, []string{"-sm", "tensor"}},
+	}
+	for _, tc := range goodCases {
+		if err := config.ValidateArchParams(hw, eng, tc.params, tc.args, nil); err != nil {
+			t.Fatalf("%s: expected valid, got %v", tc.name, err)
+		}
+	}
+}
