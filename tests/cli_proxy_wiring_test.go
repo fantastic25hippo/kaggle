@@ -192,8 +192,20 @@ func TestCLIUpWiresAliasesAndGatesOnV1ModelsReady(t *testing.T) {
 		t.Fatalf("expected ready=false v1_models_ready=false local_bound=true upstream_ready=true, got %+v", out)
 	}
 	assertNoSecretLeak(t, srvFail.secretURL, stdout, stderr)
+	if _, statErr := os.Stat(pidfile); !os.IsNotExist(statErr) {
+		t.Fatalf("expected pidfile removed after ready=false rollback, stat err=%v", statErr)
+	}
 
-	// 2. Verify spawned kgrun serve received --served-model and --model-alias flags (provider-prefixed alias).
+	// 2. When /v1/models serves the expected model, kgrun up succeeds and spawned kgrun serve has --served-model and --model-alias flags.
+	srvFail.mu.Lock()
+	srvFail.modelsBody = `{"data":[{"id":"model-alpha"}]}`
+	srvFail.mu.Unlock()
+
+	stdout, stderr, code = runKgrun(t, bin, baseEnvWithoutURL(), srvFail.secretURL+"\n",
+		"up", "--read-stdin", "--configs-dir", cfgDir, "--model", "model-alpha", "--listen", addr, "--pidfile", pidfile, "--log", logfile, "--bootstrap-timeout", "15s")
+	if code != 0 {
+		t.Fatalf("expected exit 0 when /v1/models serves expected model, got %d stdout=%q stderr=%q", code, stdout, stderr)
+	}
 	pid := readPidfile(t, pidfile)
 	cmdlineBytes, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/cmdline")
 	if err != nil {

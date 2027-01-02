@@ -5,10 +5,14 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/signal"
+	"syscall"
 
 	"github.com/fantastic25hippo/kaggle/internal/config"
 	"github.com/fantastic25hippo/kaggle/internal/qualify"
 )
+
+var qualifyRunE2E = qualify.RunE2E
 
 // runQualifyProfile is the laptop E2E orchestrator entry (Go port of
 // verify_e2e.py main): --profile phase2|phase3 selects the 9-clause
@@ -122,8 +126,9 @@ func runQualifyWithFlags(f qualifyFlags) int {
 	opts.Backend = *backend
 	opts.DumpLayer = *dumpLayer
 	opts.DumpLayerRef = *dumpLayerRef
-	ctx := context.Background()
-	receipt, code, err := qualify.RunE2E(ctx, opts, nil)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	receipt, code, err := qualifyRunE2E(ctx, opts, nil)
 	if receipt != nil {
 		fmt.Fprintf(os.Stderr, "verify_e2e: ok=%v phase_profile=%s receipt=%s\n",
 			receipt["ok"], receipt["phase_profile"], receipt["receipt_path"])

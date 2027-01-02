@@ -8,10 +8,10 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"net"
 	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -33,28 +33,6 @@ func defaultRuntimeFile(name, fallback string) string {
 		return filepath.Join(dir, name)
 	}
 	return fallback
-}
-
-// openNoFollow creates/opens a regular file without following symlinks (O_NOFOLLOW).
-func openNoFollow(path string, flags int, perm os.FileMode) (*os.File, error) {
-	if fi, err := os.Lstat(path); err == nil && (fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular()) {
-		return nil, fmt.Errorf("refusing non-regular or symlink: %s", path)
-	} else if err != nil && !os.IsNotExist(err) {
-		return nil, err
-	}
-	return os.OpenFile(path, flags|syscall.O_NOFOLLOW, perm)
-}
-
-func writeFileNoFollow(path string, data []byte, perm os.FileMode) error {
-	f, err := openNoFollow(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	if _, err := f.Write(data); err != nil {
-		return err
-	}
-	return f.Chmod(perm)
 }
 
 func clipIO(clearTool string) (string, string, bool, error) {
@@ -244,10 +222,12 @@ func runUp(args []string) int {
 	if fi, err := os.Lstat(*pidPath); err == nil && (fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular()) {
 		return die(1, fmt.Sprintf("refusing non-regular or symlink pidfile: %s", *pidPath))
 	}
-	exe, e1 := os.Executable()
+	exe, e1 := upExecutable()
 	if e1 != nil {
 		return die(1, "cannot locate executable")
 	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
 	flog, modelVal, kvVal := newLogger(lf), cmp.Or(*model, "default"), cmp.Or(*kvType, "f16")
 	prog := newProgressReporter(os.Stderr, sec, "kgrun up")
 	fail := func(ev, launcher, msg string, e error) int {
@@ -257,7 +237,7 @@ func runUp(args []string) int {
 	resp := upResponse{Listen: *listen}
 	flog.Info("up_start", "event", "up_start", "listen", *listen, "model", modelVal, "ctx", *ctxSize, "kv_type", kvVal, "reconfigure", *force || *reconf, "force", *force || *reconf, "skip_bootstrap", *skipBoot)
 	if !*skipBoot {
-		ctx, cancel := context.WithTimeout(context.Background(), *bootTO)
+		bootCtx, cancel := context.WithTimeout(ctx, *bootTO)
 		defer cancel()
 		tPhase := prog.phaseStart("config_load")
 		bundle, err := config.Load(resolvedConfigsDir, config.LoadOptions{})
@@ -272,7 +252,7 @@ func runUp(args []string) int {
 		hc := sec.HTTPClient(nil, 30*time.Second)
 		jc := jws.New(sec, hc)
 		tPhase = prog.phaseStart("ensure_kernel")
-		kid, err := jc.EnsureKernel(ctx)
+		kid, err := jc.EnsureKernel(bootCtx)
 		resp.UpTimingsMS.EnsureKernelMS = time.Since(tPhase).Milliseconds()
 		if err != nil {
 			prog.phaseFail("ensure_kernel", tPhase, err)
@@ -281,7 +261,7 @@ func runUp(args []string) int {
 		prog.phaseDone("ensure_kernel", tPhase, "")
 		if *collectGPU || (engOK && engineNeedsP2P(eng)) {
 			tPhase = prog.phaseStart("collect_gpu")
-			gpuArt, gpuErr := collect.CollectGPU(ctx, jc, kid, collect.GPUCollectOptions{RunID: runID, Timeout: 30 * time.Second})
+			gpuArt, gpuErr := collect.CollectGPU(bootCtx, jc, kid, collect.GPUCollectOptions{RunID: runID, Timeout: 30 * time.Second})
 			resp.UpTimingsMS.CollectGPUMS = time.Since(tPhase).Milliseconds()
 			if gpuErr == nil {
 				resp.GPU, resp.LiveP2P = gpuArt, gpuArt.LiveP2P()
@@ -308,7 +288,7 @@ func runUp(args []string) int {
 			resp.GPU.PlanSHA256 = rp.PlanSHA256
 		}
 		checkUpstreamHealth := func() bool {
-			if hreq, he := sec.NewRequest(ctx, http.MethodGet, "/proxy/8080/health", "", nil); he == nil {
+			if hreq, he := sec.NewRequest(bootCtx, http.MethodGet, "/proxy/8080/health", "", nil); he == nil {
 				if hresp, he := hc.Do(hreq); he == nil {
 					httpbody.DrainAndClose(hresp.Body)
 					return hresp.StatusCode == http.StatusOK
@@ -316,14 +296,14 @@ func runUp(args []string) int {
 			}
 			return false
 		}
-		setPhase, stopHeartbeat := prog.startPhaseHeartbeat(ctx, "")
-		bs, be := supervisor.StageAndStart(ctx, jc, kid, rp, bundle, supervisor.StageConfig{
+		setPhase, stopHeartbeat := prog.startPhaseHeartbeat(bootCtx, "")
+		bs, be := supervisor.StageAndStart(bootCtx, jc, kid, rp, bundle, supervisor.StageConfig{
 			Force:   *force || *reconf,
 			OnPhase: setPhase,
 		})
 		stopHeartbeat()
 		if bs != nil && (*saveStderr || bs.State == "FAILED") {
-			if rawLog, le := supervisor.FetchEngineStderrSnippet(ctx, jc, kid, supervisor.DefaultRemoteDir, supervisor.MaxEngineStderrBytes); le == nil {
+			if rawLog, le := supervisor.FetchEngineStderrSnippet(bootCtx, jc, kid, supervisor.DefaultRemoteDir, supervisor.MaxEngineStderrBytes); le == nil {
 				engineLog = sec.Scrub(rawLog)
 			} else {
 				flog.Warn("engine_stderr_fetch_failed", "event", "engine_stderr_fetch_failed", "err", sec.ScrubError(le))
@@ -366,76 +346,100 @@ func runUp(args []string) int {
 	serveArgs := appendIdleServeArgs(buildServeArgs(*listen, expectedModelID, modelAliases), effIdleTimeout, *pidPath)
 	for _, sd := range map[bool][]bool{true: {true, false}, false: {false}}[useSD] {
 		launcher := map[bool]string{true: "systemd", false: "setsid"}[sd]
-		sdArgs := append([]string{"--user", "--scope", "--unit=kgrun-serve-" + strconv.Itoa(os.Getpid()), "--collect", "--", exe}, serveArgs...)
-		cmd := map[bool]*exec.Cmd{true: exec.Command("systemd-run", sdArgs...), false: exec.Command(exe, serveArgs...)}[sd]
-		if !sd {
-			cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-		}
-		cmd.Stdout, cmd.Stderr, cmd.Env = lf, lf, env
-		pw, e := cmd.StdinPipe()
-		if e == nil {
-			e = cmd.Start()
-		}
-		if e != nil {
-			if sd {
-				continue
+		code, retry := func() (int, bool) {
+			if ctx.Err() != nil {
+				return fail("up_canceled", launcher, "interrupted", ctx.Err()), false
 			}
-			return fail("up_failed", launcher, "failed to start kgrun serve", e)
-		}
-		_ = sec.WriteLine(pw)
-		_ = pw.Close()
-		exited, localBound, early := make(chan error, 1), false, false
-		go func() { exited <- cmd.Wait() }()
-		for dl := time.Now().Add(10 * time.Second); time.Now().Before(dl); time.Sleep(tightPollInterval) {
-			select {
-			case e = <-exited:
-				early = true
-			default:
+			nonce, ne := generateLaunchNonce()
+			if ne != nil {
+				return fail("up_failed", launcher, "failed to generate launch nonce", ne), false
 			}
-			if early {
-				break
+			readyPath, re := createPrivateReadyPath(filepath.Dir(*pidPath), nonce)
+			if re != nil {
+				return fail("up_failed", launcher, fmt.Sprintf("cannot create readiness file: %v", re), re), false
 			}
-			if conn, de := net.DialTimeout("tcp", *listen, 200*time.Millisecond); de == nil {
-				_ = conn.Close()
-				localBound = true
-				break
+			guard := &upChildGuard{
+				pidPath:   *pidPath,
+				readyPath: readyPath,
+				drained:   true,
 			}
-		}
-		if localBound {
-			if err := writeFileNoFollow(*pidPath, []byte(strconv.Itoa(cmd.Process.Pid)+"\n"), 0o600); err != nil {
-				_ = cmd.Process.Kill()
-				return fail("up_pidfile_failed", launcher, fmt.Sprintf("cannot write pidfile: %v", err), err)
-			}
-			resp.UpTimingsMS.LocalProxyMS, resp.LocalBound = time.Since(tProxy).Milliseconds(), true
-			prog.phaseDone("local_proxy", tProxy, fmt.Sprintf("listen=%s launcher=%s", *listen, launcher))
-			tV1 := time.Now()
-			resp.V1ModelsReady = checkV1ModelsReady(*listen, expectedModelID)
-			resp.UpTimingsMS.V1ModelsReadyMS = time.Since(tV1).Milliseconds()
-			resp.Ready, resp.UpTimingsMS.TotalMS = resp.LocalBound && resp.UpstreamReady && resp.V1ModelsReady, time.Since(started).Milliseconds()
-			if *installPi && resp.Ready {
-				if _, serr := syncPiOnUp(resolvedConfigsDir, *piDir, syncPiModelID(*model, resp.ModelID), *ctxSize, *kvType, flog, prog); serr != nil {
-					return fail("up_sync_pi_failed", launcher, sec.ScrubError(serr).Error(), serr)
+			defer guard.rollback(childDrainTimeout)
+
+			attemptArgs := append(append([]string(nil), serveArgs...), "--ready-file", readyPath, "--ready-nonce", nonce)
+			cmd, pw, e := startServeChild(sd, exe, attemptArgs, lf, env)
+			if e != nil {
+				if sd {
+					return 0, true
 				}
-				resp.PiSynced = true
+				return fail("up_failed", launcher, "failed to start kgrun serve", e), false
 			}
-			prog.logf("phase=ready status=done ready=%t duration_ms=%d", resp.Ready, resp.UpTimingsMS.TotalMS)
-			timingsJSON, _ := json.Marshal(resp.UpTimingsMS)
-			flog.Info("up_ready", "event", "up_ready", "ready", resp.Ready, "listen", *listen, "model", cmp.Or(resp.ModelID, modelVal), "ctx", *ctxSize, "kv_type", kvVal, "plan_sha256", resp.PlanSHA256, "bootstrapped", resp.Bootstrapped, "noop", resp.Noop, "launcher", launcher, "v1_models_ready", resp.V1ModelsReady, "pi_synced", resp.PiSynced, "up_timings_ms", string(timingsJSON), "duration_ms", resp.UpTimingsMS.TotalMS)
-			if runsDir, rerr := resolveRunsDir(); rerr != nil {
-				flog.Warn("runlog_dir_failed", "event", "runlog_dir_failed", "err", sec.ScrubError(rerr))
-			} else if _, serr := saveRunArtifacts(runsDir, runID, sec, resp, engineLog); serr != nil {
-				flog.Warn("runlog_save_failed", "event", "runlog_save_failed", "err", sec.ScrubError(serr))
+			exited := make(chan error, 1)
+			guard.proc = cmd.Process
+			guard.exited = exited
+			guard.drained = false
+			go func() { exited <- cmd.Wait() }()
+
+			if stdinErr := upWriteSecret(sec, pw); stdinErr != nil {
+				if sd {
+					return 0, true
+				}
+				return fail("up_stdin_failed", launcher, "failed to pass secret URL to kgrun serve", stdinErr), false
 			}
-			_ = writeJSON(resp)
-			if !resp.Ready {
-				return 1
+
+			wres := waitForServeReady(ctx, readyPath, nonce, exited, guard)
+			if wres.canceled {
+				return fail("up_canceled", launcher, "interrupted", ctx.Err()), false
 			}
-			return 0
-		}
-		_ = cmd.Process.Kill()
-		if !sd {
-			fe := map[bool]error{true: fmt.Errorf("kgrun serve exited early: %v", e), false: fmt.Errorf("timed out waiting for local bind")}[early]
-			return fail("up_failed", launcher, sec.ScrubError(fe).Error(), fe)
+			if wres.localBound {
+				guard.removeReadyFile()
+				if err := writeFileNoFollow(*pidPath, []byte(strconv.Itoa(guard.childPID)+"\n"), 0o600); err != nil {
+					return fail("up_pidfile_failed", launcher, fmt.Sprintf("cannot write pidfile: %v", err), err), false
+				}
+				guard.wrotePID = true
+				resp.UpTimingsMS.LocalProxyMS, resp.LocalBound = time.Since(tProxy).Milliseconds(), true
+				prog.phaseDone("local_proxy", tProxy, fmt.Sprintf("listen=%s launcher=%s", *listen, launcher))
+				tV1 := time.Now()
+				resp.V1ModelsReady = checkV1ModelsReadyContext(ctx, *listen, expectedModelID)
+				resp.UpTimingsMS.V1ModelsReadyMS = time.Since(tV1).Milliseconds()
+				if ctx.Err() != nil {
+					return fail("up_canceled", launcher, "interrupted", ctx.Err()), false
+				}
+				resp.Ready, resp.UpTimingsMS.TotalMS = resp.LocalBound && resp.UpstreamReady && resp.V1ModelsReady, time.Since(started).Milliseconds()
+				if *installPi && resp.Ready {
+					if _, serr := upSyncPi(resolvedConfigsDir, *piDir, syncPiModelID(*model, resp.ModelID), *ctxSize, *kvType, flog, prog); serr != nil {
+						return fail("up_sync_pi_failed", launcher, sec.ScrubError(serr).Error(), serr), false
+					}
+					resp.PiSynced = true
+				}
+				if ctx.Err() != nil {
+					return fail("up_canceled", launcher, "interrupted", ctx.Err()), false
+				}
+				prog.logf("phase=ready status=done ready=%t duration_ms=%d", resp.Ready, resp.UpTimingsMS.TotalMS)
+				timingsJSON, _ := json.Marshal(resp.UpTimingsMS)
+				flog.Info("up_ready", "event", "up_ready", "ready", resp.Ready, "listen", *listen, "model", cmp.Or(resp.ModelID, modelVal), "ctx", *ctxSize, "kv_type", kvVal, "plan_sha256", resp.PlanSHA256, "bootstrapped", resp.Bootstrapped, "noop", resp.Noop, "launcher", launcher, "v1_models_ready", resp.V1ModelsReady, "pi_synced", resp.PiSynced, "up_timings_ms", string(timingsJSON), "duration_ms", resp.UpTimingsMS.TotalMS)
+				if runsDir, rerr := resolveRunsDir(); rerr != nil {
+					flog.Warn("runlog_dir_failed", "event", "runlog_dir_failed", "err", sec.ScrubError(rerr))
+				} else if _, serr := saveRunArtifacts(runsDir, runID, sec, resp, engineLog); serr != nil {
+					flog.Warn("runlog_save_failed", "event", "runlog_save_failed", "err", sec.ScrubError(serr))
+				}
+				_ = writeJSON(resp)
+				if !resp.Ready {
+					return 1, false
+				}
+				guard.committed = true
+				return 0, false
+			}
+			if sd {
+				return 0, true
+			}
+			fe := map[bool]error{
+				true:  fmt.Errorf("kgrun serve exited early: %v", wres.exitErr),
+				false: fmt.Errorf("timed out waiting for local bind"),
+			}[wres.early]
+			return fail("up_failed", launcher, sec.ScrubError(fe).Error(), fe), false
+		}()
+		if !retry {
+			return code
 		}
 	}
 	return die(1, "failed to start kgrun serve")

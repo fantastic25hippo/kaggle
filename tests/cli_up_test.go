@@ -350,9 +350,10 @@ exec "$@"
 		}
 		assertNoSecretLeak(t, rawURL, string(argsRaw), "")
 		args := strings.Split(strings.TrimRight(string(argsRaw), "\n"), "\n")
-		if len(args) != 10 || args[0] != "--user" || args[1] != "--scope" ||
+		if len(args) != 14 || args[0] != "--user" || args[1] != "--scope" ||
 			!strings.HasPrefix(args[2], "--unit=kgrun-serve-") || args[3] != "--collect" || args[4] != "--" ||
-			!strings.HasSuffix(args[5], "kgrun") || args[6] != "serve" || args[7] != "--read-stdin" || args[8] != "--listen" || args[9] != addr {
+			!strings.HasSuffix(args[5], "kgrun") || args[6] != "serve" || args[7] != "--read-stdin" || args[8] != "--listen" || args[9] != addr ||
+			args[10] != "--ready-file" || !strings.HasPrefix(args[11], tmp) || args[12] != "--ready-nonce" || len(args[13]) == 0 {
 			t.Fatalf("unexpected systemd-run argv: %q", args)
 		}
 		if strings.TrimPrefix(args[2], "--unit=kgrun-serve-") == "" {

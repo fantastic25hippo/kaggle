@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -34,11 +35,15 @@ type upTimingsMS struct {
 }
 
 func checkV1ModelsReady(listen, expectedModelID string) bool {
+	return checkV1ModelsReadyContext(context.Background(), listen, expectedModelID)
+}
+
+func checkV1ModelsReadyContext(ctx context.Context, listen, expectedModelID string) bool {
 	if listen == "" {
 		return false
 	}
 	client := &http.Client{Timeout: 5 * time.Second}
-	req, err := http.NewRequest(http.MethodGet, "http://"+listen+"/v1/models", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+listen+"/v1/models", nil)
 	if err != nil {
 		return false
 	}
