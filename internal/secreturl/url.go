@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -61,8 +62,8 @@ func Parse(raw string) (*SecretURL, error) {
 	if err != nil || u.Host == "" {
 		return nil, errors.New("invalid Kaggle Jupyter URL")
 	}
-	h, p := u.Hostname(), strings.Split(strings.TrimPrefix(u.Path, "/"), "/")
-	if (u.Scheme != "https" && !(u.Scheme == "http" && (h == "127.0.0.1" || h == "::1" || h == "localhost"))) || u.User != nil || u.RawQuery != "" || u.Fragment != "" || len(p) != 4 || p[0] != "k" || p[1] == "" || p[2] == "" || p[1] == ".." || p[2] == ".." || p[3] != "proxy" {
+	p := strings.Split(strings.TrimPrefix(u.Path, "/"), "/")
+	if (u.Scheme != "https" && !(u.Scheme == "http" && IsLoopbackHost(u.Hostname()))) || u.User != nil || u.RawQuery != "" || u.Fragment != "" || len(p) != 4 || p[0] != "k" || p[1] == "" || p[2] == "" || p[1] == ".." || p[2] == ".." || p[3] != "proxy" {
 		return nil, errors.New("URL must match /k/<id>/<jwe>/proxy")
 	}
 	return &SecretURL{
@@ -122,8 +123,27 @@ func isLoopbackURLArg(s string) bool {
 	if u.Scheme != "http" && u.Scheme != "https" {
 		return false
 	}
-	h := u.Hostname()
-	return h == "127.0.0.1" || h == "::1" || h == "localhost"
+	return IsLoopbackHost(u.Hostname())
+}
+
+// IsLoopbackHost reports whether host (bare host or host:port, optionally
+// bracketed IPv6) is exactly 127.0.0.1, ::1, or localhost (case-insensitive).
+// It is the shared loopback predicate for Host-header, URL, and listen checks.
+func IsLoopbackHost(host string) bool {
+	if host == "" {
+		return false
+	}
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	} else if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
+	}
+	switch strings.ToLower(host) {
+	case "127.0.0.1", "localhost", "::1":
+		return true
+	default:
+		return false
+	}
 }
 
 // ResolveOptions configures secreturl.Resolve.
@@ -244,7 +264,9 @@ func SaveFile(path string, u *SecretURL) error {
 	return u.ScrubError(err)
 }
 func ValidateLoopbackListen(addr string) error {
-	if ap, err := netip.ParseAddrPort(addr); err != nil || !ap.Addr().IsLoopback() {
+	// ParseAddrPort requires an IP literal (so "localhost:port" is rejected);
+	// Addr().String() canonicalizes it, then the shared exact-set predicate applies.
+	if ap, err := netip.ParseAddrPort(addr); err != nil || !IsLoopbackHost(ap.Addr().String()) {
 		return errors.New("listen address must be loopback IP:port")
 	}
 	return nil
@@ -270,30 +292,39 @@ func (u *SecretURL) WithTarget(sub string, fn func(scheme, host, reqURI string) 
 	rel, q, _ := strings.Cut(sub, "?")
 	return u.ScrubError(fn(p.Scheme, p.Host, strings.TrimRight(p.Path, "/")+"/"+strings.TrimPrefix(rel, "/")+map[bool]string{true: "?" + q}[q != ""]))
 }
+
+// HasControlChars reports whether s contains a byte below 0x20 or DEL (0x7f).
+func HasControlChars(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+// HasForbiddenSegment reports whether any "/"-separated segment of s equals
+// one of the forbidden segments (e.g. "." or "..").
+func HasForbiddenSegment(s string, forbidden ...string) bool {
+	for _, seg := range strings.Split(s, "/") {
+		for _, f := range forbidden {
+			if seg == f {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func validateRelPath(relPath string) error {
-	if strings.ContainsAny(relPath, "?#\\") {
+	if strings.ContainsAny(relPath, "?#\\") || HasControlChars(relPath) || HasForbiddenSegment(relPath, "..") {
 		return errors.New("invalid request path")
-	}
-	for i := 0; i < len(relPath); i++ {
-		if relPath[i] < 0x20 || relPath[i] == 0x7f {
-			return errors.New("invalid request path")
-		}
-	}
-	for _, seg := range strings.Split(relPath, "/") {
-		if seg == ".." {
-			return errors.New("invalid request path")
-		}
 	}
 	return nil
 }
 func validateRawQuery(rawQuery string) error {
-	if strings.ContainsRune(rawQuery, '#') {
+	if strings.ContainsRune(rawQuery, '#') || HasControlChars(rawQuery) {
 		return errors.New("invalid request query")
-	}
-	for i := 0; i < len(rawQuery); i++ {
-		if rawQuery[i] < 0x20 || rawQuery[i] == 0x7f {
-			return errors.New("invalid request query")
-		}
 	}
 	return nil
 }

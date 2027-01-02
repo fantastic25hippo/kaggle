@@ -337,8 +337,7 @@ func validateLoopbackURL(raw string) error {
 	if strings.Contains(u.Path, "/k/") || strings.Contains(u.Path, "/proxy") {
 		return fmt.Errorf("proxy-url must not contain Kaggle proxy paths")
 	}
-	h := strings.ToLower(u.Hostname())
-	if h != "127.0.0.1" && h != "localhost" && h != "::1" {
+	if !secreturl.IsLoopbackHost(u.Hostname()) {
 		return fmt.Errorf("proxy-url host must be loopback (127.0.0.1, localhost, or ::1)")
 	}
 	return nil

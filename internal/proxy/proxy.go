@@ -10,7 +10,6 @@ import (
 	"io"
 	"log/slog"
 	"mime"
-	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -76,24 +75,6 @@ func New(cfg Config) (*Handler, error) {
 	}, nil
 }
 
-func isLoopbackHost(hostport string) bool {
-	if hostport == "" {
-		return false
-	}
-	host := hostport
-	if h, _, err := net.SplitHostPort(hostport); err == nil {
-		host = h
-	} else if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
-		host = host[1 : len(host)-1]
-	}
-	switch strings.ToLower(host) {
-	case "127.0.0.1", "localhost", "::1":
-		return true
-	default:
-		return false
-	}
-}
-
 func isAllowedOrigin(origins []string) bool {
 	for _, raw := range origins {
 		u, err := url.Parse(raw)
@@ -103,7 +84,7 @@ func isAllowedOrigin(origins []string) bool {
 		if u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
 			return false
 		}
-		if !isLoopbackHost(u.Host) {
+		if !secreturl.IsLoopbackHost(u.Host) {
 			return false
 		}
 	}
@@ -243,7 +224,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}()
-	if !isLoopbackHost(r.Host) {
+	if !secreturl.IsLoopbackHost(r.Host) {
 		writeJSON(w, http.StatusForbidden, ForbiddenHostJSON)
 		return
 	}

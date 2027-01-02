@@ -4,23 +4,12 @@ import (
 	"net/http"
 	"path"
 	"strings"
+
+	"github.com/fantastic25hippo/kaggle/internal/secreturl"
 )
 
 func hasForbiddenPathContent(s string) bool {
-	if strings.ContainsAny(s, "%\\?#") {
-		return true
-	}
-	for i := 0; i < len(s); i++ {
-		if s[i] < 0x20 || s[i] == 0x7f {
-			return true
-		}
-	}
-	for _, seg := range strings.Split(s, "/") {
-		if seg == "." || seg == ".." {
-			return true
-		}
-	}
-	return false
+	return strings.ContainsAny(s, "%\\?#") || secreturl.HasControlChars(s) || secreturl.HasForbiddenSegment(s, ".", "..")
 }
 
 func requestURIPath(rawURI string) (string, bool) {
