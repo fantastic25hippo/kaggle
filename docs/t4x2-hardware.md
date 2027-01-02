@@ -1,6 +1,6 @@
 # Kaggle `2× NVIDIA Tesla T4` (`sm_75`) Hardware Reference
 
-Permanent, strictly hardware-only reference for Kaggle `GPU T4 x2` sessions. Sources: [KAGGLE_DISCOVERY_LOG.md](../KAGGLE_DISCOVERY_LOG.md), [2026-12-24-discovery.md](../2026-12-24-discovery.md), [GRIEVANCES.md](../GRIEVANCES.md), [configs/hardware/t4x2.json](../configs/hardware/t4x2.json), [configs/suites/interactive-coding.json](../configs/suites/interactive-coding.json), and `2026-12-26` Lab-Sweep receipts. Evidence labels follow `AGENTS.md` Rule 4 (`MEASURED`, `DOCUMENTED`, `ESTIMATE`, `DERIVED`, `GAP`).
+Permanent, strictly hardware-only reference for Kaggle `GPU T4 x2` sessions. Sources: [KAGGLE_DISCOVERY_LOG.md](../KAGGLE_DISCOVERY_LOG.md), [GRIEVANCES.md](../GRIEVANCES.md), [configs/hardware/t4x2.json](../configs/hardware/t4x2.json), [configs/suites/interactive-coding.json](../configs/suites/interactive-coding.json), and `2026-12-26` Lab-Sweep receipts. Evidence labels follow `AGENTS.md` Rule 4 (`MEASURED`, `DOCUMENTED`, `ESTIMATE`, `DERIVED`, `GAP`).
 
 ---
 
