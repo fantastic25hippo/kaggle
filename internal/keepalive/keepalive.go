@@ -12,6 +12,8 @@ import (
 
 const DefaultInterval = 5 * time.Minute
 
+var ErrSessionExpired = errors.New("kaggle session expired")
+
 type Keeper struct {
 	s  *secreturl.SecretURL
 	c  *http.Client
@@ -47,7 +49,11 @@ func (k *Keeper) Run(ctx context.Context) {
 					st = resp.StatusCode
 					_, _ = io.Copy(io.Discard, resp.Body)
 					_ = resp.Body.Close()
-					err = map[bool]error{true: errors.New("kaggle session expired")}[re == nil && secreturl.IsSessionExpired(resp)]
+					if re != nil {
+						err = k.s.ScrubError(re)
+					} else if secreturl.IsSessionExpired(resp) {
+						err = ErrSessionExpired
+					}
 				} else {
 					err = k.s.ScrubError(re)
 				}

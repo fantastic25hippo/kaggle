@@ -17,6 +17,8 @@ import (
 
 const (
 	nsysChunkBytes  = 1 << 20
+	maxNsysB64Bytes = 32 << 20
+	maxNsysCSVBytes = 64 << 20
 	nsysTmpB64Path  = "/tmp/kgrun/state/.nsys_chunk.b64"
 	nsysSizeMarker  = "NSYS_GZ_B64_SIZE:"
 	nsysEmptyMarker = "NSYS_EMPTY"
@@ -104,6 +106,9 @@ func fetchRemoteNsysCSVWith(ctx context.Context, exec qualifyShellExec, kernelID
 		return "", err
 	}
 	if looksLikeNsysCSV(prepOut) {
+		if len(prepOut) > maxNsysCSVBytes {
+			return "", fmt.Errorf("nsys CSV size %d exceeds maximum %d bytes", len(prepOut), maxNsysCSVBytes)
+		}
 		return prepOut, nil
 	}
 	total, empty, found := parseNsysPrepareOutput(prepOut)
@@ -121,11 +126,12 @@ func fetchRemoteNsysCSVWith(ctx context.Context, exec qualifyShellExec, kernelID
 	if total <= 0 {
 		return "", nil
 	}
+	if total > maxNsysB64Bytes {
+		return "", fmt.Errorf("nsys base64 size %d exceeds maximum %d bytes", total, maxNsysB64Bytes)
+	}
 
 	var b64 strings.Builder
-	if total < 64<<20 {
-		b64.Grow(int(total))
-	}
+	b64.Grow(int(total))
 	for off := int64(0); off < total; off += int64(chunkBytes) {
 		chunkOut, cerr := exec(ctx, kernelID, nsysChunkScript(off, chunkBytes), 60*time.Second)
 		if cerr != nil {
@@ -134,6 +140,9 @@ func fetchRemoteNsysCSVWith(ctx context.Context, exec qualifyShellExec, kernelID
 		chunk := strings.TrimSpace(chunkOut)
 		if chunk == "" {
 			return "", fmt.Errorf("empty nsys base64 chunk at offset %d", off)
+		}
+		if int64(b64.Len())+int64(len(chunk)) > maxNsysB64Bytes {
+			return "", fmt.Errorf("nsys base64 accumulated size %d exceeds maximum %d bytes", int64(b64.Len())+int64(len(chunk)), maxNsysB64Bytes)
 		}
 		b64.WriteString(chunk)
 	}
@@ -149,9 +158,12 @@ func fetchRemoteNsysCSVWith(ctx context.Context, exec qualifyShellExec, kernelID
 		return "", fmt.Errorf("open nsys gzip: %w", err)
 	}
 	defer zr.Close()
-	csvBytes, err := io.ReadAll(zr)
+	csvBytes, err := io.ReadAll(io.LimitReader(zr, maxNsysCSVBytes+1))
 	if err != nil {
 		return "", fmt.Errorf("gunzip nsys CSV: %w", err)
+	}
+	if len(csvBytes) > maxNsysCSVBytes {
+		return "", fmt.Errorf("decompressed nsys CSV size exceeds maximum %d bytes", maxNsysCSVBytes)
 	}
 	return string(csvBytes), nil
 }

@@ -262,7 +262,7 @@ func TestKeeperSessionExpiredResponses(t *testing.T) {
 				if res.status != tc.status {
 					t.Fatalf("status=%d, want %d", res.status, tc.status)
 				}
-				if res.err == nil || !strings.Contains(res.err.Error(), "kaggle session expired") {
+				if res.err == nil || !errors.Is(res.err, ErrSessionExpired) || !strings.Contains(res.err.Error(), "kaggle session expired") {
 					t.Fatalf("err=%v, want kaggle session expired", res.err)
 				}
 			case <-time.After(2 * time.Second):
@@ -306,6 +306,9 @@ func TestKeeperTransportErrorScrubbed(t *testing.T) {
 		}
 		if res.err == nil {
 			t.Fatal("expected non-nil scrubbed transport error")
+		}
+		if errors.Is(res.err, ErrSessionExpired) {
+			t.Fatalf("transport error must not be ErrSessionExpired: %v", res.err)
 		}
 		msg := res.err.Error()
 		if !strings.Contains(msg, secreturl.Redacted) {

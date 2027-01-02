@@ -252,10 +252,10 @@ func TestReceiptLintStrictV1M1Golden(t *testing.T) {
 	if !strings.Contains(fatal, "lint_receipts: missing path:") {
 		t.Fatalf("missing fatal=%q", fatal)
 	}
-	// Python quirk: an arg dir with no receipts falls back to the bench dir.
+	// Explicit empty directory must fail closed (no silent fallback to bench dir).
 	checked, errs, fatal := qualify.LintReceipts([]string{t.TempDir()}, false)
-	if fatal != "" || len(errs) != 0 || len(checked) != 7 {
-		t.Fatalf("empty-dir fallback checked=%d fatal=%q errs=%v", len(checked), fatal, errs)
+	if fatal == "" || !strings.Contains(fatal, "no receipts found") || len(checked) != 0 || len(errs) != 0 {
+		t.Fatalf("empty explicit dir must fail closed: checked=%d fatal=%q errs=%v", len(checked), fatal, errs)
 	}
 }
 

@@ -123,6 +123,7 @@ func runBuildWithIO(args []string, runner build.DetachedRunner, stdout, stderr i
 	opts := build.Options{
 		EngineID:       id,
 		BuildCache:     eng.BuildCache,
+		BinarySHA256:   eng.Artifacts.BinarySHA256,
 		Commit:         eng.Commit,
 		RequireCache:   *requireCache,
 		CompileOnly:    *compileOnly,

@@ -1,13 +1,18 @@
 package proxy_test
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -57,7 +62,8 @@ func TestBodyCapsAndMalformedToolCallsAndTimings(t *testing.T) {
 	}
 
 	// 1. Incoming >16 MiB body -> 413
-	bigReq := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(bytes.Repeat([]byte("x"), proxy.MaxBodyBytes+1)))
+	bigReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18080/v1/chat/completions", bytes.NewReader(bytes.Repeat([]byte("x"), proxy.MaxBodyBytes+1)))
+	bigReq.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, bigReq)
 	if rec.Code != http.StatusRequestEntityTooLarge {
@@ -66,13 +72,14 @@ func TestBodyCapsAndMalformedToolCallsAndTimings(t *testing.T) {
 
 	// 2. Upstream >16 MiB body -> 502
 	rec2 := httptest.NewRecorder()
-	h.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/v1/big", nil))
+	h.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:18080/v1/big", nil))
 	if rec2.Code != http.StatusBadGateway {
 		t.Fatalf("expected 502, got %d: %s", rec2.Code, rec2.Body.String())
 	}
 
 	// 3. Malformed tool_calls in SSE path -> 502 JSON (no panic) + model alias rewrite
-	sseReq := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"alias-a","stream":true,"messages":[]}`))
+	sseReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18080/v1/chat/completions", strings.NewReader(`{"model":"alias-a","stream":true,"messages":[]}`))
+	sseReq.Header.Set("Content-Type", "application/json")
 	rec3 := httptest.NewRecorder()
 	h.ServeHTTP(rec3, sseReq)
 	if rec3.Code != http.StatusBadGateway || !strings.Contains(rec3.Body.String(), "invalid_upstream_json") {
@@ -82,23 +89,33 @@ func TestBodyCapsAndMalformedToolCallsAndTimings(t *testing.T) {
 		t.Fatalf("expected rewritten model mapped-a, got %q", seenModel)
 	}
 
-	// 4. 401 -> 503 kaggle_session_expired
+	// 4. 401 -> 503 kaggle_session_expired with recovery hints
 	rec4 := httptest.NewRecorder()
-	h.ServeHTTP(rec4, httptest.NewRequest(http.MethodGet, "/v1/401", nil))
+	h.ServeHTTP(rec4, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:18080/v1/401", nil))
 	if rec4.Code != http.StatusServiceUnavailable || !strings.Contains(rec4.Body.String(), "kaggle_session_expired") {
 		t.Fatalf("expected 503 kaggle_session_expired on 401, got %d: %s", rec4.Code, rec4.Body.String())
 	}
+	for _, hint := range []string{"kgrun save-url", "kgrun up --from-clipboard"} {
+		if !strings.Contains(rec4.Body.String(), hint) {
+			t.Fatalf("expected 503 session expired body to include %q, got %s", hint, rec4.Body.String())
+		}
+	}
 
-	// 5. 502 -> 503 upstream_unavailable
+	// 5. 502 -> 503 upstream_unavailable with recovery hints
 	rec5 := httptest.NewRecorder()
-	h.ServeHTTP(rec5, httptest.NewRequest(http.MethodGet, "/v1/502", nil))
+	h.ServeHTTP(rec5, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:18080/v1/502", nil))
 	if rec5.Code != http.StatusServiceUnavailable || !strings.Contains(rec5.Body.String(), "upstream_unavailable") {
 		t.Fatalf("expected 503 upstream_unavailable on 502, got %d: %s", rec5.Code, rec5.Body.String())
+	}
+	for _, hint := range []string{"kgrun status", "kgrun up"} {
+		if !strings.Contains(rec5.Body.String(), hint) {
+			t.Fatalf("expected 503 upstream unavailable body to include %q, got %s", hint, rec5.Body.String())
+		}
 	}
 
 	// 6. OK logs upstream_timings
 	rec6 := httptest.NewRecorder()
-	h.ServeHTTP(rec6, httptest.NewRequest(http.MethodGet, "/health", nil))
+	h.ServeHTTP(rec6, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:18080/health", nil))
 	if rec6.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d", rec6.Code)
 	}
@@ -107,6 +124,183 @@ func TestBodyCapsAndMalformedToolCallsAndTimings(t *testing.T) {
 	for _, want := range []string{"event=upstream_timings", "upstream_ms=", "bytes=", "stream=false"} {
 		if !strings.Contains(logs, want) {
 			t.Fatalf("missing %q in logs: %s", want, logs)
+		}
+	}
+}
+
+func TestUpstreamUnavailableJSONAndModelFallback(t *testing.T) {
+	var payload struct {
+		Error struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(proxy.UpstreamUnavailableJSON), &payload); err != nil {
+		t.Fatalf("invalid UpstreamUnavailableJSON: %v", err)
+	}
+	if payload.Error.Code != "upstream_unavailable" {
+		t.Fatalf("code=%q want upstream_unavailable", payload.Error.Code)
+	}
+	for _, hint := range []string{"kgrun status", "kgrun up"} {
+		if !strings.Contains(payload.Error.Message, hint) {
+			t.Fatalf("message=%q missing %q", payload.Error.Message, hint)
+		}
+	}
+
+	var seenModels []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		m, _ := body["model"].(string)
+		seenModels = append(seenModels, m)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"ok","choices":[]}`))
+	}))
+	defer srv.Close()
+
+	sec, err := secreturl.Parse(srv.URL + testProxyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := proxy.New(proxy.Config{
+		Secret:        sec,
+		ServedModelID: "served-model-id",
+		ModelAliasMap: map[string]string{"provider/model-id": "served-model-id"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, reqModel := range []string{"provider/model-id", "other-client-model"} {
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18080/v1/chat/completions", strings.NewReader(`{"model":"`+reqModel+`","stream":false,"messages":[]}`))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("model %q: expected 200, got %d: %s", reqModel, rec.Code, rec.Body.String())
+		}
+	}
+	if len(seenModels) != 2 || seenModels[0] != "served-model-id" || seenModels[1] != "served-model-id" {
+		t.Fatalf("expected both requests rewritten to served-model-id, got %v", seenModels)
+	}
+}
+
+func TestStrictProxyPathValidation(t *testing.T) {
+	var upstreamHits atomic.Int32
+	var lastPath, lastRawQuery string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		lastPath = r.URL.Path
+		lastRawQuery = r.URL.RawQuery
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer upstream.Close()
+
+	sec, err := secreturl.Parse(upstream.URL + testProxyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := proxy.New(proxy.Config{Secret: sec})
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxySrv := httptest.NewServer(h)
+	defer proxySrv.Close()
+
+	sendRaw := func(target string) (*http.Response, string) {
+		t.Helper()
+		conn, err := net.Dial("tcp", proxySrv.Listener.Addr().String())
+		if err != nil {
+			t.Fatalf("dial %q: %v", target, err)
+		}
+		defer conn.Close()
+		_, err = fmt.Fprintf(conn, "GET %s HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", target)
+		if err != nil {
+			t.Fatalf("write %q: %v", target, err)
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodGet})
+		if err != nil {
+			t.Fatalf("read response %q: %v", target, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp, string(body)
+	}
+
+	rejectedTargets := []string{
+		"/v1/%2e%2e/%2e%2e/api/kernels",
+		"/v1/%2E%2E/%2E%2E/api/kernels",
+		"/v1/%252e%252e/%252e%252e/%252e%252e/api/kernels",
+		"/v1/%20/%252e%252e/%252e%252e/%252e%252e/%252e%252e/api/kernels",
+		"/v1/models%2f..%2fapi/kernels",
+		"/v1/models%2Ffoo",
+		"/v1/models%3fcanary=1",
+		"/v1/models%3Fcanary=1",
+		"/v1/models%23frag",
+		`/v1/..\api/kernels`,
+		`/v1/models\foo`,
+		"/v1/../api/kernels",
+		"/v1/./models",
+		"/v1/models/.",
+		"/v1//models",
+		"/v1/",
+		"/health/",
+		"/health%3fcanary=1",
+		"/api/kernels",
+		"/proxy/8080/health",
+	}
+
+	for _, target := range rejectedTargets {
+		resp, body := sendRaw(target)
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("target %q: expected 404, got %d (body=%q)", target, resp.StatusCode, body)
+		}
+		if !strings.Contains(body, `"code":"not_found"`) {
+			t.Fatalf("target %q: expected not_found JSON body, got %q", target, body)
+		}
+	}
+	if got := upstreamHits.Load(); got != 0 {
+		t.Fatalf("expected 0 upstream hits for rejected targets, got %d (lastPath=%q)", got, lastPath)
+	}
+
+	// Direct handler checks for control characters and synthetic RawPath/RequestURI mismatches.
+	badReqs := []*http.Request{
+		{Method: http.MethodGet, Host: "127.0.0.1:18080", URL: &url.URL{Path: "/v1/models\x00"}, RequestURI: "/v1/models\x00"},
+		{Method: http.MethodGet, Host: "127.0.0.1:18080", URL: &url.URL{Path: "/v1/models\n"}, RequestURI: "/v1/models\n"},
+		{Method: http.MethodGet, Host: "127.0.0.1:18080", URL: &url.URL{Path: "/v1/models", RawPath: "/v1/%6dodels"}},
+		{Method: http.MethodGet, Host: "127.0.0.1:18080", URL: &url.URL{Path: "/v1/models"}, RequestURI: "*"},
+	}
+	for i, req := range badReqs {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("badReq[%d]: expected 404, got %d: %s", i, rec.Code, rec.Body.String())
+		}
+	}
+	if got := upstreamHits.Load(); got != 0 {
+		t.Fatalf("expected 0 upstream hits after direct bad requests, got %d", got)
+	}
+
+	// Allowed paths must continue working and preserve RawQuery.
+	allowed := []struct {
+		target    string
+		wantPath  string
+		wantQuery string
+	}{
+		{"/health", testProxyPath + "/proxy/8080/health", ""},
+		{"/v1/models", testProxyPath + "/proxy/8080/v1/models", ""},
+		{"/v1/models?foo=bar&x=1%202", testProxyPath + "/proxy/8080/v1/models", "foo=bar&x=1%202"},
+		{"/v1/chat/completions", testProxyPath + "/proxy/8080/v1/chat/completions", ""},
+		{"/v1/completions", testProxyPath + "/proxy/8080/v1/completions", ""},
+	}
+	for _, tc := range allowed {
+		resp, body := sendRaw(tc.target)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("allowed target %q: expected 200, got %d (body=%q)", tc.target, resp.StatusCode, body)
+		}
+		if lastPath != tc.wantPath || lastRawQuery != tc.wantQuery {
+			t.Fatalf("allowed target %q: upstream got path=%q query=%q, want path=%q query=%q", tc.target, lastPath, lastRawQuery, tc.wantPath, tc.wantQuery)
 		}
 	}
 }

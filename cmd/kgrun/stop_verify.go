@@ -276,7 +276,7 @@ type statusReport struct {
 
 func runStatus(fullArgs, args []string) int {
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
-	pidPath := fs.String("pidfile", "/tmp/kgrun.pid", "local proxy pidfile")
+	pidPath := fs.String("pidfile", defaultRuntimeFile("kgrun.pid", "/tmp/kgrun.pid"), "local proxy pidfile")
 	listen := fs.String("listen", "127.0.0.1:18080", "local proxy listen address")
 	timeout := fs.Duration("timeout", 15*time.Second, "remote status timeout")
 	_ = fs.Bool("json", true, "output JSON")
@@ -337,8 +337,7 @@ func validateLoopbackURL(raw string) error {
 	if strings.Contains(u.Path, "/k/") || strings.Contains(u.Path, "/proxy") {
 		return fmt.Errorf("proxy-url must not contain Kaggle proxy paths")
 	}
-	h := strings.ToLower(u.Hostname())
-	if h != "127.0.0.1" && h != "localhost" && h != "::1" {
+	if !secreturl.IsLoopbackHost(u.Hostname()) {
 		return fmt.Errorf("proxy-url host must be loopback (127.0.0.1, localhost, or ::1)")
 	}
 	return nil
