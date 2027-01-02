@@ -230,10 +230,10 @@ func TestRunStatusFailureExitCodes(t *testing.T) {
 }
 
 type mockTeardownCfg struct {
-	kernels        []string
-	keepAfterDel   bool
-	stallDelete    bool
-	stallShutdown  bool
+	kernels       []string
+	keepAfterDel  bool
+	stallDelete   bool
+	stallShutdown bool
 }
 
 func mockTeardownServer(t *testing.T, cfg mockTeardownCfg) (*secreturl.SecretURL, string, string, *atomic.Int32, *atomic.Int32) {
