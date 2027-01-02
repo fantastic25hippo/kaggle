@@ -2,10 +2,14 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/fantastic25hippo/kaggle/internal/secreturl"
 )
 
 func TestValidateUpFlags(t *testing.T) {
@@ -218,6 +222,278 @@ func TestRunUpHelp(t *testing.T) {
 			got := outBuf.String()
 			if !strings.Contains(got, "Usage: kgrun up") || !strings.Contains(got, "-listen") || !strings.Contains(got, "-ctx") {
 				t.Fatalf("%s: expected usage text on stdout, got %q", helpFlag, got)
+			}
+		})
+	}
+}
+
+func TestRunUpFromClipboardErrors(t *testing.T) {
+	staleURL := "https://kkb-production.jupyter-proxy.kaggle.net/k/111111/fakeStaleJwe.seg1.seg2.seg3/proxy"
+
+	tests := []struct {
+		name      string
+		raw       string
+		tool      string
+		ok        bool
+		readErr   error
+		wantSub   string
+		forbidSub string
+	}{
+		{
+			name:    "missing_clipboard_cli",
+			ok:      false,
+			wantSub: "no clipboard CLI found",
+		},
+		{
+			name:      "clipboard_read_error",
+			raw:       "SECRET_CLIP_RAW_VALUE",
+			tool:      "xclip",
+			ok:        true,
+			readErr:   errors.New("exit status 1: SECRET_CLIP_ERR"),
+			wantSub:   "clipboard read failed",
+			forbidSub: "SECRET_CLIP_",
+		},
+		{
+			name:    "empty_clipboard",
+			raw:     "   \n\t",
+			tool:    "xclip",
+			ok:      true,
+			wantSub: "invalid Kaggle Jupyter URL",
+		},
+		{
+			name:      "invalid_clipboard_text",
+			raw:       "not-a-url-SECRET_CLIP_TOKEN",
+			tool:      "xclip",
+			ok:        true,
+			wantSub:   "invalid Kaggle Jupyter URL",
+			forbidSub: "SECRET_CLIP_TOKEN",
+		},
+		{
+			name:      "invalid_clipboard_url_path",
+			raw:       "https://example.com/not/kaggle/SECRET_PATH_TOKEN",
+			tool:      "wl-paste",
+			ok:        true,
+			wantSub:   "URL must match /k/<id>/<jwe>/proxy",
+			forbidSub: "SECRET_PATH_TOKEN",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tmp := t.TempDir()
+			urlFile := filepath.Join(tmp, "kgrun.url")
+			if err := os.WriteFile(urlFile, []byte(staleURL+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv(secreturl.EnvVar, "")
+			t.Setenv("KGRUN_URL_FILE", urlFile)
+			t.Setenv("XDG_RUNTIME_DIR", "")
+
+			var clearCalls []string
+			origClipIO := clipIO
+			clipIO = func(clearTool string) (string, string, bool, error) {
+				if clearTool != "" {
+					clearCalls = append(clearCalls, clearTool)
+					return "", "", true, nil
+				}
+				return tc.raw, tc.tool, tc.ok, tc.readErr
+			}
+			t.Cleanup(func() { clipIO = origClipIO })
+
+			code, logOut, rawStderr := captureRunUp(t, []string{
+				"--from-clipboard",
+				"--skip-bootstrap",
+				"--log", tmp,
+				"--pidfile", filepath.Join(tmp, "kgrun.pid"),
+			})
+			if code != 1 {
+				t.Fatalf("exit=%d, want 1 (log=%q rawStderr=%q)", code, logOut, rawStderr)
+			}
+			if !strings.Contains(logOut, tc.wantSub) {
+				t.Fatalf("log %q does not contain %q", logOut, tc.wantSub)
+			}
+			if tc.forbidSub != "" && strings.Contains(logOut, tc.forbidSub) {
+				t.Fatalf("log %q leaked raw clipboard content %q", logOut, tc.forbidSub)
+			}
+			if strings.Contains(logOut, staleURL) || strings.Contains(logOut, "fakeStaleJwe") {
+				t.Fatalf("log %q leaked stale URL", logOut)
+			}
+			if strings.Contains(logOut, "cannot open log file") {
+				t.Fatalf("runUp unexpectedly fell back to stale KGRUN_URL_FILE: %q", logOut)
+			}
+			if len(clearCalls) != 0 {
+				t.Fatalf("clipboard should not be cleared on failure, got clearCalls=%v", clearCalls)
+			}
+			gotFile, err := os.ReadFile(urlFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.TrimSpace(string(gotFile)) != staleURL {
+				t.Fatalf("stale URL file was unexpectedly modified: got %q", string(gotFile))
+			}
+		})
+	}
+}
+
+func TestRunUpFromClipboardValidOverridesStaleFile(t *testing.T) {
+	staleURL := "https://kkb-production.jupyter-proxy.kaggle.net/k/111111/fakeStaleJwe.seg1.seg2.seg3/proxy"
+	clipURL := "https://kkb-production.jupyter-proxy.kaggle.net/k/222222/fakeClipJwe.seg1.seg2.seg3/proxy"
+
+	tmp := t.TempDir()
+	urlFile := filepath.Join(tmp, "kgrun.url")
+	if err := os.WriteFile(urlFile, []byte(staleURL+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(secreturl.EnvVar, "")
+	t.Setenv("KGRUN_URL_FILE", urlFile)
+	t.Setenv("XDG_RUNTIME_DIR", "")
+
+	var clearCalls []string
+	origClipIO := clipIO
+	clipIO = func(clearTool string) (string, string, bool, error) {
+		if clearTool != "" {
+			clearCalls = append(clearCalls, clearTool)
+			return "", "", true, nil
+		}
+		return clipURL + "\n", "xclip", true, nil
+	}
+	t.Cleanup(func() { clipIO = origClipIO })
+
+	// Passing a directory as --log makes runUp stop deterministically right after
+	// resolving, saving the URL file, and clearing the clipboard, without
+	// spawning a local proxy or touching the network.
+	code, logOut, _ := captureRunUp(t, []string{
+		"--from-clipboard",
+		"--skip-bootstrap",
+		"--log", tmp,
+		"--pidfile", filepath.Join(tmp, "kgrun.pid"),
+	})
+	if code != 1 {
+		t.Fatalf("exit=%d, want 1 at log open guard (log=%q)", code, logOut)
+	}
+	if !strings.Contains(logOut, "cannot open log file") {
+		t.Fatalf("expected runUp to proceed past clipboard resolution to log open guard, got %q", logOut)
+	}
+	if strings.Contains(logOut, "fakeClipJwe") || strings.Contains(logOut, "fakeStaleJwe") {
+		t.Fatalf("log %q leaked secret JWE", logOut)
+	}
+	if len(clearCalls) != 1 || clearCalls[0] != "xclip" {
+		t.Fatalf("clearCalls=%v, want [xclip]", clearCalls)
+	}
+	gotFile, err := os.ReadFile(urlFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(string(gotFile)) != clipURL {
+		t.Fatalf("KGRUN_URL_FILE=%q, want clipboard URL", strings.TrimSpace(string(gotFile)))
+	}
+}
+
+func TestRunSaveURLClipboard(t *testing.T) {
+	validURL := "https://kkb-production.jupyter-proxy.kaggle.net/k/333333/fakeSaveJwe.seg1.seg2.seg3/proxy"
+
+	tests := []struct {
+		name      string
+		raw       string
+		tool      string
+		ok        bool
+		readErr   error
+		wantCode  int
+		wantSub   string
+		forbidSub string
+	}{
+		{
+			name:     "missing_clipboard_cli",
+			ok:       false,
+			wantCode: 1,
+			wantSub:  "no clipboard CLI found",
+		},
+		{
+			name:      "clipboard_read_error",
+			tool:      "xclip",
+			ok:        true,
+			readErr:   errors.New("SECRET_SAVE_ERR"),
+			wantCode:  1,
+			wantSub:   "clipboard read failed",
+			forbidSub: "SECRET_SAVE_ERR",
+		},
+		{
+			name:      "invalid_clipboard_text",
+			raw:       "invalid-SECRET_SAVE_RAW",
+			tool:      "xclip",
+			ok:        true,
+			wantCode:  1,
+			wantSub:   "invalid Kaggle Jupyter URL",
+			forbidSub: "SECRET_SAVE_RAW",
+		},
+		{
+			name:     "valid_clipboard_url",
+			raw:      validURL,
+			tool:     "xclip",
+			ok:       true,
+			wantCode: 0,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tmp := t.TempDir()
+			urlFile := filepath.Join(tmp, "kgrun.url")
+			t.Setenv(secreturl.EnvVar, "")
+			t.Setenv("KGRUN_URL_FILE", urlFile)
+			t.Setenv("XDG_RUNTIME_DIR", "")
+
+			devNull, err := os.Open(os.DevNull)
+			if err != nil {
+				t.Fatal(err)
+			}
+			origStdin := os.Stdin
+			os.Stdin = devNull
+			t.Cleanup(func() {
+				os.Stdin = origStdin
+				_ = devNull.Close()
+			})
+
+			var logBuf bytes.Buffer
+			origLog := stderrLog
+			stderrLog = newLogger(&logBuf)
+			t.Cleanup(func() { stderrLog = origLog })
+
+			var clearCalls []string
+			origClipIO := clipIO
+			clipIO = func(clearTool string) (string, string, bool, error) {
+				if clearTool != "" {
+					clearCalls = append(clearCalls, clearTool)
+					return "", "", true, nil
+				}
+				return tc.raw, tc.tool, tc.ok, tc.readErr
+			}
+			t.Cleanup(func() { clipIO = origClipIO })
+
+			code := runSaveURL(nil)
+			logOut := logBuf.String()
+			if code != tc.wantCode {
+				t.Fatalf("exit=%d, want %d (log=%q)", code, tc.wantCode, logOut)
+			}
+			if tc.wantSub != "" && !strings.Contains(logOut, tc.wantSub) {
+				t.Fatalf("log %q does not contain %q", logOut, tc.wantSub)
+			}
+			if tc.forbidSub != "" && strings.Contains(logOut, tc.forbidSub) {
+				t.Fatalf("log %q leaked %q", logOut, tc.forbidSub)
+			}
+			if tc.wantCode == 0 {
+				if len(clearCalls) != 1 || clearCalls[0] != "xclip" {
+					t.Fatalf("clearCalls=%v, want [xclip]", clearCalls)
+				}
+				got, err := os.ReadFile(urlFile)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if strings.TrimSpace(string(got)) != validURL {
+					t.Fatalf("saved URL mismatch")
+				}
+			} else if len(clearCalls) != 0 {
+				t.Fatalf("clipboard should not be cleared on error, got %v", clearCalls)
 			}
 		})
 	}

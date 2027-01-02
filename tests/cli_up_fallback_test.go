@@ -188,7 +188,7 @@ func TestCLISaveURLAndUpRuntimeFallback(t *testing.T) {
 		t.Fatalf("expected clipboard cleared after save-url, got %q", string(after))
 	}
 
-	// 5) up --from-clipboard with multi-line prompt text falls back to saved file and keeps clipboard intact.
+	// 5) up --from-clipboard with multi-line prompt text fails with parse error, does not fall back to saved file, and keeps clipboard intact.
 	promptText := "Line 1: hello\nLine 2: do not clear me"
 	if err := os.WriteFile(clipState, []byte(promptText), 0600); err != nil {
 		t.Fatal(err)
@@ -198,14 +198,22 @@ func TestCLISaveURLAndUpRuntimeFallback(t *testing.T) {
 	addr := freeLoopbackAddr(t)
 	killPidfileOnCleanup(t, pidfile)
 	stdout, stderr, code = runKgrun(t, bin, plainEnv, "", "up", "--from-clipboard", "--skip-bootstrap", "--listen", addr, "--pidfile", pidfile, "--log", logfile)
-	if code != 0 {
-		t.Fatalf("up --from-clipboard fallback failed code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	if code != 1 {
+		t.Fatalf("expected up --from-clipboard to fail with exit 1 on non-URL clipboard, got code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	if !strings.Contains(stderr, "invalid Kaggle Jupyter URL") {
+		t.Fatalf("expected parse error in stderr, got %q", stderr)
+	}
+	if strings.Contains(stdout, "do not clear me") || strings.Contains(stderr, "do not clear me") {
+		t.Fatalf("raw clipboard text leaked in output: stdout=%q stderr=%q", stdout, stderr)
 	}
 	if after, _ := os.ReadFile(clipState); string(after) != promptText {
 		t.Fatalf("non-URL clipboard was modified: got %q want %q", string(after), promptText)
 	}
+	if saved, _ := os.ReadFile(urlFile); strings.TrimSpace(string(saved)) != rawURL {
+		t.Fatalf("saved runtime URL file was unexpectedly modified")
+	}
 	assertNoSecretLeak(t, rawURL, stdout, stderr)
-	assertNoFileLeak(t, rawURL, pidfile, logfile)
 
 	// 6) up --from-clipboard with fresh URL overrides stale file and clears clipboard.
 	if err := os.WriteFile(clipState, []byte(freshURL), 0600); err != nil {
