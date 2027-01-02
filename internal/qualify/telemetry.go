@@ -3,15 +3,11 @@ package qualify
 import (
 	"encoding/json"
 	"math"
-	"regexp"
-	"strconv"
 	"strings"
 )
 
-// Go port of the verify_e2e.py telemetry surface: T4X2_OBS_MOE line
-// parsing, backend-output parsing, MOE record normalization, /proc
-// rchar + GGUF fd-close checks, cgroup reading, and the GPU teardown
-// bar. Golden contract frozen from verify_e2e.py (48-test python suite).
+// Host receipt telemetry helpers: constants, JSON object decoding,
+// and MOE record normalization.
 
 const (
 	// LocalBarMiB mirrors LOCAL_BAR_MIB (post-teardown VRAM hard bar).
@@ -19,25 +15,6 @@ const (
 	// H2DBWBytesPerSec mirrors H2D_BW_BYTES_PER_SEC (PCIe Gen3 roof).
 	H2DBWBytesPerSec = 12.34e9
 )
-
-var (
-	timingPPRe = regexp.MustCompile(`prompt eval time\s*=\s*([0-9.]+)\s*ms\s*/\s*([0-9]+)\s*tokens.*?([0-9.]+)\s*tokens per second`)
-	// python uses (?<!prompt )eval — RE2 has no lookbehind, guarded in code.
-	timingTGRe    = regexp.MustCompile(`eval time\s*=\s*([0-9.]+)\s*ms\s*/\s*([0-9]+)\s*runs.*?([0-9.]+)\s*tokens per second`)
-	tokenLineRe   = regexp.MustCompile(`T4X2_TOKEN\s+(\{.*\}|id\s*=\s*(\d+).*?logprob\s*=\s*([-+0-9.eE]+))`)
-	parityJSONLis = []string{"generated_token_ids", "chosen_logprobs", "pp_tok_s", "tg_tok_s",
-		"prompt_ms", "predicted_ms", "prompt_token_count", "generated_token_count"}
-)
-
-// isPromptEvalLine reports whether the TG timing match is actually a
-// prompt-eval line (python (?<!prompt )eval lookbehind equivalent).
-func isPromptEvalLine(line string) bool {
-	idx := timingTGRe.FindStringIndex(line)
-	if idx == nil {
-		return false
-	}
-	return strings.HasSuffix(line[:idx[0]], "prompt ")
-}
 
 // DecodeObjectAt mirrors _decode_obj_at via a streaming JSON decoder.
 func DecodeObjectAt(text string, start int) map[string]any {
@@ -50,190 +27,6 @@ func DecodeObjectAt(text string, start int) map[string]any {
 		return nil
 	}
 	return obj
-}
-
-// ParseMoeLine mirrors parse_moe_line: extracts the JSON object after
-// T4X2_OBS_MOE(_PP|_TG), with an explicit obj["phase"] winning over the
-// marker suffix. Returns nil when no object decodes.
-func ParseMoeLine(line string) map[string]any {
-	if !strings.Contains(line, "T4X2_OBS_MOE") {
-		return nil
-	}
-	phase := ""
-	if strings.Contains(line, "T4X2_OBS_MOE_PP") {
-		phase = "pp"
-	} else if strings.Contains(line, "T4X2_OBS_MOE_TG") {
-		phase = "tg"
-	}
-	marker := strings.Index(line, "T4X2_OBS_MOE")
-	brace := strings.Index(line[marker+len("T4X2_OBS_MOE"):], "{")
-	if brace < 0 {
-		return nil
-	}
-	obj := DecodeObjectAt(line, marker+len("T4X2_OBS_MOE")+brace)
-	if obj == nil {
-		return nil
-	}
-	if ep, ok := obj["phase"].(string); ok {
-		switch strings.ToLower(ep) {
-		case "pp", "prefill":
-			phase = "pp"
-		case "tg", "decode":
-			phase = "tg"
-		}
-	}
-	if phase != "" {
-		obj["phase"] = phase
-	}
-	return obj
-}
-
-// ParsedBackendOutput mirrors parse_backend_output's return dict.
-type ParsedBackendOutput struct {
-	GeneratedTokenIDs   []int64          `json:"generated_token_ids"`
-	ChosenLogprobs      []float64        `json:"chosen_logprobs"`
-	PPTokS              *float64         `json:"pp_tok_s"`
-	TGTokS              *float64         `json:"tg_tok_s"`
-	PromptMS            *float64         `json:"prompt_ms"`
-	PredictedMS         *float64         `json:"predicted_ms"`
-	PromptTokenCount    *int64           `json:"prompt_token_count"`
-	GeneratedTokenCount *int64           `json:"generated_token_count"`
-	Moe                 []map[string]any `json:"moe"`
-	DumpLayers          []map[string]any `json:"dump_layers"`
-	Timings             []any            `json:"timings"`
-}
-
-// ParseBackendOutput mirrors parse_backend_output: MOE lines, layer
-// tap/dump JSON, parity/token/step JSON payloads, llama.cpp timing
-// lines, and T4X2_TOKEN lines.
-func ParseBackendOutput(text string) ParsedBackendOutput {
-	parsed := ParsedBackendOutput{
-		GeneratedTokenIDs: []int64{}, ChosenLogprobs: []float64{},
-		Moe: []map[string]any{}, DumpLayers: []map[string]any{}, Timings: []any{},
-	}
-	applyObj := func(obj map[string]any, keys []string) {
-		for _, k := range keys {
-			v, ok := obj[k]
-			if !ok {
-				continue
-			}
-			switch k {
-			case "generated_token_ids":
-				parsed.GeneratedTokenIDs = parityIntList(v)
-			case "chosen_logprobs":
-				parsed.ChosenLogprobs = parityFloatList(v)
-			case "pp_tok_s":
-				parsed.PPTokS = Fnum(v)
-			case "tg_tok_s":
-				parsed.TGTokS = Fnum(v)
-			case "prompt_ms":
-				parsed.PromptMS = Fnum(v)
-			case "predicted_ms":
-				parsed.PredictedMS = Fnum(v)
-			case "prompt_token_count":
-				if n, ok := parityNumInt(v); ok {
-					parsed.PromptTokenCount = &n
-				}
-			case "generated_token_count":
-				if n, ok := parityNumInt(v); ok {
-					parsed.GeneratedTokenCount = &n
-				}
-			}
-		}
-	}
-	for _, rawLine := range strings.Split(text, "\n") {
-		line := strings.TrimSpace(rawLine)
-		if line == "" {
-			continue
-		}
-		if strings.Contains(line, "T4X2_OBS_MOE") {
-			if obj := ParseMoeLine(line); obj != nil {
-				parsed.Moe = append(parsed.Moe, obj)
-			}
-		}
-		for _, marker := range []string{"T4X2_LAYER_TAP", "T4X2_CB_EVAL", "T4X2_LAYER_DUMP"} {
-			if strings.Contains(line, marker) {
-				if b := strings.Index(line[strings.Index(line, marker):], "{"); b >= 0 {
-					if obj := DecodeObjectAt(line, strings.Index(line, marker)+b); obj != nil {
-						parsed.DumpLayers = append(parsed.DumpLayers, obj)
-					}
-				}
-				break
-			}
-		}
-		if strings.Contains(line, "T4X2_PARITY_JSON") || strings.Contains(line, "T4X2_TOKENS") || strings.Contains(line, "T4X2_STEP_JSON") {
-			if b := strings.Index(line, "{"); b >= 0 {
-				if obj := DecodeObjectAt(line, b); obj != nil {
-					applyObj(obj, parityJSONLis)
-				}
-			}
-		}
-		if m := timingPPRe.FindStringSubmatch(line); m != nil {
-			if f, err := strconv.ParseFloat(m[1], 64); err == nil {
-				parsed.PromptMS = &f
-			}
-			if n, err := strconv.ParseInt(m[2], 10, 64); err == nil {
-				parsed.PromptTokenCount = &n
-			}
-			if f, err := strconv.ParseFloat(m[3], 64); err == nil {
-				parsed.PPTokS = &f
-			}
-		}
-		if m := timingTGRe.FindStringSubmatch(line); m != nil && !isPromptEvalLine(line) {
-			if f, err := strconv.ParseFloat(m[1], 64); err == nil {
-				parsed.PredictedMS = &f
-			}
-			if n, err := strconv.ParseInt(m[2], 10, 64); err == nil {
-				parsed.GeneratedTokenCount = &n
-			}
-			if f, err := strconv.ParseFloat(m[3], 64); err == nil {
-				parsed.TGTokS = &f
-			}
-		}
-		if m := tokenLineRe.FindStringSubmatch(line); m != nil {
-			var tid int64
-			var lp float64
-			okTok := false
-			if strings.HasPrefix(m[1], "{") {
-				var obj map[string]any
-				if err := json.Unmarshal([]byte(m[1]), &obj); err == nil {
-					idv := obj["id"]
-					if idv == nil {
-						idv = obj["token_id"]
-					}
-					if n, ok := parityNumInt(idv); ok {
-						tid = n
-						okTok = true
-					}
-					lpv := obj["logprob"]
-					if lpv == nil {
-						lpv = obj["chosen_logprob"]
-					}
-					if f := Fnum(lpv); f != nil {
-						lp = *f
-					}
-				}
-			} else {
-				if n, err := strconv.ParseInt(m[2], 10, 64); err == nil {
-					tid = n
-					okTok = true
-				}
-				if f, err := strconv.ParseFloat(m[3], 64); err == nil {
-					lp = f
-				}
-			}
-			if okTok {
-				parsed.GeneratedTokenIDs = append(parsed.GeneratedTokenIDs, tid)
-				parsed.ChosenLogprobs = append(parsed.ChosenLogprobs, lp)
-			}
-		}
-		if strings.HasPrefix(line, "{") && strings.Contains(line, "generated_token_ids") {
-			if obj := DecodeObjectAt(line, 0); obj != nil {
-				applyObj(obj, []string{"generated_token_ids", "chosen_logprobs", "pp_tok_s", "tg_tok_s", "prompt_ms", "predicted_ms"})
-			}
-		}
-	}
-	return parsed
 }
 
 func firstIntVal(raw map[string]any, keys ...string) *int64 {

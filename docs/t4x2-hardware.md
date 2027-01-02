@@ -9,9 +9,9 @@ Permanent, strictly hardware-only reference for Kaggle `GPU T4 x2` sessions. Sou
 | Metric | Value | Label | Notes |
 | --- | --- | --- | --- |
 | GPUs / Architecture | `2 × NVIDIA Tesla T4` (`sm_75`, Turing) | `DOCUMENTED` | `cuda_visible_devices: "0,1"` |
-| VRAM per GPU | `15,360 MiB` (`15.0 GiB`) | `MEASURED` | `configs/hardware/t4x2.json` |
-| Total VRAM (2× GPU) | `30,720 MiB` (`30.0 GiB` / `32.21 GB`) | `DERIVED` | `2 × 15,360 MiB` |
-| VRAM Safety Headroom / Experimental Bar | `1,024 MiB`/GPU safety; `<= 14,000 MiB`/GPU experimental bar | `DOCUMENTED` | `configs/hardware/t4x2.json`, `configs/suites/interactive-coding.json` |
+| VRAM per GPU | `14,911 MiB` (`14.56 GiB`) | `MEASURED` | ECC-on usable VRAM (`configs/hardware/t4x2.json`) |
+| Total VRAM (2× GPU) | `29,822 MiB` (`29.12 GiB` / `31.27 GB`) | `DERIVED` | `2 × 14,911 MiB` |
+| VRAM Safety Headroom / Experimental Bar | `1,024 MiB`/GPU safety; `<= 13,887 MiB`/GPU experimental bar | `DOCUMENTED` | `configs/hardware/t4x2.json`, `configs/suites/interactive-coding.json` |
 | Realistic Usable Weight VRAM (dual) | `~26–27 GiB` | `ESTIMATE` | After `1,024 MiB`/GPU safety headroom and runtime buffers |
 | Idle VRAM Tolerance | `<= 256 MiB`/GPU | `DOCUMENTED` | Teardown hygiene bar (`configs/hardware/t4x2.json`) |
 | TDP / Power Cap | `70.0 W` (`0x4` SW cap) | `MEASURED` | Steady `61.5–69 W` (`MEASURED`); transient `dmon` spikes up to `107 W` (`MEASURED`) |

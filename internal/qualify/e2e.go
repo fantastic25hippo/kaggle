@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -48,15 +47,38 @@ type E2EOptions struct {
 	OracleDirs                []string
 }
 
-// DefaultE2EOptions mirrors parse_args defaults.
+// DefaultE2EOptions mirrors parse_args defaults without hardcoding a model ID.
 func DefaultE2EOptions() E2EOptions {
 	return E2EOptions{
-		Model: "nemochonk", Mode: "full", PhaseProfile: "phase3",
+		Mode: "full", PhaseProfile: "phase3",
 		RingMiB: 1280, T4X2TPCache: 1, P2P: "auto", Repeats: 3,
 		PPLengths: []int{256, 1024}, TGTokens: []int{64, 256},
 		Host: "127.0.0.1", StartupTimeoutSec: 900, TimeoutSec: 900,
 		ConfigsDir: "configs",
 	}
+}
+
+// ResolveDefaultModel reads default_model from <configsDir>/defaults.json.
+func ResolveDefaultModel(configsDir string) (string, error) {
+	if strings.TrimSpace(configsDir) == "" {
+		configsDir = "configs"
+	}
+	p := filepath.Join(configsDir, "defaults.json")
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return "", fmt.Errorf("read %s: %w", p, err)
+	}
+	var cfg struct {
+		DefaultModel string `json:"default_model"`
+	}
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return "", fmt.Errorf("parse %s: %w", p, err)
+	}
+	m := strings.TrimSpace(cfg.DefaultModel)
+	if m == "" {
+		return "", fmt.Errorf("%s has empty default_model", p)
+	}
+	return m, nil
 }
 
 // Validate mirrors parse_args post-validation (fail messages verbatim).
@@ -112,53 +134,6 @@ func InterleavedOrder(repeats int) []string {
 		order = append(order, "A", "B", "A")
 	}
 	return order
-}
-
-// BuildBenchCases mirrors build_bench_cases.
-func BuildBenchCases(o E2EOptions, baseline map[string]any) []map[string]any {
-	var cases []map[string]any
-	base := "The quick brown fox jumps over the lazy dog. "
-	for _, m := range o.PPLengths {
-		repeats := int(math.Ceil(float64(m) / 9.0))
-		if repeats < 1 {
-			repeats = 1
-		}
-		cases = append(cases, map[string]any{
-			"id": fmt.Sprintf("pp_m%d", m), "kind": "pp",
-			"prompt": strings.Repeat(base, repeats), "n_predict": 1, "target_m": m,
-		})
-	}
-	for _, rawP := range asList(baseline["prompts"]) {
-		p := asMap(rawP)
-		if p == nil {
-			p = map[string]any{}
-		}
-		pid := strVal(p["id"])
-		if pid == "" {
-			pid = "prompt"
-		}
-		var targetM any = float64(0)
-		if f := Fnum(p["prompt_token_count"]); f != nil {
-			targetM = *f
-		}
-		cases = append(cases, map[string]any{
-			"id": "pp_" + pid, "kind": "pp", "prompt": strVal(p["prompt_text"]),
-			"n_predict": 1, "target_m": targetM,
-		})
-	}
-	tgPrompt := "The capital of France is"
-	if prompts := asList(baseline["prompts"]); len(prompts) > 0 {
-		if p0 := asMap(prompts[0]); p0 != nil && strVal(p0["prompt_text"]) != "" {
-			tgPrompt = strVal(p0["prompt_text"])
-		}
-	}
-	for _, n := range o.TGTokens {
-		cases = append(cases, map[string]any{
-			"id": fmt.Sprintf("tg_n%d", n), "kind": "tg", "prompt": tgPrompt,
-			"n_predict": n, "target_m": 0,
-		})
-	}
-	return cases
 }
 
 // BackendEnv mirrors backend_env: os environ + plan env + obs vars;
@@ -335,7 +310,7 @@ func EnginePlanLaunch(o E2EOptions, oracle Oracle, obsDir string, capMiB *int) (
 	return &Launch{
 		LaunchArgs: launchArgs, Env: env, SplitMode: splitMode,
 		MoeCacheMiB: int(FnumVal(mem["moe_cache_mib"])),
-		P2P:         truthy(mem["p2p_matrix"]),
+		P2P:         pyTruthy(mem["p2p_matrix"]),
 		HasSpill:    hasSpill, SpilledRoutedGiB: spilled,
 		PinCapMiB:    int(FnumVal(mem["pin_cap_mib"])),
 		T4X2TPCache:  int(FnumVal(mem["t4x2_tp_cache"])),

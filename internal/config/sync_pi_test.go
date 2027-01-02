@@ -390,3 +390,81 @@ func TestSyncPiDryRunAndPrintOnly(t *testing.T) {
 		t.Fatal("print-only must not write")
 	}
 }
+
+func TestSyncPiRejectsSymlinkTargetAndBackup(t *testing.T) {
+	cfg := t.TempDir()
+	writeSyncPiConfigs(t, cfg)
+	mustWrite := func(p string, b []byte) {
+		t.Helper()
+		if err := os.WriteFile(p, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertContent := func(p string, want []byte) {
+		t.Helper()
+		if got, err := os.ReadFile(p); err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("file %s modified: err=%v got=%q want=%q", p, err, string(got), string(want))
+		}
+	}
+
+	t.Run("symlink_models_json_target", func(t *testing.T) {
+		dir := t.TempDir()
+		canary, canaryBytes := filepath.Join(dir, "canary_source.json"), []byte("{\"sentinel_key\": \"canary-value-from-symlink-target\"}\n")
+		mustWrite(canary, canaryBytes)
+		target := filepath.Join(dir, "models.json")
+		if err := os.Symlink(canary, target); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := config.SyncPi(config.SyncPiOptions{ConfigsDir: cfg, ModelsFile: target, Now: fixedNow}); err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("expected symlink target error, got: %v", err)
+		}
+		assertContent(canary, canaryBytes)
+		if baks, _ := filepath.Glob(target + ".bak.*"); len(baks) != 0 {
+			t.Fatalf("unexpected backups created: %v", baks)
+		}
+	})
+
+	t.Run("dangling_symlink_models_json_target", func(t *testing.T) {
+		dir := t.TempDir()
+		missing, target := filepath.Join(dir, "does_not_exist.json"), filepath.Join(dir, "models.json")
+		if err := os.Symlink(missing, target); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := config.SyncPi(config.SyncPiOptions{ConfigsDir: cfg, ModelsFile: target, Now: fixedNow}); err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("expected dangling symlink target error, got: %v", err)
+		}
+		if _, err := os.Lstat(missing); !os.IsNotExist(err) {
+			t.Fatalf("dangling symlink target must not be created: %v", err)
+		}
+	})
+
+	t.Run("preexisting_backup_symlink", func(t *testing.T) {
+		dir := t.TempDir()
+		target, initial := filepath.Join(dir, "models.json"), []byte("{\"sentinel_backup\": \"overwritten-by-backup\"}\n")
+		victim, victimBytes := filepath.Join(dir, "victim.txt"), []byte("UNMODIFIED_CANARY\n")
+		mustWrite(target, initial)
+		mustWrite(victim, victimBytes)
+		backupPath := target + ".bak." + fixedNow().UTC().Format("20060102T150405Z")
+		if err := os.Symlink(victim, backupPath); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := config.SyncPi(config.SyncPiOptions{ConfigsDir: cfg, ModelsFile: target, Now: fixedNow}); err == nil {
+			t.Fatal("expected error when backup path is a pre-existing symlink")
+		}
+		assertContent(victim, victimBytes)
+		assertContent(target, initial)
+	})
+
+	t.Run("preexisting_backup_regular_file", func(t *testing.T) {
+		dir := t.TempDir()
+		target, initial := filepath.Join(dir, "models.json"), []byte("{\"providers\": {}}\n")
+		backupPath, existingBak := target+".bak."+fixedNow().UTC().Format("20060102T150405Z"), []byte("EXISTING_BACKUP_CONTENT\n")
+		mustWrite(target, initial)
+		mustWrite(backupPath, existingBak)
+		if _, err := config.SyncPi(config.SyncPiOptions{ConfigsDir: cfg, ModelsFile: target, Now: fixedNow}); err == nil {
+			t.Fatal("expected error when backup file already exists")
+		}
+		assertContent(backupPath, existingBak)
+		assertContent(target, initial)
+	})
+}

@@ -400,7 +400,7 @@ std::string now_utc() {
 }  // namespace
 
 int main(int argc, char **argv) {
-  std::string path = "/tmp/models/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_S.gguf";
+  std::string path;
   uint64_t slice_bytes = 4ULL * kGiB;
   int workers = 32;
   uint64_t chunk_bytes = 4ULL * kMiB;
@@ -441,7 +441,7 @@ int main(int argc, char **argv) {
       }
     } else if (a == "--help" || a == "-h") {
       std::printf(
-          "usage: %s [--path FILE] [--slice-bytes N] [--workers 32] "
+          "usage: %s --path FILE [--slice-bytes N] [--workers 32] "
           "[--chunk-bytes N] [--mode both|slice|full]\n",
           argv[0]);
       return 0;
@@ -449,6 +449,10 @@ int main(int argc, char **argv) {
       std::fprintf(stderr, "unknown arg %s\n", a.c_str());
       return 2;
     }
+  }
+  if (path.empty()) {
+    std::fprintf(stderr, "missing required --path FILE\n");
+    return 2;
   }
   if (workers < 1 || workers > 128) {
     std::fprintf(stderr, "workers out of range\n");

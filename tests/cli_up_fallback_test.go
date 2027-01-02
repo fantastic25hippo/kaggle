@@ -25,7 +25,7 @@ func TestCLIUpStructuredUTCLogging(t *testing.T) {
 	killPidfileOnCleanup(t, pidfile)
 	env := append(baseEnvWithoutURL(), "KGRUN_NO_SYSTEMD=1")
 	stdout, stderr, code := runKgrun(t, bin, env, rawURL+"\n",
-		"up", "--skip-bootstrap", "--listen", addr, "--pidfile", pidfile, "--log", logfile)
+		"up", "--read-stdin", "--skip-bootstrap", "--listen", addr, "--pidfile", pidfile, "--log", logfile)
 	if code != 0 {
 		t.Fatalf("kgrun up failed exit=%d stdout=%q stderr=%q", code, stdout, stderr)
 	}
@@ -76,7 +76,7 @@ func TestCLIUpBootstrapFailureLoggedAndScrubbed(t *testing.T) {
 	addr := freeLoopbackAddr(t)
 	env := append(baseEnvWithoutURL(), "KGRUN_NO_SYSTEMD=1")
 	stdout, stderr, code := runKgrun(t, bin, env, rawURL+"\n",
-		"up", "--configs-dir", filepath.Join(repoRoot(t), "configs"), "--bootstrap-timeout", "2s", "--listen", addr, "--pidfile", pidfile, "--log", logfile)
+		"up", "--read-stdin", "--configs-dir", filepath.Join(repoRoot(t), "configs"), "--bootstrap-timeout", "2s", "--listen", addr, "--pidfile", pidfile, "--log", logfile)
 	if code != 1 {
 		t.Fatalf("expected exit 1 on bootstrap failure, got %d stdout=%q stderr=%q", code, stdout, stderr)
 	}
@@ -226,7 +226,7 @@ func TestCLISaveURLAndUpRuntimeFallback(t *testing.T) {
 
 	// 8) up persists URL from stdin, and skips cleanly when KGRUN_URL_FILE and XDG_RUNTIME_DIR unset.
 	addr4 := freeLoopbackAddr(t)
-	stdout, stderr, code = runKgrun(t, bin, plainEnv, rawURL+"\n", "up", "--skip-bootstrap", "--listen", addr4, "--pidfile", pidfile, "--log", logfile)
+	stdout, stderr, code = runKgrun(t, bin, plainEnv, rawURL+"\n", "up", "--read-stdin", "--skip-bootstrap", "--listen", addr4, "--pidfile", pidfile, "--log", logfile)
 	if code != 0 {
 		t.Fatalf("up stdin persist failed code=%d stdout=%q stderr=%q", code, stdout, stderr)
 	}
@@ -235,7 +235,7 @@ func TestCLISaveURLAndUpRuntimeFallback(t *testing.T) {
 	}
 	noDirUp := envWithOverrides(map[string]string{"KGRUN_URL_FILE": "", "XDG_RUNTIME_DIR": "", "KGRUN_NO_SYSTEMD": "1"})
 	addr5 := freeLoopbackAddr(t)
-	stdout, stderr, code = runKgrun(t, bin, noDirUp, rawURL+"\n", "up", "--skip-bootstrap", "--listen", addr5, "--pidfile", pidfile, "--log", logfile)
+	stdout, stderr, code = runKgrun(t, bin, noDirUp, rawURL+"\n", "up", "--read-stdin", "--skip-bootstrap", "--listen", addr5, "--pidfile", pidfile, "--log", logfile)
 	if code != 0 {
 		t.Fatalf("up without runtime dir failed code=%d stdout=%q stderr=%q", code, stdout, stderr)
 	}
@@ -251,7 +251,7 @@ func TestCLISaveURLAndUpRuntimeFallback(t *testing.T) {
 	sym := filepath.Join(tmp, "sym.url")
 	_ = os.Symlink(urlFile, sym)
 	symEnv := envWithOverrides(map[string]string{"KGRUN_URL_FILE": sym, "XDG_RUNTIME_DIR": "", "KGRUN_NO_SYSTEMD": "1"})
-	stdout, stderr, code = runKgrun(t, bin, symEnv, rawURL+"\n", "up", "--skip-bootstrap", "--listen", freeLoopbackAddr(t), "--pidfile", pidfile, "--log", logfile)
+	stdout, stderr, code = runKgrun(t, bin, symEnv, rawURL+"\n", "up", "--read-stdin", "--skip-bootstrap", "--listen", freeLoopbackAddr(t), "--pidfile", pidfile, "--log", logfile)
 	if code == 0 {
 		t.Fatalf("expected up to fail closed on symlink runtime URL file")
 	}
