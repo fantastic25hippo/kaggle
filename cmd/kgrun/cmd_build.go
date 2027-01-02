@@ -140,10 +140,14 @@ func runBuildWithIO(args []string, runner build.DetachedRunner, stdout, stderr i
 	if !ok {
 		return die(2, fmt.Sprintf("kgrun build: unknown engine %q", id))
 	}
+	var cacheBinSHA string
+	if eng.BuildCache != nil {
+		cacheBinSHA = eng.BuildCache.BinarySHA256
+	}
 	opts := build.Options{
 		EngineID:       id,
 		BuildCache:     eng.BuildCache,
-		BinarySHA256:   eng.Artifacts.BinarySHA256,
+		BinarySHA256:   cacheBinSHA,
 		Commit:         eng.Commit,
 		RequireCache:   *requireCache,
 		CompileOnly:    *compileOnly,
@@ -182,10 +186,14 @@ func runBuildWithIO(args []string, runner build.DetachedRunner, stdout, stderr i
 	if runErr != nil {
 		return die(1, runErr)
 	}
-	if res.Action == "cache-hit" {
+	switch res.Action {
+	case "cache-hit":
 		fmt.Fprintf(stdout, "kgrun build: cache-hit engine=%s cache=%s sha256=%s verified=%t binary=%s\n",
 			res.EngineID, res.CachePath, res.CacheSHA256, res.Verified, res.BinaryPath)
-	} else {
+	case "cache-patch-build":
+		fmt.Fprintf(stdout, "kgrun build: cache-patch-build engine=%s cache=%s sha256=%s verified=%t patch=%s binary=%s\n",
+			res.EngineID, res.CachePath, res.CacheSHA256, res.Verified, res.PatchPath, res.BinaryPath)
+	default:
 		fmt.Fprintf(stdout, "kgrun build: %s engine=%s binary=%s\n", res.Action, res.EngineID, res.BinaryPath)
 	}
 	return 0

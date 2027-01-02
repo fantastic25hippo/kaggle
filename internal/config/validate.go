@@ -60,7 +60,8 @@ func validateHardware(h Hardware) error {
 
 // ValidateBuildCache checks an optional engine build_cache block: a
 // "<owner>/<slug>" Kaggle dataset, a bare safe archive file name, and —
-// when set — a 64-hex archive SHA-256 (empty means pending verification).
+// when set — 64-hex archive_sha256 and binary_sha256 values (empty means
+// pending verification or unchecked).
 func ValidateBuildCache(bc BuildCacheConfig) error {
 	owner, slug, ok := strings.Cut(bc.KaggleDataset, "/")
 	if !ok || strings.Contains(slug, "/") || !kaggleOwnerSlugRe.MatchString(owner) || !kaggleOwnerSlugRe.MatchString(slug) {
@@ -75,6 +76,9 @@ func ValidateBuildCache(bc BuildCacheConfig) error {
 	}
 	if bc.ArchiveSHA256 != "" && !sha256Re.MatchString(bc.ArchiveSHA256) {
 		return fmt.Errorf("build_cache.archive_sha256 must be 64-hex when set, got %q", bc.ArchiveSHA256)
+	}
+	if bc.BinarySHA256 != "" && !sha256Re.MatchString(bc.BinarySHA256) {
+		return fmt.Errorf("build_cache.binary_sha256 must be 64-hex when set, got %q", bc.BinarySHA256)
 	}
 	return nil
 }

@@ -63,10 +63,11 @@ func (o Options) normalized() Options {
 // Result summarizes a build run parsed from the remote script markers.
 type Result struct {
 	EngineID        string `json:"engine_id"`
-	Action          string `json:"action"` // "cache-hit", "cold-compile", or "unknown"
+	Action          string `json:"action"` // "cache-hit", "cache-patch-build", "cold-compile", or "unknown"
 	CachePath       string `json:"cache_path,omitempty"`
 	CacheSHA256     string `json:"cache_sha256,omitempty"`
 	CacheMissReason string `json:"cache_miss_reason,omitempty"`
+	PatchPath       string `json:"patch_path,omitempty"`
 	Verified        bool   `json:"verified"`
 	BinaryPath      string `json:"binary_path,omitempty"`
 	CompileOnly     bool   `json:"compile_only"`
@@ -100,10 +101,14 @@ func BuildScript(opts Options) string {
 		shellquote.Quote(o.PatchPath), shellquote.Quote(o.InputRoot), bool01(o.RequireCache), bool01(o.AllowUnpatched))
 	if o.BuildCache != nil {
 		owner, slug, _ := strings.Cut(o.BuildCache.KaggleDataset, "/")
+		expectedBinSHA := strings.TrimSpace(o.BinarySHA256)
+		if expectedBinSHA == "" {
+			expectedBinSHA = strings.TrimSpace(o.BuildCache.BinarySHA256)
+		}
 		fmt.Fprintf(&b, "BC_DATASET=%s\nBC_OWNER=%s\nBC_SLUG=%s\nBC_ARCHIVE=%s\nBC_EXPECTED_SHA=%s\nBC_EXPECTED_BIN_SHA=%s\n",
 			shellquote.Quote(o.BuildCache.KaggleDataset), shellquote.Quote(owner), shellquote.Quote(slug), shellquote.Quote(o.BuildCache.ArchiveName),
 			shellquote.Quote(strings.ToLower(strings.TrimSpace(o.BuildCache.ArchiveSHA256))),
-			shellquote.Quote(strings.ToLower(strings.TrimSpace(o.BinarySHA256))))
+			shellquote.Quote(strings.ToLower(expectedBinSHA)))
 		b.WriteString(`
 CAND_PRIMARY="$INPUT_ROOT/datasets/$BC_OWNER/$BC_SLUG/$BC_ARCHIVE"
 CAND_FALLBACK="$INPUT_ROOT/$BC_SLUG/$BC_ARCHIVE"
@@ -136,7 +141,6 @@ else
   echo "kgrun build: build cache archive not found for dataset $BC_DATASET (checked $CAND_PRIMARY and $CAND_FALLBACK); falling back to cold compile"
 fi
 if [ "$CACHE_OK" = "1" ]; then
-  echo "KGRUN_BUILD_CACHE_HIT path=$CACHE_PATH sha256=$ACTUAL_SHA"
   BUILD_TARGET="${BUILD_DIR%/}"
   if [ -z "$BUILD_TARGET" ] || [ "$BUILD_TARGET" = "/" ]; then echo "kgrun build: invalid BUILD_DIR=$BUILD_DIR" >&2; exit 3; fi
   BUILD_PARENT="$(dirname "$BUILD_TARGET")"
@@ -162,30 +166,41 @@ if [ "$CACHE_OK" = "1" ]; then
     ACTUAL_BIN_SHA="$(sha256sum "$STAGE_DIR/bin/llama-server" | awk '{print $1}')"
     if [ "$ACTUAL_BIN_SHA" != "$BC_EXPECTED_BIN_SHA" ]; then
       rm -rf "$STAGE_DIR"
-      echo "kgrun build: binary SHA-256 mismatch for bin/llama-server: got $ACTUAL_BIN_SHA want $BC_EXPECTED_BIN_SHA" >&2
-      exit 3
+      CACHE_OK=0
+      CACHE_MISS_REASON="binary_sha256_mismatch"
+      echo "KGRUN_BUILD_CACHE_MISS reason=binary_sha256_mismatch dataset=$BC_DATASET path=$CACHE_PATH actual=$ACTUAL_BIN_SHA expected=$BC_EXPECTED_BIN_SHA"
+      if [ "$REQUIRE_CACHE" = "1" ]; then
+        echo "kgrun build: --require-cache binary SHA-256 mismatch for bin/llama-server in $CACHE_PATH: got $ACTUAL_BIN_SHA want $BC_EXPECTED_BIN_SHA" >&2
+        exit 3
+      fi
+      echo "kgrun build: binary SHA-256 mismatch for bin/llama-server in $CACHE_PATH: got $ACTUAL_BIN_SHA want $BC_EXPECTED_BIN_SHA; falling back to cold compile"
     fi
   fi
-  OLD_DIR=""
-  if [ -e "$BUILD_TARGET" ]; then
-    OLD_DIR="$BUILD_PARENT/.kgrun-build-old.$$"
-    rm -rf "$OLD_DIR"
-    mv "$BUILD_TARGET" "$OLD_DIR"
+  if [ "$CACHE_OK" = "1" ]; then
+    OLD_DIR=""
+    if [ -e "$BUILD_TARGET" ]; then
+      OLD_DIR="$BUILD_PARENT/.kgrun-build-old.$$"
+      rm -rf "$OLD_DIR"
+      mv "$BUILD_TARGET" "$OLD_DIR"
+    fi
+    if ! mv "$STAGE_DIR" "$BUILD_TARGET"; then
+      if [ -n "$OLD_DIR" ] && [ -e "$OLD_DIR" ]; then mv "$OLD_DIR" "$BUILD_TARGET" || true; fi
+      rm -rf "$STAGE_DIR"
+      echo "kgrun build: failed to atomically swap $BUILD_TARGET" >&2
+      exit 3
+    fi
+    if [ -n "$OLD_DIR" ]; then rm -rf "$OLD_DIR"; fi
+    echo "KGRUN_BUILD_CACHE_HIT path=$CACHE_PATH sha256=$ACTUAL_SHA"
+    if [ -z "$PATCH_PATH" ]; then
+      test -x "$BUILD_TARGET/bin/llama-server"
+      echo "KGRUN_BUILD_OK bin=$BUILD_TARGET/bin/llama-server"
+      exit 0
+    fi
   fi
-  if ! mv "$STAGE_DIR" "$BUILD_TARGET"; then
-    if [ -n "$OLD_DIR" ] && [ -e "$OLD_DIR" ]; then mv "$OLD_DIR" "$BUILD_TARGET" || true; fi
-    rm -rf "$STAGE_DIR"
-    echo "kgrun build: failed to atomically swap $BUILD_TARGET" >&2
-    exit 3
-  fi
-  if [ -n "$OLD_DIR" ]; then rm -rf "$OLD_DIR"; fi
-  test -x "$BUILD_TARGET/bin/llama-server"
-  echo "KGRUN_BUILD_OK bin=$BUILD_TARGET/bin/llama-server"
-  exit 0
 fi
 `)
 	} else {
-		b.WriteString("CACHE_MISS_REASON=\"\"\nBC_DATASET=\"\"\nCAND_PRIMARY=\"\"\nCAND_FALLBACK=\"\"\nCACHE_PATH=\"\"\n")
+		b.WriteString("CACHE_OK=0\nCACHE_MISS_REASON=\"\"\nBC_DATASET=\"\"\nCAND_PRIMARY=\"\"\nCAND_FALLBACK=\"\"\nCACHE_PATH=\"\"\n")
 		if o.RequireCache {
 			// Run() rejects this case before invoking the runner; keep the
 			// script fail-closed too so a hand-rendered script is safe.
@@ -193,19 +208,43 @@ fi
 		}
 	}
 	b.WriteString(`
-echo "KGRUN_BUILD_COLD_COMPILE src=$SRC_DIR commit=$COMMIT"
-if [ -z "$PATCH_PATH" ] && [ "$ALLOW_UNPATCHED" != "1" ]; then
-  if [ -n "$CACHE_MISS_REASON" ]; then
-    echo "kgrun build: cache miss ($CACHE_MISS_REASON) for dataset $BC_DATASET (checked $CAND_PRIMARY and $CAND_FALLBACK); cold compile without a patch is refused. Recovery: attach/verify dataset $BC_DATASET and re-run with --require-cache, or cold-compile with --patch-path <path> or --allow-unpatched" >&2
-  else
-    echo "kgrun build: cold compile without a patch is refused (pass --patch-path or --allow-unpatched)" >&2
+if [ "$CACHE_OK" = "1" ]; then
+  echo "KGRUN_BUILD_INCREMENTAL_PATCH src=$SRC_DIR commit=$COMMIT patch=$PATCH_PATH"
+else
+  echo "KGRUN_BUILD_COLD_COMPILE src=$SRC_DIR commit=$COMMIT"
+  if [ -z "$PATCH_PATH" ] && [ "$ALLOW_UNPATCHED" != "1" ]; then
+    if [ -n "$CACHE_MISS_REASON" ]; then
+      echo "kgrun build: cache miss ($CACHE_MISS_REASON) for dataset $BC_DATASET (checked $CAND_PRIMARY and $CAND_FALLBACK); cold compile without a patch is refused. Recovery: attach/verify dataset $BC_DATASET and re-run with --require-cache, or cold-compile with --patch-path <path> or --allow-unpatched" >&2
+    else
+      echo "kgrun build: cold compile without a patch is refused (pass --patch-path or --allow-unpatched)" >&2
+    fi
+    exit 5
   fi
-  exit 5
 fi
 if [ -z "$COMMIT" ]; then echo "kgrun build: empty engine commit for cold compile" >&2; exit 4; fi
 if [ ! -d "$SRC_DIR/.git" ]; then
+  SAVED_BUILD_DIR=""
+  SRC_NORM="${SRC_DIR%/}"
+  BUILD_NORM="${BUILD_DIR%/}"
+  if [ "$CACHE_OK" = "1" ] && [ -d "$BUILD_NORM" ]; then
+    case "$BUILD_NORM" in
+      "$SRC_NORM"/*)
+        SAVED_BUILD_DIR="$(mktemp -d "$(dirname "$SRC_NORM")/.kgrun-saved-build.XXXXXX")"
+        mv "$BUILD_NORM" "$SAVED_BUILD_DIR/build"
+        ;;
+    esac
+  fi
   rm -rf "$SRC_DIR"
-  git clone "$REPO_URL" "$SRC_DIR"
+  if ! git clone "$REPO_URL" "$SRC_DIR"; then
+    if [ -n "$SAVED_BUILD_DIR" ]; then rm -rf "$SAVED_BUILD_DIR"; fi
+    exit 1
+  fi
+  if [ -n "$SAVED_BUILD_DIR" ]; then
+    mkdir -p "$(dirname "$BUILD_NORM")"
+    rm -rf "$BUILD_NORM"
+    mv "$SAVED_BUILD_DIR/build" "$BUILD_NORM"
+    rmdir "$SAVED_BUILD_DIR"
+  fi
 fi
 git -C "$SRC_DIR" checkout "$COMMIT"
 if [ -n "$PATCH_PATH" ]; then
@@ -227,6 +266,21 @@ if [ -d /usr/local/cuda/include ]; then
   if [ -x /usr/local/cuda/bin/nvcc ]; then CMAKE_CUDA_ARGS+=(-DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc); fi
 fi
 mkdir -p "$BUILD_DIR"
+if [ -f "$BUILD_DIR/CMakeCache.txt" ]; then
+  CACHED_SRC="$(sed -n 's/^CMAKE_HOME_DIRECTORY:INTERNAL=//p' "$BUILD_DIR/CMakeCache.txt" | head -n 1)"
+  CACHED_SRC="${CACHED_SRC%/}"
+  CACHED_BUILD="$(sed -n 's/^CMAKE_CACHEFILE_DIR:INTERNAL=//p' "$BUILD_DIR/CMakeCache.txt" | head -n 1)"
+  CACHED_BUILD="${CACHED_BUILD%/}"
+  SRC_LOGICAL="${SRC_DIR%/}"
+  BUILD_LOGICAL="${BUILD_DIR%/}"
+  SRC_PHYSICAL="$(cd "$SRC_DIR" && pwd -P)"
+  BUILD_PHYSICAL="$(cd "$BUILD_DIR" && pwd -P)"
+  if { [ -n "$CACHED_SRC" ] && [ "$CACHED_SRC" != "$SRC_LOGICAL" ] && [ "$CACHED_SRC" != "$SRC_PHYSICAL" ]; } || \
+     { [ -n "$CACHED_BUILD" ] && [ "$CACHED_BUILD" != "$BUILD_LOGICAL" ] && [ "$CACHED_BUILD" != "$BUILD_PHYSICAL" ]; }; then
+    echo "kgrun build: CMakeCache.txt path drift detected (cached src=${CACHED_SRC:-<unset>} build=${CACHED_BUILD:-<unset>} vs src=$SRC_PHYSICAL build=$BUILD_PHYSICAL); clearing stale CMake cache"
+    rm -rf "$BUILD_DIR/CMakeCache.txt" "$BUILD_DIR/CMakeFiles" "$BUILD_DIR/build.ninja"
+  fi
+fi
 cmake -S "$SRC_DIR" -B "$BUILD_DIR" -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=75 -DGGML_NATIVE=OFF ${CMAKE_CUDA_ARGS[@]+"${CMAKE_CUDA_ARGS[@]}"}
 cmake --build "$BUILD_DIR" -j"$(nproc)" --target llama-server
 test -x "$BUILD_DIR/bin/llama-server"
@@ -236,11 +290,12 @@ echo "KGRUN_BUILD_OK bin=$BUILD_DIR/bin/llama-server"
 }
 
 var (
-	cacheHitRe  = regexp.MustCompile(`KGRUN_BUILD_CACHE_HIT path=(\S+) sha256=(\S+)`)
-	cacheMissRe = regexp.MustCompile(`KGRUN_BUILD_CACHE_MISS reason=(\S+)`)
-	buildOKRe   = regexp.MustCompile(`KGRUN_BUILD_OK bin=(\S+)`)
-	coldCompile = "KGRUN_BUILD_COLD_COMPILE"
-	outputTailN = 2000
+	cacheHitRe       = regexp.MustCompile(`KGRUN_BUILD_CACHE_HIT path=(\S+) sha256=(\S+)`)
+	cacheMissRe      = regexp.MustCompile(`KGRUN_BUILD_CACHE_MISS reason=(\S+)`)
+	buildOKRe        = regexp.MustCompile(`KGRUN_BUILD_OK bin=(\S+)`)
+	incrementalPatch = "KGRUN_BUILD_INCREMENTAL_PATCH"
+	coldCompile      = "KGRUN_BUILD_COLD_COMPILE"
+	outputTailN      = 2000
 )
 
 func cacheMissDiagnostic(o Options, reason string) string {
@@ -292,13 +347,19 @@ func Run(ctx context.Context, runner DetachedRunner, opts Options) (Result, erro
 		res.CacheMissReason = m[1]
 	}
 	if m := cacheHitRe.FindStringSubmatch(out); m != nil {
-		res.Action = "cache-hit"
 		res.CachePath, res.CacheSHA256 = m[1], m[2]
 		if o.BuildCache != nil && o.BuildCache.ArchiveSHA256 != "" && strings.EqualFold(res.CacheSHA256, o.BuildCache.ArchiveSHA256) {
 			res.Verified = true
 		}
+		if strings.Contains(out, incrementalPatch) {
+			res.Action = "cache-patch-build"
+			res.PatchPath = o.PatchPath
+		} else {
+			res.Action = "cache-hit"
+		}
 	} else if strings.Contains(out, coldCompile) {
 		res.Action = "cold-compile"
+		res.PatchPath = o.PatchPath
 	}
 	if m := buildOKRe.FindStringSubmatch(out); m != nil {
 		res.BinaryPath = m[1]
