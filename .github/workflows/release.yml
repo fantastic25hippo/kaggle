@@ -1,0 +1,156 @@
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: go.mod
+      - name: Check Go formatting
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "The following Go files are not formatted with gofmt:"
+            echo "$unformatted"
+            echo "Run: gofmt -w ."
+            exit 1
+          fi
+      - name: Lint shell scripts
+        run: make lint-sh
+      - name: Go tests and vet
+        run: go test -race -count=1 ./... && go vet ./...
+
+  build:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - binary: kgrun
+            pkg: ./cmd/kgrun
+            goos: linux
+            goarch: amd64
+            check_size: "false"
+          - binary: kgrun
+            pkg: ./cmd/kgrun
+            goos: linux
+            goarch: arm64
+            check_size: "false"
+          - binary: kgrun
+            pkg: ./cmd/kgrun
+            goos: darwin
+            goarch: amd64
+            check_size: "false"
+          - binary: kgrun
+            pkg: ./cmd/kgrun
+            goos: darwin
+            goarch: arm64
+            check_size: "false"
+          - binary: kgrun-vm
+            pkg: ./cmd/kgrun-vm
+            goos: linux
+            goarch: amd64
+            check_size: "true"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: go.mod
+      - name: Build release artifact
+        env:
+          RELEASE_VERSION: ${{ github.ref_name }}
+          BINARY_NAME: ${{ matrix.binary }}
+          PKG_PATH: ${{ matrix.pkg }}
+          TARGET_OS: ${{ matrix.goos }}
+          TARGET_ARCH: ${{ matrix.goarch }}
+          CHECK_SIZE: ${{ matrix.check_size }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          if [ "$BINARY_NAME" = "kgrun-vm" ]; then
+            out_bin="dist/${BINARY_NAME}-${TARGET_OS}-${TARGET_ARCH}"
+            CGO_ENABLED=0 GOOS="$TARGET_OS" GOARCH="$TARGET_ARCH" \
+              go build -trimpath -ldflags="-s -w -X main.version=${RELEASE_VERSION}" -o "$out_bin" "$PKG_PATH"
+            chmod 0755 "$out_bin"
+            if [ "$CHECK_SIZE" = "true" ]; then
+              gz_bytes="$(gzip -c "$out_bin" | wc -c | tr -d '[:space:]')"
+              echo "gzipped ${out_bin}: ${gz_bytes} bytes (limit 4194304)"
+              if [ "$gz_bytes" -gt 4194304 ]; then
+                echo "error: gzipped ${out_bin} (${gz_bytes} bytes) exceeds 4 MiB limit (4194304 bytes)" >&2
+                exit 1
+              fi
+            fi
+          else
+            stage_dir="$(mktemp -d)"
+            trap 'rm -rf "$stage_dir"' EXIT
+            CGO_ENABLED=0 GOOS="$TARGET_OS" GOARCH="$TARGET_ARCH" \
+              go build -trimpath -ldflags="-s -w" -o "${stage_dir}/${BINARY_NAME}" "$PKG_PATH"
+            chmod 0755 "${stage_dir}/${BINARY_NAME}"
+            tar -C "$stage_dir" -czf "dist/${BINARY_NAME}_${RELEASE_VERSION}_${TARGET_OS}_${TARGET_ARCH}.tar.gz" "$BINARY_NAME"
+          fi
+      - name: Upload release artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ matrix.binary }}-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: [verify, build]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+      - name: Generate SHA256SUMS
+        run: |
+          set -euo pipefail
+          cd dist
+          LC_ALL=C sha256sum -- * | sort -k2 > SHA256SUMS
+          cat SHA256SUMS
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh release create "$RELEASE_TAG" dist/* \
+            --repo "$RELEASE_REPO" \
+            --title "$RELEASE_TAG" \
+            --generate-notes
