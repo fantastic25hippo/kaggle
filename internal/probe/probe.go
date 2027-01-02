@@ -3,6 +3,8 @@ package probe
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -46,10 +48,15 @@ type Report struct {
 }
 
 func Run(ctx context.Context, s *secreturl.SecretURL, c *http.Client) Report {
+	rep, _, _ := run(ctx, s, c)
+	return rep
+}
+
+func run(ctx context.Context, s *secreturl.SecretURL, c *http.Client) (Report, string, error) {
 	if c == nil {
 		c = s.HTTPClient(nil, DefaultTimeout)
 	}
-	check := func(p string, isHealth bool) CheckResult {
+	check := func(p string, isHealth bool) (CheckResult, []byte) {
 		req, err := s.NewRequest(ctx, http.MethodGet, p, "", nil)
 		var resp *http.Response
 		if err == nil {
@@ -59,7 +66,7 @@ func Run(ctx context.Context, s *secreturl.SecretURL, c *http.Client) Report {
 			return CheckResult{
 				Class: ClassTransport,
 				Error: s.ScrubError(err).Error(),
-			}
+			}, nil
 		}
 		defer httpbody.DrainAndClose(resp.Body)
 		if secreturl.IsSessionExpired(resp) {
@@ -68,14 +75,18 @@ func Run(ctx context.Context, s *secreturl.SecretURL, c *http.Client) Report {
 				Class:          ClassSessionExpired,
 				SessionExpired: true,
 				Error:          "session expired",
-			}
+			}, nil
 		}
 		if resp.StatusCode == http.StatusOK {
+			var body []byte
+			if !isHealth {
+				body, _ = io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+			}
 			return CheckResult{
 				OK:     true,
 				Status: resp.StatusCode,
 				Class:  ClassOK,
-			}
+			}, body
 		}
 		cls := ClassUpstreamUnavailable
 		if !isHealth && resp.StatusCode >= 500 {
@@ -85,11 +96,11 @@ func Run(ctx context.Context, s *secreturl.SecretURL, c *http.Client) Report {
 			Status: resp.StatusCode,
 			Class:  cls,
 			Error:  http.StatusText(resp.StatusCode),
-		}
+		}, nil
 	}
 
-	k := check("/api/kernels", false)
-	h := check("/proxy/8080/health", true)
+	k, kBody := check("/api/kernels", false)
+	h, _ := check("/proxy/8080/health", true)
 	rep := Report{
 		OK:      k.OK && h.OK,
 		Kernels: k,
@@ -105,17 +116,40 @@ func Run(ctx context.Context, s *secreturl.SecretURL, c *http.Client) Report {
 	default:
 		rep.Class = h.Class
 	}
-	return rep
+	var kid string
+	var kernelsErr error
+	if k.OK && len(kBody) > 0 {
+		var kernels []jws.Kernel
+		if err := json.Unmarshal(kBody, &kernels); err != nil {
+			kernelsErr = errors.New("invalid /api/kernels JSON")
+		} else {
+			for _, kn := range kernels {
+				if id := strings.TrimSpace(kn.ID); id != "" {
+					kid = id
+					break
+				}
+			}
+		}
+	}
+	return rep, kid, kernelsErr
 }
 
 // RunWithBoot runs the standard HTTP probe and, when /api/kernels is healthy and
-// a JWS client is provided, fetches /tmp/kgrun/state/boot.json for state & plan_sha256.
+// a JWS client is provided, fetches /tmp/kgrun/state/boot.json for state & plan_sha256
+// reusing the kernel ID parsed from the initial GET /api/kernels response.
 func RunWithBoot(ctx context.Context, s *secreturl.SecretURL, c *http.Client, jc *jws.Client) Report {
-	rep := Run(ctx, s, c)
+	rep, kid, kernelsErr := run(ctx, s, c)
 	if !rep.Kernels.OK || jc == nil {
 		return rep
 	}
-	bs, err := QueryBootState(ctx, jc)
+	if kernelsErr != nil {
+		rep.Boot = &BootState{Error: kernelsErr.Error()}
+		return rep
+	}
+	if kid == "" {
+		return rep
+	}
+	bs, err := QueryBootStateForKernel(ctx, jc, kid)
 	if err != nil {
 		errMsg := err.Error()
 		if s != nil {
@@ -140,7 +174,15 @@ func QueryBootState(ctx context.Context, jc *jws.Client) (*BootState, error) {
 	if err != nil || kid == "" {
 		return nil, err
 	}
-	res, err := jc.ExecShell(ctx, kid, "cat /tmp/kgrun/state/boot.json 2>/dev/null || true", DefaultTimeout)
+	return QueryBootStateForKernel(ctx, jc, kid)
+}
+
+// QueryBootStateForKernel reads /tmp/kgrun/state/boot.json from the given kernel ID.
+func QueryBootStateForKernel(ctx context.Context, jc *jws.Client, kernelID string) (*BootState, error) {
+	if jc == nil || strings.TrimSpace(kernelID) == "" {
+		return nil, nil
+	}
+	res, err := jc.ExecShell(ctx, kernelID, "cat /tmp/kgrun/state/boot.json 2>/dev/null || true", DefaultTimeout)
 	if err != nil {
 		return nil, err
 	}

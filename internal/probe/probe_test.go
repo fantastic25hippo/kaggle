@@ -71,7 +71,7 @@ func TestProbeTransportErrorNotSessionExpired(t *testing.T) {
 
 func TestRunWithBootEmptyKernelsNoPost(t *testing.T) {
 	t.Parallel()
-	var postCalls atomic.Int32
+	var getKernels, postCalls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost {
 			postCalls.Add(1)
@@ -79,6 +79,7 @@ func TestRunWithBootEmptyKernelsNoPost(t *testing.T) {
 			return
 		}
 		if strings.HasSuffix(r.URL.Path, "/api/kernels") {
+			getKernels.Add(1)
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`[]`))
 			return
@@ -108,11 +109,14 @@ func TestRunWithBootEmptyKernelsNoPost(t *testing.T) {
 	if postCalls.Load() != 0 {
 		t.Fatalf("RunWithBoot sent %d POST /api/kernels requests, want 0", postCalls.Load())
 	}
+	if getKernels.Load() != 1 {
+		t.Fatalf("RunWithBoot sent %d GET /api/kernels requests, want 1", getKernels.Load())
+	}
 }
 
 func TestRunWithBootSurfacesQueryBootStateError(t *testing.T) {
 	t.Parallel()
-	var postCalls atomic.Int32
+	var getKernels, postCalls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost {
 			postCalls.Add(1)
@@ -120,6 +124,7 @@ func TestRunWithBootSurfacesQueryBootStateError(t *testing.T) {
 			return
 		}
 		if strings.HasSuffix(r.URL.Path, "/api/kernels") {
+			getKernels.Add(1)
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`[{"id":"kid-1"}]`))
 			return
@@ -142,6 +147,9 @@ func TestRunWithBootSurfacesQueryBootStateError(t *testing.T) {
 	rep := probe.RunWithBoot(context.Background(), sec, hc, jc)
 	if postCalls.Load() != 0 {
 		t.Fatalf("RunWithBoot sent %d POST /api/kernels requests, want 0", postCalls.Load())
+	}
+	if getKernels.Load() != 1 {
+		t.Fatalf("RunWithBoot sent %d GET /api/kernels requests, want 1", getKernels.Load())
 	}
 	if rep.Boot == nil || rep.Boot.Error == "" {
 		t.Fatalf("expected RunWithBoot to surface QueryBootState error in rep.Boot.Error, got %+v", rep.Boot)

@@ -378,7 +378,8 @@ func TestKgrunUpCollectGPUGating(t *testing.T) {
 			stderrCalls := 0
 			readyBootJSON := `{"state":"READY","plan_sha256":"` + alphaSHA + `","hardware_id":"hw-test","engine_id":"eng-test","engine_version":"v1","model_id":"model-alpha","engine_source":"kaggle_input","model_source":"kaggle_input","verify_mode":"fast_size_magic","stderr_sink":"file","pid":1234,"pgid":1234,"pid_starttime":"42"}`
 
-			srv := newFakeJWSServer(t, func(code string) (string, string, time.Duration) {
+			var srv *fakeJWSServer
+			srv = newFakeJWSServer(t, func(code string) (string, string, time.Duration) {
 				script, marker := decodeExecShellScript(code)
 				mu.Lock()
 				if marker != "" {
@@ -394,6 +395,9 @@ func TestKgrunUpCollectGPUGating(t *testing.T) {
 
 				switch {
 				case strings.Contains(script, "__KGRUN_REUSED__"):
+					srv.mu.Lock()
+					srv.healthCode = http.StatusOK
+					srv.mu.Unlock()
 					return readyBootJSON + "\n" + marker + "0\n", "", 0
 				case strings.Contains(script, "nvidia-smi"):
 					return "0, Tesla T4, 580.178.04, 0000:00:04.0, 3, 16, Disabled, 70.00, 1590, 5001, 1590, 5001, 45, 0x0, Not Active, Not Active\n" + marker + "0\n", "", 0
@@ -404,6 +408,7 @@ func TestKgrunUpCollectGPUGating(t *testing.T) {
 				}
 			})
 			srv.mu.Lock()
+			srv.healthCode = http.StatusServiceUnavailable
 			srv.modelsBody = `{"data":[{"id":"model-alpha"}]}`
 			srv.mu.Unlock()
 

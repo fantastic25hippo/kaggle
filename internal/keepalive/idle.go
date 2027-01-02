@@ -6,7 +6,10 @@ import (
 	"time"
 )
 
-const defaultIdlePollInterval = time.Second
+const (
+	defaultIdlePollInterval  = time.Second
+	defaultIdleTouchInterval = time.Second
+)
 
 // IdleOption customizes an IdleWatcher.
 type IdleOption func(*IdleWatcher)
@@ -29,6 +32,15 @@ func WithIdlePollInterval(d time.Duration) IdleOption {
 	}
 }
 
+// WithIdleTouchInterval overrides the minimum interval between coalesced onTouch callbacks.
+func WithIdleTouchInterval(d time.Duration) IdleOption {
+	return func(w *IdleWatcher) {
+		if d > 0 {
+			w.touchInterval = d
+		}
+	}
+}
+
 // WithIdleOnTouch registers a callback invoked whenever inference activity updates lastActivity.
 func WithIdleOnTouch(fn func(time.Time)) IdleOption {
 	return func(w *IdleWatcher) {
@@ -45,33 +57,39 @@ func WithIdleOnTouch(fn func(time.Time)) IdleOption {
 // via BeginInference can never race the fire decision and be killed
 // mid-flight. Once stopping is set, BeginInference rejects new requests.
 type IdleWatcher struct {
-	timeout      time.Duration
-	pollInterval time.Duration
-	now          func() time.Time
-	onIdle       func(context.Context)
-	onTouch      func(time.Time)
+	timeout       time.Duration
+	pollInterval  time.Duration
+	touchInterval time.Duration
+	now           func() time.Time
+	onIdle        func(context.Context)
+	onTouch       func(time.Time)
+	touchCh       chan struct{}
 
 	mu           sync.Mutex
 	inFlight     int64
 	lastActivity time.Time
+	lastFlushed  time.Time
 	stopping     bool
-	touchMu      sync.Mutex
 }
 
 // NewIdleWatcher creates an IdleWatcher initialized with the current time.
 // A non-positive timeout disables idle triggering.
 func NewIdleWatcher(timeout time.Duration, onIdle func(context.Context), opts ...IdleOption) *IdleWatcher {
 	w := &IdleWatcher{
-		timeout: timeout,
-		now:     time.Now,
-		onIdle:  onIdle,
+		timeout:       timeout,
+		touchInterval: defaultIdleTouchInterval,
+		now:           time.Now,
+		onIdle:        onIdle,
+		touchCh:       make(chan struct{}, 1),
 	}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(w)
 		}
 	}
-	w.lastActivity = w.now().UTC()
+	now := w.now().UTC()
+	w.lastActivity = now
+	w.lastFlushed = now
 	return w
 }
 
@@ -91,7 +109,7 @@ func (w *IdleWatcher) BeginInference() bool {
 	w.inFlight++
 	w.lastActivity = t
 	w.mu.Unlock()
-	w.notifyTouch(t)
+	w.signalTouch()
 	return true
 }
 
@@ -109,16 +127,17 @@ func (w *IdleWatcher) EndInference() {
 	}
 	w.lastActivity = t
 	w.mu.Unlock()
-	w.notifyTouch(t)
+	w.signalTouch()
 }
 
-func (w *IdleWatcher) notifyTouch(t time.Time) {
-	if w.onTouch == nil {
+func (w *IdleWatcher) signalTouch() {
+	if w.timeout <= 0 || w.onTouch == nil || w.touchCh == nil {
 		return
 	}
-	w.touchMu.Lock()
-	w.onTouch(t)
-	w.touchMu.Unlock()
+	select {
+	case w.touchCh <- struct{}{}:
+	default:
+	}
 }
 
 // tryBeginStop atomically claims the stop transition: under mu it verifies
@@ -172,12 +191,62 @@ func (w *IdleWatcher) Run(ctx context.Context) {
 	if interval < 10*time.Millisecond {
 		interval = 10 * time.Millisecond
 	}
+	touchInterval := w.touchInterval
+	if touchInterval <= 0 {
+		touchInterval = defaultIdleTouchInterval
+	}
+	var (
+		lastFlushWall time.Time
+		flushTimer    *time.Timer
+		flushC        <-chan time.Time
+	)
+	defer func() {
+		if flushTimer != nil {
+			flushTimer.Stop()
+		}
+	}()
+	flushTouch := func() {
+		if w.onTouch == nil {
+			return
+		}
+		w.mu.Lock()
+		cur := w.lastActivity
+		dirty := !cur.Equal(w.lastFlushed)
+		if dirty {
+			w.lastFlushed = cur
+		}
+		w.mu.Unlock()
+		if dirty {
+			w.onTouch(cur)
+			lastFlushWall = time.Now()
+		}
+	}
 	t := time.NewTicker(interval)
 	defer t.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-w.touchCh:
+			if w.onTouch == nil {
+				continue
+			}
+			elapsed := time.Since(lastFlushWall)
+			if lastFlushWall.IsZero() || elapsed >= touchInterval {
+				if flushTimer != nil {
+					flushTimer.Stop()
+					flushTimer = nil
+					flushC = nil
+				}
+				flushTouch()
+			} else if flushTimer == nil {
+				flushTimer = time.NewTimer(touchInterval - elapsed)
+				flushC = flushTimer.C
+			}
+		case <-flushC:
+			flushTimer = nil
+			flushC = nil
+			flushTouch()
 		case <-t.C:
 			if w.tryBeginStop() {
 				if w.onIdle != nil {

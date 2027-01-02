@@ -147,17 +147,23 @@ func runServe(fullArgs, args []string) int {
 		return die(1, "bind failed")
 	}
 	keeper := keepalive.New(secret, nil, *f.kaInt, newKeepAliveCallback(secret, stderrLog))
+	var idleOpts []keepalive.IdleOption
+	if *f.idleTimeout > 0 {
+		idleOpts = append(idleOpts, keepalive.WithIdleOnTouch(func(t time.Time) {
+			writeIdleState(*f.pidfile, *f.idleTimeout, t)
+		}))
+	}
 	var idleWatcher *keepalive.IdleWatcher
 	idleWatcher = keepalive.NewIdleWatcher(
 		*f.idleTimeout,
 		func(context.Context) {
 			triggerIdleStop(secret, *f.pidfile, *f.idleTimeout, idleWatcher.LastActivity(), stderrLog, stop)
 		},
-		keepalive.WithIdleOnTouch(func(t time.Time) {
-			writeIdleState(*f.pidfile, *f.idleTimeout, t)
-		}),
+		idleOpts...,
 	)
-	writeIdleState(*f.pidfile, *f.idleTimeout, idleWatcher.LastActivity())
+	if *f.idleTimeout > 0 {
+		writeIdleState(*f.pidfile, *f.idleTimeout, idleWatcher.LastActivity())
+	}
 	h, err := proxy.New(proxy.Config{
 		Secret:                   secret,
 		KeepAliveCommentInterval: *f.cInt,
@@ -187,6 +193,9 @@ func runServe(fullArgs, args []string) int {
 	stop()
 	<-kaDone
 	<-idleDone
+	if *f.idleTimeout > 0 {
+		removeIdleState(*f.pidfile)
+	}
 	if err != nil && err != http.ErrServerClosed {
 		return die(1, secret.ScrubError(err))
 	}

@@ -27,6 +27,12 @@ func idleStatePath(pidPath string) string {
 	return pidPath + ".idle.json"
 }
 
+func removeIdleState(pidPath string) {
+	if p := idleStatePath(pidPath); p != "" {
+		_ = os.Remove(p)
+	}
+}
+
 func writeIdleState(pidPath string, timeout time.Duration, lastActivity time.Time) {
 	p := idleStatePath(pidPath)
 	if p == "" {
@@ -130,6 +136,7 @@ func triggerIdleStop(secret *secreturl.SecretURL, pidPath string, timeout time.D
 	cancel()
 	if strings.TrimSpace(pidPath) != "" {
 		_ = os.Remove(pidPath)
+		removeIdleState(pidPath)
 	}
 	if logger != nil {
 		if res.Stopped {
