@@ -236,6 +236,9 @@ func preambleScript(cfg StageConfig, p *plan.RunPlan, eng config.Engine) string 
 }
 
 func parseBootResponse(res *jws.ExecResult, stageMS, startMS int64) (*BootState, error) {
+	if res == nil {
+		return nil, errors.New("nil supervisor exec result")
+	}
 	out := strings.TrimSpace(res.Stdout)
 	after, reused := strings.CutPrefix(out, reusedMarker)
 	if reused {
@@ -243,7 +246,25 @@ func parseBootResponse(res *jws.ExecResult, stageMS, startMS int64) (*BootState,
 	}
 	var bs BootState
 	if err := json.Unmarshal([]byte(out), &bs); err != nil {
-		return nil, fmt.Errorf("invalid supervisor boot.json (exit=%d): %w (stderr=%s)", res.ExitCode, err, strings.TrimSpace(res.Stderr))
+		stderr := strings.TrimSpace(res.Stderr)
+		if res.ExitCode != 0 {
+			diag := fmt.Sprintf("supervisor exited %d with empty stdout", res.ExitCode)
+			if out != "" {
+				diag = fmt.Sprintf("supervisor exited %d with non-JSON stdout %q", res.ExitCode, BoundHeadTail(out, 256))
+			}
+			if stderr != "" {
+				diag += fmt.Sprintf(" (stderr: %s)", BoundHeadTail(stderr, 1024))
+			}
+			bs = BootState{
+				State:             "FAILED",
+				StageFilesMS:      stageMS,
+				SupervisorStartMS: startMS,
+				Error:             diag,
+				StderrTail:        BoundHeadTail(stderr, 4096),
+			}
+			return &bs, fmt.Errorf("supervisor start failed: %s", diag)
+		}
+		return nil, fmt.Errorf("invalid supervisor boot.json (exit=%d): %w (stderr=%s)", res.ExitCode, err, stderr)
 	}
 	bs.Reused, bs.StageFilesMS, bs.SupervisorStartMS = reused, stageMS, startMS
 	if res.ExitCode != 0 || bs.State == "FAILED" {

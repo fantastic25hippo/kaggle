@@ -20,9 +20,10 @@ import (
 // (job.rc.tmp -> mv -> job.rc). The local side polls by byte offset using
 // one fresh ExecShell call (hence one fresh WebSocket dial) per poll/chunk,
 // drains the log with padded base64.URLEncoding chunks, and performs a
-// final drain once job.rc appears. On local cancellation it runs a bounded
-// context.WithoutCancel cleanup that verifies pid_starttime from
-// /proc/<pid>/stat before any PGID kill, so a reused PID is never killed.
+// final drain once job.rc appears. On local cancellation or any post-launch
+// abort it runs a bounded context.WithoutCancel cleanup that verifies
+// pid_starttime from /proc/<pid>/stat before any PGID kill, so a reused PID
+// is never killed.
 
 const (
 	defaultDetachedPollInterval      = time.Second
@@ -232,8 +233,9 @@ func remoteTimeoutString(d time.Duration) string {
 
 // RunDetached launches script detached on the remote host and streams its
 // combined log back by byte offset until job.rc appears (then drains to
-// EOF). On context cancellation it verifies the recorded pid_starttime and
-// only then TERM/KILLs the process group, bounded by CleanupTimeout.
+// EOF). On context cancellation or any post-launch failure it verifies the
+// recorded pid_starttime and only then TERM/KILLs the process group, bounded
+// by CleanupTimeout.
 func (c *Client) RunDetached(ctx context.Context, kernelID, script string, opts DetachedOptions) (*DetachedResult, error) {
 	if c == nil || c.Base == nil {
 		return nil, errors.New("nil SecretURL")
@@ -289,10 +291,8 @@ func (c *Client) RunDetached(ctx context.Context, kernelID, script string, opts 
 		streamer.Flush()
 		res.Output = c.Base.Scrub(output.String())
 		res.Bytes = int64(len(output.String()))
-		if ctx.Err() != nil {
-			if kerr := c.killDetachedJob(ctx, kernelID, job, run, opts); kerr != nil {
-				return res, c.Base.ScrubError(fmt.Errorf("%v (cleanup: %v)", cause, kerr))
-			}
+		if kerr := c.killDetachedJob(ctx, kernelID, job, run, opts); kerr != nil {
+			return res, c.Base.ScrubError(fmt.Errorf("%v (cleanup: %v)", cause, kerr))
 		}
 		return res, c.Base.ScrubError(cause)
 	}

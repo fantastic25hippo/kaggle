@@ -182,3 +182,161 @@ func TestRunDetachedCancelRealBashKillScript(t *testing.T) {
 	_ = syscall.Kill(-launchedPID, syscall.SIGKILL)
 	t.Fatalf("setsid process group %d still alive after single-dial killDetachedJob", launchedPID)
 }
+
+func TestRunDetachedNonContextAbortsInvokeTeardown(t *testing.T) {
+	cases := []struct {
+		name      string
+		wantErr   string
+		maxOutput int64
+		handler   func(script string, pollCount *int) (string, error)
+	}{
+		{
+			name:      "max_output_bytes_overflow",
+			wantErr:   "detached output exceeds 4 bytes",
+			maxOutput: 4,
+			handler: func(script string, pollCount *int) (string, error) {
+				switch {
+				case strings.Contains(script, "KGRUN_SIZE"):
+					return "KGRUN_SIZE:8\n", nil
+				case strings.Contains(script, "tail -c +"):
+					return "MTIzNDU2Nzg=\n", nil // "12345678"
+				}
+				return "", fmt.Errorf("unexpected script: %s", script)
+			},
+		},
+		{
+			name:    "log_shrink",
+			wantErr: "shrank below offset",
+			handler: func(script string, pollCount *int) (string, error) {
+				switch {
+				case strings.Contains(script, "KGRUN_SIZE"):
+					*pollCount++
+					if *pollCount == 1 {
+						return "KGRUN_SIZE:4\n", nil
+					}
+					return "KGRUN_SIZE:2\n", nil
+				case strings.Contains(script, "tail -c +"):
+					return "MTIzNA==\n", nil // "1234"
+				}
+				return "", fmt.Errorf("unexpected script: %s", script)
+			},
+		},
+		{
+			name:    "empty_chunk",
+			wantErr: "empty detached log chunk",
+			handler: func(script string, pollCount *int) (string, error) {
+				switch {
+				case strings.Contains(script, "KGRUN_SIZE"):
+					return "KGRUN_SIZE:4\n", nil
+				case strings.Contains(script, "tail -c +"):
+					return "\n", nil
+				}
+				return "", fmt.Errorf("unexpected script: %s", script)
+			},
+		},
+		{
+			name:    "chunk_decode_error",
+			wantErr: "decode detached log chunk",
+			handler: func(script string, pollCount *int) (string, error) {
+				switch {
+				case strings.Contains(script, "KGRUN_SIZE"):
+					return "KGRUN_SIZE:4\n", nil
+				case strings.Contains(script, "tail -c +"):
+					return "!!!not-base64!!!\n", nil
+				}
+				return "", fmt.Errorf("unexpected script: %s", script)
+			},
+		},
+		{
+			name:    "bad_poll_marker",
+			wantErr: "missing KGRUN_SIZE marker",
+			handler: func(script string, pollCount *int) (string, error) {
+				if strings.Contains(script, "KGRUN_SIZE") {
+					return "GARBAGE_OUTPUT\n", nil
+				}
+				return "", fmt.Errorf("unexpected script: %s", script)
+			},
+		},
+		{
+			name:    "poll_failure",
+			wantErr: "poll transport failure",
+			handler: func(script string, pollCount *int) (string, error) {
+				if strings.Contains(script, "KGRUN_SIZE") {
+					return "", errors.New("poll transport failure")
+				}
+				return "", fmt.Errorf("unexpected script: %s", script)
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		for _, cleanupFails := range []bool{false, true} {
+			suffix := "cleanup_ok"
+			if cleanupFails {
+				suffix = "cleanup_err"
+			}
+			t.Run(tc.name+"_"+suffix, func(t *testing.T) {
+				var mu sync.Mutex
+				var pollCount, killCalls int
+				var killCtxErr error
+				var killHasDeadline bool
+				var killTimeout time.Duration
+
+				execFn := func(callCtx context.Context, _ string, script string, timeout time.Duration) (*jws.ExecResult, error) {
+					if strings.Contains(script, "setsid") {
+						return &jws.ExecResult{Stdout: "KGRUN_PID:4242\nKGRUN_START:777\n"}, nil
+					}
+					if strings.Contains(script, "verify_proc") {
+						mu.Lock()
+						killCalls++
+						killCtxErr = callCtx.Err()
+						_, killHasDeadline = callCtx.Deadline()
+						killTimeout = timeout
+						mu.Unlock()
+						if cleanupFails {
+							return nil, errors.New("kill transport error")
+						}
+						return &jws.ExecResult{Stdout: "KGRUN_KILL:TERMED\n"}, nil
+					}
+					mu.Lock()
+					out, err := tc.handler(script, &pollCount)
+					mu.Unlock()
+					if err != nil {
+						return nil, err
+					}
+					return &jws.ExecResult{Stdout: out}, nil
+				}
+
+				opts := jws.DetachedOptions{
+					RemoteTimeout:  time.Minute,
+					JobID:          "abortjob",
+					PollInterval:   time.Millisecond,
+					ChunkBytes:     16,
+					CleanupTimeout: 3 * time.Second,
+					MaxOutputBytes: tc.maxOutput,
+					Exec:           execFn,
+				}
+				_, err := detTestClient(t).RunDetached(context.Background(), "k", "echo hi", opts)
+				if err == nil {
+					t.Fatalf("expected error containing %q, got nil", tc.wantErr)
+				}
+				if !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("err=%q, want substring %q", err.Error(), tc.wantErr)
+				}
+				if killCalls != 1 {
+					t.Fatalf("killCalls=%d, want 1", killCalls)
+				}
+				if killCtxErr != nil || !killHasDeadline || killTimeout != 3*time.Second {
+					t.Fatalf("kill ctx check failed: err=%v hasDeadline=%v timeout=%v", killCtxErr, killHasDeadline, killTimeout)
+				}
+				if cleanupFails {
+					if !strings.Contains(err.Error(), "cleanup:") || !strings.Contains(err.Error(), "kill transport error") {
+						t.Fatalf("expected cleanup error appended, got %q", err.Error())
+					}
+				} else if strings.Contains(err.Error(), "cleanup:") {
+					t.Fatalf("unexpected cleanup error: %q", err.Error())
+				}
+			})
+		}
+	}
+}
