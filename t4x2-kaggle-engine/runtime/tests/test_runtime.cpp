@@ -190,11 +190,13 @@ void test_transport() {
     check(decode.tp_degree == 2 && decode.ep_degree == 2 && decode.pp_degree == 1, "Regime A TP2 EP2");
     check(decode.graphed && decode.use_p2p && !decode.use_shm_safe, "Regime A graphed P2P");
     check(decode.allreduce_per_block <= 2, "<=2 AllReduces/block");
-    check(!decode.grouped_dp4a_prefill && !decode.bf16_tc_allowed, "hard bans preserved");
+    check(!decode.grouped_dp4a_prefill && !decode.bf16_tc_allowed && !decode.bf16_allreduce_allowed,
+          "hard bans preserved");
 
     const TransportPlan prefill = TransportSelector::select(p, true);
     check(prefill.regime == TransportRegime::REGIME_B_PREFILL_TC, "P2P prefill selects Regime B");
-    check(!prefill.grouped_dp4a_prefill && !prefill.bf16_tc_allowed, "prefill hard bans preserved");
+    check(!prefill.grouped_dp4a_prefill && !prefill.bf16_tc_allowed && !prefill.bf16_allreduce_allowed,
+          "prefill hard bans preserved");
 
     BootProbeCaps p_off = p;
     p_off.p2p_matrix = false;
@@ -204,6 +206,13 @@ void test_transport() {
     check(c.tp_degree == 1 && c.pp_degree == 2, "Regime C coarse 2-stage PP");
     check(c.fallback_floor_fraction_of_regime_a == 0.5, "Regime C >=50% Regime A floor");
     check(c.max_handoff_ms <= 27.18 + 1e-9, "Regime C handoff bound");
+    check(!c.bf16_tc_allowed && !c.bf16_allreduce_allowed, "Regime C bans BF16 TC and collectives");
+
+    const TransportPlan c_prefill = TransportSelector::select(p_off, true);
+    check(c_prefill.regime == TransportRegime::REGIME_B_PREFILL_TC && c_prefill.use_shm_safe && !c_prefill.use_p2p,
+          "P2P off prefill preserves SHM-safe fallback");
+    check(!c_prefill.bf16_tc_allowed && !c_prefill.bf16_allreduce_allowed,
+          "P2P off prefill bans BF16 collectives");
 
     BootProbeCaps bad = p;
     bad.allreduce_per_block = 3;

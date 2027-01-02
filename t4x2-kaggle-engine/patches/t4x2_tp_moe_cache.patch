@@ -204,6 +204,151 @@ index 478668a..a4b063c 100644
              };
  
              int i_start = 0;
+diff --git a/ggml/src/ggml-cuda/allreduce.cu b/ggml/src/ggml-cuda/allreduce.cu
+index 2c7bfc3..c96ef09 100644
+--- a/ggml/src/ggml-cuda/allreduce.cu
++++ b/ggml/src/ggml-cuda/allreduce.cu
+@@ -1,4 +1,5 @@
+ #include "common-context.cuh"
++#include "common-arch.cuh"
+ #include "common-math.cuh"
+ #include "allreduce.cuh"
+ 
+@@ -409,6 +410,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
+ 
+     // The chunked kernel uses __nanosleep (NVIDIA, sm70+) or
+     // __builtin_amdgcn_s_sleep (AMD).
++    bool bf16_hw_available = true;
+     for (size_t i = 0; i < n_devices; ++i) {
+         const int cc = ggml_cuda_info().devices[devices[i]].cc;
+         if (cc < GGML_CUDA_CC_VOLTA) {
+@@ -417,6 +419,9 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
+                            __func__, GGML_CUDA_CC_VOLTA, devices[i], cc);
+             return nullptr;
+         }
++        if (!fast_bf16_hardware_available(cc)) {
++            bf16_hw_available = false;
++        }
+     }
+ 
+     auto * p = new ggml_cuda_ar_pipeline{};
+@@ -431,10 +436,9 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
+                       __func__, p->copy_chunk_bytes, GGML_CUDA_AR_COPY_CHUNK_BYTES_MIN);
+         p->copy_chunk_bytes = GGML_CUDA_AR_COPY_CHUNK_BYTES_MIN;
+     }
+-    // Default 1: BF16 round-trip is always on for F32 inputs (any non-zero
+-    // ne).  Set GGML_CUDA_AR_BF16_THRESHOLD=0 to disable, or to a larger
+-    // byte threshold to opt out for small tensors.
+-    p->bf16_threshold   = ggml_cuda_ar_env_u64("GGML_CUDA_AR_BF16_THRESHOLD", 1);
++    // Default 1 on native-BF16 GPUs (cc >= 800): BF16 round-trip is on for F32 inputs.
++    // Disabled (0) on GPUs without native BF16 hardware (e.g. Turing sm_75, cc < 800).
++    p->bf16_threshold   = bf16_hw_available ? ggml_cuda_ar_env_u64("GGML_CUDA_AR_BF16_THRESHOLD", 1) : 0;
+     for (size_t i = 0; i < n_devices; ++i) {
+         p->devices[i] = devices[i];
+     }
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 8bcb1de..30064e6 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -1576,7 +1576,10 @@ struct ggml_backend_cuda_comm_context {
+ 
+ #ifdef GGML_USE_NCCL
+ // AllReduce via NCCL. F32 tensors are reduced as FP32 if they are small and as BF16 if they are large
+-// (bandwidth-bound), then converted back to FP32. F16 and BF16 tensors are reduced in their own type.
++// (bandwidth-bound) on GPUs with native BF16 hardware (cc >= 800), then converted back to FP32.
++// On GPUs without native BF16 hardware (e.g. Turing sm_75, cc < 800), ncclBfloat16 is disabled to avoid
++// software-emulated reductions: large F32 tensors reduce directly in native FP32 for Clause 1 overflow safety,
++// or in FP16 (ncclHalf) when T4X2_NCCL_F16_AR=1 is explicitly set.
+ static bool ggml_backend_cuda_comm_allreduce_nccl(
+         ggml_backend_cuda_comm_context * comm_ctx, struct ggml_tensor ** tensors) {
+     const ggml_type type = tensors[0]->type;
+@@ -1605,6 +1608,18 @@ static bool ggml_backend_cuda_comm_allreduce_nccl(
+     const size_t n_backends = comm_ctx->backends.size();
+     const size_t n_ranks    = comm_ctx->n_ranks();
+ 
++    bool bf16_allreduce_supported = true;
++    for (size_t i = 0; i < n_backends; ++i) {
++        const int cc = ggml_cuda_info().devices[comm_ctx->dev_ids[i]].cc;
++        if (!fast_bf16_hardware_available(cc)) {
++            bf16_allreduce_supported = false;
++            break;
++        }
++    }
++    if (type == GGML_TYPE_BF16 && !bf16_allreduce_supported) {
++        return false;
++    }
++
+     for (size_t i = 0; i < n_backends; ++i) {
+         GGML_ASSERT(tensors[i] != nullptr);
+         GGML_ASSERT(tensors[i]->type == type);
+@@ -1612,10 +1627,19 @@ static bool ggml_backend_cuda_comm_allreduce_nccl(
+         GGML_ASSERT(ggml_is_contiguously_allocated(tensors[i]));
+     }
+ 
+-    // For F16/BF16 tensors and for small F32 tensors, simply reduce them in their own type.
++    static const bool env_f16_ar = []() {
++        const char * e = getenv("T4X2_NCCL_F16_AR");
++        return e != nullptr && std::atoi(e) == 1;
++    }();
++    const bool use_fp16_ar = !bf16_allreduce_supported && env_f16_ar &&
++        ggml_get_to_fp16_cuda(GGML_TYPE_F32) != nullptr &&
++        ggml_get_to_fp32_cuda(GGML_TYPE_F16) != nullptr;
++
++    // For F16/BF16 tensors, small F32 tensors, and large F32 tensors on GPUs without native BF16
++    // (e.g. sm_75, unless FP16 compression is explicitly opted in), reduce in their own type (native FP32).
+     // The following heuristic for how "small" a tensor should be is based on RTX 4090s connected via 16x PCIe 4.0.
+     const bool small = (n_ranks <= 2 && ne < 32768) || (n_ranks == 3 && ne < 131072) || (n_ranks >= 4 && ne < 262144);
+-    if (type != GGML_TYPE_F32 || small) {
++    if (type != GGML_TYPE_F32 || small || (!bf16_allreduce_supported && !use_fp16_ar)) {
+         for (size_t i = 0; i < n_backends; ++i) {
+             if ((tensors[i]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+                 ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) comm_ctx->backends[i]->context;
+@@ -1632,7 +1656,44 @@ static bool ggml_backend_cuda_comm_allreduce_nccl(
+         return true;
+     }
+ 
+-    // For large F32 tensors it's faster to compress them to BF16 for the reduction:
++    if (use_fp16_ar) {
++        to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(GGML_TYPE_F32);
++        to_fp32_cuda_t to_fp32 = ggml_get_to_fp32_cuda(GGML_TYPE_F16);
++
++        ggml_cuda_pool_alloc<half> tmp_f16[GGML_CUDA_MAX_DEVICES];
++        for (size_t i = 0; i < n_backends; ++i) {
++            ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) comm_ctx->backends[i]->context;
++            tmp_f16[i].pool = &cuda_ctx->pool();
++            tmp_f16[i].alloc(ne);
++
++            ggml_cuda_set_device(cuda_ctx->device);
++            if (tensors[i]->flags & GGML_TENSOR_FLAG_COMPUTE) {
++                to_fp16(tensors[i]->data, tmp_f16[i].get(), ne, cuda_ctx->stream());
++            } else {
++                CUDA_CHECK(cudaMemsetAsync(tmp_f16[i].get(), 0, ne * sizeof(half), cuda_ctx->stream()));
++            }
++            CUDA_CHECK(cudaGetLastError());
++        }
++
++        NCCL_CHECK(ncclGroupStart());
++        for (size_t i = 0; i < n_backends; ++i) {
++            ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) comm_ctx->backends[i]->context;
++            NCCL_CHECK(ncclAllReduce(tmp_f16[i].get(), tmp_f16[i].get(), ne, ncclHalf, ncclSum, comm_ctx->comms[i], cuda_ctx->stream()));
++        }
++        NCCL_CHECK(ncclGroupEnd());
++
++        for (size_t i = 0; i < n_backends; ++i) {
++            ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) comm_ctx->backends[i]->context;
++
++            ggml_cuda_set_device(cuda_ctx->device);
++            to_fp32(tmp_f16[i].get(), (float *) tensors[i]->data, ne, cuda_ctx->stream());
++            CUDA_CHECK(cudaGetLastError());
++        }
++
++        return true;
++    }
++
++    // For large F32 tensors on native-BF16 GPUs it's faster to compress them to BF16 for the reduction:
+     to_bf16_cuda_t to_bf16 = ggml_get_to_bf16_cuda(GGML_TYPE_F32);
+     to_fp32_cuda_t to_fp32 = ggml_get_to_fp32_cuda(GGML_TYPE_BF16);
+ 
 diff --git a/ggml/src/ggml-cuda/internal-ops.cu b/ggml/src/ggml-cuda/internal-ops.cu
 index a3f41a8..a671b69 100644
 --- a/ggml/src/ggml-cuda/internal-ops.cu
@@ -1168,10 +1313,10 @@ index c10666a..62676e9 100644
  
 diff --git a/src/t4x2-tp-moe-cache.cpp b/src/t4x2-tp-moe-cache.cpp
 new file mode 100644
-index 0000000..4816ee1
+index 0000000..4cd7797
 --- /dev/null
 +++ b/src/t4x2-tp-moe-cache.cpp
-@@ -0,0 +1,1740 @@
+@@ -0,0 +1,1743 @@
 +#include "t4x2-tp-moe-cache.h"
 +
 +#include "llama-impl.h"
@@ -2751,6 +2896,9 @@ index 0000000..4816ee1
 +        ggml_tensor * part = build(cur, sel_all, slots_cold, true, user_data);
 +        ggml_build_forward_expand(g.gf, part);
 +        out = ggml_add(ctx, out, part);
++        // Expand immediately so GGML_OP_ADD sits at i_other_delayed + 1 for META chain-fusing
++        // (avoids interleaving the next pass's stage_cold/host_call/cache_fill nodes).
++        ggml_build_forward_expand(g.gf, out);
 +    }
 +    return out;
 +}
