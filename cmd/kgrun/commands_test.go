@@ -7,141 +7,18 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
 	"github.com/fantastic25hippo/kaggle/internal/secreturl"
 )
-
-func testProcStarttime(t *testing.T, pid int) string {
-	t.Helper()
-	cmd := exec.Command("bash", "-c", fmt.Sprintf(`sed 's/.*) //' /proc/%d/stat | awk '{print $20}'`, pid))
-	out, err := cmd.Output()
-	if err != nil {
-		t.Fatalf("read starttime for pid %d: %v", pid, err)
-	}
-	return strings.TrimSpace(string(out))
-}
-
-func waitProcessGone(t *testing.T, cmd *exec.Cmd, pid int) {
-	t.Helper()
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
-	select {
-	case <-done:
-	case <-time.After(3 * time.Second):
-		_ = syscall.Kill(-pid, syscall.SIGKILL)
-		_ = cmd.Process.Kill()
-		t.Fatalf("process %d was not terminated", pid)
-	}
-	if err := syscall.Kill(pid, 0); err == nil {
-		t.Fatalf("process %d still alive after stop script", pid)
-	}
-}
-
-func runStopAtomicRealBash(t *testing.T, boot stopTestBoot, dmonPath string) (string, string) {
-	t.Helper()
-	bootJSON, _ := json.Marshal(boot)
-	bootPath := filepath.Join(t.TempDir(), "boot.json")
-	if err := os.WriteFile(bootPath, bootJSON, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	nonce := "deadbeef02"
-	opts := stopOptions{vramTimeout: 100 * time.Millisecond, baselineMiB: 256}
-	script := strings.ReplaceAll(stopAtomicScript(opts, nonce), "/tmp/kgrun/state/boot.json", bootPath)
-	script = strings.ReplaceAll(script, "/tmp/kgrun/state/dmon.pid", dmonPath)
-	out, err := exec.Command("bash", "-c", script).CombinedOutput()
-	if err != nil {
-		t.Fatalf("atomic stop script failed: %v\n%s", err, out)
-	}
-	return string(out), nonce
-}
-
-func TestStopAtomicScriptStarttimeHandlesCommWithSpaces(t *testing.T) {
-	opts := stopOptions{vramTimeout: 100 * time.Millisecond, baselineMiB: 256}
-	nonce := "deadbeef02"
-	script := stopAtomicScript(opts, nonce)
-	if !strings.Contains(script, `sed 's/.*) //' "/proc/$kpid/stat" 2>/dev/null | awk '{print $20}'`) {
-		t.Fatalf("stop script must parse starttime via sed/awk field 20:\n%s", script)
-	}
-	if strings.Contains(script, `awk '{print $22}'`) {
-		t.Fatalf("stop script must not use raw awk field 22:\n%s", script)
-	}
-	if !strings.Contains(script, `rm -f /tmp/kgrun/state/dmon.pid`) {
-		t.Fatalf("stop script must remove /tmp/kgrun/state/dmon.pid:\n%s", script)
-	}
-
-	cmd := exec.Command("bash", "-c", `printf "a b c" > /proc/$$/comm; sleep 30; :`)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	pid := cmd.Process.Pid
-	t.Cleanup(func() {
-		_ = syscall.Kill(-pid, syscall.SIGKILL)
-		_ = cmd.Process.Kill()
-	})
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		comm, _ := os.ReadFile(fmt.Sprintf("/proc/%d/comm", pid))
-		if strings.Contains(string(comm), "a b c") {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("process comm did not contain spaces: %q", string(comm))
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	st := testProcStarttime(t, pid)
-	tmpPid := filepath.Join(t.TempDir(), "dmon.pid")
-	if err := os.WriteFile(tmpPid, []byte("1\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	out, gotNonce := runStopAtomicRealBash(t, stopTestBoot{
-		PID: pid, PGID: pid, PIDStartTime: st, CmdlineMatch: "sleep",
-	}, tmpPid)
-	ke, kd, refused, _, _, _ := parseStopAtomicOutput(out, gotNonce, opts)
-	if !ke || kd || refused {
-		t.Fatalf("expected killedEngine only (STOP_EC:0:2), got ke=%v kd=%v refused=%v:\n%s", ke, kd, refused, out)
-	}
-	if _, err := os.Stat(tmpPid); !os.IsNotExist(err) {
-		t.Fatalf("dmon.pid was not removed on stop: %v", err)
-	}
-	waitProcessGone(t, cmd, pid)
-}
-
-func TestStopAtomicScriptKillsDmonAndReportsKilledDmon(t *testing.T) {
-	cmd := exec.Command("sleep", "30")
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	pid := cmd.Process.Pid
-	t.Cleanup(func() { _ = cmd.Process.Kill() })
-	st := testProcStarttime(t, pid)
-	opts := stopOptions{vramTimeout: 100 * time.Millisecond, baselineMiB: 256}
-	script := stopAtomicScript(opts, "deadbeef02")
-	if !strings.Contains(script, `check_and_kill "$dpid" 0 "$dst" "$dcmd" 0`) {
-		t.Fatalf("stop script missing dmon starttime/cmdline check:\n%s", script)
-	}
-	out, gotNonce := runStopAtomicRealBash(t, stopTestBoot{
-		DmonPID: pid, DmonStart: st, DmonCmdlineMatch: "sleep",
-	}, filepath.Join(t.TempDir(), "dmon.pid"))
-	ke, kd, refused, _, _, _ := parseStopAtomicOutput(out, gotNonce, opts)
-	if ke || !kd || refused {
-		t.Fatalf("expected killedDmon only (STOP_EC:2:0), got ke=%v kd=%v refused=%v:\n%s", ke, kd, refused, out)
-	}
-	waitProcessGone(t, cmd, pid)
-}
 
 func TestIsKgrunNamePrefixCollisions(t *testing.T) {
 	cases := map[string]bool{
@@ -291,23 +168,41 @@ func mockStopServer(t *testing.T, cfg mockStopCfg) (*secreturl.SecretURL, string
 
 			var out string
 			switch {
-			case strings.Contains(script, "__KGRUN_STOP_"):
-				// Atomic #54 script: one dial performs boot read, kill, and VRAM poll.
+			case strings.Contains(script, "supervise stop"):
 				killCalls.Add(1)
 				vramCalls.Add(1)
-				si := strings.Index(script, "__KGRUN_STOP_")
-				rest := script[si:]
-				pfx := rest[:strings.Index(rest, "VRAM_BEGIN")]
-				ecLine := cfg.stopEC
+				ecLine := strings.TrimSpace(cfg.stopEC)
 				if ecLine == "" {
-					ecLine = "STOP_EC:2:2\n"
+					ecLine = "STOP_EC:2:2"
 				}
-				out = ecLine + pfx + "VRAM_BEGIN\n" + cfg.vramOut + "\n" + pfx + "VRAM_END\n"
-			case strings.Contains(script, "cat /tmp/kgrun/state/boot.json"):
-				out = cfg.bootJSON
-			case strings.Contains(script, "check_and_kill"):
-				killCalls.Add(1)
-				out = cfg.stopEC
+				parts := strings.Split(strings.TrimPrefix(ecLine, "STOP_EC:"), ":")
+				var vmRes vmStopOutput
+				if len(parts) == 2 {
+					vmRes.KilledEngine = parts[0] == "0"
+					vmRes.KilledDmon = parts[1] == "0"
+					vmRes.RefusedMismatch = parts[0] == "3" || parts[1] == "3"
+					vmRes.PIDAbsent = parts[0] == "2" && parts[1] == "2"
+				} else {
+					vmRes.PIDAbsent = true
+				}
+				for _, line := range strings.Split(cfg.vramOut, "\n") {
+					if s := strings.TrimSpace(line); s != "" {
+						var v int
+						if json.Unmarshal([]byte(s), &v) == nil {
+							vmRes.VRAMUsedMiB = append(vmRes.VRAMUsedMiB, v)
+						}
+					}
+				}
+				vmRes.VRAMOK = len(vmRes.VRAMUsedMiB) > 0
+				for _, v := range vmRes.VRAMUsedMiB {
+					if v > 256 {
+						vmRes.VRAMOK = false
+					}
+				}
+				b, _ := json.Marshal(vmRes)
+				out = string(b)
+			case strings.Contains(script, "supervise status"):
+				out = `{"boot":` + cfg.bootJSON + `}`
 			case strings.Contains(script, "nvidia-smi"):
 				vramCalls.Add(1)
 				out = cfg.vramOut

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -10,7 +11,6 @@ import (
 	"net/http"
 	"net/url"
 	"os/signal"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -60,14 +60,33 @@ type stopOptions struct {
 	pidPath                               string
 }
 
-func parseVRAMLines(out string) []int {
-	var vals []int
-	for _, line := range strings.Split(out, "\n") {
-		if v, err := strconv.Atoi(strings.TrimSpace(line)); err == nil {
-			vals = append(vals, v)
-		}
+type vmStopOutput struct {
+	KilledEngine    bool  `json:"killed_engine"`
+	KilledDmon      bool  `json:"killed_dmon"`
+	RefusedMismatch bool  `json:"refused_mismatch"`
+	PIDAbsent       bool  `json:"pid_absent"`
+	VRAMUsedMiB     []int `json:"vram_used_mib"`
+	VRAMOK          bool  `json:"vram_ok"`
+}
+
+func stopVMScript(opts stopOptions) string {
+	allowFlag := ""
+	if opts.allowEmptyVRAM {
+		allowFlag = " --allow-empty-vram"
 	}
-	return vals
+	vramMS := max(int(opts.vramTimeout/time.Millisecond), 50)
+	return fmt.Sprintf(
+		`vmbin=$(ls /tmp/kgrun/bin/kgrun-vm-* 2>/dev/null | head -n1); [ -x "$vmbin" ] || { echo 'missing staged kgrun-vm' >&2; exit 127; }; "$vmbin" supervise stop --remote-dir /tmp/kgrun --vram-baseline-mib %d --vram-timeout %dms%s`,
+		opts.baselineMiB, vramMS, allowFlag,
+	)
+}
+
+func parseStopVMOutput(stdout string, opts stopOptions) (killedEngine, killedDmon, refusedMismatch, pidAbsent bool, vram []int, vramOK bool) {
+	var parsed vmStopOutput
+	if err := json.Unmarshal([]byte(strings.TrimSpace(stdout)), &parsed); err != nil {
+		return false, false, false, true, nil, opts.allowEmptyVRAM
+	}
+	return parsed.KilledEngine, parsed.KilledDmon, parsed.RefusedMismatch, parsed.PIDAbsent, parsed.VRAMUsedMiB, parsed.VRAMOK
 }
 
 func checkHealthDown(ctx context.Context, secret *secreturl.SecretURL, hc *http.Client) bool {
@@ -136,13 +155,12 @@ func executeStop(parent context.Context, secret *secreturl.SecretURL, opts stopO
 	if err != nil {
 		return fail(err)
 	}
-	nonce := jws.ScriptNonce()
-	stopRes, err := jc.ExecShell(ctx, kid, stopAtomicScript(opts, nonce), remTO(opts.timeout))
+	stopRes, err := jc.ExecShell(ctx, kid, stopVMScript(opts), remTO(opts.timeout))
 	if err != nil {
 		return fail(err)
 	}
 	var pidAbsent, vramOK bool
-	out.KilledEngine, out.KilledDmon, out.RefusedMismatch, pidAbsent, out.VRAMUsedMiB, vramOK = parseStopAtomicOutput(stopRes.Stdout, nonce, opts)
+	out.KilledEngine, out.KilledDmon, out.RefusedMismatch, pidAbsent, out.VRAMUsedMiB, vramOK = parseStopVMOutput(stopRes.Stdout, opts)
 	if pidAbsent {
 		out.HealthDown = checkHealthDown(ctx, secret, hc)
 	} else {

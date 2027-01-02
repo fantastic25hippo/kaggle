@@ -183,38 +183,34 @@ func TestKgrunPR3UpIdempotentNoopAndHotSwap(t *testing.T) {
 	var mu sync.Mutex
 	activeBoot := `{"state":"READY","plan_sha256":"` + alphaSHA + `","hardware_id":"hw-test","engine_id":"eng-test","engine_version":"v1","model_id":"model-alpha","engine_source":"kaggle_input","model_source":"kaggle_input","verify_mode":"fast_size_magic","stderr_sink":"file","pid":1234,"pgid":1234,"pid_starttime":"42"}`
 	stageCalls := 0
+	stagedFiles := map[string][]byte{}
 	var lastSHA string
 
 	srv := newFakeJWSServer(t, func(code string) (string, string, time.Duration) {
 		script, marker := decodeExecShellScript(code)
 		switch {
-		case strings.Contains(script, "__KGRUN_REUSED__"):
+		case strings.Contains(script, "supervise start"):
 			mu.Lock()
 			b := activeBoot
 			mu.Unlock()
-			if !isSingleShotForce(script) && strings.Contains(b, `"state":"READY"`) && strings.Contains(script, alphaSHA) && strings.Contains(b, alphaSHA) {
+			parseInlineStageFiles(script, stagedFiles, &mu)
+			mu.Lock()
+			planText := string(stagedFiles["/tmp/kgrun/plan.json"])
+			mu.Unlock()
+			if !strings.Contains(script, "--force") && strings.Contains(b, `"state":"READY"`) && strings.Contains(planText, alphaSHA) && strings.Contains(b, alphaSHA) {
 				return "__KGRUN_REUSED__\n" + b + "\n" + marker + "0\n", "", 0
 			}
 			mu.Lock()
 			stageCalls++
 			mu.Unlock()
 			return `{"state":"READY","plan_sha256":"staged-beta","hardware_id":"hw-test","engine_id":"eng-test","model_id":"model-beta","stderr_sink":"file","pid":2345,"pgid":2345}` + "\n" + marker + "0\n", "", 0
-		case strings.Contains(script, "cat /tmp/kgrun/state/boot.json"):
+		case strings.Contains(script, "supervise status"):
 			mu.Lock()
 			b := activeBoot
 			mu.Unlock()
-			return b + "\n" + marker + "0\n", "", 0
-		case strings.Contains(script, "sha256sum"):
-			return strings.Repeat("0", 64) + "  /tmp/kgrun/staged\n" + marker + "0\n", "", 0
-		case strings.Contains(script, "supervisor.sh") && strings.Contains(script, "start"):
-			mu.Lock()
-			stageCalls++
-			mu.Unlock()
-			return `{"state":"READY","plan_sha256":"staged-beta","hardware_id":"hw-test","engine_id":"eng-test","model_id":"model-beta","stderr_sink":"file","pid":2345,"pgid":2345}` + "\n" + marker + "0\n", "", 0
-		case strings.Contains(script, "__KGRUN_STOP_"):
-			si := strings.Index(script, "__KGRUN_STOP_")
-			pfx := script[si : si+strings.Index(script[si:], "VRAM_BEGIN")]
-			return "STOP_EC:0:0\n" + pfx + "VRAM_BEGIN\n128\n128\n" + pfx + "VRAM_END\n" + marker + "0\n", "", 0
+			return `{"boot":` + b + `}` + "\n" + marker + "0\n", "", 0
+		case strings.Contains(script, "supervise stop"):
+			return `{"killed_engine":true,"killed_dmon":true,"pid_absent":false,"vram_used_mib":[128,128],"vram_ok":true}` + "\n" + marker + "0\n", "", 0
 		case strings.Contains(script, "nvidia-smi"):
 			return "0, Tesla T4, 580.178.04, 0000:00:04.0, 3, 16, Disabled, 70.00, 1590, 5001, 1590, 5001, 45, 0x0, Not Active, Not Active\n" + marker + "0\n", "", 0
 		default:

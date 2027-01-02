@@ -29,13 +29,15 @@ func TestKgrunPR3StopEmptyVRAMGateAndPOSIXQuoting(t *testing.T) {
 	srv := newFakeJWSServer(t, func(code string) (string, string, time.Duration) {
 		script, marker := decodeExecShellScript(code)
 		switch {
-		case strings.Contains(script, "__KGRUN_STOP_"):
+		case strings.Contains(script, "supervise stop"):
 			mu.Lock()
 			sawScript = script
 			mu.Unlock()
-			si := strings.Index(script, "__KGRUN_STOP_")
-			pfx := script[si : si+strings.Index(script[si:], "VRAM_BEGIN")]
-			return "STOP_EC:0:2\n" + pfx + "VRAM_BEGIN\n\n" + pfx + "VRAM_END\n" + marker + "0\n", "", 0
+			vramOK := strings.Contains(script, "--allow-empty-vram")
+			if vramOK {
+				return `{"killed_engine":true,"killed_dmon":false,"pid_absent":false,"vram_used_mib":[],"vram_ok":true}` + "\n" + marker + "0\n", "", 0
+			}
+			return `{"killed_engine":true,"killed_dmon":false,"pid_absent":false,"vram_used_mib":[],"vram_ok":false,"error":"empty vram reading"}` + "\n" + marker + "1\n", "", 0
 		default:
 			return marker + "0\n", "", 0
 		}
@@ -54,12 +56,12 @@ func TestKgrunPR3StopEmptyVRAMGateAndPOSIXQuoting(t *testing.T) {
 		t.Fatalf("expected stop to fail on empty VRAM reading without --allow-empty-vram, got ec=%d out=%q", ec, out)
 	}
 
-	// Verify atomic stop script reads boot.json safely via base64 + grep -qF -- "$kwant_cmd".
+	// Verify stop script delegates to kgrun-vm supervise stop without python3/shell boot.json parsing.
 	mu.Lock()
 	s := sawScript
 	mu.Unlock()
-	if !strings.Contains(s, "base64.b64encode") || !strings.Contains(s, `grep -qF -- "$kwant_cmd"`) {
-		t.Fatalf("expected injection-safe base64 boot.json extraction and fixed-string grep in atomic stop script, got:\n%s", s)
+	if !strings.Contains(s, "supervise stop") || strings.Contains(s, "python3") {
+		t.Fatalf("expected kgrun-vm supervise stop without python3, got:\n%s", s)
 	}
 
 	// --allow-empty-vram passes on empty nvidia-smi output.
@@ -117,7 +119,7 @@ func handleFakeStageScript(script string, b64Buf map[string]string, files map[st
 			files[m[2]] = dec
 			mu.Unlock()
 		}
-		if strings.Contains(script, "supervisor.sh") && strings.Contains(script, "start") {
+		if strings.Contains(script, "supervise start") {
 			return "", 0, true, false
 		}
 		return "", 0, true, true
@@ -165,14 +167,15 @@ func TestKgrunPR3HotSwapAndChunkedStaging(t *testing.T) {
 			return out + marker + strconv.Itoa(ec) + "\n", "", 0
 		}
 		switch {
-		case strings.Contains(script, "__KGRUN_REUSED__"):
+		case strings.Contains(script, "supervise start"):
+			n := parseInlineStageFiles(script, stagedFiles, &mu)
 			mu.Lock()
 			b := activeBoot
+			planText := string(stagedFiles["/tmp/kgrun/plan.json"])
 			mu.Unlock()
-			if !isSingleShotForce(script) && strings.Contains(b, `"state":"READY"`) && strings.Contains(script, alphaSHA) && strings.Contains(b, alphaSHA) {
+			if !strings.Contains(script, "--force") && strings.Contains(b, `"state":"READY"`) && strings.Contains(planText, alphaSHA) && strings.Contains(b, alphaSHA) {
 				return "__KGRUN_REUSED__\n" + b + "\n" + marker + "0\n", "", 0
 			}
-			n := parseInlineStageFiles(script, stagedFiles, &mu)
 			mu.Lock()
 			stageChunks += n
 			if strings.Contains(script, "sha256sum") {
@@ -185,30 +188,19 @@ func TestKgrunPR3HotSwapAndChunkedStaging(t *testing.T) {
 			srv.healthCode = http.StatusOK
 			srv.mu.Unlock()
 			return b + "\n" + marker + "0\n", "", 0
-		case strings.Contains(script, "cat /tmp/kgrun/state/boot.json"):
+		case strings.Contains(script, "supervise status"):
 			mu.Lock()
 			b := activeBoot
 			mu.Unlock()
-			return b + "\n" + marker + "0\n", "", 0
-		case strings.Contains(script, "__KGRUN_STOP_"):
-			si := strings.Index(script, "__KGRUN_STOP_")
-			pfx := script[si : si+strings.Index(script[si:], "VRAM_BEGIN")]
+			return `{"boot":` + b + `}` + "\n" + marker + "0\n", "", 0
+		case strings.Contains(script, "supervise stop"):
 			mu.Lock()
 			activeBoot = `{"state":"IDLE"}`
 			mu.Unlock()
 			srv.mu.Lock()
 			srv.healthCode = http.StatusServiceUnavailable
 			srv.mu.Unlock()
-			return "STOP_EC:0:0\n" + pfx + "VRAM_BEGIN\n128\n128\n" + pfx + "VRAM_END\n" + marker + "0\n", "", 0
-		case strings.Contains(script, "supervisor.sh") && strings.Contains(script, "start"):
-			mu.Lock()
-			activeBoot = `{"state":"READY","plan_sha256":"` + betaPlan.PlanSHA256 + `","hardware_id":"hw-test","engine_id":"eng-test","model_id":"model-beta","stderr_sink":"file","pid":2345,"pgid":2345,"pid_starttime":"99"}`
-			b := activeBoot
-			mu.Unlock()
-			srv.mu.Lock()
-			srv.healthCode = http.StatusOK
-			srv.mu.Unlock()
-			return b + "\n" + marker + "0\n", "", 0
+			return `{"killed_engine":true,"killed_dmon":true,"pid_absent":false,"vram_used_mib":[128,128],"vram_ok":true}` + "\n" + marker + "0\n", "", 0
 		default:
 			return marker + "0\n", "", 0
 		}
@@ -262,8 +254,8 @@ func TestKgrunPR3HotSwapAndChunkedStaging(t *testing.T) {
 	_, hasSup := stagedFiles["/tmp/kgrun/supervisor.sh"]
 	_, hasPlan := stagedFiles["/tmp/kgrun/plan.json"]
 	mu.Unlock()
-	if sc < 4 || shc < 4 || !hasSup || !hasPlan {
-		t.Fatalf("expected >=4 staged files & sha256sum checks, got chunks=%d sha=%d sup=%v plan=%v", sc, shc, hasSup, hasPlan)
+	if sc < 1 || shc < 1 || hasSup || !hasPlan {
+		t.Fatalf("expected plan.json staged with sha256sum check and zero supervisor.sh, got chunks=%d sha=%d sup=%v plan=%v", sc, shc, hasSup, hasPlan)
 	}
 	assertNoLeak(t, "hot-swap", stopOut+stopErr+betaOut+betaErr)
 }

@@ -1,7 +1,6 @@
 package supervisor_test
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha1"
 	"encoding/base64"
@@ -26,41 +25,26 @@ import (
 	"github.com/fantastic25hippo/kaggle/internal/supervisor"
 )
 
-func TestStageAndStartSingleShotAndFallback(t *testing.T) {
+func TestStageAndStartSingleShotReuseAndValidation(t *testing.T) {
 	jwe := "eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2R0NNIn0.." + "TEST_IV_0001." + "TEST_CT_0002." + "TEST_TAG_0003"
 	basePath := "/k/12345678/" + jwe + "/proxy"
 	const kernelID = "kern-ss-1"
-
-	healthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/health" {
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`{"status":"ok"}`))
-			return
-		}
-		http.NotFound(w, r)
-	}))
-	defer healthSrv.Close()
-	portStr := healthSrv.URL[strings.LastIndex(healthSrv.URL, ":")+1:]
-	healthPort, err := strconv.Atoi(portStr)
-	if err != nil {
-		t.Fatalf("parse health port %q: %v", portStr, err)
-	}
 
 	readyBS := supervisor.BootState{
 		State: "READY", PlanSHA256: "abc123", HardwareID: "t4x2", EngineID: "eng-a",
 		EngineVersion: "v1", ModelID: "m-a", EngineSource: "kaggle_input",
 		ModelSource: "kaggle_input", VerifyMode: "fast_size_magic", StderrSink: "file",
-		BootID: "b-ss", PID: 0, PGID: 0, PIDStarttime: "",
+		BootID: "b-ss", PID: 1234, PGID: 1234, PIDStarttime: "42",
 		VRAMPreMiB: []int{0, 0}, VRAMPostMiB: []int{12000, 11800},
 	}
 	readyJSON, _ := json.Marshal(readyBS)
 
-	newFakeServer := func(t *testing.T) (*jws.Client, *int, *[]string, *sync.Mutex, func()) {
+	newFakeServer := func(t *testing.T, reuseReply bool) (*jws.Client, *int, *[]string, *sync.Mutex, func()) {
 		t.Helper()
 		var mu sync.Mutex
 		execCount := 0
 		var inners []string
-		startRe := regexp.MustCompile(`KGRUN_REMOTE_DIR='[^']+' bash '[^']+supervisor\.sh' start`)
+		startRe := regexp.MustCompile(`(?m)^.*supervise start.*$`)
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if !strings.HasSuffix(r.URL.Path, "/channels") {
 				http.NotFound(w, r)
@@ -136,7 +120,11 @@ func TestStageAndStartSingleShotAndFallback(t *testing.T) {
 				inners = append(inners, inner)
 				mu.Unlock()
 
-				runScript := startRe.ReplaceAllString(inner, "printf '%s\\n' '"+string(readyJSON)+"'")
+				repl := "printf '%s\\n' '" + string(readyJSON) + "'"
+				if reuseReply && !strings.Contains(inner, "--force") {
+					repl = "printf '__KGRUN_REUSED__\\n%s\\n' '" + string(readyJSON) + "'"
+				}
+				runScript := startRe.ReplaceAllString(inner, repl)
 				cmd := exec.Command("bash", "-c", runScript)
 				out, cerr := cmd.CombinedOutput()
 				stdout := string(out)
@@ -208,12 +196,12 @@ func TestStageAndStartSingleShotAndFallback(t *testing.T) {
 		Env:  map[string]string{"FOO": "bar"},
 	}
 
-	t.Run("single_shot_one_exec", func(t *testing.T) {
+	t.Run("single_shot_one_exec_plan_json_only", func(t *testing.T) {
 		remoteDir := t.TempDir()
-		client, count, _, mu, closeSrv := newFakeServer(t)
+		client, count, _, mu, closeSrv := newFakeServer(t, false)
 		defer closeSrv()
 		bs, err := supervisor.StageAndStart(context.Background(), client, kernelID, p, bundle, supervisor.StageConfig{
-			RemoteDir: remoteDir, EnginePort: healthPort,
+			RemoteDir: remoteDir,
 		})
 		if err != nil {
 			t.Fatalf("StageAndStart: %v", err)
@@ -222,41 +210,27 @@ func TestStageAndStartSingleShotAndFallback(t *testing.T) {
 		gotCount := *count
 		mu.Unlock()
 		if gotCount != 1 {
-			t.Fatalf("expected 1 ExecShell call for single-shot, got %d", gotCount)
+			t.Fatalf("expected 1 ExecShell call, got %d", gotCount)
 		}
 		if bs.State != "READY" || bs.Reused {
 			t.Fatalf("unexpected BootState: %+v", bs)
 		}
-		totalB64 := 0
-		for _, name := range []string{"supervisor.sh", "plan.env", "argv", "plan.json"} {
-			data, rerr := os.ReadFile(filepath.Join(remoteDir, name))
-			if rerr != nil {
-				t.Fatalf("missing staged file %s: %v", name, rerr)
+		if _, err := os.Stat(filepath.Join(remoteDir, "plan.json")); err != nil {
+			t.Fatalf("missing staged plan.json: %v", err)
+		}
+		for _, legacy := range []string{"supervisor.sh", "plan.env", "argv"} {
+			if _, err := os.Stat(filepath.Join(remoteDir, legacy)); !os.IsNotExist(err) {
+				t.Fatalf("legacy file %s must not be staged", legacy)
 			}
-			totalB64 += len(base64.StdEncoding.EncodeToString(data))
-		}
-		if totalB64 > supervisor.DefaultChunkBytes {
-			t.Fatalf("total base64 staged bytes %d exceeds DefaultChunkBytes %d", totalB64, supervisor.DefaultChunkBytes)
-		}
-		gotSup, _ := os.ReadFile(filepath.Join(remoteDir, "supervisor.sh"))
-		if !bytes.Equal(gotSup, []byte(supervisor.Script)) {
-			t.Fatalf("staged supervisor.sh mismatch")
 		}
 	})
 
 	t.Run("fast_path_reuse", func(t *testing.T) {
 		remoteDir := t.TempDir()
-		stateDir := filepath.Join(remoteDir, "state")
-		if err := os.MkdirAll(stateDir, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(stateDir, "boot.json"), append(readyJSON, '\n'), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		client, count, _, mu, closeSrv := newFakeServer(t)
+		client, count, _, mu, closeSrv := newFakeServer(t, true)
 		defer closeSrv()
 		bs, err := supervisor.StageAndStart(context.Background(), client, kernelID, p, bundle, supervisor.StageConfig{
-			RemoteDir: remoteDir, EnginePort: healthPort,
+			RemoteDir: remoteDir,
 		})
 		if err != nil {
 			t.Fatalf("StageAndStart reuse: %v", err)
@@ -264,31 +238,17 @@ func TestStageAndStartSingleShotAndFallback(t *testing.T) {
 		mu.Lock()
 		gotCount := *count
 		mu.Unlock()
-		if gotCount != 1 {
-			t.Fatalf("expected 1 ExecShell call for reuse, got %d", gotCount)
-		}
-		if !bs.Reused || bs.State != "READY" {
-			t.Fatalf("expected Reused=true State=READY, got %+v", bs)
-		}
-		// supervisor.sh must not have been staged on reuse.
-		if _, err := os.Stat(filepath.Join(remoteDir, "supervisor.sh")); !os.IsNotExist(err) {
-			t.Fatalf("expected supervisor.sh not to be staged on reuse")
+		if gotCount != 1 || !bs.Reused || bs.State != "READY" {
+			t.Fatalf("expected 1 call + Reused=true State=READY, got count=%d bs=%+v", gotCount, bs)
 		}
 	})
 
 	t.Run("force_bypasses_reuse", func(t *testing.T) {
 		remoteDir := t.TempDir()
-		stateDir := filepath.Join(remoteDir, "state")
-		if err := os.MkdirAll(stateDir, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(stateDir, "boot.json"), append(readyJSON, '\n'), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		client, count, _, mu, closeSrv := newFakeServer(t)
+		client, count, _, mu, closeSrv := newFakeServer(t, true)
 		defer closeSrv()
 		bs, err := supervisor.StageAndStart(context.Background(), client, kernelID, p, bundle, supervisor.StageConfig{
-			RemoteDir: remoteDir, EnginePort: healthPort, Force: true,
+			RemoteDir: remoteDir, Force: true,
 		})
 		if err != nil {
 			t.Fatalf("StageAndStart force: %v", err)
@@ -296,193 +256,64 @@ func TestStageAndStartSingleShotAndFallback(t *testing.T) {
 		mu.Lock()
 		gotCount := *count
 		mu.Unlock()
-		if gotCount != 1 {
-			t.Fatalf("expected 1 ExecShell call for force single-shot, got %d", gotCount)
-		}
-		if bs.Reused || bs.State != "READY" {
-			t.Fatalf("expected Reused=false State=READY with Force=true, got %+v", bs)
+		if gotCount != 1 || bs.Reused || bs.State != "READY" {
+			t.Fatalf("expected 1 call + Reused=false State=READY with Force=true, got count=%d bs=%+v", gotCount, bs)
 		}
 	})
 
-	t.Run("chunked_fallback", func(t *testing.T) {
-		remoteDir := t.TempDir()
-		client, count, _, mu, closeSrv := newFakeServer(t)
-		defer closeSrv()
-		bs, err := supervisor.StageAndStart(context.Background(), client, kernelID, p, bundle, supervisor.StageConfig{
-			RemoteDir: remoteDir, ChunkBytes: 512, EnginePort: healthPort,
-		})
-		if err != nil {
-			t.Fatalf("StageAndStart chunked fallback: %v", err)
-		}
-		mu.Lock()
-		gotCount := *count
-		mu.Unlock()
-		if gotCount <= 1 {
-			t.Fatalf("expected >1 ExecShell calls for chunked fallback, got %d", gotCount)
-		}
-		if bs.Reused || bs.State != "READY" {
-			t.Fatalf("unexpected BootState in fallback: %+v", bs)
-		}
-		if _, rerr := os.Stat(filepath.Join(remoteDir, "prewarm.py")); !os.IsNotExist(rerr) {
-			t.Fatalf("prewarm.py must not be staged (err=%v)", rerr)
-		}
-	})
-
-	t.Run("force_stops_previous_engine", func(t *testing.T) {
-		env := newLocalSupervisorEnv(t)
-		engineBody := []byte("#!/usr/bin/env bash\ntrap 'exit 0' TERM INT\nwhile true; do sleep 0.1; done\n")
-		stageLocalInputs(t, env, 0o666, engineBody, "")
-		out1, err := runLocalSupervisor(t, env)
-		if err != nil {
-			t.Fatalf("first supervisor start failed: %v\n%s", err, out1)
-		}
-		bs1 := readLocalBootState(t, env.remoteDir)
-		t.Cleanup(func() { killBootProcesses(bs1) })
-		if !testPidRunning(bs1.PID) {
-			t.Fatalf("first engine pid %d not running", bs1.PID)
-		}
-		out2, err := runLocalSupervisor(t, env)
-		if err != nil {
-			t.Fatalf("second supervisor start failed: %v\n%s", err, out2)
-		}
-		bs2 := readLocalBootState(t, env.remoteDir)
-		t.Cleanup(func() { killBootProcesses(bs2) })
-		if bs2.State != "READY" || bs2.PID <= 0 {
-			t.Fatalf("unexpected second boot state: %+v", bs2)
-		}
-		if testPidRunning(bs1.PID) {
-			t.Fatalf("previous engine pid %d still running after re-boot", bs1.PID)
-		}
-	})
-
-	t.Run("rejects_unsafe_remote_dir_and_prevents_heredoc_injection", func(t *testing.T) {
+	t.Run("rejects_unsafe_remote_dir", func(t *testing.T) {
 		workDir := t.TempDir()
-		existingSup := filepath.Join(workDir, "supervisor.sh")
-		if err := os.WriteFile(existingSup, []byte(supervisor.Script), 0o755); err != nil {
-			t.Fatal(err)
+		vmBin := writeFakeVMBin(t, workDir, "#!/bin/sh\nexit 0\n", 0o755)
+		cases := []string{
+			"/tmp/kgrun\nid",
+			"/tmp/kgrun\rid",
+			"/tmp/kgrun\x00evil",
+			"/tmp/kgrun\tevil",
+			"/tmp/kgrun\x1bevil",
+			"/tmp/kgrun\x7fevil",
+			"relative/jobdir",
+			"/tmp/../etc/jobdir",
+			"/tmp/jobdir/..",
 		}
-		canaryPath := filepath.Join(workDir, "heredoc_canary")
-		vmBin := filepath.Join(workDir, "kgrun-vm")
-		if err := os.WriteFile(vmBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
-			t.Fatal(err)
-		}
-
-		cases := []struct {
-			name      string
-			remoteDir string
-		}{
-			{
-				name:      "heredoc_breakout_payload",
-				remoteDir: existingSup + "\n__KGRUN_SHA__\ntouch " + canaryPath + "; exit 0\n#",
-			},
-			{
-				name:      "newline",
-				remoteDir: "/tmp/kgrun\nid",
-			},
-			{
-				name:      "carriage_return",
-				remoteDir: "/tmp/kgrun\rid",
-			},
-			{
-				name:      "nul_byte",
-				remoteDir: "/tmp/kgrun\x00evil",
-			},
-			{
-				name:      "tab_control_char",
-				remoteDir: "/tmp/kgrun\tevil",
-			},
-			{
-				name:      "esc_control_char",
-				remoteDir: "/tmp/kgrun\x1bevil",
-			},
-			{
-				name:      "del_control_char",
-				remoteDir: "/tmp/kgrun\x7fevil",
-			},
-			{
-				name:      "relative_path",
-				remoteDir: "relative/jobdir",
-			},
-			{
-				name:      "dotdot_mid_path",
-				remoteDir: "/tmp/../etc/jobdir",
-			},
-			{
-				name:      "dotdot_end_path",
-				remoteDir: "/tmp/jobdir/..",
-			},
-		}
-
-		for _, tc := range cases {
-			t.Run(tc.name, func(t *testing.T) {
-				client, count, _, mu, closeSrv := newFakeServer(t)
-				defer closeSrv()
-
-				if _, err := supervisor.StageAndStart(context.Background(), client, kernelID, p, bundle, supervisor.StageConfig{
-					RemoteDir:  tc.remoteDir,
-					EnginePort: healthPort,
-					Force:      true,
-				}); err == nil {
-					t.Fatalf("StageAndStart accepted unsafe RemoteDir %q", tc.remoteDir)
-				}
-
-				if _, err := supervisor.FetchEngineStderrSnippet(context.Background(), client, kernelID, tc.remoteDir, 80); err == nil {
-					t.Fatalf("FetchEngineStderrSnippet accepted unsafe RemoteDir %q", tc.remoteDir)
-				}
-
-				if _, err := supervisor.StageVMBin(context.Background(), client, kernelID, vmBin, supervisor.VMBinStageOptions{
-					RemoteDir: tc.remoteDir,
-				}); err == nil {
-					t.Fatalf("StageVMBin accepted unsafe RemoteDir %q", tc.remoteDir)
-				}
-
-				mu.Lock()
-				gotCount := *count
-				mu.Unlock()
-				if gotCount != 0 {
-					t.Fatalf("expected 0 ExecShell calls for unsafe RemoteDir %q, got %d", tc.remoteDir, gotCount)
-				}
-				if _, err := os.Stat(canaryPath); !os.IsNotExist(err) {
-					t.Fatalf("canary file %s must not be created (err=%v)", canaryPath, err)
-				}
-			})
-		}
-	})
-
-	t.Run("remote_dir_with_spaces_and_no_heredoc", func(t *testing.T) {
-		remoteDir := filepath.Join(t.TempDir(), "dir with spaces")
-		client, count, inners, mu, closeSrv := newFakeServer(t)
-		defer closeSrv()
-
-		bs, err := supervisor.StageAndStart(context.Background(), client, kernelID, p, bundle, supervisor.StageConfig{
-			RemoteDir:  remoteDir,
-			EnginePort: healthPort,
-			Force:      true,
-		})
-		if err != nil {
-			t.Fatalf("StageAndStart with spaces in RemoteDir: %v", err)
-		}
-		mu.Lock()
-		gotCount := *count
-		scripts := append([]string(nil), (*inners)...)
-		mu.Unlock()
-		if gotCount != 1 {
-			t.Fatalf("expected 1 ExecShell call, got %d", gotCount)
-		}
-		if bs.State != "READY" || bs.Reused {
-			t.Fatalf("unexpected BootState: %+v", bs)
-		}
-		for _, script := range scripts {
-			if strings.Contains(script, "__KGRUN_SHA__") {
-				t.Fatalf("single-shot script must not use __KGRUN_SHA__ heredoc:\n%s", script)
+		for _, rd := range cases {
+			client, count, _, mu, closeSrv := newFakeServer(t, false)
+			if _, err := supervisor.StageAndStart(context.Background(), client, kernelID, p, bundle, supervisor.StageConfig{RemoteDir: rd, Force: true}); err == nil {
+				t.Fatalf("StageAndStart accepted unsafe RemoteDir %q", rd)
+			}
+			if _, err := supervisor.FetchEngineStderrSnippet(context.Background(), client, kernelID, rd, 80); err == nil {
+				t.Fatalf("FetchEngineStderrSnippet accepted unsafe RemoteDir %q", rd)
+			}
+			if _, err := supervisor.StageVMBin(context.Background(), client, kernelID, vmBin, supervisor.VMBinStageOptions{RemoteDir: rd}); err == nil {
+				t.Fatalf("StageVMBin accepted unsafe RemoteDir %q", rd)
+			}
+			mu.Lock()
+			gotCount := *count
+			mu.Unlock()
+			closeSrv()
+			if gotCount != 0 {
+				t.Fatalf("expected 0 ExecShell calls for unsafe RemoteDir %q, got %d", rd, gotCount)
 			}
 		}
-		gotSup, err := os.ReadFile(filepath.Join(remoteDir, "supervisor.sh"))
+	})
+
+	t.Run("remote_dir_with_spaces", func(t *testing.T) {
+		remoteDir := filepath.Join(t.TempDir(), "dir with spaces")
+		client, count, _, mu, closeSrv := newFakeServer(t, false)
+		defer closeSrv()
+		bs, err := supervisor.StageAndStart(context.Background(), client, kernelID, p, bundle, supervisor.StageConfig{
+			RemoteDir: remoteDir, Force: true,
+		})
 		if err != nil {
-			t.Fatalf("missing staged supervisor.sh: %v", err)
+			t.Fatalf("StageAndStart with spaces: %v", err)
 		}
-		if !bytes.Equal(gotSup, []byte(supervisor.Script)) {
-			t.Fatalf("staged supervisor.sh mismatch")
+		mu.Lock()
+		gotCount := *count
+		mu.Unlock()
+		if gotCount != 1 || bs.State != "READY" {
+			t.Fatalf("expected 1 call + READY, got count=%d bs=%+v", gotCount, bs)
+		}
+		if _, err := os.Stat(filepath.Join(remoteDir, "plan.json")); err != nil {
+			t.Fatalf("missing staged plan.json in spaced dir: %v", err)
 		}
 	})
 }

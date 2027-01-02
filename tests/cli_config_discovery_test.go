@@ -51,7 +51,7 @@ func TestCLIUpInstallPiFromOutsideRepoWithEnvConfigsDir(t *testing.T) {
 		switch {
 		case strings.Contains(script, "cat /tmp/kgrun/state/boot.json"):
 			return marker + "1\n", "", 0
-		case strings.Contains(script, "supervisor.sh") && strings.Contains(script, "start"):
+		case strings.Contains(script, "supervise start"):
 			return `{"state":"READY","plan_sha256":"staged-pi","hardware_id":"hw-test","engine_id":"eng-test","model_id":"model-alpha","stderr_sink":"file","pid":3333,"pgid":3333}` + "\n" + marker + "0\n", "", 0
 		default:
 			return marker + "0\n", "", 0

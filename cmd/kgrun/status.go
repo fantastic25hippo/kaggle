@@ -129,6 +129,35 @@ func executeStatus(parent context.Context, fullArgs []string, opts statusOptions
 	return rep, 0
 }
 
+func remoteStatusScript() string {
+	return `vmbin=$(ls /tmp/kgrun/bin/kgrun-vm-* 2>/dev/null | head -n1); [ -x "$vmbin" ] || { echo 'missing staged kgrun-vm' >&2; exit 127; }; "$vmbin" supervise status --remote-dir /tmp/kgrun`
+}
+
+func parseRemoteStatusOutput(stdout string) (boot, gpu json.RawMessage) {
+	var res struct {
+		Boot json.RawMessage `json:"boot"`
+		GPU  json.RawMessage `json:"gpu"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(stdout)), &res); err != nil {
+		return nil, nil
+	}
+	if len(res.Boot) > 0 && json.Valid(res.Boot) && string(res.Boot) != "null" {
+		boot = res.Boot
+	}
+	if len(res.GPU) > 0 && json.Valid(res.GPU) && string(res.GPU) != "null" {
+		gpu = res.GPU
+	}
+	return boot, gpu
+}
+
+func fetchRemoteStatus(ctx context.Context, jc *jws.Client, kid string, timeout time.Duration) (boot, gpu json.RawMessage) {
+	res, err := jc.ExecShell(ctx, kid, remoteStatusScript(), timeout)
+	if err != nil || res == nil {
+		return nil, nil
+	}
+	return parseRemoteStatusOutput(res.Stdout)
+}
+
 type statusFlags struct {
 	pidPath, listen *string
 	timeout         *time.Duration

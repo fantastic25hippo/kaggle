@@ -110,17 +110,19 @@ func TestKgrunUpInstrumentationAndRunLogPersistence(t *testing.T) {
 			return out + marker + strconv.Itoa(ec) + "\n", "", 0
 		}
 		switch {
-		case strings.Contains(script, "supervisor.sh") && strings.Contains(script, "start"):
-			hasReuse := strings.Contains(script, "__KGRUN_REUSED__")
+		case strings.Contains(script, "supervise start"):
+			isForce := strings.Contains(script, "--force")
 			mu.Lock()
 			isBooted := booted
-			if hasReuse && isBooted && strings.Contains(script, alphaSHA) {
+			if !isForce && isBooted && strings.Contains(string(stagedFiles["/tmp/kgrun/plan.json"]), alphaSHA) {
 				mu.Unlock()
 				return "__KGRUN_REUSED__\n" + readyBootJSON + "\n" + marker + "0\n", "", 0
 			}
 			booted = true
 			mu.Unlock()
 			return readyBootJSON + "\n" + marker + "0\n", "", 0
+		case strings.Contains(script, "supervise stop"):
+			return `{"killed_engine":true,"killed_dmon":true,"pid_absent":false,"vram_used_mib":[0,0],"vram_ok":true}` + "\n" + marker + "0\n", "", 0
 		case strings.Contains(script, "cat /tmp/kgrun/state/boot.json"):
 			mu.Lock()
 			isBooted := booted
@@ -393,7 +395,7 @@ func TestKgrunUpCollectGPUGating(t *testing.T) {
 				mu.Unlock()
 
 				switch {
-				case strings.Contains(script, "__KGRUN_REUSED__"):
+				case strings.Contains(script, "supervise start"):
 					return readyBootJSON + "\n" + marker + "0\n", "", 0
 				case strings.Contains(script, "nvidia-smi"):
 					return "0, Tesla T4, 580.178.04, 0000:00:04.0, 3, 16, Disabled, 70.00, 1590, 5001, 1590, 5001, 45, 0x0, Not Active, Not Active\n" + marker + "0\n", "", 0

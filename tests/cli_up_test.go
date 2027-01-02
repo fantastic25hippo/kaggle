@@ -32,7 +32,7 @@ func TestCLIUpStdinSkipAndFullBootstrap(t *testing.T) {
 		switch {
 		case strings.Contains(script, "cat /tmp/kgrun/state/boot.json"):
 			return marker + "1\n", "", 0
-		case strings.Contains(script, "supervisor.sh") && strings.Contains(script, "start"):
+		case strings.Contains(script, "supervise start"):
 			return `{"state":"READY","plan_sha256":"staged-alpha","hardware_id":"hw-test","engine_id":"eng-test","model_id":"model-alpha","stderr_sink":"file","pid":1234,"pgid":1234}` + "\n" + marker + "0\n", "", 0
 		default:
 			return marker + "0\n", "", 0
@@ -115,7 +115,7 @@ func TestCLIUpReconfigureModelAndCtx(t *testing.T) {
 		switch {
 		case strings.Contains(script, "cat /tmp/kgrun/state/boot.json"):
 			return marker + "1\n", "", 0
-		case strings.Contains(script, "supervisor.sh") && strings.Contains(script, "start"):
+		case strings.Contains(script, "supervise start"):
 			return `{"state":"READY","plan_sha256":"staged-rec","hardware_id":"hw-test","engine_id":"eng-test","model_id":"model-alpha","stderr_sink":"file","pid":2222,"pgid":2222}` + "\n" + marker + "0\n", "", 0
 		default:
 			return marker + "0\n", "", 0

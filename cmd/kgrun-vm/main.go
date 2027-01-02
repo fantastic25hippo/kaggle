@@ -13,9 +13,13 @@ import (
 
 var version = "dev"
 
-const usage = `usage: kgrun-vm <prewarm|probe-sys|bench-suite|qualify-vm|health-check|version> [args]
+const usage = `usage: kgrun-vm <supervise|proc-guard|prewarm|probe-sys|bench-suite|qualify-vm|health-check|version> [args]
 
 subcommands:
+  supervise <start|stop|status>
+                          on-VM engine supervision, teardown, and status
+  proc-guard <starttime|kill>
+                          fail-closed /proc process-identity verification and termination
   prewarm <path>          pre-read a /kaggle/input file into page cache (fail-open)
   probe-sys [--input-root dir]
                           RLIMIT_MEMLOCK + input read benchmarks as JSON (fail-open)
@@ -36,6 +40,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	switch args[0] {
+	case "supervise":
+		return runSupervise(args[1:], stdout, stderr)
+	case "proc-guard":
+		return runProcGuard(args[1:], stdout, stderr)
 	case "prewarm":
 		return runPrewarm(args[1:], stdout, stderr)
 	case "probe-sys":

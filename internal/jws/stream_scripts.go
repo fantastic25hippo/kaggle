@@ -25,7 +25,12 @@ rm -f %[1]s/job.log %[1]s/job.rc %[1]s/job.rc.tmp %[1]s/job.pid
 setsid bash -c 'trap : TERM; timeout --foreground --kill-after=10s %[3]s bash "$1/job.sh" >> "$1/job.log" 2>&1; echo $? > "$1/job.rc.tmp"; mv "$1/job.rc.tmp" "$1/job.rc"' _ %[1]s >/dev/null 2>&1 &
 pid=$!
 echo $pid > %[1]s/job.pid
-st=$(sed 's/.*) //' "/proc/$pid/stat" 2>/dev/null | awk '{print $20}')
+vmbin=$(ls /tmp/kgrun/bin/kgrun-vm-* 2>/dev/null | head -n1)
+if [ -n "$vmbin" ] && [ -x "$vmbin" ]; then
+  st=$("$vmbin" proc-guard starttime "$pid" 2>/dev/null || true)
+else
+  st=$(sed 's/.*) //' "/proc/$pid/stat" 2>/dev/null | awk '{print $20}')
+fi
 printf 'KGRUN_PID:%%s\n' "$pid"
 if [ -n "$st" ]; then printf 'KGRUN_START:%%s\n' "$st"; fi
 `, dir, encoded, remoteTimeoutString(remoteTimeout))
@@ -74,10 +79,15 @@ func parseLaunchedPID(out string) (int, bool) {
 }
 
 func detachedKillScript(dir string, pid int, wantStart uint64, termGrace time.Duration) string {
-	ticks := max((int(termGrace/time.Millisecond)+49)/50, 1)
+	graceMS := max(int(termGrace/time.Millisecond), 50)
+	ticks := max((graceMS+49)/50, 1)
 	return fmt.Sprintf(`pid=%d
 want_st=%d
 pidfile=%s/job.pid
+vmbin=$(ls /tmp/kgrun/bin/kgrun-vm-* 2>/dev/null | head -n1)
+if [ -n "$vmbin" ] && [ -x "$vmbin" ]; then
+  exec "$vmbin" proc-guard kill --pid "$pid" --pgid "$pid" --starttime "$want_st" --pidfile "$pidfile" --group --term-grace %dms
+fi
 verify_proc() {
   [ -r "$pidfile" ] || return 3
   pf=$(tr -d '[:space:]' < "$pidfile" 2>/dev/null || true)
@@ -111,7 +121,7 @@ if [ "$rc" -eq 2 ]; then printf 'KGRUN_KILL:TERMED\n'; exit 0; fi
 if [ "$rc" -ne 0 ]; then printf 'KGRUN_KILL:UNVERIFIED\n'; exit 0; fi
 kill -KILL -"$pid" 2>/dev/null || true
 printf 'KGRUN_KILL:KILLED\n'
-`, pid, wantStart, shellquote.Quote(dir), ticks)
+`, pid, wantStart, shellquote.Quote(dir), graceMS, ticks)
 }
 
 func parseDetachedKillOutput(out string) error {
