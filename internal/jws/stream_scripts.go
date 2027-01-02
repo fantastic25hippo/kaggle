@@ -31,11 +31,21 @@ if [ -n "$st" ]; then printf 'KGRUN_START:%%s\n' "$st"; fi
 `, dir, encoded, remoteTimeoutString(remoteTimeout))
 }
 
-func detachedPollScript(dir string) string {
+func detachedPollScript(dir string, offset int64, chunkBytes int) string {
 	q := shellquote.Quote(dir)
 	return fmt.Sprintf(`if [ -f %[1]s/job.rc ]; then printf 'KGRUN_RC:%%s\n' "$(cat %[1]s/job.rc)"; fi
-if [ -f %[1]s/job.log ]; then printf 'KGRUN_SIZE:%%s\n' "$(wc -c < %[1]s/job.log | tr -d ' ')"; else printf 'KGRUN_SIZE:0\n'; fi
-`, q)
+if [ -f %[1]s/job.log ]; then
+  sz=$(wc -c < %[1]s/job.log | tr -d ' ')
+  printf 'KGRUN_SIZE:%%s\n' "$sz"
+  if [ "$sz" -gt %[2]d ]; then
+    printf 'KGRUN_DATA:'
+    tail -c +%[3]d %[1]s/job.log | head -c %[4]d | base64 -w 0 | tr '+/' '-_'
+    printf '\n'
+  fi
+else
+  printf 'KGRUN_SIZE:0\n'
+fi
+`, q, offset, offset+1, chunkBytes)
 }
 
 func detachedChunkScript(dir string, offset int64, chunkBytes int) string {
