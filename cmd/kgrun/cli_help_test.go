@@ -112,14 +112,25 @@ func TestKgrunQualifyHelpShowsQualifyFlags(t *testing.T) {
 }
 
 func TestKgrunJSONOnlyCommandsRejectJSONFalse(t *testing.T) {
-	for _, cmdName := range []string{"up", "probe", "stop", "status", "verify"} {
-		t.Run(cmdName, func(t *testing.T) {
-			code, out, errLog := runKgrunCaptured(t, []string{"kgrun", cmdName, "--json=false"})
+	cases := [][]string{
+		{"up", "--json=false"},
+		{"probe", "--json=false"},
+		{"stop", "--json=false"},
+		{"status", "--json=false"},
+		{"verify", "--json=false"},
+		{"qualify", "--profile", "phase2", "--json=false"},
+		{"qualify", "--profile", "phase3", "--json=false"},
+		{"verify", "--profile", "phase2", "--json=false"},
+	}
+	for _, args := range cases {
+		name := strings.Join(args, " ")
+		t.Run(name, func(t *testing.T) {
+			code, out, errLog := runKgrunCaptured(t, append([]string{"kgrun"}, args...))
 			if code != 2 {
-				t.Fatalf("kgrun %s --json=false exited %d, want 2 (out=%q err=%q)", cmdName, code, out, errLog)
+				t.Fatalf("kgrun %s exited %d, want 2 (out=%q err=%q)", name, code, out, errLog)
 			}
 			if !strings.Contains(errLog, "--json=false") {
-				t.Fatalf("kgrun %s --json=false expected clear --json=false error, got %q", cmdName, errLog)
+				t.Fatalf("kgrun %s expected clear --json=false error, got %q", name, errLog)
 			}
 		})
 	}
