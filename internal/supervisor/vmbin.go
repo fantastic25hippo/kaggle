@@ -145,7 +145,7 @@ func StageVMBin(ctx context.Context, exec ShellExecutor, kernelID, localPath str
 		return "", errors.New("stage kgrun-vm: nil shell executor")
 	}
 	opts = opts.withDefaults()
-	if err := validateRemoteDir(opts.RemoteDir); err != nil {
+	if err := jws.ValidateRemoteDir(opts.RemoteDir); err != nil {
 		return "", fmt.Errorf("stage kgrun-vm: %w", err)
 	}
 	if _, err := checkExecutable(localPath); err != nil {

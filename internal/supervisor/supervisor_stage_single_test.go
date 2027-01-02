@@ -399,6 +399,18 @@ func TestStageAndStartSingleShotAndFallback(t *testing.T) {
 				name:      "del_control_char",
 				remoteDir: "/tmp/kgrun\x7fevil",
 			},
+			{
+				name:      "relative_path",
+				remoteDir: "relative/jobdir",
+			},
+			{
+				name:      "dotdot_mid_path",
+				remoteDir: "/tmp/../etc/jobdir",
+			},
+			{
+				name:      "dotdot_end_path",
+				remoteDir: "/tmp/jobdir/..",
+			},
 		}
 
 		for _, tc := range cases {

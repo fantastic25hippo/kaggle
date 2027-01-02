@@ -105,7 +105,7 @@ func normalizeDetachedOptions(opts DetachedOptions) (DetachedOptions, error) {
 	}
 	if opts.RemoteDir == "" {
 		opts.RemoteDir = "/tmp/kgrun/jobs/" + opts.JobID
-	} else if err := validateRemoteDir(opts.RemoteDir); err != nil {
+	} else if err := ValidateRemoteDir(opts.RemoteDir); err != nil {
 		return opts, err
 	}
 	if opts.PollInterval <= 0 {
@@ -132,7 +132,10 @@ func normalizeDetachedOptions(opts DetachedOptions) (DetachedOptions, error) {
 	return opts, nil
 }
 
-func validateRemoteDir(dir string) error {
+// ValidateRemoteDir rejects empty/whitespace-only, relative, control-char,
+// and ".."-segment remote directories. It is the single strict validator
+// shared by jws detached jobs and the supervisor staging paths.
+func ValidateRemoteDir(dir string) error {
 	if strings.TrimSpace(dir) == "" {
 		return fmt.Errorf("invalid detached RemoteDir %q: must not be whitespace-only", dir)
 	}

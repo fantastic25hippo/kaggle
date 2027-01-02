@@ -67,19 +67,6 @@ func (c StageConfig) withDefaults() StageConfig {
 	return c
 }
 
-func validateRemoteDir(dir string) error {
-	if dir == "" {
-		return errors.New("invalid remote dir: empty")
-	}
-	for i := 0; i < len(dir); i++ {
-		b := dir[i]
-		if b < 0x20 || b == 0x7f {
-			return fmt.Errorf("invalid remote dir %q: contains control character 0x%02x", dir, b)
-		}
-	}
-	return nil
-}
-
 // TimingsMS mirrors timings_ms inside remote boot.json.
 type TimingsMS struct {
 	Probe         int64 `json:"probe"`
@@ -127,7 +114,7 @@ func StageAndStart(ctx context.Context, client *jws.Client, kernelID string, p *
 		return nil, errors.New("nil jws client, run plan, or config bundle")
 	}
 	cfg = cfg.withDefaults()
-	if err := validateRemoteDir(cfg.RemoteDir); err != nil {
+	if err := jws.ValidateRemoteDir(cfg.RemoteDir); err != nil {
 		return nil, err
 	}
 	eng, ok := bundle.Engines[p.EngineID]
@@ -270,7 +257,7 @@ func FetchEngineStderrSnippet(ctx context.Context, client *jws.Client, kernelID,
 		return "", errors.New("nil jws client")
 	}
 	remoteDir = cmp.Or(remoteDir, DefaultRemoteDir)
-	if err := validateRemoteDir(remoteDir); err != nil {
+	if err := jws.ValidateRemoteDir(remoteDir); err != nil {
 		return "", err
 	}
 	maxBytes = cmp.Or(max(maxBytes, 0), MaxEngineStderrBytes)

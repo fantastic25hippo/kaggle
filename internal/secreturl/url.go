@@ -135,12 +135,16 @@ type ResolveOptions struct {
 }
 
 // Resolve loads a Kaggle Jupyter URL in strict order:
-// 1. Validate Args with RejectArgs (when non-empty).
-// 2. KAGGLE_JUPYTER_URL env var (always unset immediately).
-// 3. Optional Clipboard callback (returning (nil, nil) falls through).
-// 4. Saved runtime URL file (0600 regular non-symlink; fails closed on unsafe files).
-// 5. Optional Stdin (only when ReadStdin is true, Stdin is non-nil, and Stdin
-// is not a TTY/character device; a TTY or unclosed pipe never blocks).
+//  1. Validate Args with RejectArgs (when non-empty).
+//  2. KAGGLE_JUPYTER_URL env var (always unset immediately).
+//  3. Optional Clipboard callback (returning (nil, nil) falls through).
+//  4. Saved runtime URL file safety check (0600 regular non-symlink; unsafe
+//     files fail closed, a missing file falls through).
+//  5. Optional Stdin (only when ReadStdin is true, Stdin is non-nil, and Stdin
+//     is not a TTY/character device; a TTY or unclosed pipe never blocks).
+//  6. Saved runtime URL file via LoadFile (when the step-4 check passed).
+//
+// Returns ErrMissingEnvVar when no source yields a URL.
 func Resolve(opts ResolveOptions) (*SecretURL, error) {
 	if len(opts.Args) > 0 {
 		if err := RejectArgs(opts.Args); err != nil {
@@ -200,14 +204,6 @@ func isTTYReader(r io.Reader) bool {
 	return err == nil && fi.Mode()&os.ModeCharDevice != 0
 }
 
-func Load(args []string, stdin io.Reader) (*SecretURL, error) {
-	return Resolve(ResolveOptions{
-		Args:      args,
-		SkipFile:  true,
-		ReadStdin: stdin != nil,
-		Stdin:     stdin,
-	})
-}
 func RuntimeURLPath() string {
 	return cmp.Or(os.Getenv("KGRUN_URL_FILE"), map[bool]string{true: filepath.Join(os.Getenv("XDG_RUNTIME_DIR"), "kgrun.url")}[os.Getenv("XDG_RUNTIME_DIR") != ""])
 }

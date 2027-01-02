@@ -68,9 +68,9 @@ func TestRejectExecArgs(t *testing.T) {
 	}
 }
 
-func TestLoadMissingEnvVar(t *testing.T) {
+func TestResolveMissingEnvVar(t *testing.T) {
 	t.Setenv(secreturl.EnvVar, "")
-	_, err := secreturl.Load(nil, strings.NewReader(""))
+	_, err := secreturl.Resolve(secreturl.ResolveOptions{SkipFile: true, ReadStdin: true, Stdin: strings.NewReader("")})
 	if !errors.Is(err, secreturl.ErrMissingEnvVar) {
 		t.Fatalf("err=%v want ErrMissingEnvVar", err)
 	}
