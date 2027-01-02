@@ -43,6 +43,13 @@ func kgrunCommands() []cliCommand {
 			run:        runProbe,
 		},
 		{
+			name:       "check",
+			summary:    "Validate local prerequisites and optional remote session health",
+			usage:      "kgrun check [flags]",
+			newFlagSet: func() *flag.FlagSet { fs, _ := buildCheckFlagSet(); return fs },
+			run:        runCheck,
+		},
+		{
 			name:       "up",
 			summary:    "Bootstrap remote engine and start local proxy",
 			usage:      "kgrun up [flags]",

@@ -4,13 +4,13 @@ Model-agnostic `T4 x2` inference control plane and measurements for Kaggle (comp
 
 Docs: [KAGGLE_DISCOVERY_LOG.md](KAGGLE_DISCOVERY_LOG.md) · [AGENTS.md](AGENTS.md) · [2026-12-24-discovery.md](2026-12-24-discovery.md) · [GRIEVANCES.md](GRIEVANCES.md) · [kaggle_reliability.csv](kaggle_reliability.csv) · [docs/t4x2-hardware.md](docs/t4x2-hardware.md) · [t4x2-kaggle-engine/DESIGN.md](t4x2-kaggle-engine/DESIGN.md) · [t4x2-kaggle-engine/IMPOSSIBLE.md](t4x2-kaggle-engine/IMPOSSIBLE.md)
 
-Packages: cmd/kgrun · cmd/kgrun-vm · internal/build · internal/collect · internal/config · internal/httpbody · internal/jws · internal/keepalive · internal/plan · internal/probe · internal/proxy · internal/qualify · internal/secreturl · internal/shellquote · internal/supervisor (pure-data model/engine/hardware configs in [configs/](configs/)).
+Packages: cmd/kgrun · cmd/kgrun-vm · internal/build · internal/collect · internal/config · internal/httpbody · internal/jws · internal/keepalive · internal/plan · internal/preflight · internal/probe · internal/proxy · internal/qualify · internal/secreturl · internal/shellquote · internal/supervisor (pure-data model/engine/hardware configs in [configs/](configs/)).
 
 ## Install & sync Pi
 
 `make install` builds `kgrun` into `$(PREFIX)/bin` (default `~/.local/bin`) with embedded config-root discovery metadata; `make install-pi-provider` builds it and runs `kgrun models sync-pi`.
 
-All config-reading commands (`up`, `verify`, `build`, `qualify`, `models list`, `models export-pi`, `models sync-pi`) resolve the configs directory via `--configs-dir`, then `$KGRUN_CONFIGS_DIR`, then an upward search for `configs/defaults.json` from the working directory and binary install metadata, and finally relative `configs`.
+All config-reading commands (`check`, `up`, `verify`, `build`, `qualify`, `models list`, `models export-pi`, `models sync-pi`) resolve the configs directory via `--configs-dir`, then `$KGRUN_CONFIGS_DIR`, then an upward search for `configs/defaults.json` from the working directory and binary install metadata, and finally relative `configs`.
 
 One-step bring-up and Pi/T3 registration from any directory: `kgrun up --from-clipboard --model <id> --ctx <n> --install-pi` (aliases: `--context-length` for `--ctx`, `--agent-dir` for `--pi-dir`).
 
