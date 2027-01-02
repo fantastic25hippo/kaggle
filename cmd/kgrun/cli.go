@@ -226,10 +226,10 @@ func requireJSONOnly(asJSON bool) int {
 }
 
 type serveFlags struct {
-	listen, servedModel, pidfile *string
-	kaInt, cInt, idleTimeout     *time.Duration
-	readStdin                    *bool
-	aliases                      *modelAliasFlag
+	listen, servedModel, pidfile, kaMode *string
+	kaInt, cInt, idleTimeout             *time.Duration
+	readStdin                            *bool
+	aliases                              *modelAliasFlag
 }
 
 func buildServeFlagSet() (*flag.FlagSet, serveFlags) {
@@ -238,6 +238,7 @@ func buildServeFlagSet() (*flag.FlagSet, serveFlags) {
 	f := serveFlags{
 		listen:      fs.String("listen", "127.0.0.1:18080", "loopback listen address"),
 		kaInt:       fs.Duration("keepalive-interval", keepalive.DefaultInterval, "keep-alive interval"),
+		kaMode:      fs.String("keepalive-mode", string(keepalive.ModeWS), "keep-alive probe mode (ws or rest)"),
 		cInt:        fs.Duration("keepalive-comment-interval", proxy.DefaultKeepAliveCommentInterval, "SSE comment interval"),
 		idleTimeout: fs.Duration("idle-timeout", 0, "stop remote engine and exit after this duration of inference inactivity (0 disables)"),
 		pidfile:     fs.String("pidfile", defaultRuntimeFile("kgrun.pid", "/tmp/kgrun.pid"), "local proxy pidfile path"),

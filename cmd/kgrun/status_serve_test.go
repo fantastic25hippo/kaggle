@@ -202,3 +202,78 @@ func TestServeKeepaliveCallbackIntegration(t *testing.T) {
 		}
 	}
 }
+
+func TestKeepaliveStateUpdaterAndStatusJSON(t *testing.T) {
+	rawURL := "https://example.invalid" + statusTestPath
+	sec, err := secreturl.Parse(rawURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tmpDir := t.TempDir()
+	pidPath := filepath.Join(tmpDir, "kgrun.pid")
+	update := newKeepAliveStateUpdater(pidPath, keepalive.ModeWS, sec)
+
+	// Initial state written immediately on serve startup.
+	st, ok := readKeepaliveState(pidPath)
+	if !ok || st.Mode != "ws" || st.SessionExpired {
+		t.Fatalf("initial keepalive state = (%+v, %v), want mode=ws expired=false", st, ok)
+	}
+
+	// Healthy WS probe updates mode, last_success, and last_result.
+	ts1 := time.Date(2027, 1, 2, 12, 30, 0, 0, time.UTC)
+	update(keepalive.ProbeResult{Mode: keepalive.ModeWS, Status: http.StatusOK, Timestamp: ts1})
+	st, ok = readKeepaliveState(pidPath)
+	if !ok || st.Mode != "ws" || st.LastSuccess != "2027-01-02T12:30:00Z" || st.LastResult != "ok" || st.SessionExpired || st.Recovery != "" {
+		t.Fatalf("after ok probe: %+v", st)
+	}
+
+	// Transient error containing secret URL is scrubbed and preserves last_success.
+	update(keepalive.ProbeResult{
+		Mode:      keepalive.ModeREST,
+		Status:    0,
+		Err:       errors.New("dial failed for " + rawURL + "/api/kernels"),
+		Timestamp: ts1.Add(time.Minute),
+	})
+	st, ok = readKeepaliveState(pidPath)
+	if !ok || st.Mode != "rest" || st.LastSuccess != "2027-01-02T12:30:00Z" || st.SessionExpired {
+		t.Fatalf("after error probe: %+v", st)
+	}
+	if !strings.Contains(st.LastResult, secreturl.Redacted) {
+		t.Fatalf("expected scrubbed error in last_result, got %q", st.LastResult)
+	}
+	if strings.Contains(st.LastResult, rawURL) || strings.Contains(st.LastResult, statusTestJWE) {
+		t.Fatalf("secret leaked in keepalive state file: %q", st.LastResult)
+	}
+
+	// Session expiry sets keepalive_session_expired, recovery hint, and preserves last_success.
+	update(keepalive.ProbeResult{
+		Mode:      keepalive.ModeWS,
+		Status:    0,
+		Err:       keepalive.ErrSessionExpired,
+		Timestamp: ts1.Add(2 * time.Minute),
+	})
+
+	// Verify kgrun status surfaces keepalive fields in local_proxy JSON without leaking secrets.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+	t.Setenv(secreturl.EnvVar, srv.URL+statusTestPath)
+	t.Setenv("KGRUN_URL_FILE", "")
+	t.Setenv("XDG_RUNTIME_DIR", "")
+
+	_, rep := captureRunStatus(t, "--pidfile", pidPath, "--timeout", "2s", "--json")
+	rawJSON, err := json.Marshal(rep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawJSON), statusTestJWE) || strings.Contains(string(rawJSON), statusTestPath) {
+		t.Fatalf("secret leaked in status JSON: %s", string(rawJSON))
+	}
+	lp := rep.LocalProxy
+	if lp.KeepaliveMode != "ws" || lp.KeepaliveLastSuccess != "2027-01-02T12:30:00Z" || lp.KeepaliveLastResult != "expired" || !lp.KeepaliveSessionExpired || lp.KeepaliveRecovery != sessionExpiredRecoveryHint {
+		t.Fatalf("unexpected local_proxy keepalive fields: %+v", lp)
+	}
+}

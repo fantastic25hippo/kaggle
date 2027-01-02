@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -52,6 +53,48 @@ func (m *modelAliasFlag) Set(val string) error {
 	return nil
 }
 
+const sessionExpiredRecoveryHint = "kgrun save-url || kgrun up --from-clipboard"
+
+func newKeepAliveStateUpdater(pidPath string, initialMode keepalive.Mode, secret *secreturl.SecretURL) func(keepalive.ProbeResult) {
+	var mu sync.Mutex
+	st := keepaliveState{Mode: string(initialMode)}
+	writeKeepaliveState(pidPath, st)
+	return func(res keepalive.ProbeResult) {
+		if errors.Is(res.Err, context.Canceled) {
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if res.Mode != "" {
+			st.Mode = string(res.Mode)
+		}
+		switch {
+		case res.Err == nil:
+			ts := res.Timestamp
+			if ts.IsZero() {
+				ts = time.Now().UTC()
+			}
+			st.LastSuccess = ts.UTC().Format(time.RFC3339)
+			st.LastResult = "ok"
+			st.SessionExpired = false
+			st.Recovery = ""
+		case errors.Is(res.Err, keepalive.ErrSessionExpired):
+			st.LastResult = "expired"
+			st.SessionExpired = true
+			st.Recovery = sessionExpiredRecoveryHint
+		default:
+			scrubbed := res.Err
+			if secret != nil {
+				scrubbed = secret.ScrubError(res.Err)
+			}
+			st.LastResult = "error: " + scrubbed.Error()
+			st.SessionExpired = false
+			st.Recovery = ""
+		}
+		writeKeepaliveState(pidPath, st)
+	}
+}
+
 func newKeepAliveCallback(secret *secreturl.SecretURL, logger *slog.Logger) func(int, error) {
 	return func(status int, err error) {
 		if err == nil || errors.Is(err, context.Canceled) {
@@ -67,7 +110,7 @@ func newKeepAliveCallback(secret *secreturl.SecretURL, logger *slog.Logger) func
 				"event", "keepalive_session_expired",
 				"status", status,
 				"err", scrubbed,
-				"recovery", "kgrun save-url || kgrun up --from-clipboard",
+				"recovery", sessionExpiredRecoveryHint,
 			)
 			return
 		}
@@ -128,7 +171,8 @@ func runServe(fullArgs, args []string) int {
 	if helped {
 		return 0
 	}
-	if err != nil || fs.NArg() > 0 || *f.idleTimeout < 0 || secreturl.ValidateLoopbackListen(*f.listen) != nil {
+	kaMode, kaModeErr := keepalive.ParseMode(*f.kaMode)
+	if err != nil || fs.NArg() > 0 || *f.idleTimeout < 0 || kaModeErr != nil || secreturl.ValidateLoopbackListen(*f.listen) != nil {
 		return die(2, "invalid flags or arguments")
 	}
 	secret, err := secreturl.Resolve(secreturl.ResolveOptions{
@@ -146,7 +190,14 @@ func runServe(fullArgs, args []string) int {
 		stderrLog.Error("bind failed", "event", "bind_failed", "listen", *f.listen, "err", secret.ScrubError(err))
 		return die(1, "bind failed")
 	}
-	keeper := keepalive.New(secret, nil, *f.kaInt, newKeepAliveCallback(secret, stderrLog))
+	keeper := keepalive.New(
+		secret,
+		nil,
+		*f.kaInt,
+		newKeepAliveCallback(secret, stderrLog),
+		keepalive.WithMode(kaMode),
+		keepalive.WithOnProbe(newKeepAliveStateUpdater(*f.pidfile, kaMode, secret)),
+	)
 	var idleWatcher *keepalive.IdleWatcher
 	idleWatcher = keepalive.NewIdleWatcher(
 		*f.idleTimeout,
@@ -182,7 +233,7 @@ func runServe(fullArgs, args []string) int {
 		defer cancel()
 		_ = srv.Shutdown(sctx)
 	}()
-	stderrLog.Info("kgrun listening on "+ln.Addr().String(), "event", "serve_listen", "listen", ln.Addr().String(), "idle_timeout", f.idleTimeout.String())
+	stderrLog.Info("kgrun listening on "+ln.Addr().String(), "event", "serve_listen", "listen", ln.Addr().String(), "idle_timeout", f.idleTimeout.String(), "keepalive_mode", string(kaMode))
 	err = srv.Serve(ln)
 	stop()
 	<-kaDone

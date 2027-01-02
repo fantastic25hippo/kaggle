@@ -2,6 +2,10 @@ package keepalive
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -174,5 +178,104 @@ func TestIdleWatcherDisabledWhenZero(t *testing.T) {
 	w.Run(ctx)
 	if fired.Load() {
 		t.Fatal("onIdle must not fire when timeout == 0")
+	}
+}
+
+func TestKeeperHeartbeatsNeverResetIdleWatcher(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == testBasePath+"/api/kernels":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[{"id":"kid-idle"}]`))
+		case strings.HasPrefix(r.URL.Path, testBasePath+"/api/kernels/kid-idle/channels"):
+			conn, rw, ok := acceptTestWS(w, r)
+			if !ok {
+				return
+			}
+			defer conn.Close()
+			raw, err := readTestWSFrame(rw.Reader)
+			if err != nil {
+				return
+			}
+			var req struct {
+				Header struct {
+					MsgID string `json:"msg_id"`
+				} `json:"header"`
+			}
+			if err := json.Unmarshal(raw, &req); err != nil {
+				return
+			}
+			replyWSExecOK(rw, req.Header.MsgID)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	var mu sync.Mutex
+	cur := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return cur
+	}
+	advance := func(d time.Duration) {
+		mu.Lock()
+		cur = cur.Add(d)
+		mu.Unlock()
+	}
+
+	idleFired := make(chan struct{}, 1)
+	watcher := NewIdleWatcher(
+		1*time.Minute,
+		func(context.Context) { idleFired <- struct{}{} },
+		WithIdleNow(nowFn),
+		WithIdlePollInterval(10*time.Millisecond),
+	)
+	initialLastActivity := watcher.LastActivity()
+
+	sec := mustParseSecret(t, srv.URL+testBasePath)
+	wsProbes := make(chan ProbeResult, 8)
+	keeper := New(sec, nil, 15*time.Millisecond, nil, WithOnProbe(func(res ProbeResult) {
+		select {
+		case wsProbes <- res:
+		default:
+		}
+	}))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	kaDone, idleDone := make(chan struct{}), make(chan struct{})
+	go func() { defer close(kaDone); keeper.Run(ctx) }()
+	go func() { defer close(idleDone); watcher.Run(ctx) }()
+
+	for range 2 {
+		select {
+		case res := <-wsProbes:
+			if res.Mode != ModeWS || res.Err != nil {
+				t.Fatalf("WS heartbeat failed: %+v", res)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for WS heartbeat")
+		}
+	}
+
+	if got := watcher.LastActivity(); !got.Equal(initialLastActivity) {
+		t.Fatalf("Keeper heartbeats modified IdleWatcher.LastActivity(): got %v, want %v", got, initialLastActivity)
+	}
+
+	advance(2 * time.Minute)
+	select {
+	case <-idleFired:
+	case <-time.After(2 * time.Second):
+		t.Fatal("IdleWatcher did not fire after timeout while Keeper heartbeats ran")
+	}
+
+	cancel()
+	<-kaDone
+	<-idleDone
+	if got := watcher.LastActivity(); !got.Equal(initialLastActivity) {
+		t.Fatalf("IdleWatcher.LastActivity() changed to %v, want %v", got, initialLastActivity)
 	}
 }
