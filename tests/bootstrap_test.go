@@ -1,6 +1,7 @@
 package tests
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,7 +15,7 @@ func TestBootstrapSupervisorReplaced(t *testing.T) {
 	t.Parallel()
 	root := repoRoot(t)
 	legacy := filepath.Join(root, "kaggle", "bootstrap.sh")
-	if _, err := os.Stat(legacy); !os.IsNotExist(err) {
+	if _, err := os.Stat(legacy); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("legacy kaggle/bootstrap.sh must be deleted in PR 3")
 	}
 

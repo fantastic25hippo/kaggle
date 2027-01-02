@@ -39,7 +39,7 @@ func defaultRuntimeFile(name, fallback string) string {
 func openNoFollow(path string, flags int, perm os.FileMode) (*os.File, error) {
 	if fi, err := os.Lstat(path); err == nil && (fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular()) {
 		return nil, fmt.Errorf("refusing non-regular or symlink: %s", path)
-	} else if err != nil && !os.IsNotExist(err) {
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
 	return os.OpenFile(path, flags|syscall.O_NOFOLLOW, perm)

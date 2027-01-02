@@ -3,6 +3,7 @@ package config_test
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -100,7 +101,7 @@ func TestSyncPiFreshAndIdempotent(t *testing.T) {
 	if baks, _ := filepath.Glob(target + ".bak.*"); len(baks) != 0 {
 		t.Fatalf("fresh created backups %v", baks)
 	}
-	if _, err := os.Stat(filepath.Join(filepath.Dir(target), "settings.json")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(filepath.Dir(target), "settings.json")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("settings.json must not be created")
 	}
 	provider, doc := readSyncProvider(t, target)
@@ -306,7 +307,7 @@ func TestSyncPiT3AutoRegistration(t *testing.T) {
 			t.Fatalf("missing synced target %s: %v", f, err)
 		}
 	}
-	if _, err := os.Stat(filepath.Join(tmp, "nope", "models.json")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(tmp, "nope", "models.json")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("non-pi profile must not be synced")
 	}
 	gotT3, _ := os.ReadFile(t3Settings)
@@ -374,7 +375,7 @@ func TestSyncPiDryRunAndPrintOnly(t *testing.T) {
 	if len(res.Targets) != 1 || res.Targets[0].Status != "dry-run" {
 		t.Fatalf("dry-run=%+v", res.Targets)
 	}
-	if _, err := os.Stat(target); !os.IsNotExist(err) {
+	if _, err := os.Stat(target); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("dry-run must not write")
 	}
 	res, err = config.SyncPi(config.SyncPiOptions{ConfigsDir: cfg, ModelsFile: target, PrintOnly: true, ContextWindow: 8192})
@@ -388,7 +389,7 @@ func TestSyncPiDryRunAndPrintOnly(t *testing.T) {
 	if provider["baseUrl"] != "http://127.0.0.1:18080/v1" {
 		t.Fatalf("provider=%#v", provider)
 	}
-	if _, err := os.Stat(target); !os.IsNotExist(err) {
+	if _, err := os.Stat(target); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("print-only must not write")
 	}
 }
@@ -435,7 +436,7 @@ func TestSyncPiRejectsSymlinkTargetAndBackup(t *testing.T) {
 		if _, err := config.SyncPi(config.SyncPiOptions{ConfigsDir: cfg, ModelsFile: target, Now: fixedNow}); err == nil || !strings.Contains(err.Error(), "symlink") {
 			t.Fatalf("expected dangling symlink target error, got: %v", err)
 		}
-		if _, err := os.Lstat(missing); !os.IsNotExist(err) {
+		if _, err := os.Lstat(missing); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("dangling symlink target must not be created: %v", err)
 		}
 	})

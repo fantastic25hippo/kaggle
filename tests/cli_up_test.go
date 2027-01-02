@@ -2,6 +2,7 @@ package tests
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -399,7 +400,7 @@ exec "$@"
 		if code != 0 {
 			t.Fatalf("kgrun up failed exit=%d stdout=%q stderr=%q", code, stdout, stderr)
 		}
-		if _, err := os.Stat(argsFile); !os.IsNotExist(err) {
+		if _, err := os.Stat(argsFile); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("systemd-run must not be called when KGRUN_NO_SYSTEMD=1")
 		}
 		assertNoSecretLeak(t, rawURL, stdout, stderr)

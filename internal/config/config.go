@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -266,7 +267,7 @@ func Load(configsDir string, opts LoadOptions) (*Bundle, error) {
 		modelDirs = append(modelDirs, filepath.Join(configsDir, "models", "archive"))
 	}
 	for _, md := range modelDirs {
-		if _, err := os.Stat(md); os.IsNotExist(err) && strings.HasSuffix(md, string(filepath.Separator)+"archive") {
+		if _, err := os.Stat(md); errors.Is(err, os.ErrNotExist) && strings.HasSuffix(md, string(filepath.Separator)+"archive") {
 			continue
 		}
 		if err := loadDir(md, func(p string) error {

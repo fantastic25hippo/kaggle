@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -298,7 +299,7 @@ func MergePiProviderFile(path, providerID string, provider *PiProviderConfig, no
 
 	info, statErr := os.Lstat(path)
 	exists := statErr == nil
-	if statErr != nil && !os.IsNotExist(statErr) {
+	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
 		return "", statErr
 	}
 	var raw []byte

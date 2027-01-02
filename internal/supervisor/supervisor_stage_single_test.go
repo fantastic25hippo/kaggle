@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -271,7 +272,7 @@ func TestStageAndStartSingleShotAndFallback(t *testing.T) {
 			t.Fatalf("expected Reused=true State=READY, got %+v", bs)
 		}
 		// supervisor.sh must not have been staged on reuse.
-		if _, err := os.Stat(filepath.Join(remoteDir, "supervisor.sh")); !os.IsNotExist(err) {
+		if _, err := os.Stat(filepath.Join(remoteDir, "supervisor.sh")); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("expected supervisor.sh not to be staged on reuse")
 		}
 	})
@@ -323,7 +324,7 @@ func TestStageAndStartSingleShotAndFallback(t *testing.T) {
 		if bs.Reused || bs.State != "READY" {
 			t.Fatalf("unexpected BootState in fallback: %+v", bs)
 		}
-		if _, rerr := os.Stat(filepath.Join(remoteDir, "prewarm.py")); !os.IsNotExist(rerr) {
+		if _, rerr := os.Stat(filepath.Join(remoteDir, "prewarm.py")); !errors.Is(rerr, os.ErrNotExist) {
 			t.Fatalf("prewarm.py must not be staged (err=%v)", rerr)
 		}
 	})
@@ -442,7 +443,7 @@ func TestStageAndStartSingleShotAndFallback(t *testing.T) {
 				if gotCount != 0 {
 					t.Fatalf("expected 0 ExecShell calls for unsafe RemoteDir %q, got %d", tc.remoteDir, gotCount)
 				}
-				if _, err := os.Stat(canaryPath); !os.IsNotExist(err) {
+				if _, err := os.Stat(canaryPath); !errors.Is(err, os.ErrNotExist) {
 					t.Fatalf("canary file %s must not be created (err=%v)", canaryPath, err)
 				}
 			})

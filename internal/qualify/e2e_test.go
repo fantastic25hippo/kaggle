@@ -2,6 +2,7 @@ package qualify_test
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -352,7 +353,7 @@ func TestE2ELiveQualifyVMPassingFragment(t *testing.T) {
 	if code != 0 || receipt["ok"] != true {
 		t.Fatalf("code=%d ok=%v reasons=%v", code, receipt["ok"], receipt["failure_reasons"])
 	}
-	if _, err := os.Stat(filepath.Join(o.ObsDir, "IMPOSSIBLE.md")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(o.ObsDir, "IMPOSSIBLE.md")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("passing receipt must not append IMPOSSIBLE.md")
 	}
 }
