@@ -104,12 +104,37 @@ func validateEngine(e Engine) error {
 			return fmt.Errorf("unsupported artifact format %q", f)
 		}
 	}
+	if err := validateHTTPSURL("artifacts.hf_url", e.Artifacts.HFURL); err != nil {
+		return err
+	}
+	if err := validateKaggleInputPath("artifacts.kaggle_input_path", e.Artifacts.KaggleInputPath); err != nil {
+		return err
+	}
+	if err := validateKaggleInputPath("artifacts.kaggle_binary_path", e.Artifacts.KaggleBinaryPath); err != nil {
+		return err
+	}
+	if (e.Artifacts.HFURL != "" || e.Artifacts.KaggleInputPath != "") && e.Artifacts.ArchiveSHA256 == "" {
+		return fmt.Errorf("artifacts.archive_sha256 is required when hf_url or kaggle_input_path is set")
+	}
+	if e.Artifacts.KaggleBinaryPath != "" && e.Artifacts.BinarySHA256 == "" {
+		return fmt.Errorf("artifacts.binary_sha256 is required when kaggle_binary_path is set")
+	}
 	if (e.Artifacts.ArchiveSHA256 != "" && !sha256Re.MatchString(e.Artifacts.ArchiveSHA256)) || (e.Artifacts.BinarySHA256 != "" && !sha256Re.MatchString(e.Artifacts.BinarySHA256)) {
 		return fmt.Errorf("invalid engine artifact sha256")
 	}
 	if e.BuildCache != nil {
 		if err := ValidateBuildCache(*e.BuildCache); err != nil {
 			return err
+		}
+	}
+	for k, flags := range e.Runtime.FlagMap {
+		if hasUnsafeArgChar(k) {
+			return fmt.Errorf("runtime.flag_map key %q contains newline or control character", k)
+		}
+		for _, fl := range flags {
+			if hasUnsafeArgChar(fl) {
+				return fmt.Errorf("runtime.flag_map[%q] contains newline or control character", k)
+			}
 		}
 	}
 	if err := ValidateToS(e.Runtime.DefaultArgs, e.Runtime.DefaultEnv); err != nil {
@@ -154,6 +179,12 @@ func validateModel(m Model) error {
 	}
 	if !slices.Contains(validFormats, m.Artifact.Format) {
 		return fmt.Errorf("unsupported model artifact format %q", m.Artifact.Format)
+	}
+	if err := validateHTTPSURL("artifact.url", m.Artifact.URL); err != nil {
+		return err
+	}
+	if err := validateKaggleInputPath("artifact.kaggle_input_path", m.Artifact.KaggleInputPath); err != nil {
+		return err
 	}
 	if len(m.Artifact.Files) == 0 {
 		return fmt.Errorf("artifact.files must be non-empty")
@@ -341,11 +372,17 @@ func ValidateToS(args []string, env map[string]string) error {
 		return nil
 	}
 	for _, a := range args {
+		if hasUnsafeArgChar(a) {
+			return fmt.Errorf("arg %q contains newline or control character", a)
+		}
 		if err := check("arg", a); err != nil {
 			return err
 		}
 	}
 	for k, v := range env {
+		if hasUnsafeArgChar(k) || hasUnsafeArgChar(v) {
+			return fmt.Errorf("env %q contains newline or control character", k)
+		}
 		if !slices.Contains([]string{"CUDA_VISIBLE_DEVICES", "GGML_CUDA_DISABLE_GRAPHS", "NCCL_P2P_LEVEL", "NCCL_SHM_DISABLE", "NCCL_PROTO"}, k) {
 			return fmt.Errorf("env key %q is not in engine passthrough allowlist", k)
 		}

@@ -134,6 +134,10 @@ func StageAndStart(ctx context.Context, client *jws.Client, kernelID string, p *
 	if !ok {
 		return nil, fmt.Errorf("unknown model %q in bundle", p.ModelID)
 	}
+	argvData, err := buildArgvFile(p, model)
+	if err != nil {
+		return nil, fmt.Errorf("build argv: %w", err)
+	}
 	// Stage kgrun-vm first (when available/configured) so the reuse check in
 	// the preamble can require the staged binary, and plan.env can export
 	// KGRUN_VM_BIN=<remote path> for supervisor.sh. Missing binary during
@@ -164,7 +168,7 @@ func StageAndStart(ctx context.Context, client *jws.Client, kernelID string, p *
 		data       []byte
 	}{
 		{"supervisor.sh", "0755", []byte(Script)}, {"plan.env", "0600", []byte(buildPlanEnv(p, eng, model, cfg))},
-		{"argv", "0600", []byte(buildArgvFile(p, model))}, {"plan.json", "0600", append(planJSON, '\n')},
+		{"argv", "0600", []byte(argvData)}, {"plan.json", "0600", append(planJSON, '\n')},
 	} {
 		b64, sum := base64.StdEncoding.EncodeToString(r.data), sha256.Sum256(r.data)
 		files = append(files, stagedFile{r.name, r.mode, b64, hex.EncodeToString(sum[:])})
@@ -355,13 +359,16 @@ func buildPlanEnv(p *plan.RunPlan, eng config.Engine, model config.Model, cfg St
 	return buf.String()
 }
 
-func buildArgvFile(p *plan.RunPlan, model config.Model) string {
+func buildArgvFile(p *plan.RunPlan, model config.Model) (string, error) {
 	lines := make([]string, len(p.Argv))
 	for i, a := range p.Argv {
+		if strings.ContainsAny(a, "\n\r\x00") {
+			return "", fmt.Errorf("argv[%d] contains newline or NUL character", i)
+		}
 		if model.Artifact.KaggleInputPath != "" && a == model.Artifact.KaggleInputPath {
 			a = "__MODEL_PATH__"
 		}
 		lines[i] = a
 	}
-	return strings.Join(lines, "\n") + "\n"
+	return strings.Join(lines, "\n") + "\n", nil
 }

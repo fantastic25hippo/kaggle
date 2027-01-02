@@ -114,11 +114,12 @@ read_pid_starttime() {
 }
 verify_sha256() {
   local path="$1" want="$2"
-  [[ -z "$want" ]] && return 0
+  [[ -n "$want" ]] || return 1
   local got
   got="$(sha256sum "$path" | cut -d' ' -f1)"
   [[ "${got,,}" == "${want,,}" ]]
 }
+check_rel_input() { local v="$1"; [[ -z "$v" ]] && return 0; case "/$v/" in //*|*/../*|*\\*|*$'\n'*|*$'\r'*) fail_boot "invalid kaggle input path: $v" ;; esac; }
 verify_model() {
   local path="$1"
   [[ -f "$path" ]] || return 1
@@ -138,11 +139,9 @@ verify_model() {
   verify_sha256 "$path" "${MODEL_SHA256:-}"
 }
 resolve_engine() {
-  local bin_name="${ENGINE_BIN_NAME:-engine}"
-  local in_bin="/kaggle/input/${ENGINE_INPUT_BIN:-}"
-  local in_arc="/kaggle/input/${ENGINE_INPUT_ARCHIVE:-}"
-  local cached_bin="${CACHE_DIR}/engine/${bin_name}"
-  local cached_arc="${CACHE_DIR}/engine/archive.tar.gz"
+  check_rel_input "${ENGINE_INPUT_BIN:-}"; check_rel_input "${ENGINE_INPUT_ARCHIVE:-}"
+  local bin_name="${ENGINE_BIN_NAME:-engine}" in_bin="/kaggle/input/${ENGINE_INPUT_BIN:-}" in_arc="/kaggle/input/${ENGINE_INPUT_ARCHIVE:-}"
+  local cached_bin="${CACHE_DIR}/engine/${bin_name}" cached_arc="${CACHE_DIR}/engine/archive.tar.gz"
   if [[ -n "${ENGINE_INPUT_BIN:-}" && -f "$in_bin" ]]; then
     if [[ ! -x "$cached_bin" ]] || ! verify_sha256 "$cached_bin" "${ENGINE_BINARY_SHA256:-}"; then
       cp "$in_bin" "$cached_bin" || fail_boot "engine binary copy failed"
@@ -171,7 +170,7 @@ resolve_engine() {
   fi
   if [[ -n "${ENGINE_HF_URL:-}" ]]; then
     ENGINE_SOURCE="hf"
-    curl -fsSL --retry 2 -o "$cached_arc" "$ENGINE_HF_URL" || fail_boot "engine download failed"
+    curl -fsSL --proto '=https' --proto-redir '=https' --retry 2 -o "$cached_arc" "$ENGINE_HF_URL" || fail_boot "engine download failed"
     verify_sha256 "$cached_arc" "${ENGINE_ARCHIVE_SHA256:-}" || fail_boot "downloaded engine archive sha256 mismatch"
     tar -xzf "$cached_arc" -C "${CACHE_DIR}/engine"
     ENGINE_BIN="$cached_bin"
@@ -182,9 +181,8 @@ resolve_engine() {
   fail_boot "no engine artifact source available"
 }
 resolve_model() {
-  local fname="${MODEL_FILE_NAME:-model.bin}"
-  local in_path="/kaggle/input/${MODEL_INPUT_PATH:-}"
-  local cached="${CACHE_DIR}/models/${fname}"
+  check_rel_input "${MODEL_INPUT_PATH:-}"
+  local fname="${MODEL_FILE_NAME:-model.bin}"; local in_path="/kaggle/input/${MODEL_INPUT_PATH:-}" cached="${CACHE_DIR}/models/${fname}"
   if [[ -n "${MODEL_INPUT_PATH:-}" && -r "$in_path" ]]; then
     MODEL_SOURCE="kaggle_input"
     verify_model "$in_path" || fail_boot "model verification failed on kaggle_input"
@@ -199,7 +197,7 @@ resolve_model() {
   fi
   if [[ -n "${MODEL_HF_URL:-}" ]]; then
     MODEL_SOURCE="hf"
-    curl -fsSL --retry 2 -o "$cached" "$MODEL_HF_URL" || fail_boot "model download failed"
+    curl -fsSL --proto '=https' --proto-redir '=https' --retry 2 -o "$cached" "$MODEL_HF_URL" || fail_boot "model download failed"
     verify_model "$cached" || fail_boot "model verification failed after download"
     MODEL_PATH="$cached"
     return 0

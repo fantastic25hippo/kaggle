@@ -62,11 +62,11 @@ func makeValidConfigsDir(t *testing.T) string {
 		"disallowed_dtypes_by_arch": map[string][]string{"sm_75": {"bf16"}},
 		"artifacts": map[string]any{
 			"kaggle_dataset":     "owner/eng-a",
-			"kaggle_input_path":  "/kaggle/input/eng-a/eng.tar.gz",
+			"kaggle_input_path":  "eng-a/eng.tar.gz",
 			"kaggle_binary_path": "bin/server",
 			"hf_url":             "https://example.invalid/eng.tar.gz",
 			"archive_sha256":     testSHA,
-			"binary_sha256":      "",
+			"binary_sha256":      testSHA,
 		},
 		"runtime": map[string]any{
 			"health_path":  "/health",
@@ -128,7 +128,7 @@ func makeValidConfigsDir(t *testing.T) string {
 				"magic_hex":  "47475546",
 			}},
 			"kaggle_dataset":    "owner/model-a",
-			"kaggle_input_path": "/kaggle/input/model-a/model-a.gguf",
+			"kaggle_input_path": "model-a/model-a.gguf",
 			"verify_mode":       "fast_size_magic",
 		},
 		"memory_budget": map[string]any{

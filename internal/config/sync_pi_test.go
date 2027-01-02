@@ -31,7 +31,7 @@ func writeSyncPiConfigs(t *testing.T, dir string) {
 		"schema_version": 2, "id": "eng-a", "kind": "llamacpp", "version": "v1", "commit": "abc1234",
 		"artifact_formats": []string{"gguf"}, "allowed_kv_types_by_arch": map[string][]string{"sm_75": {"f16"}},
 		"disallowed_dtypes_by_arch": map[string][]string{"sm_75": {"bf16"}},
-		"artifacts":                 map[string]any{"kaggle_dataset": "", "kaggle_input_path": "", "kaggle_binary_path": "bin/srv", "hf_url": "", "archive_sha256": "", "binary_sha256": ""},
+		"artifacts":                 map[string]any{"kaggle_dataset": "", "kaggle_input_path": "", "kaggle_binary_path": "bin/srv", "hf_url": "", "archive_sha256": "", "binary_sha256": testSHA},
 		"runtime":                   map[string]any{"health_path": "/health", "metrics_path": "/metrics", "openai_base": "/v1", "stderr_sink": "file", "defaults": map[string]any{"kv_type": "f16", "parallel_slots": 1}, "default_args": []string{"--host", "127.0.0.1"}, "default_env": map[string]string{}, "flag_map": map[string][]string{"kv_type": {"-ctk", "-ctv"}}},
 		"p2p_overrides":             map[string]any{"true": map[string]any{}, "false": map[string]any{}},
 		"metric_map":                map[string]string{}, "capabilities": map[string]bool{"tensor_split": true, "spec_decode": false, "parallel_slots": true},

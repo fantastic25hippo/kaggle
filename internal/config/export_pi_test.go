@@ -48,7 +48,7 @@ func TestExportPiProviderSynthetic(t *testing.T) {
 			"kaggle_binary_path": "bin/srv",
 			"hf_url":             "",
 			"archive_sha256":     "",
-			"binary_sha256":      "",
+			"binary_sha256":      testSHA,
 		},
 		"runtime": map[string]any{
 			"health_path":  "/health",
