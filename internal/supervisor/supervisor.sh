@@ -137,72 +137,69 @@ verify_model() {
   fi
   verify_sha256 "$path" "${MODEL_SHA256:-}"
 }
+extract_engine_archive() {
+  local arc="$1" eng_dir="$2" bin_name="$3" err_miss="$4" rm_arc="${5:-0}" tmp_dir found rel
+  tmp_dir="$(mktemp -d "${CACHE_DIR}/engine/.extract.XXXXXX")"
+  tar -xzf "$arc" -C "$tmp_dir" || { if [[ "$rm_arc" == "1" ]]; then rm -f "$arc"; fi; rm -rf "$tmp_dir"; fail_boot "engine archive extract failed"; }
+  if [[ "$rm_arc" == "1" ]]; then rm -f "$arc"; fi
+  found="${tmp_dir}/${bin_name}"
+  [[ -x "$found" ]] || found="$(find "$tmp_dir" -maxdepth 3 -type f -name "$bin_name" | head -n 1 || true)"
+  [[ -n "$found" && -x "$found" ]] || { rm -rf "$tmp_dir"; fail_boot "$err_miss"; }
+  if [[ "$rm_arc" == "1" ]]; then verify_sha256 "$found" "${ENGINE_BINARY_SHA256:-}" || { rm -rf "$tmp_dir"; fail_boot "downloaded engine binary sha256 mismatch"; }; fi
+  rel="${found#"$tmp_dir"/}"; rm -rf "$eng_dir"; mv "$tmp_dir" "$eng_dir"; ENGINE_BIN="${eng_dir}/${rel}"
+}
 resolve_engine() {
-  local bin_name="${ENGINE_BIN_NAME:-engine}"
-  local in_bin="/kaggle/input/${ENGINE_INPUT_BIN:-}"
-  local in_arc="/kaggle/input/${ENGINE_INPUT_ARCHIVE:-}"
-  local cached_bin="${CACHE_DIR}/engine/${bin_name}"
-  local cached_arc="${CACHE_DIR}/engine/archive.tar.gz"
+  local bin_name="${ENGINE_BIN_NAME:-engine}" in_bin="/kaggle/input/${ENGINE_INPUT_BIN:-}" in_arc="/kaggle/input/${ENGINE_INPUT_ARCHIVE:-}"
+  local eng_key eng_dir cached_bin found_cached=""
+  eng_key="$(printf '%s' "${ENGINE_VERSION:-${ENGINE_BINARY_SHA256:-}}" | tr -c 'A-Za-z0-9._-' '_' | sed -E 's/^[._]+//; s/_+$//')"
+  [[ -z "$eng_key" || "$eng_key" == "." || "$eng_key" == ".." ]] && eng_key="default"
+  eng_dir="${CACHE_DIR}/engine/${eng_key}"; cached_bin="${eng_dir}/${bin_name}"
   if [[ -n "${ENGINE_INPUT_BIN:-}" && -f "$in_bin" ]]; then
+    mkdir -p "$eng_dir"
     if [[ ! -x "$cached_bin" ]] || ! verify_sha256 "$cached_bin" "${ENGINE_BINARY_SHA256:-}"; then
-      cp "$in_bin" "$cached_bin" || fail_boot "engine binary copy failed"
-      chmod +x "$cached_bin" || fail_boot "engine binary chmod failed"
+      local tmp_bin; tmp_bin="$(mktemp "${eng_dir}/.${bin_name}.XXXXXX")"
+      cp "$in_bin" "$tmp_bin" || { rm -f "$tmp_bin"; fail_boot "engine binary copy failed"; }
+      chmod +x "$tmp_bin" || { rm -f "$tmp_bin"; fail_boot "engine binary chmod failed"; }
+      verify_sha256 "$tmp_bin" "${ENGINE_BINARY_SHA256:-}" || { rm -f "$tmp_bin"; fail_boot "engine binary sha256 mismatch"; }
+      mv -f "$tmp_bin" "$cached_bin"
     fi
-    cp "$(dirname "$in_bin")"/*.so* "${CACHE_DIR}/engine/" 2>/dev/null || true; for so in "${CACHE_DIR}/engine"/*.so.*.*; do [[ -s "$so" ]] || continue; ln -sf "$(basename "$so")" "${so%.*.*}"; ln -sf "$(basename "$so")" "${so%.so.*}.so"; done
+    cp "$(dirname "$in_bin")"/*.so* "${eng_dir}/" 2>/dev/null || true; for so in "${eng_dir}"/*.so.*.*; do [[ -s "$so" ]] || continue; ln -sf "$(basename "$so")" "${so%.*.*}"; ln -sf "$(basename "$so")" "${so%.so.*}.so"; done
     verify_sha256 "$cached_bin" "${ENGINE_BINARY_SHA256:-}" || fail_boot "engine binary sha256 mismatch"
-    ENGINE_SOURCE="kaggle_input"
-    ENGINE_BIN="$cached_bin"
-    return 0
+    ENGINE_SOURCE="kaggle_input"; ENGINE_BIN="$cached_bin"; return 0
   fi
   if [[ -n "${ENGINE_INPUT_ARCHIVE:-}" && -r "$in_arc" ]]; then
     ENGINE_SOURCE="kaggle_input"
     verify_sha256 "$in_arc" "${ENGINE_ARCHIVE_SHA256:-}" || fail_boot "engine archive sha256 mismatch"
-    tar -xzf "$in_arc" -C "${CACHE_DIR}/engine"
-    ENGINE_BIN="$cached_bin"
-    [[ -x "$ENGINE_BIN" ]] || ENGINE_BIN="$(find "${CACHE_DIR}/engine" -maxdepth 3 -type f -name "$bin_name" | head -n 1 || true)"
-    [[ -x "$ENGINE_BIN" ]] || fail_boot "engine binary missing after extract"
-    return 0
+    extract_engine_archive "$in_arc" "$eng_dir" "$bin_name" "engine binary missing after extract" 0; return 0
   fi
-  if [[ -x "$cached_bin" ]]; then
-    ENGINE_SOURCE="cache"
-    verify_sha256 "$cached_bin" "${ENGINE_BINARY_SHA256:-}" || fail_boot "cached engine sha256 mismatch"
-    ENGINE_BIN="$cached_bin"
-    return 0
+  if [[ -x "$cached_bin" ]]; then found_cached="$cached_bin"; elif [[ -d "$eng_dir" ]]; then found_cached="$(find "$eng_dir" -maxdepth 3 -type f -name "$bin_name" -executable 2>/dev/null | head -n 1 || true)"; fi
+  if [[ -n "$found_cached" ]]; then
+    if verify_sha256 "$found_cached" "${ENGINE_BINARY_SHA256:-}"; then ENGINE_SOURCE="cache"; ENGINE_BIN="$found_cached"; return 0; fi
+    rm -rf "$eng_dir"; [[ -n "${ENGINE_HF_URL:-}" ]] || fail_boot "cached engine sha256 mismatch (no download URL)"
   fi
   if [[ -n "${ENGINE_HF_URL:-}" ]]; then
-    ENGINE_SOURCE="hf"
-    curl -fsSL --retry 2 -o "$cached_arc" "$ENGINE_HF_URL" || fail_boot "engine download failed"
-    verify_sha256 "$cached_arc" "${ENGINE_ARCHIVE_SHA256:-}" || fail_boot "downloaded engine archive sha256 mismatch"
-    tar -xzf "$cached_arc" -C "${CACHE_DIR}/engine"
-    ENGINE_BIN="$cached_bin"
-    [[ -x "$ENGINE_BIN" ]] || ENGINE_BIN="$(find "${CACHE_DIR}/engine" -maxdepth 3 -type f -name "$bin_name" | head -n 1 || true)"
-    [[ -x "$ENGINE_BIN" ]] || fail_boot "engine binary missing after download"
-    return 0
+    ENGINE_SOURCE="hf"; local tmp_arc; tmp_arc="$(mktemp "${CACHE_DIR}/engine/.archive.XXXXXX")"
+    curl -fsSL --retry 2 -o "$tmp_arc" "$ENGINE_HF_URL" || { rm -f "$tmp_arc"; fail_boot "engine download failed"; }
+    verify_sha256 "$tmp_arc" "${ENGINE_ARCHIVE_SHA256:-}" || { rm -f "$tmp_arc"; fail_boot "downloaded engine archive sha256 mismatch"; }
+    extract_engine_archive "$tmp_arc" "$eng_dir" "$bin_name" "engine binary missing after download" 1; return 0
   fi
   fail_boot "no engine artifact source available"
 }
 resolve_model() {
-  local fname="${MODEL_FILE_NAME:-model.bin}"
-  local in_path="/kaggle/input/${MODEL_INPUT_PATH:-}"
-  local cached="${CACHE_DIR}/models/${fname}"
+  local fname="${MODEL_FILE_NAME:-model.bin}" in_path="/kaggle/input/${MODEL_INPUT_PATH:-}" cached
+  cached="${CACHE_DIR}/models/${fname}"
   if [[ -n "${MODEL_INPUT_PATH:-}" && -r "$in_path" ]]; then
-    MODEL_SOURCE="kaggle_input"
-    verify_model "$in_path" || fail_boot "model verification failed on kaggle_input"
-    MODEL_PATH="$in_path"
-    return 0
+    MODEL_SOURCE="kaggle_input"; verify_model "$in_path" || fail_boot "model verification failed on kaggle_input"; MODEL_PATH="$in_path"; return 0
   fi
   if [[ -r "$cached" ]]; then
-    MODEL_SOURCE="cache"
-    verify_model "$cached" || fail_boot "model verification failed on cache"
-    MODEL_PATH="$cached"
-    return 0
+    if verify_model "$cached"; then MODEL_SOURCE="cache"; MODEL_PATH="$cached"; return 0; fi
+    rm -f "$cached"; [[ -n "${MODEL_HF_URL:-}" ]] || fail_boot "model verification failed on cache (no download URL)"
   fi
   if [[ -n "${MODEL_HF_URL:-}" ]]; then
-    MODEL_SOURCE="hf"
-    curl -fsSL --retry 2 -o "$cached" "$MODEL_HF_URL" || fail_boot "model download failed"
-    verify_model "$cached" || fail_boot "model verification failed after download"
-    MODEL_PATH="$cached"
-    return 0
+    MODEL_SOURCE="hf"; local tmp_model; tmp_model="$(mktemp "${CACHE_DIR}/models/.${fname}.XXXXXX")"
+    curl -fsSL --retry 2 -o "$tmp_model" "$MODEL_HF_URL" || { rm -f "$tmp_model"; fail_boot "model download failed"; }
+    verify_model "$tmp_model" || { rm -f "$tmp_model"; fail_boot "model verification failed after download"; }
+    mv -f "$tmp_model" "$cached"; MODEL_PATH="$cached"; return 0
   fi
   fail_boot "no model artifact source available"
 }

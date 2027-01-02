@@ -224,7 +224,7 @@ func TestSupervisorZeroHFBootStagesNonExecutableInput(t *testing.T) {
 		if bs.ModelSizeBytes != int64(len("GGUF-LOCAL-MODEL-DATA")) {
 			t.Fatalf("expected model_size_bytes=%d, got %d", len("GGUF-LOCAL-MODEL-DATA"), bs.ModelSizeBytes)
 		}
-		cached := filepath.Join(env.remoteDir, "cache", "engine", "llama-server")
+		cached := filepath.Join(env.remoteDir, "cache", "engine", "v1", "llama-server")
 		fi, err := os.Stat(cached)
 		if err != nil {
 			t.Fatalf("cached engine missing: %v", err)
