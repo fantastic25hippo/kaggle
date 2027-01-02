@@ -2,12 +2,17 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/fantastic25hippo/kaggle/internal/secreturl"
@@ -27,6 +32,64 @@ func idleStatePath(pidPath string) string {
 	return pidPath + ".idle.json"
 }
 
+func removeIdleState(pidPath string) {
+	if p := idleStatePath(pidPath); p != "" {
+		_ = os.Remove(p)
+	}
+}
+
+func writeFileAtomicNoFollow(path string, data []byte, perm os.FileMode) error {
+	if fi, err := os.Lstat(path); err == nil && (fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular()) {
+		return fmt.Errorf("refusing non-regular or symlink: %s", path)
+	} else if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	dir := filepath.Dir(path)
+	base := filepath.Base(path)
+	var f *os.File
+	var tmpPath string
+	for range 8 {
+		var rnd [8]byte
+		if _, err := rand.Read(rnd[:]); err != nil {
+			return err
+		}
+		tmpPath = filepath.Join(dir, "."+base+".tmp-"+hex.EncodeToString(rnd[:]))
+		var err error
+		f, err = os.OpenFile(tmpPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY|syscall.O_NOFOLLOW, perm)
+		if err == nil {
+			break
+		}
+		if !os.IsExist(err) {
+			return err
+		}
+	}
+	if f == nil {
+		return fmt.Errorf("failed to allocate temp file for %s", path)
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Chmod(perm); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
 func writeIdleState(pidPath string, timeout time.Duration, lastActivity time.Time) {
 	p := idleStatePath(pidPath)
 	if p == "" {
@@ -40,7 +103,7 @@ func writeIdleState(pidPath string, timeout time.Duration, lastActivity time.Tim
 	if err != nil {
 		return
 	}
-	_ = writeFileNoFollow(p, append(raw, '\n'), 0o600)
+	_ = writeFileAtomicNoFollow(p, append(raw, '\n'), 0o600)
 }
 
 func readIdleState(pidPath string) (idleState, bool) {
@@ -48,11 +111,12 @@ func readIdleState(pidPath string) (idleState, bool) {
 	if p == "" {
 		return idleState{}, false
 	}
-	fi, err := os.Lstat(p)
-	if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+	f, err := openNoFollow(p, os.O_RDONLY, 0)
+	if err != nil {
 		return idleState{}, false
 	}
-	raw, err := os.ReadFile(p)
+	raw, err := io.ReadAll(f)
+	_ = f.Close()
 	if err != nil {
 		return idleState{}, false
 	}
@@ -110,7 +174,10 @@ func appendIdleServeArgs(args []string, idleTimeout time.Duration, pidPath strin
 	return out
 }
 
-func triggerIdleStop(secret *secreturl.SecretURL, pidPath string, timeout time.Duration, lastActivity time.Time, logger *slog.Logger, cancelServe context.CancelFunc) {
+func triggerIdleStop(parent context.Context, secret *secreturl.SecretURL, pidPath string, timeout time.Duration, lastActivity time.Time, logger *slog.Logger, cancelServe context.CancelFunc) {
+	if parent == nil {
+		parent = context.Background()
+	}
 	if logger != nil {
 		logger.Info("idle_autostop",
 			"event", "idle_autostop",
@@ -118,7 +185,7 @@ func triggerIdleStop(secret *secreturl.SecretURL, pidPath string, timeout time.D
 			"last_activity", lastActivity.UTC().Format(time.RFC3339),
 		)
 	}
-	stopCtx, cancel := context.WithTimeout(context.Background(), stopHardTimeoutCap)
+	stopCtx, cancel := context.WithTimeout(parent, stopHardTimeoutCap)
 	res := idleExecuteStop(stopCtx, secret, stopOptions{
 		keepProxy:   false,
 		keepKernel:  false,
@@ -130,6 +197,7 @@ func triggerIdleStop(secret *secreturl.SecretURL, pidPath string, timeout time.D
 	cancel()
 	if strings.TrimSpace(pidPath) != "" {
 		_ = os.Remove(pidPath)
+		removeIdleState(pidPath)
 	}
 	if logger != nil {
 		if res.Stopped {

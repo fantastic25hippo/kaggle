@@ -40,9 +40,9 @@ func statusSectionPrefix(nonce string) string {
 func stopAtomicScript(opts stopOptions, nonce string) string {
 	pfx := stopSectionPrefix(nonce)
 	pyEOF := "__KGRUN_BOOTPY_" + nonce + "__"
-	steps := int((opts.vramTimeout + stopVRAMPollInterval - 1) / stopVRAMPollInterval)
-	if steps < 1 {
-		steps = 1
+	vramTimeoutMs := opts.vramTimeout.Milliseconds()
+	if vramTimeoutMs < 0 {
+		vramTimeoutMs = 0
 	}
 	allowEmpty := 0
 	if opts.allowEmptyVRAM {
@@ -68,6 +68,12 @@ check_and_kill() {
   kpid="$1"; kpgid="$2"; kwant_st="$3"; kwant_cmd="$4"; kis_grp="$5"
   [ -n "$kpid" ] && [ "$kpid" -gt 0 ] 2>/dev/null || return 2
   [ -r "/proc/$kpid/stat" ] || return 2
+  stat_tail=$(sed 's/.*) //' "/proc/$kpid/stat" 2>/dev/null || true)
+  [ -n "$stat_tail" ] || return 2
+  cur_state=$(printf '%%s\n' "$stat_tail" | awk '{print $1}')
+  case "$cur_state" in
+    Z|X|x) return 2 ;;
+  esac
   [ -n "$kwant_st" ] || return 3
   [ -n "$kwant_cmd" ] || return 3
   cur_st=$(sed 's/.*) //' "/proc/$kpid/stat" 2>/dev/null | awk '{print $20}')
@@ -118,20 +124,32 @@ EOF
   if [ "$cnt" -gt 0 ]; then return 0; fi
   [ "%[4]d" = "1" ]
 }
+now_ms() {
+  ms=$(date +%%s%%3N 2>/dev/null || true)
+  case "$ms" in
+    ''|*[!0-9]*) printf '%%d000\n' "$(date +%%s)" ;;
+    *) printf '%%s\n' "$ms" ;;
+  esac
+}
 vram_out=""
 if [ "$pid_absent" = "1" ]; then
   vram_out=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null || true)
 else
-  i=0
-  while [ "$i" -lt %[5]d ]; do
+  vram_dl=$(( $(now_ms) + %[5]d ))
+  while :; do
     vram_out=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null || true)
     if vram_ok "$vram_out"; then break; fi
-    i=$((i + 1))
-    if [ "$i" -lt %[5]d ]; then sleep 0.05; fi
+    rem=$((vram_dl - $(now_ms)))
+    if [ "$rem" -le 0 ]; then break; fi
+    if [ "$rem" -lt 50 ]; then
+      sleep "0.$(printf '%%03d' "$rem")" 2>/dev/null || true
+    else
+      sleep 0.05
+    fi
   done
 fi
 printf '%[6]sVRAM_BEGIN\n%%s\n%[6]sVRAM_END\n' "$vram_out"
-`, pyEOF, stopBootReadPython, opts.baselineMiB, allowEmpty, steps, pfx)
+`, pyEOF, stopBootReadPython, opts.baselineMiB, allowEmpty, vramTimeoutMs, pfx)
 }
 
 func parseStopAtomicOutput(stdout, nonce string, opts stopOptions) (killedEngine, killedDmon, refusedMismatch, pidAbsent bool, vram []int, vramOK bool) {

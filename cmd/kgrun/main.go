@@ -150,14 +150,15 @@ func runServe(fullArgs, args []string) int {
 	var idleWatcher *keepalive.IdleWatcher
 	idleWatcher = keepalive.NewIdleWatcher(
 		*f.idleTimeout,
-		func(context.Context) {
-			triggerIdleStop(secret, *f.pidfile, *f.idleTimeout, idleWatcher.LastActivity(), stderrLog, stop)
+		func(idleCtx context.Context) {
+			triggerIdleStop(idleCtx, secret, *f.pidfile, *f.idleTimeout, idleWatcher.LastActivity(), stderrLog, stop)
 		},
 		keepalive.WithIdleOnTouch(func(t time.Time) {
 			writeIdleState(*f.pidfile, *f.idleTimeout, t)
 		}),
 	)
 	writeIdleState(*f.pidfile, *f.idleTimeout, idleWatcher.LastActivity())
+	defer removeIdleState(*f.pidfile)
 	h, err := proxy.New(proxy.Config{
 		Secret:                   secret,
 		KeepAliveCommentInterval: *f.cInt,

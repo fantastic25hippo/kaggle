@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -73,7 +74,8 @@ func TestServeIdleAutostopCallsExecuteStopAndExitsCleanly(t *testing.T) {
 
 	tmpDir := t.TempDir()
 	pidPath := filepath.Join(tmpDir, "kgrun.pid")
-	if err := os.WriteFile(pidPath, []byte("99999\n"), 0o600); err != nil {
+	fakePID := startFakeKgrunProcess(t)
+	if err := os.WriteFile(pidPath, []byte(strconv.Itoa(fakePID)+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("KAGGLE_JUPYTER_URL", up.URL+basePath)
@@ -134,5 +136,8 @@ func TestServeIdleAutostopCallsExecuteStopAndExitsCleanly(t *testing.T) {
 	}
 	if _, err := os.Stat(pidPath); !os.IsNotExist(err) {
 		t.Fatalf("expected pidfile %s to be removed on idle autostop, err=%v", pidPath, err)
+	}
+	if _, err := os.Stat(idleStatePath(pidPath)); !os.IsNotExist(err) {
+		t.Fatalf("expected idle state %s to be removed on idle autostop, err=%v", idleStatePath(pidPath), err)
 	}
 }
