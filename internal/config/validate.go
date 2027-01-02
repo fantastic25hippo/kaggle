@@ -271,20 +271,42 @@ func ValidateArchParams(hw Hardware, eng Engine, params map[string]any, args []s
 			return fmt.Errorf("compute_dtype %q is disallowed on %s", dt, hw.Arch)
 		}
 	}
-	if v, ok := params["split_mode"]; ok && !slices.Contains([]string{"layer", "tensor", "none"}, fmt.Sprint(v)) {
-		return fmt.Errorf("split_mode must be layer, tensor, or none, got %v", v)
+	isTensorSplit := false
+	if v, ok := params["split_mode"]; ok {
+		sm := fmt.Sprint(v)
+		if !slices.Contains([]string{"layer", "tensor", "none"}, sm) {
+			return fmt.Errorf("split_mode must be layer, tensor, or none, got %v", v)
+		}
+		isTensorSplit = sm == "tensor"
 	}
-	if v, ok := params["spec_type"]; ok && slices.Contains([]string{"ngram-simple", "ngram-map-k4v"}, fmt.Sprint(v)) {
-		return fmt.Errorf("spec_type %v is killed", v)
+	hasDraftDflash := false
+	if v, ok := params["spec_type"]; ok {
+		st := fmt.Sprint(v)
+		if slices.Contains([]string{"ngram-simple", "ngram-map-k4v"}, st) {
+			return fmt.Errorf("spec_type %v is killed", v)
+		}
+		hasDraftDflash = strings.EqualFold(strings.TrimSpace(st), "draft-dflash")
 	}
-	for _, a := range args {
-		low := strings.ToLower(a)
+	for i, a := range args {
+		low := strings.ToLower(strings.TrimSpace(a))
+		if strings.Contains(low, "draft-dflash") {
+			hasDraftDflash = true
+		}
+		flag, val, hasEq := strings.Cut(low, "=")
+		if (flag == "-sm" || flag == "--split-mode") &&
+			((hasEq && strings.TrimSpace(val) == "tensor") ||
+				(!hasEq && i+1 < len(args) && strings.EqualFold(strings.TrimSpace(args[i+1]), "tensor"))) {
+			isTensorSplit = true
+		}
 		for _, d := range disallowed {
 			dl := strings.ToLower(d)
 			if low == dl || strings.Contains(low, "="+dl) || strings.HasPrefix(low, dl+"-") {
 				return fmt.Errorf("arg %q uses disallowed dtype %q on %s", a, d, hw.Arch)
 			}
 		}
+	}
+	if hasDraftDflash && isTensorSplit {
+		return fmt.Errorf("draft-dflash is incompatible with tensor split_mode")
 	}
 	for k, v := range env {
 		lv := strings.ToLower(v)

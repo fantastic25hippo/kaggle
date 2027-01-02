@@ -48,15 +48,38 @@ type E2EOptions struct {
 	OracleDirs                []string
 }
 
-// DefaultE2EOptions mirrors parse_args defaults.
+// DefaultE2EOptions mirrors parse_args defaults without hardcoding a model ID.
 func DefaultE2EOptions() E2EOptions {
 	return E2EOptions{
-		Model: "nemochonk", Mode: "full", PhaseProfile: "phase3",
+		Mode: "full", PhaseProfile: "phase3",
 		RingMiB: 1280, T4X2TPCache: 1, P2P: "auto", Repeats: 3,
 		PPLengths: []int{256, 1024}, TGTokens: []int{64, 256},
 		Host: "127.0.0.1", StartupTimeoutSec: 900, TimeoutSec: 900,
 		ConfigsDir: "configs",
 	}
+}
+
+// ResolveDefaultModel reads default_model from <configsDir>/defaults.json.
+func ResolveDefaultModel(configsDir string) (string, error) {
+	if strings.TrimSpace(configsDir) == "" {
+		configsDir = "configs"
+	}
+	p := filepath.Join(configsDir, "defaults.json")
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return "", fmt.Errorf("read %s: %w", p, err)
+	}
+	var cfg struct {
+		DefaultModel string `json:"default_model"`
+	}
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return "", fmt.Errorf("parse %s: %w", p, err)
+	}
+	m := strings.TrimSpace(cfg.DefaultModel)
+	if m == "" {
+		return "", fmt.Errorf("%s has empty default_model", p)
+	}
+	return m, nil
 }
 
 // Validate mirrors parse_args post-validation (fail messages verbatim).
