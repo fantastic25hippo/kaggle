@@ -80,3 +80,8 @@ else()
     target_link_libraries(test_runtime PRIVATE t4x2_runtime)
 endif()
 add_test(NAME test_runtime COMMAND test_runtime)
+
+add_executable(test_hotset_permutation tests/test_hotset_permutation.cpp)
+target_include_directories(test_hotset_permutation PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(test_hotset_permutation PRIVATE -Wall -Wextra -Wpedantic)
+add_test(NAME test_hotset_permutation COMMAND test_hotset_permutation)
