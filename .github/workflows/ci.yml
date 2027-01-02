@@ -41,6 +41,31 @@ jobs:
           cmake -S t4x2-kaggle-engine -B t4x2-kaggle-engine/build -G Ninja -DT4X2_ENABLE_CUDA=OFF
           cmake --build t4x2-kaggle-engine/build
           ctest --test-dir t4x2-kaggle-engine/build --output-on-failure
+      - name: Build and smoke-test kgrun and kgrun-vm binaries
+        run: |
+          install_prefix="$(mktemp -d)"
+          trap 'rm -rf "$install_prefix"' EXIT
+          make install PREFIX="$install_prefix"
       - name: Go tests and repo hygiene
         run: go test -race -count=1 ./... && go vet ./...
+      - name: Check coverage on protocol and CLI packages
+        run: |
+          go test -race -count=1 -coverprofile=coverage.out ./internal/jws ./internal/proxy ./internal/qualify ./cmd/kgrun
+          go tool cover -func=coverage.out
+          for fn in \
+            'PutContents' \
+            'dialWSConn' \
+            'readFrame' \
+            'ExecQualifyVMRunner' \
+            'benchThroughput' \
+            'newJWSDetachedRunner' \
+            'RunDetached' \
+            'phaseFail' \
+            'serveSSE'; do
+            if ! go tool cover -func=coverage.out | grep -E "[[:space:]]${fn}[[:space:]]" | grep -qvE '[[:space:]]0\.0%$'; then
+              echo "error: expected non-zero coverage for ${fn}" >&2
+              exit 1
+            fi
+          done
+          rm -f coverage.out
 

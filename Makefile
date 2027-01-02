@@ -10,10 +10,18 @@ install:
 	go build -ldflags="-X 'github.com/fantastic25hippo/kaggle/internal/config.InstalledConfigsDir=$(CURDIR)/configs'" -o "$(KGRUN_BIN)" ./cmd/kgrun
 	chmod 0755 "$(KGRUN_BIN)"
 	test -x "$(KGRUN_BIN)"
-	("$(KGRUN_BIN)" 2>&1 || true) | grep -q "kgrun"
+	out="$$("$(KGRUN_BIN)" --help)" && printf '%s\n' "$$out" | grep -q "kgrun"
 	$(MAKE) kgrun-vm
 	test -x "$(KGRUN_VM_BIN)"
-	"$(KGRUN_VM_BIN)" version | grep -q "kgrun-vm"
+	@if [ "$$(uname -s)" = "Linux" ] && [ "$$(uname -m)" = "x86_64" ]; then \
+		out="$$("$(KGRUN_VM_BIN)" version)" && printf '%s\n' "$$out" | grep -q "kgrun-vm"; \
+	else \
+		magic="$$(od -An -tx1 -N4 "$(KGRUN_VM_BIN)" | tr -d ' \n')"; \
+		if [ "$$magic" != "7f454c46" ]; then \
+			echo "error: $(KGRUN_VM_BIN) is not a valid ELF binary (magic=$$magic)" >&2; \
+			exit 1; \
+		fi; \
+	fi
 
 kgrun-vm:
 	mkdir -p "$(BIN_DIR)"

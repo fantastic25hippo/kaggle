@@ -72,11 +72,16 @@ endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/models/CMakeLists.txt")
   add_subdirectory(models)
 endif()
+option(T4X2_REQUIRE_BENCH "Fail CMake configuration if bench/ CUDA microbenchmarks cannot be built (nvcc missing)" OFF)
+
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/bench/CMakeLists.txt")
-  # bench/ compiles CUDA microbenchmarks; skip cleanly on CPU-only local hosts.
+  # bench/ compiles CUDA microbenchmarks; fail closed when T4X2_REQUIRE_BENCH=ON,
+  # otherwise skip cleanly on CPU-only local hosts.
   find_program(T4X2_BENCH_NVCC nvcc)
   if(T4X2_BENCH_NVCC)
     add_subdirectory(bench)
+  elseif(T4X2_REQUIRE_BENCH)
+    message(FATAL_ERROR "T4X2_REQUIRE_BENCH=ON but nvcc was not found in PATH")
   else()
     message(STATUS "Skipping bench/ (nvcc not found; CPU-only local build)")
   endif()
