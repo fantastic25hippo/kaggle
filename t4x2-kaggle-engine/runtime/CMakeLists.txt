@@ -80,3 +80,11 @@ else()
     target_link_libraries(test_runtime PRIVATE t4x2_runtime)
 endif()
 add_test(NAME test_runtime COMMAND test_runtime)
+
+add_executable(test_partial_fusion tests/test_partial_fusion.cpp)
+target_compile_options(test_partial_fusion PRIVATE -Wall -Wextra -Wpedantic)
+add_test(NAME test_partial_fusion COMMAND test_partial_fusion)
+
+add_executable(test_stage_cold_kernel tests/test_stage_cold_kernel.cpp)
+target_compile_options(test_stage_cold_kernel PRIVATE -Wall -Wextra -Wpedantic)
+add_test(NAME test_stage_cold_kernel COMMAND test_stage_cold_kernel)
