@@ -179,6 +179,45 @@ func TestCUDAPatchLint(t *testing.T) {
 		}
 	})
 
+	t.Run("role_doorbell_protocol_invariants", func(t *testing.T) {
+		t.Parallel()
+		patchesDir := filepath.Join(repoRoot(t), "t4x2-kaggle-engine", "patches")
+		trapsBytes, err := os.ReadFile(filepath.Join(patchesDir, "t4x2_traps_a1_c.patch"))
+		if err != nil {
+			t.Fatalf("read t4x2_traps_a1_c.patch: %v", err)
+		}
+		traps := string(trapsBytes)
+		for _, want := range []string{
+			"T4X2_DB_DONE      = 4u",
+			"T4X2_MEMOP_SPIN_MS",
+			"t4x2_req_table[id - 1].load(std::memory_order_acquire)",
+			"CU_STREAM_WAIT_VALUE_GEQ",
+		} {
+			if !strings.Contains(traps, want) {
+				t.Errorf("t4x2_traps_a1_c.patch missing expected invariant %q", want)
+			}
+		}
+		if strings.Contains(traps, "CU_STREAM_WAIT_VALUE_EQ") {
+			t.Errorf("t4x2_traps_a1_c.patch still contains legacy CU_STREAM_WAIT_VALUE_EQ")
+		}
+
+		cacheBytes, err := os.ReadFile(filepath.Join(patchesDir, "t4x2_tp_moe_cache.patch"))
+		if err != nil {
+			t.Fatalf("read t4x2_tp_moe_cache.patch: %v", err)
+		}
+		cache := string(cacheBytes)
+		for _, want := range []string{
+			"T4X2_HOST_COPY_THREADS",
+			"struct copy_pool",
+			"role_target",
+			"CU_STREAM_WAIT_VALUE_GEQ",
+		} {
+			if !strings.Contains(cache, want) {
+				t.Errorf("t4x2_tp_moe_cache.patch missing expected invariant %q", want)
+			}
+		}
+	})
+
 	t.Run("clean_synthetic", func(t *testing.T) {
 		t.Parallel()
 		dir := t.TempDir()
