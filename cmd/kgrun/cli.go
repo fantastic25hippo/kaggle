@@ -9,11 +9,16 @@ import (
 	"strings"
 	"time"
 
+	"github.com/fantastic25hippo/kaggle/internal/jws"
 	"github.com/fantastic25hippo/kaggle/internal/keepalive"
 	"github.com/fantastic25hippo/kaggle/internal/proxy"
+	"github.com/fantastic25hippo/kaggle/internal/secreturl"
 )
 
-var cliStdout io.Writer = os.Stdout
+var (
+	cliStdout io.Writer = os.Stdout
+	cliStderr io.Writer = os.Stderr
+)
 
 const jsonOnlyFlagUsage = "output JSON (JSON-only; --json=false is unsupported)"
 
@@ -216,6 +221,83 @@ func parseKgrunFlagsTo(w io.Writer, fs *flag.FlagSet, args []string, usage, summ
 		return false, err
 	}
 	return false, nil
+}
+
+type scrubbedCLIError struct {
+	err            error
+	sessionExpired bool
+	missingEnvVar  bool
+	forbiddenArg   bool
+}
+
+func (e scrubbedCLIError) Error() string { return e.err.Error() }
+func (e scrubbedCLIError) Unwrap() error { return e.err }
+func (e scrubbedCLIError) Is(target error) bool {
+	return (e.sessionExpired && target == jws.ErrSessionExpired) ||
+		(e.missingEnvVar && target == secreturl.ErrMissingEnvVar) ||
+		(e.forbiddenArg && target == secreturl.ErrForbiddenArg)
+}
+
+func scrubCLIError(sec *secreturl.SecretURL, err error) error {
+	if err == nil {
+		return nil
+	}
+	scrubbed := err
+	if sec != nil {
+		scrubbed = sec.ScrubError(err)
+	}
+	return scrubbedCLIError{
+		err:            scrubbed,
+		sessionExpired: errors.Is(err, jws.ErrSessionExpired),
+		missingEnvVar:  errors.Is(err, secreturl.ErrMissingEnvVar),
+		forbiddenArg:   errors.Is(err, secreturl.ErrForbiddenArg),
+	}
+}
+
+func classifyCLIError(v any) (string, string) {
+	if err, ok := v.(error); ok {
+		switch {
+		case errors.Is(err, secreturl.ErrMissingEnvVar):
+			return "missing " + secreturl.EnvVar + ": no active Kaggle session URL found",
+				"Save a session URL with 'kgrun save-url', run 'kgrun up --from-clipboard', set " + secreturl.EnvVar + ", or pass '--read-stdin'."
+		case errors.Is(err, secreturl.ErrForbiddenArg):
+			return "forbidden argument: Kaggle session URLs and tokens are blocked in command arguments to prevent process-list leaks",
+				"Supply the session URL via 'kgrun save-url', the " + secreturl.EnvVar + " environment variable, or '--read-stdin'."
+		case errors.Is(err, jws.ErrSessionExpired):
+			return "Kaggle Jupyter Server session expired or unreachable",
+				"Refresh the Kaggle URL with 'kgrun save-url' or 'kgrun up --from-clipboard'."
+		}
+	}
+	return fmt.Sprint(v), ""
+}
+
+func renderCLIError(w io.Writer, v any) {
+	if w == nil {
+		w = os.Stderr
+	}
+	msg, hint := classifyCLIError(v)
+	fmt.Fprintf(w, "Error: %s\n", msg)
+	if hint != "" {
+		fmt.Fprintf(w, "Hint: %s\n", hint)
+	}
+}
+
+func formatCLIErrorInline(sec *secreturl.SecretURL, err error) string {
+	if err == nil {
+		return ""
+	}
+	msg, hint := classifyCLIError(scrubCLIError(sec, err))
+	if hint != "" {
+		return msg + ". " + hint
+	}
+	return msg
+}
+
+func failCommandUsage(fs *flag.FlagSet, usage, summary string, err error) int {
+	renderCLIError(cliStderr, err)
+	fmt.Fprintln(cliStderr)
+	printCommandUsage(cliStderr, usage, summary, fs)
+	return 2
 }
 
 func requireJSONOnly(asJSON bool) int {

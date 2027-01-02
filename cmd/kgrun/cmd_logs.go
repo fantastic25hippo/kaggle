@@ -79,13 +79,20 @@ func runLogs(fullArgs, args []string) int {
 }
 
 func runLogsWithContext(ctx context.Context, fullArgs, args []string, out io.Writer) int {
+	const (
+		usage   = "kgrun logs [flags]"
+		summary = "Fetch or follow remote engine or local proxy logs"
+	)
 	fs, f := buildLogsFlagSet()
-	helped, err := parseKgrunFlagsTo(out, fs, args, "kgrun logs [flags]", "Fetch or follow remote engine or local proxy logs")
+	helped, err := parseKgrunFlagsTo(out, fs, args, usage, summary)
 	if helped {
 		return 0
 	}
-	if err != nil || fs.NArg() > 0 {
-		return die(2, "usage: kgrun logs [--source engine|daemon|proxy] [--tail 200] [--follow] [--stream stderr|stdout|both] [--max-bytes 262144] [--read-stdin]")
+	if err != nil {
+		return failCommandUsage(fs, usage, summary, err)
+	}
+	if fs.NArg() > 0 {
+		return failCommandUsage(fs, usage, summary, errors.New("unexpected positional arguments"))
 	}
 	source, tailLines, follow, stream := f.source, f.tailLines, f.follow, f.stream
 	maxBytes, logPath, remoteDir, pollInterval, readStdin := f.maxBytes, f.logPath, f.remoteDir, f.pollInterval, f.readStdin
@@ -118,7 +125,7 @@ func runLogsWithContext(ctx context.Context, fullArgs, args []string, out io.Wri
 	}
 	sec, err := secreturl.Resolve(secreturl.ResolveOptions{Args: fullArgs, ReadStdin: *readStdin, Stdin: os.Stdin})
 	if err != nil {
-		return die(1, fmt.Sprintf("no active Kaggle session URL (%v); set %s or run kgrun save-url", err, secreturl.EnvVar))
+		return die(1, err)
 	}
 	hc := sec.HTTPClient(nil, 20*time.Second)
 	jc := jws.New(sec, hc)
@@ -127,7 +134,7 @@ func runLogsWithContext(ctx context.Context, fullArgs, args []string, out io.Wri
 		if ctx.Err() != nil {
 			return 0
 		}
-		return die(1, sec.ScrubError(err))
+		return die(1, scrubCLIError(sec, err))
 	}
 	opts := supervisor.LogOptions{
 		RemoteDir:    *remoteDir,
@@ -143,7 +150,7 @@ func runLogsWithContext(ctx context.Context, fullArgs, args []string, out io.Wri
 		if ctx.Err() != nil {
 			return 0
 		}
-		return die(1, sec.ScrubError(err))
+		return die(1, scrubCLIError(sec, err))
 	}
 	return 0
 }

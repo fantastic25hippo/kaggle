@@ -63,9 +63,12 @@ func TestRejectExecArgs(t *testing.T) {
 		{"kgrun", "exec", "--", "--token"},
 	}
 	for _, args := range reject {
-		if err := secreturl.RejectExecArgs(args); err == nil {
-			t.Fatalf("expected rejected %v", args)
+		if err := secreturl.RejectExecArgs(args); !errors.Is(err, secreturl.ErrForbiddenArg) {
+			t.Fatalf("expected ErrForbiddenArg for %v, got %v", args, err)
 		}
+	}
+	if err := secreturl.RejectArgs([]string{"kgrun", "https://kkb.kaggle.net/k/1/jwe/proxy"}); !errors.Is(err, secreturl.ErrForbiddenArg) {
+		t.Fatalf("expected RejectArgs to return ErrForbiddenArg, got %v", err)
 	}
 }
 

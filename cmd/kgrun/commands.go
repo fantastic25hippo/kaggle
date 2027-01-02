@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -73,13 +74,23 @@ func buildProbeFlagSet() (*flag.FlagSet, probeFlags) {
 }
 
 func runProbe(fullArgs, args []string) int {
+	const (
+		usage   = "kgrun probe [flags]"
+		summary = "Probe Kaggle session health and remote environment"
+	)
 	fs, f := buildProbeFlagSet()
-	helped, err := parseKgrunFlags(fs, args, "kgrun probe [flags]", "Probe Kaggle session health and remote environment")
+	helped, err := parseKgrunFlags(fs, args, usage, summary)
 	if helped {
 		return 0
 	}
-	if err != nil || fs.NArg() > 0 || *f.timeout <= 0 {
-		return die(2, "usage: kgrun probe [--json] [--timeout 15s] [--read-stdin]")
+	if err != nil {
+		return failCommandUsage(fs, usage, summary, err)
+	}
+	if fs.NArg() > 0 {
+		return failCommandUsage(fs, usage, summary, errors.New("unexpected positional arguments"))
+	}
+	if *f.timeout <= 0 {
+		return failCommandUsage(fs, usage, summary, errors.New("invalid --timeout: must be > 0"))
 	}
 	if code := requireJSONOnly(*f.asJSON); code != 0 {
 		return code
@@ -121,13 +132,23 @@ func buildExecFlagSet() (*flag.FlagSet, execFlags) {
 }
 
 func runExec(fullArgs, args []string) int {
+	const (
+		usage   = "kgrun exec [flags] [-- <cmd...>]"
+		summary = "Execute a shell command on the remote Kaggle kernel"
+	)
 	fs, f := buildExecFlagSet()
-	helped, err := parseKgrunFlags(fs, args, "kgrun exec [flags] [-- <cmd...>]", "Execute a shell command on the remote Kaggle kernel")
+	helped, err := parseKgrunFlags(fs, args, usage, summary)
 	if helped {
 		return 0
 	}
-	if err != nil || *f.timeout <= 0 || (*f.detach && *f.remoteTimeout <= 0) {
-		return die(2, "usage: kgrun exec [--timeout 60s] [--json] [--stdin] [--detach --remote-timeout 15m] [-- <cmd...>]")
+	if err != nil {
+		return failCommandUsage(fs, usage, summary, err)
+	}
+	if *f.timeout <= 0 {
+		return failCommandUsage(fs, usage, summary, errors.New("invalid --timeout: must be > 0"))
+	}
+	if *f.detach && *f.remoteTimeout <= 0 {
+		return failCommandUsage(fs, usage, summary, errors.New("invalid --remote-timeout: must be > 0 when --detach is set"))
 	}
 	timeout, asJSON, fromStdin, detach, remoteTimeout := f.timeout, f.asJSON, f.fromStdin, f.detach, f.remoteTimeout
 	var script string
@@ -140,7 +161,7 @@ func runExec(fullArgs, args []string) int {
 	} else {
 		cmdArgs := fs.Args()
 		if len(cmdArgs) == 0 {
-			return die(2, "usage: kgrun exec [--timeout 60s] [--json] [--stdin] [--detach --remote-timeout 15m] [-- <cmd...>]")
+			return failCommandUsage(fs, usage, summary, errors.New("missing command (pass -- <cmd...> or --stdin)"))
 		}
 		script = strings.Join(cmdArgs, " ")
 	}
@@ -157,14 +178,14 @@ func runExec(fullArgs, args []string) int {
 	jc := jws.New(secret, hc)
 	kid, err := jc.EnsureKernel(ctx)
 	if err != nil {
-		return die(1, secret.ScrubError(err))
+		return die(1, scrubCLIError(secret, err))
 	}
 	if *detach {
 		return runExecDetached(ctx, jc, secret, kid, script, *remoteTimeout, *asJSON)
 	}
 	res, err := jc.ExecShell(ctx, kid, script, *timeout)
 	if err != nil {
-		return die(1, secret.ScrubError(err))
+		return die(1, scrubCLIError(secret, err))
 	}
 	if *asJSON {
 		if err := writeJSON(res); err != nil {
@@ -186,7 +207,10 @@ func runExec(fullArgs, args []string) int {
 
 func runModels(args []string) int {
 	if len(args) < 1 {
-		return die(2, "usage: kgrun models <list|ls|export-pi|sync-pi> [...]")
+		renderCLIError(cliStderr, "missing models subcommand")
+		fmt.Fprintln(cliStderr)
+		printModelsUsage(cliStderr)
+		return 2
 	}
 	if isHelpArg(args[0]) {
 		printModelsUsage(cliStdout)
@@ -200,18 +224,28 @@ func runModels(args []string) int {
 	case "export-pi":
 		return runModelsExportPi(args[1:])
 	default:
-		return die(2, "usage: kgrun models <list|ls|export-pi|sync-pi> [...]")
+		renderCLIError(cliStderr, fmt.Sprintf("unknown models subcommand %q", args[0]))
+		fmt.Fprintln(cliStderr)
+		printModelsUsage(cliStderr)
+		return 2
 	}
 }
 
 func runModelsExportPi(args []string) int {
+	const (
+		usage   = "kgrun models export-pi [flags]"
+		summary = "Export Pi provider JSON to stdout"
+	)
 	fs, f := buildModelsExportPiFlagSet()
-	helped, err := parseKgrunFlags(fs, args, "kgrun models export-pi [flags]", "Export Pi provider JSON to stdout")
+	helped, err := parseKgrunFlags(fs, args, usage, summary)
 	if helped {
 		return 0
 	}
-	if err != nil || fs.NArg() > 0 {
-		return die(2, "usage: kgrun models export-pi [--configs-dir configs] [--include-archived]")
+	if err != nil {
+		return failCommandUsage(fs, usage, summary, err)
+	}
+	if fs.NArg() > 0 {
+		return failCommandUsage(fs, usage, summary, errors.New("unexpected positional arguments"))
 	}
 	bundle, err := config.Load(config.ResolveConfigsDir(*f.configsDir), config.LoadOptions{IncludeArchived: *f.includeArchived})
 	if err != nil {

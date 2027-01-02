@@ -30,7 +30,7 @@ const (
 	ForbiddenOriginJSON      = `{"error":{"code":"forbidden_origin","message":"Cross-origin browser requests are not allowed"}}`
 	UnsupportedMediaTypeJSON = `{"error":{"code":"unsupported_media_type","message":"Content-Type must be application/json"}}`
 	UnauthorizedJSON         = `{"error":{"code":"unauthorized","message":"Missing or invalid bearer token"}}`
-	IdleAutostopJSON         = `{"error":{"code":"upstream_unavailable","message":"idle_autostop_in_progress"}}`
+	IdleAutostopJSON         = `{"error":{"code":"upstream_unavailable","message":"Idle autostop is in progress; upstream engine is shutting down. Restart with 'kgrun up'."}}`
 )
 
 var errUpstreamTooLarge = errors.New("upstream response exceeds 16 MiB limit")

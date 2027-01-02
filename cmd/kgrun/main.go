@@ -93,7 +93,7 @@ func newLogger(w io.Writer) *slog.Logger {
 }
 func main() { os.Exit(run(os.Args)) }
 func die(code int, v any) int {
-	stderrLog.Error(fmt.Sprintf("kgrun: %v", v))
+	renderCLIError(cliStderr, v)
 	return code
 }
 func run(args []string) int {
@@ -109,7 +109,10 @@ func run(args []string) int {
 		return die(2, err)
 	}
 	if len(args) < 2 {
-		return die(2, topLevelUsageLine())
+		renderCLIError(cliStderr, "missing command")
+		fmt.Fprintln(cliStderr)
+		printTopLevelUsage(cliStderr)
+		return 2
 	}
 	if isHelpArg(args[1]) {
 		printTopLevelUsage(cliStdout)
@@ -117,19 +120,35 @@ func run(args []string) int {
 	}
 	cmd, ok := lookupKgrunCommand(args[1])
 	if !ok {
-		return die(2, topLevelUsageLine())
+		renderCLIError(cliStderr, fmt.Sprintf("unknown command %q", args[1]))
+		fmt.Fprintln(cliStderr)
+		printTopLevelUsage(cliStderr)
+		return 2
 	}
 	return cmd.run(args, args[2:])
 }
 
 func runServe(fullArgs, args []string) int {
+	const (
+		usage   = "kgrun serve [flags]"
+		summary = "Run local loopback proxy to Kaggle Jupyter backend"
+	)
 	fs, f := buildServeFlagSet()
-	helped, err := parseKgrunFlags(fs, args, "kgrun serve [flags]", "Run local loopback proxy to Kaggle Jupyter backend")
+	helped, err := parseKgrunFlags(fs, args, usage, summary)
 	if helped {
 		return 0
 	}
-	if err != nil || fs.NArg() > 0 || *f.idleTimeout < 0 || secreturl.ValidateLoopbackListen(*f.listen) != nil {
-		return die(2, "invalid flags or arguments")
+	if err != nil {
+		return failCommandUsage(fs, usage, summary, err)
+	}
+	if fs.NArg() > 0 {
+		return failCommandUsage(fs, usage, summary, errors.New("unexpected positional arguments"))
+	}
+	if *f.idleTimeout < 0 {
+		return failCommandUsage(fs, usage, summary, errors.New("invalid --idle-timeout: must be >= 0"))
+	}
+	if err := secreturl.ValidateLoopbackListen(*f.listen); err != nil {
+		return failCommandUsage(fs, usage, summary, err)
 	}
 	secret, err := secreturl.Resolve(secreturl.ResolveOptions{
 		Args:      fullArgs,
@@ -171,7 +190,7 @@ func runServe(fullArgs, args []string) int {
 	})
 	if err != nil {
 		_ = ln.Close()
-		return die(1, secret.ScrubError(err))
+		return die(1, scrubCLIError(secret, err))
 	}
 	srv, kaDone, idleDone := &http.Server{Handler: h}, make(chan struct{}), make(chan struct{})
 	go func() { defer close(kaDone); keeper.Run(ctx) }()
@@ -188,7 +207,7 @@ func runServe(fullArgs, args []string) int {
 	<-kaDone
 	<-idleDone
 	if err != nil && err != http.ErrServerClosed {
-		return die(1, secret.ScrubError(err))
+		return die(1, scrubCLIError(secret, err))
 	}
 	return 0
 }

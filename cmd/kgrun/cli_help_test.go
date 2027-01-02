@@ -9,16 +9,18 @@ import (
 
 func runKgrunCaptured(t *testing.T, args []string) (int, string, string) {
 	t.Helper()
-	var outBuf, logBuf bytes.Buffer
-	origStdout, origLog := cliStdout, stderrLog
+	var outBuf, errBuf bytes.Buffer
+	origStdout, origStderr, origLog := cliStdout, cliStderr, stderrLog
 	cliStdout = &outBuf
-	stderrLog = newLogger(&logBuf)
+	cliStderr = &errBuf
+	stderrLog = newLogger(&errBuf)
 	t.Cleanup(func() {
 		cliStdout = origStdout
+		cliStderr = origStderr
 		stderrLog = origLog
 	})
 	code := run(args)
-	return code, outBuf.String(), logBuf.String()
+	return code, outBuf.String(), errBuf.String()
 }
 
 func TestKgrunTopLevelHelp(t *testing.T) {

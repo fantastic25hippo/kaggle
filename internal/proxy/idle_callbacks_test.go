@@ -152,8 +152,8 @@ func TestInferenceRejectedWhileIdleAutostopInProgress(t *testing.T) {
 	if resp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("status = %d, want 503; body=%s", resp.StatusCode, body)
 	}
-	if !strings.Contains(string(body), "upstream_unavailable") || !strings.Contains(string(body), "idle_autostop_in_progress") {
-		t.Fatalf("body = %s, want upstream_unavailable/idle_autostop_in_progress", body)
+	if !strings.Contains(string(body), `"code":"upstream_unavailable"`) || !strings.Contains(string(body), "Idle autostop is in progress") || !strings.Contains(string(body), "kgrun up") {
+		t.Fatalf("body = %s, want upstream_unavailable with plain-language idle autostop and kgrun up hint", body)
 	}
 	if upstreamHits.Load() != 0 {
 		t.Fatalf("upstream hits = %d, want 0 (doomed request must not be forwarded)", upstreamHits.Load())

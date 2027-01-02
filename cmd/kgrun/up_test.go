@@ -73,9 +73,13 @@ func TestValidateUpFlags(t *testing.T) {
 func captureRunUp(t *testing.T, args []string) (int, string, string) {
 	t.Helper()
 	var logBuf bytes.Buffer
-	origLog := stderrLog
+	origCLIStderr, origLog := cliStderr, stderrLog
+	cliStderr = &logBuf
 	stderrLog = newLogger(&logBuf)
-	t.Cleanup(func() { stderrLog = origLog })
+	t.Cleanup(func() {
+		cliStderr = origCLIStderr
+		stderrLog = origLog
+	})
 
 	origStderr := os.Stderr
 	r, w, err := os.Pipe()

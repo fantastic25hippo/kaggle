@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -8,8 +9,6 @@ import (
 
 	"github.com/fantastic25hippo/kaggle/internal/config"
 )
-
-const syncPiUsage = "usage: kgrun models sync-pi [--configs-dir configs] [--models-file path|--pi-dir dir] [--model id] [--ctx n] [--max-tokens n] [--kv-type f16] [--include-archived] [--dry-run] [--print-only]"
 
 type modelsSyncPiFlags struct {
 	configsDir, modelsFile, piDir, modelID, kvType *string
@@ -40,13 +39,20 @@ func buildModelsSyncPiFlagSet() (*flag.FlagSet, modelsSyncPiFlags) {
 }
 
 func runModelsSyncPi(args []string) int {
+	const (
+		usage   = "kgrun models sync-pi [flags]"
+		summary = "Synchronize Pi provider configuration files"
+	)
 	fs, f := buildModelsSyncPiFlagSet()
-	helped, err := parseKgrunFlags(fs, args, "kgrun models sync-pi [flags]", "Synchronize Pi provider configuration files")
+	helped, err := parseKgrunFlags(fs, args, usage, summary)
 	if helped {
 		return 0
 	}
-	if err != nil || fs.NArg() > 0 {
-		return die(2, syncPiUsage)
+	if err != nil {
+		return failCommandUsage(fs, usage, summary, err)
+	}
+	if fs.NArg() > 0 {
+		return failCommandUsage(fs, usage, summary, errors.New("unexpected positional arguments"))
 	}
 	configsDir, modelsFile, piDir, modelID, ctx := f.configsDir, f.modelsFile, f.piDir, f.modelID, f.ctx
 	maxTokens, kvType, includeArchived, dryRun, printOnly := f.maxTokens, f.kvType, f.includeArchived, f.dryRun, f.printOnly
@@ -59,7 +65,7 @@ func runModelsSyncPi(args []string) int {
 		return die(2, "kgrun models sync-pi: --pi-dir requires a path")
 	}
 	if *modelsFile != "" && *piDir != "" {
-		return die(2, syncPiUsage)
+		return die(2, "--models-file cannot be combined with --pi-dir/--agent-dir")
 	}
 	targetFile := *modelsFile
 	if *piDir != "" {

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"net/http"
@@ -100,7 +101,7 @@ func executeStatus(parent context.Context, fullArgs []string, opts statusOptions
 	rep := statusReport{LocalProxy: probeLocalProxy(ctx, opts.pidPath, opts.listen, opts.timeout)}
 	secret, err := secreturl.Resolve(secreturl.ResolveOptions{Args: fullArgs})
 	if err != nil {
-		rep.RemoteErr = err.Error()
+		rep.RemoteErr = formatCLIErrorInline(nil, err)
 		return rep, 1
 	}
 	if rep.LocalProxy.Error != "" {
@@ -110,7 +111,7 @@ func executeStatus(parent context.Context, fullArgs []string, opts statusOptions
 	jc := jws.New(secret, hc)
 	kernels, err := jc.ListKernels(ctx)
 	if err != nil {
-		rep.RemoteErr = secret.ScrubError(err).Error()
+		rep.RemoteErr = formatCLIErrorInline(secret, err)
 		return rep, 1
 	}
 	rep.RemoteKernelsCount = len(kernels)
@@ -146,13 +147,26 @@ func buildStatusFlagSet() (*flag.FlagSet, statusFlags) {
 }
 
 func runStatus(fullArgs, args []string) int {
+	const (
+		usage   = "kgrun status [flags]"
+		summary = "Report local proxy and remote kernel status"
+	)
 	fs, f := buildStatusFlagSet()
-	helped, err := parseKgrunFlags(fs, args, "kgrun status [flags]", "Report local proxy and remote kernel status")
+	helped, err := parseKgrunFlags(fs, args, usage, summary)
 	if helped {
 		return 0
 	}
-	if err != nil || fs.NArg() > 0 || *f.timeout <= 0 || secreturl.ValidateLoopbackListen(*f.listen) != nil {
-		return die(2, "usage: kgrun status [--pidfile path] [--listen addr] [--timeout 15s] [--json]")
+	if err != nil {
+		return failCommandUsage(fs, usage, summary, err)
+	}
+	if fs.NArg() > 0 {
+		return failCommandUsage(fs, usage, summary, errors.New("unexpected positional arguments"))
+	}
+	if *f.timeout <= 0 {
+		return failCommandUsage(fs, usage, summary, errors.New("invalid --timeout: must be > 0"))
+	}
+	if err := secreturl.ValidateLoopbackListen(*f.listen); err != nil {
+		return failCommandUsage(fs, usage, summary, err)
 	}
 	if code := requireJSONOnly(*f.asJSON); code != 0 {
 		return code

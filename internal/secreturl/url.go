@@ -22,6 +22,10 @@ import (
 // stdin supplies a Kaggle Jupyter URL.
 var ErrMissingEnvVar = errors.New("missing " + EnvVar)
 
+// ErrForbiddenArg is returned by RejectArgs and RejectExecArgs when a
+// command-line argument contains a secret URL, JWE token, or forbidden flag.
+var ErrForbiddenArg = errors.New("forbidden arg")
+
 const (
 	EnvVar             = "KAGGLE_JUPYTER_URL"
 	UserAgent          = "Mozilla/5.0"
@@ -78,7 +82,7 @@ func Parse(raw string) (*SecretURL, error) {
 func RejectArgs(args []string) error {
 	for _, a := range args[min(1, len(args)):] {
 		if (strings.Count(a, ".") == 4 && len(a) >= 20) || badArgRe.MatchString(a) {
-			return errors.New("forbidden arg")
+			return ErrForbiddenArg
 		}
 	}
 	return nil
@@ -95,20 +99,20 @@ func RejectExecArgs(args []string) error {
 			continue
 		}
 		if strings.Count(a, ".") == 4 && len(a) >= 20 {
-			return errors.New("forbidden arg")
+			return ErrForbiddenArg
 		}
 		if !afterDashDash {
 			if badArgRe.MatchString(a) {
-				return errors.New("forbidden arg")
+				return ErrForbiddenArg
 			}
 			continue
 		}
 		if badExecArgRe.MatchString(a) {
-			return errors.New("forbidden arg")
+			return ErrForbiddenArg
 		}
 		if strings.Contains(a, "://") {
 			if !isLoopbackURLArg(a) {
-				return errors.New("forbidden arg")
+				return ErrForbiddenArg
 			}
 		}
 	}
