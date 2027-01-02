@@ -266,7 +266,8 @@ SHA256SUMS.txt  99" \
     run_case "special_dir" 2>&1
 )" || RC=$?
 [ "$RC" -eq 0 ] || fail "special_dir: expected exit 0, got $RC (out=$OUT)"
-tar -tzf "$TMP_ROOT/stage-special_dir/${SLUG}.tar.gz" | grep -qx "bin/llama-server" || fail "special_dir: archive missing bin/llama-server"
+ARCHIVE_LIST="$(tar -tzf "$TMP_ROOT/stage-special_dir/${SLUG}.tar.gz")"
+grep -qx "bin/llama-server" <<< "$ARCHIVE_LIST" || fail "special_dir: archive missing bin/llama-server"
 grep -Fq "\"id\": \"$DATASET\"" "$TMP_ROOT/stage-special_dir/dataset-metadata.json" || fail "special_dir: dataset-metadata.json missing id"
 
 echo "test_persist_build_dataset: PASS (9/9 cases)"
