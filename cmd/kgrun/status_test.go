@@ -114,8 +114,9 @@ func TestRunStatusDefaultPidfileFallsBackWhenXDGRuntimeDirUnset(t *testing.T) {
 	if code != 1 {
 		t.Fatalf("runStatus exit code = %d, want 1 (local proxy unhealthy or secret missing)", code)
 	}
-	if rep.LocalProxy.PIDFile != "/tmp/kgrun.pid" {
-		t.Fatalf("local_proxy.pidfile = %q, want %q", rep.LocalProxy.PIDFile, "/tmp/kgrun.pid")
+	wantPath := filepath.Join(os.TempDir(), fmt.Sprintf("kgrun-%d", os.Getuid()), "kgrun.pid")
+	if rep.LocalProxy.PIDFile != wantPath {
+		t.Fatalf("local_proxy.pidfile = %q, want %q", rep.LocalProxy.PIDFile, wantPath)
 	}
 }
 

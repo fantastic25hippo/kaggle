@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"syscall"
@@ -61,7 +62,7 @@ func buildLogsFlagSet() (*flag.FlagSet, logsFlags) {
 		follow:       fs.Bool("follow", false, "stream new log lines until interrupted"),
 		stream:       fs.String("stream", "stderr", "remote engine stream: stderr, stdout, or both"),
 		maxBytes:     fs.Int("max-bytes", supervisor.DefaultMaxLogBytes, "maximum bytes per fetch"),
-		logPath:      fs.String("log", defaultRuntimeFile("kgrun.log", "/tmp/kgrun.log"), "local proxy/daemon log path"),
+		logPath:      fs.String("log", defaultRuntimeFile("kgrun.log"), "local proxy/daemon log path"),
 		remoteDir:    fs.String("remote-dir", supervisor.DefaultRemoteDir, "remote kgrun state base directory"),
 		pollInterval: fs.Duration("poll-interval", 0, "poll interval for --follow"),
 		readStdin:    fs.Bool("read-stdin", false, "read Kaggle URL from stdin"),
@@ -149,6 +150,11 @@ func runLogsWithContext(ctx context.Context, fullArgs, args []string, out io.Wri
 }
 
 func openLocalLogNoFollow(path string) (*os.File, error) {
+	if isInDefaultFallbackDir(path) {
+		if err := verifySafeRuntimeDir(filepath.Dir(path)); err != nil {
+			return nil, err
+		}
+	}
 	lfi, err := os.Lstat(path)
 	if err != nil {
 		return nil, err

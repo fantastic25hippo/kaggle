@@ -118,7 +118,11 @@ func executeStop(parent context.Context, secret *secreturl.SecretURL, opts stopO
 	out := stopResult{KeptProxy: opts.keepProxy, KernelKept: opts.keepKernel}
 	stopProxy := func() {
 		if !opts.keepProxy {
-			out.StoppedProxy, _ = stopLocalProxy(opts.pidPath)
+			stopped, err := stopLocalProxy(opts.pidPath)
+			out.StoppedProxy = stopped
+			if err != nil && out.Error == "" {
+				out.Error = secret.ScrubError(err).Error()
+			}
 		}
 	}
 	fail := func(err error) stopResult {
@@ -269,7 +273,7 @@ func buildStopFlagSet() (*flag.FlagSet, stopFlags) {
 		timeout:        fs.Duration("timeout", stopHardTimeoutCap, "overall stop timeout (capped at 30s)"),
 		vramTO:         fs.Duration("vram-timeout", 15*time.Second, "timeout waiting for VRAM baseline"),
 		baseline:       fs.Int("vram-baseline-mib", 256, "per-GPU VRAM baseline MiB"),
-		pidPath:        fs.String("pidfile", defaultRuntimeFile("kgrun.pid", "/tmp/kgrun.pid"), "local proxy pidfile"),
+		pidPath:        fs.String("pidfile", defaultRuntimeFile("kgrun.pid"), "local proxy pidfile"),
 		allowEmptyVRAM: fs.Bool("allow-empty-vram", false, "allow empty nvidia-smi output (CPU/mock runs)"),
 		asJSON:         fs.Bool("json", true, jsonOnlyFlagUsage),
 	}

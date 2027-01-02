@@ -28,35 +28,6 @@ import (
 	"github.com/fantastic25hippo/kaggle/internal/supervisor"
 )
 
-func defaultRuntimeFile(name, fallback string) string {
-	if dir := os.Getenv("XDG_RUNTIME_DIR"); dir != "" {
-		return filepath.Join(dir, name)
-	}
-	return fallback
-}
-
-// openNoFollow creates/opens a regular file without following symlinks (O_NOFOLLOW).
-func openNoFollow(path string, flags int, perm os.FileMode) (*os.File, error) {
-	if fi, err := os.Lstat(path); err == nil && (fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular()) {
-		return nil, fmt.Errorf("refusing non-regular or symlink: %s", path)
-	} else if err != nil && !os.IsNotExist(err) {
-		return nil, err
-	}
-	return os.OpenFile(path, flags|syscall.O_NOFOLLOW, perm)
-}
-
-func writeFileNoFollow(path string, data []byte, perm os.FileMode) error {
-	f, err := openNoFollow(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	if _, err := f.Write(data); err != nil {
-		return err
-	}
-	return f.Chmod(perm)
-}
-
 func clipIO(clearTool string) (string, string, bool, error) {
 	if clearTool != "" {
 		cl := map[string][]string{"xclip": {"xclip", "-i", "-selection", "clipboard"}, "xsel": {"xsel", "-bc"}, "wl-paste": {"wl-copy", "--clear"}}[clearTool]
@@ -232,7 +203,11 @@ func runUp(args []string) int {
 	var engineLog, expectedModelID, defaultIdleTimeout string
 	var modelAliases map[string]string
 	for _, p := range []string{*logPath, *pidPath} {
-		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+		if isInDefaultFallbackDir(p) {
+			if err := ensureSafeRuntimeDir(filepath.Dir(p)); err != nil {
+				return die(1, err)
+			}
+		} else if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
 			return die(1, "cannot create runtime dir")
 		}
 	}

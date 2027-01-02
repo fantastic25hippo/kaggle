@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -35,9 +36,9 @@ func isKgrunPID(pid int) bool {
 }
 
 func stopLocalProxy(pidPath string) (bool, error) {
-	b, err := os.ReadFile(pidPath)
+	b, err := readFileNoFollowOwned(pidPath, maxRuntimeReadBytes)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
 			return false, nil
 		}
 		return false, err
