@@ -141,11 +141,13 @@ func run(args []string) int {
 	}
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	listen, kaInt, cInt := fs.String("listen", "127.0.0.1:18080", "loopback listen address"), fs.Duration("keepalive-interval", keepalive.DefaultInterval, "keep-alive interval"), fs.Duration("keepalive-comment-interval", proxy.DefaultKeepAliveCommentInterval, "SSE comment interval")
+	idleTimeout := fs.Duration("idle-timeout", 0, "stop remote engine and exit after this duration of inference inactivity (0 disables)")
+	pidPath := fs.String("pidfile", defaultRuntimeFile("kgrun.pid", "/tmp/kgrun.pid"), "local proxy pidfile path")
 	readStdin := fs.Bool("read-stdin", false, "read Kaggle URL from stdin")
 	servedModel := fs.String("served-model", "", "active served model ID for request rewriting")
 	var aliases modelAliasFlag
 	fs.Var(&aliases, "model-alias", "repeatable model alias mapping (alias=target)")
-	if fs.Parse(args[2:]) != nil || fs.NArg() > 0 || secreturl.ValidateLoopbackListen(*listen) != nil {
+	if fs.Parse(args[2:]) != nil || fs.NArg() > 0 || *idleTimeout < 0 || secreturl.ValidateLoopbackListen(*listen) != nil {
 		return die(2, "invalid flags or arguments")
 	}
 	secret, err := secreturl.Resolve(secreturl.ResolveOptions{
@@ -164,10 +166,23 @@ func run(args []string) int {
 		return die(1, "bind failed")
 	}
 	keeper := keepalive.New(secret, nil, *kaInt, newKeepAliveCallback(secret, stderrLog))
+	var idleWatcher *keepalive.IdleWatcher
+	idleWatcher = keepalive.NewIdleWatcher(
+		*idleTimeout,
+		func(context.Context) {
+			triggerIdleStop(secret, *pidPath, *idleTimeout, idleWatcher.LastActivity(), stderrLog, stop)
+		},
+		keepalive.WithIdleOnTouch(func(t time.Time) {
+			writeIdleState(*pidPath, *idleTimeout, t)
+		}),
+	)
+	writeIdleState(*pidPath, *idleTimeout, idleWatcher.LastActivity())
 	h, err := proxy.New(proxy.Config{
 		Secret:                   secret,
 		KeepAliveCommentInterval: *cInt,
 		OnActivity:               keeper.Touch,
+		OnInferenceStart:         idleWatcher.BeginInference,
+		OnInferenceEnd:           idleWatcher.EndInference,
 		Logger:                   stderrLog,
 		ServedModelID:            strings.TrimSpace(*servedModel),
 		ModelAliasMap:            aliases,
@@ -177,18 +192,20 @@ func run(args []string) int {
 		_ = ln.Close()
 		return die(1, secret.ScrubError(err))
 	}
-	srv, kaDone := &http.Server{Handler: h}, make(chan struct{})
+	srv, kaDone, idleDone := &http.Server{Handler: h}, make(chan struct{}), make(chan struct{})
 	go func() { defer close(kaDone); keeper.Run(ctx) }()
+	go func() { defer close(idleDone); idleWatcher.Run(ctx) }()
 	go func() {
 		<-ctx.Done()
 		sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(sctx)
 	}()
-	stderrLog.Info("kgrun listening on "+ln.Addr().String(), "event", "serve_listen", "listen", ln.Addr().String())
+	stderrLog.Info("kgrun listening on "+ln.Addr().String(), "event", "serve_listen", "listen", ln.Addr().String(), "idle_timeout", idleTimeout.String())
 	err = srv.Serve(ln)
 	stop()
 	<-kaDone
+	<-idleDone
 	if err != nil && err != http.ErrServerClosed {
 		return die(1, secret.ScrubError(err))
 	}

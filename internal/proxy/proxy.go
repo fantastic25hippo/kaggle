@@ -40,6 +40,8 @@ type Config struct {
 	KeepAliveCommentInterval time.Duration
 	UpstreamTimeout          time.Duration
 	OnActivity               func()
+	OnInferenceStart         func()
+	OnInferenceEnd           func()
 	Logger                   *slog.Logger
 	ServedModelID            string
 	ModelAliasMap            map[string]string
@@ -51,6 +53,8 @@ type Handler struct {
 	c             *http.Client
 	iv            time.Duration
 	act           func()
+	onInfStart    func()
+	onInfEnd      func()
 	log           *slog.Logger
 	servedModelID string
 	aliasMap      map[string]string
@@ -68,6 +72,8 @@ func New(cfg Config) (*Handler, error) {
 		c:             client,
 		iv:            iv,
 		act:           cfg.OnActivity,
+		onInfStart:    cfg.OnInferenceStart,
+		onInfEnd:      cfg.OnInferenceEnd,
 		log:           cmp.Or(cfg.Logger, slog.Default()),
 		servedModelID: cfg.ServedModelID,
 		aliasMap:      cfg.ModelAliasMap,
@@ -250,6 +256,14 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if h.act != nil {
 		h.act()
 		defer h.act()
+	}
+	if strings.HasPrefix(r.URL.Path, "/v1/") {
+		if h.onInfStart != nil {
+			h.onInfStart()
+		}
+		if h.onInfEnd != nil {
+			defer h.onInfEnd()
+		}
 	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, MaxBodyBytes)

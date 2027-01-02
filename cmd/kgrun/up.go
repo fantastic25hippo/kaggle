@@ -15,7 +15,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -164,6 +163,7 @@ func runUp(args []string) int {
 	fromClip, skipBoot := fs.Bool("from-clipboard", false, "read Kaggle URL from clipboard"), fs.Bool("skip-bootstrap", false, "skip remote probe/bootstrap")
 	readStdin := fs.Bool("read-stdin", false, "read Kaggle URL from stdin")
 	bootTO := fs.Duration("bootstrap-timeout", 3*time.Minute, "remote bootstrap timeout")
+	idleTimeout := fs.Duration("idle-timeout", 0, "stop remote engine and exit after this duration of inference inactivity (0 disables)")
 	model, engine := fs.String("model", "", "model cartridge id"), fs.String("engine", "", "engine config id")
 	hardware, suite := fs.String("hardware", "", "hardware config id"), fs.String("suite", "", "suite config id")
 	kvType, ctxSize := fs.String("kv-type", "", "KV cache dtype override"), fs.Int("ctx", 0, "context size override")
@@ -180,6 +180,15 @@ func runUp(args []string) int {
 	}
 	if fs.NArg() > 0 {
 		return die(2, "unexpected positional arguments")
+	}
+	idleTimeoutSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "idle-timeout" {
+			idleTimeoutSet = true
+		}
+	})
+	if *idleTimeout < 0 {
+		return die(2, "invalid --idle-timeout: must be >= 0")
 	}
 	if err := secreturl.ValidateLoopbackListen(*listen); err != nil {
 		return die(2, err)
@@ -220,7 +229,7 @@ func runUp(args []string) int {
 		_, _, _, _ = clipIO(clipTool)
 	}
 	started, runID := time.Now(), time.Now().UTC().Format("20060102T150405.000000Z")
-	var engineLog, expectedModelID string
+	var engineLog, expectedModelID, defaultIdleTimeout string
 	var modelAliases map[string]string
 	for _, p := range []string{*logPath, *pidPath} {
 		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
@@ -258,6 +267,7 @@ func runUp(args []string) int {
 			return fail("up_config_failed", "", sec.ScrubError(err).Error(), err)
 		}
 		prog.phaseDone("config_load", tPhase, "")
+		defaultIdleTimeout = bundle.Defaults.IdleTimeout
 		eng, engOK := bundle.Engines[cmp.Or(*engine, bundle.Defaults.DefaultEngine)]
 		hc := sec.HTTPClient(nil, 30*time.Second)
 		jc := jws.New(sec, hc)
@@ -349,7 +359,11 @@ func runUp(args []string) int {
 	_, _ = stopLocalProxy(*pidPath)
 	env := slices.DeleteFunc(os.Environ(), func(kv string) bool { return strings.HasPrefix(kv, secreturl.EnvVar+"=") })
 	useSD := os.Getenv("KGRUN_NO_SYSTEMD") != "1" && func() bool { _, e := exec.LookPath("systemd-run"); return e == nil }() && (os.Getenv("DBUS_SESSION_BUS_ADDRESS") != "" || (os.Getenv("XDG_RUNTIME_DIR") != "" && func() bool { _, e := os.Stat(filepath.Join(os.Getenv("XDG_RUNTIME_DIR"), "bus")); return e == nil }()))
-	serveArgs := buildServeArgs(*listen, expectedModelID, modelAliases)
+	effIdleTimeout, ie := resolveUpIdleTimeout(*idleTimeout, idleTimeoutSet, defaultIdleTimeout)
+	if ie != nil {
+		return die(2, ie)
+	}
+	serveArgs := appendIdleServeArgs(buildServeArgs(*listen, expectedModelID, modelAliases), effIdleTimeout, *pidPath)
 	for _, sd := range map[bool][]bool{true: {true, false}, false: {false}}[useSD] {
 		launcher := map[bool]string{true: "systemd", false: "setsid"}[sd]
 		sdArgs := append([]string{"--user", "--scope", "--unit=kgrun-serve-" + strconv.Itoa(os.Getpid()), "--collect", "--", exe}, serveArgs...)
@@ -453,24 +467,6 @@ func deriveModelAliases(bundle *config.Bundle, rp *plan.RunPlan) (string, map[st
 		return served, nil
 	}
 	return served, aliases
-}
-
-func buildServeArgs(listen, servedModelID string, aliases map[string]string) []string {
-	args := []string{"serve", "--read-stdin", "--listen", listen}
-	if servedModelID != "" {
-		args = append(args, "--served-model", servedModelID)
-	}
-	if len(aliases) > 0 {
-		keys := make([]string, 0, len(aliases))
-		for k := range aliases {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		for _, k := range keys {
-			args = append(args, "--model-alias", k+"="+aliases[k])
-		}
-	}
-	return args
 }
 
 func validateUpFlags(model string, ctxSize int, kvType string, skipBoot, reconf bool) error {

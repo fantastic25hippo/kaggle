@@ -27,6 +27,8 @@ type localProxyStatus struct {
 	Alive        bool   `json:"alive"`
 	Reachable    bool   `json:"reachable"`
 	HealthStatus int    `json:"health_status,omitempty"`
+	IdleTimeout  string `json:"idle_timeout,omitempty"`
+	LastActivity string `json:"last_activity,omitempty"`
 	Error        string `json:"error,omitempty"`
 }
 
@@ -50,6 +52,10 @@ type statusOptions struct {
 
 func probeLocalProxy(ctx context.Context, pidPath, listen string, timeout time.Duration) localProxyStatus {
 	st := localProxyStatus{PIDFile: pidPath, Listen: listen}
+	if idleSt, ok := readIdleState(pidPath); ok {
+		st.IdleTimeout = idleSt.IdleTimeout
+		st.LastActivity = idleSt.LastActivity
+	}
 	if b, err := os.ReadFile(pidPath); err == nil {
 		if pid, pe := strconv.Atoi(strings.TrimSpace(string(b))); pe == nil && isKgrunPID(pid) {
 			st.PID = pid
