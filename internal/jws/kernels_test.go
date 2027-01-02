@@ -73,7 +73,7 @@ func TestDeleteKernelAndShutdownServer(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, testPath+"/api/kernels/"):
-			deletedPath.Store(r.URL.EscapedPath())
+			deletedPath.Store(r.URL.Path)
 			w.WriteHeader(http.StatusNoContent)
 		case r.Method == http.MethodPost && r.URL.Path == testPath+"/api/shutdown":
 			shutdownCalls.Add(1)

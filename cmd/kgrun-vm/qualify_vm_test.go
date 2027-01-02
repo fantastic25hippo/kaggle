@@ -9,7 +9,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -89,6 +92,33 @@ func TestParseCompletionShapes(t *testing.T) {
 	if err != nil || fmt.Sprint(resE.Tokens) != "[1]" || fmt.Sprint(resE.CpIDs) != "[1]" {
 		t.Fatalf("empty tokens must fall back to cp_ids: %+v err=%v", resE, err)
 	}
+	// Empty timings object, missing/empty completion_probabilities, empty probs item,
+	// non-numeric logprob, and invalid tokens array must all fail loudly.
+	for name, b := range map[string]map[string]any{
+		"empty timings": {
+			"timings":                  map[string]any{},
+			"completion_probabilities": []any{map[string]any{"id": 1, "probs": []any{map[string]any{"logprob": 0.0}}}},
+		},
+		"missing cp": {
+			"timings": map[string]any{"prompt_per_second": 1, "predicted_per_second": 1, "prompt_ms": 1, "predicted_ms": 1},
+		},
+		"empty cp": {
+			"timings":                  map[string]any{"prompt_per_second": 1, "predicted_per_second": 1, "prompt_ms": 1, "predicted_ms": 1},
+			"completion_probabilities": []any{},
+		},
+		"empty probs map": completionBody([]any{1}, []any{map[string]any{"id": 1, "probs": []any{map[string]any{}}}}),
+		"string logprob":  completionBody([]any{1}, []any{map[string]any{"id": 1, "logprob": "nan"}}),
+		"invalid tokens":  completionBody([]any{"x", 6}, []any{map[string]any{"id": 5, "logprob": -0.1}}),
+	} {
+		if _, err := parseCompletionResponse(b); err == nil {
+			t.Fatalf("%s must error", name)
+		}
+	}
+	// Direct top-level logprob with no top_logprobs/probs lists.
+	direct := completionBody([]any{11751}, []any{map[string]any{"id": 11751, "logprob": -0.5}})
+	if resD, err := parseCompletionResponse(direct); err != nil || resD.Logprobs[0] != -0.5 {
+		t.Fatalf("direct logprob wrong: %+v err=%v", resD, err)
+	}
 }
 
 func TestHTTPCompletionPayloadAndParse(t *testing.T) {
@@ -153,6 +183,17 @@ func TestReadCgroupFixture(t *testing.T) {
 	if got := resolveCgroupDir(root, selfFile); got != root {
 		t.Fatalf("walk-up resolve = %q, want %q", got, root)
 	}
+	// Non-zero oom_kill and unavailable cgroup dir.
+	oomDir := t.TempDir()
+	os.WriteFile(filepath.Join(oomDir, "memory.events"), []byte("oom_kill 1\n"), 0o644)
+	oomRes := readCgroup(oomDir, filepath.Join(oomDir, "absent"))
+	if !oomRes.Available || oomRes.OOMKill == nil || *oomRes.OOMKill != 1 {
+		t.Fatalf("oom_kill=1 wrong: %+v", oomRes)
+	}
+	emptyRes := readCgroup(t.TempDir(), filepath.Join(dir, "absent"))
+	if emptyRes.Available || emptyRes.OOMKill != nil {
+		t.Fatalf("empty cgroup must be unavailable: %+v", emptyRes)
+	}
 }
 
 func TestProcIOAndGGUFFDsFixture(t *testing.T) {
@@ -167,11 +208,32 @@ func TestProcIOAndGGUFFDsFixture(t *testing.T) {
 	if io.Rchar != 12345 || io.ReadBytes != 4096 || io.Syscr != 9 {
 		t.Fatalf("proc io wrong: %+v", io)
 	}
-	if got := ggufFdsOpen(root, 4242); got != 2 {
-		t.Fatalf("gguf fds = %d, want 2", got)
+	if r := vmReadRchar(root, 4242); r == nil || *r != 12345 {
+		t.Fatalf("vmReadRchar=%v want 12345", r)
 	}
-	if got := ggufFdsOpen(root, 9999); got != 0 {
-		t.Fatalf("missing pid gguf fds = %d, want 0", got)
+	// Missing or non-numeric rchar returns nil from vmReadRchar and 0 from readProcIO.
+	for pid, content := range map[int]string{5001: "wchar: 1\n", 5002: "rchar: nope\n"} {
+		d := filepath.Join(root, fmt.Sprint(pid))
+		os.MkdirAll(filepath.Join(d, "fd"), 0o755)
+		os.WriteFile(filepath.Join(d, "io"), []byte(content), 0o644)
+		if r := vmReadRchar(root, pid); r != nil {
+			t.Fatalf("pid %d vmReadRchar=%v want nil", pid, *r)
+		}
+		if readProcIO(root, pid).Rchar != 0 {
+			t.Fatalf("pid %d readProcIO.Rchar != 0", pid)
+		}
+	}
+	if got, err := ggufFdsOpen(root, 4242); err != nil || got != 2 {
+		t.Fatalf("gguf fds = (%d, %v), want (2, nil)", got, err)
+	}
+	if got, err := ggufFdsOpen(root, 5001); err != nil || got != 0 {
+		t.Fatalf("empty fd dir gguf fds = (%d, %v), want (0, nil)", got, err)
+	}
+	if _, err := ggufFdsOpen(root, 9999); err == nil {
+		t.Fatalf("missing pid ggufFdsOpen must return error")
+	}
+	if _, err := ggufFdsOpen(root, 0); err == nil {
+		t.Fatalf("non-positive pid ggufFdsOpen must return error")
 	}
 }
 
@@ -320,5 +382,98 @@ func TestQualifySingleShotCLIAndDaemonGuards(t *testing.T) {
 	out.Reset()
 	if code := runQualifyVM(nil, strings.NewReader("{nope"), &out, &errb); code != 2 {
 		t.Fatalf("bad config exit=%d want 2", code)
+	}
+}
+
+type slowExitProc struct {
+	killCh chan struct{}
+	exited atomic.Bool
+}
+
+func (p *slowExitProc) Pid() int         { return 12345 }
+func (p *slowExitProc) Terminate() error { return p.Kill() }
+func (p *slowExitProc) Kill() error {
+	select {
+	case p.killCh <- struct{}{}:
+	default:
+	}
+	return nil
+}
+func (p *slowExitProc) Wait() (int, error) {
+	<-p.killCh
+	time.Sleep(60 * time.Millisecond)
+	p.exited.Store(true)
+	return 137, nil
+}
+
+func TestDaemonTeardownSetpgidFDCloseAndSyncWait(t *testing.T) {
+	// 1. defaultBackendStarter sets Setpgid, closes parent log FD, and kills grandchild process group.
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "server.log")
+	grandPidFile := filepath.Join(dir, "grand.pid")
+	proc, err := defaultBackendStarter("test", "sh", []string{"-c", "sleep 30 & echo $! > " + grandPidFile + "; wait"}, os.Environ(), logPath)
+	if err != nil {
+		t.Fatalf("defaultBackendStarter: %v", err)
+	}
+	osProc := proc.(*osBackendProc)
+	if osProc.cmd.SysProcAttr == nil || !osProc.cmd.SysProcAttr.Setpgid {
+		t.Fatalf("expected Setpgid=true on defaultBackendStarter")
+	}
+	// Verify parent does not keep logPath open.
+	if fds, rerr := os.ReadDir("/proc/self/fd"); rerr == nil {
+		for _, fd := range fds {
+			if target, lerr := os.Readlink(filepath.Join("/proc/self/fd", fd.Name())); lerr == nil && target == logPath {
+				t.Fatalf("parent leaked log FD %s -> %s", fd.Name(), target)
+			}
+		}
+	}
+	// Wait briefly for grandchild PID to be written.
+	var grandPid int
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if raw, rerr := os.ReadFile(grandPidFile); rerr == nil {
+			if n, perr := strconv.Atoi(strings.TrimSpace(string(raw))); perr == nil && n > 0 {
+				grandPid = n
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if grandPid <= 0 {
+		_ = proc.Kill()
+		_, _ = proc.Wait()
+		t.Fatalf("grandchild pid was not recorded")
+	}
+	if err := proc.Kill(); err != nil {
+		t.Fatalf("proc.Kill: %v", err)
+	}
+	_, _ = proc.Wait()
+	// Grandchild in the same process group must be terminated too.
+	grandDead := false
+	for i := 0; i < 50; i++ {
+		if err := syscall.Kill(grandPid, 0); err == syscall.ESRCH {
+			grandDead = true
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !grandDead {
+		_ = syscall.Kill(grandPid, syscall.SIGKILL)
+		t.Fatalf("grandchild pid %d survived process-group kill", grandPid)
+	}
+
+	// 2. terminateNow() waits synchronously on waitCh before returning.
+	sp := &slowExitProc{killCh: make(chan struct{}, 1)}
+	d := &backendDaemon{proc: sp, waitCh: make(chan int, 1)}
+	go func() {
+		code, _ := sp.Wait()
+		d.waitCh <- code
+	}()
+	d.terminateNow()
+	if !sp.exited.Load() {
+		t.Fatalf("terminateNow returned before child process exited")
+	}
+	if !d.done {
+		t.Fatalf("terminateNow did not mark daemon done")
 	}
 }

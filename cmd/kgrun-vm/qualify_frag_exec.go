@@ -293,7 +293,8 @@ func runQualifyFragment(ctx context.Context, cfg qualifyConfig, deps qualifyDeps
 			bPid = dB.proc.Pid()
 		}
 		rcharBoot = vmReadRchar(deps.procRoot, bPid)
-		ggufClosedLive = bPid > 0 && ggufFdsOpen(deps.procRoot, bPid) == 0
+		openFDs, fdErr := ggufFdsOpen(deps.procRoot, bPid)
+		ggufClosedLive = bPid > 0 && fdErr == nil && openFDs == 0
 		complete := func(d *backendDaemon) vmCompleter {
 			return func(prompt string, nPredict int) (*completionResult, error) {
 				return d.complete(ctx, prompt, nPredict)
@@ -303,10 +304,10 @@ func runQualifyFragment(ctx context.Context, cfg qualifyConfig, deps qualifyDeps
 		bench = vmRunBench(cfg, map[string]vmCompleter{"A": complete(dA), "B": complete(dB)})
 		rcharEnd = vmReadRchar(deps.procRoot, bPid)
 	}
-	logB := dB.logTail(1 << 22)
 	dB.shutdown()
-	logA := dA.logTail(1 << 22)
+	logB := dB.logTail(1 << 22)
 	dA.shutdown()
+	logA := dA.logTail(1 << 22)
 	mon.stop()
 	time.Sleep(500 * time.Millisecond)
 	post := mon.query()

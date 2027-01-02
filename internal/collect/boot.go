@@ -5,16 +5,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
-	"regexp"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/fantastic25hippo/kaggle/internal/config"
 	"github.com/fantastic25hippo/kaggle/internal/plan"
+	"github.com/fantastic25hippo/kaggle/internal/secreturl"
 )
-
-var jwePathRe = regexp.MustCompile(`/k/[^/\s"'?#]+/[^/\s"'?#]+`)
 
 type BootArtifact struct {
 	SchemaVersion     int            `json:"schema_version"`
@@ -90,7 +88,7 @@ func AssembleBoot(p *plan.RunPlan, remoteBootJSON []byte, engineLog, runID strin
 	if timings == nil {
 		timings = map[string]int{}
 	}
-	stderrTail := jwePathRe.ReplaceAllString(rb.StderrTail, "[REDACTED]")
+	stderrTail := secreturl.ScrubJWEPath(rb.StderrTail)
 	return &BootArtifact{
 		SchemaVersion: config.SchemaVersion, RunID: runID, TSUTC: time.Now().UTC().Format(time.RFC3339),
 		PlanSHA256: p.PlanSHA256, State: cmp.Or(rb.State, "UNKNOWN"),

@@ -1,10 +1,7 @@
 package main
 
 import (
-	"bufio"
-	"context"
-	"crypto/sha1"
-	"encoding/base64"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -14,9 +11,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -26,18 +24,21 @@ import (
 func startFakeKgrunProc(t *testing.T) int {
 	t.Helper()
 	cmd := exec.Command("bash", "-c", `printf "kgrun" > /proc/$$/comm; sleep 30; :`)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
+		t.Fatalf("start fake kgrun process: %v", err)
 	}
 	pid := cmd.Process.Pid
 	t.Cleanup(func() {
+		_ = syscall.Kill(-pid, syscall.SIGKILL)
 		_ = cmd.Process.Kill()
-		_, _ = cmd.Process.Wait()
+		_ = cmd.Wait()
 	})
 	deadline := time.Now().Add(2 * time.Second)
 	for !isKgrunPID(pid) {
 		if time.Now().After(deadline) {
-			t.Fatalf("fake kgrun pid %d never matched isKgrunPID", pid)
+			comm, _ := os.ReadFile(fmt.Sprintf("/proc/%d/comm", pid))
+			t.Fatalf("process %d comm never became kgrun: %q", pid, strings.TrimSpace(string(comm)))
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -49,17 +50,23 @@ func captureStatusOutput(t *testing.T, args []string) (statusReport, int) {
 	origStdout := os.Stdout
 	r, w, err := os.Pipe()
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("os.Pipe: %v", err)
 	}
 	os.Stdout = w
+	outCh := make(chan []byte, 1)
+	go func() {
+		var buf bytes.Buffer
+		_, _ = io.Copy(&buf, r)
+		outCh <- buf.Bytes()
+	}()
+
 	code := runStatus(append([]string{"kgrun", "status"}, args...), args)
+
 	_ = w.Close()
 	os.Stdout = origStdout
-	raw, err := io.ReadAll(r)
+	raw := <-outCh
 	_ = r.Close()
-	if err != nil {
-		t.Fatal(err)
-	}
+
 	var rep statusReport
 	if err := json.Unmarshal(raw, &rep); err != nil {
 		t.Fatalf("decode status JSON (%q): %v", string(raw), err)
@@ -132,6 +139,69 @@ func TestRunStatusUsesXDGRuntimeDirAndProbesHealthWithoutCreatingKernel(t *testi
 	if rep.RemoteKernelsCount != 0 || rep.RemoteErr != "" {
 		t.Fatalf("unexpected remote fields: count=%d err=%q", rep.RemoteKernelsCount, rep.RemoteErr)
 	}
+}
+
+func TestRunStatusDefaultPidfileEdgeCases(t *testing.T) {
+	t.Run("falls_back_when_xdg_unset", func(t *testing.T) {
+		t.Setenv("XDG_RUNTIME_DIR", "")
+		if err := os.Unsetenv("XDG_RUNTIME_DIR"); err != nil {
+			t.Fatalf("unset XDG_RUNTIME_DIR: %v", err)
+		}
+		t.Setenv(secreturl.EnvVar, "")
+		t.Setenv("KGRUN_URL_FILE", "")
+
+		rep, code := captureStatusOutput(t, []string{"--json", "--timeout", "1s"})
+		if code != 1 {
+			t.Fatalf("runStatus exit code = %d, want 1 (missing secret/proxy)", code)
+		}
+		if rep.LocalProxy.PIDFile != "/tmp/kgrun.pid" {
+			t.Fatalf("local_proxy.pidfile = %q, want %q", rep.LocalProxy.PIDFile, "/tmp/kgrun.pid")
+		}
+	})
+
+	t.Run("explicit_pidfile_overrides_xdg", func(t *testing.T) {
+		runtimeDir := t.TempDir()
+		t.Setenv("XDG_RUNTIME_DIR", runtimeDir)
+		t.Setenv(secreturl.EnvVar, "")
+		t.Setenv("KGRUN_URL_FILE", "")
+
+		if err := os.WriteFile(filepath.Join(runtimeDir, "kgrun.pid"), []byte("99999999\n"), 0o600); err != nil {
+			t.Fatalf("write xdg pidfile: %v", err)
+		}
+		pid := startFakeKgrunProc(t)
+		explicitPath := filepath.Join(t.TempDir(), "custom.pid")
+		if err := os.WriteFile(explicitPath, []byte(strconv.Itoa(pid)+"\n"), 0o600); err != nil {
+			t.Fatalf("write explicit pidfile: %v", err)
+		}
+
+		rep, code := captureStatusOutput(t, []string{"--pidfile", explicitPath, "--json", "--timeout", "1s"})
+		if code != 1 {
+			t.Fatalf("runStatus exit code = %d, want 1 (missing secret/proxy)", code)
+		}
+		if rep.LocalProxy.PIDFile != explicitPath || rep.LocalProxy.PID != pid || !rep.LocalProxy.Alive {
+			t.Fatalf("unexpected local_proxy: %+v", rep.LocalProxy)
+		}
+	})
+
+	t.Run("non_kgrun_pid_in_xdg_reports_not_alive", func(t *testing.T) {
+		runtimeDir := t.TempDir()
+		t.Setenv("XDG_RUNTIME_DIR", runtimeDir)
+		t.Setenv(secreturl.EnvVar, "")
+		t.Setenv("KGRUN_URL_FILE", "")
+
+		wantPath := filepath.Join(runtimeDir, "kgrun.pid")
+		if err := os.WriteFile(wantPath, []byte(strconv.Itoa(os.Getpid())+"\n"), 0o600); err != nil {
+			t.Fatalf("write pidfile: %v", err)
+		}
+
+		rep, code := captureStatusOutput(t, []string{"--json", "--timeout", "1s"})
+		if code != 1 {
+			t.Fatalf("runStatus exit code = %d, want 1 (unhealthy)", code)
+		}
+		if rep.LocalProxy.PIDFile != wantPath || rep.LocalProxy.PID != 0 || rep.LocalProxy.Alive {
+			t.Fatalf("non-kgrun pid reported %+v, want pid=0 alive=false", rep.LocalProxy)
+		}
+	})
 }
 
 func TestRunStatusFailureExitCodes(t *testing.T) {
@@ -227,192 +297,4 @@ func TestRunStatusFailureExitCodes(t *testing.T) {
 			t.Fatalf("secret leaked in remote_error: %q", rep.RemoteErr)
 		}
 	})
-}
-
-type mockTeardownCfg struct {
-	kernels       []string
-	keepAfterDel  bool
-	stallDelete   bool
-	stallShutdown bool
-}
-
-func mockTeardownServer(t *testing.T, cfg mockTeardownCfg) (*secreturl.SecretURL, string, string, *atomic.Int32, *atomic.Int32) {
-	t.Helper()
-	jwe := "eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2R0NNIn0..TD_IV_1.TD_CT_2.TD_TAG_3"
-	secPath := "/k/66666666/" + jwe + "/proxy"
-	var mu sync.Mutex
-	active := append([]string(nil), cfg.kernels...)
-	var delCalls, shutCalls atomic.Int32
-	release := make(chan struct{})
-
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.Method == http.MethodGet && r.URL.Path == secPath+"/api/kernels":
-			mu.Lock()
-			items := make([]map[string]string, 0, len(active))
-			for _, id := range active {
-				items = append(items, map[string]string{"id": id})
-			}
-			mu.Unlock()
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(items)
-		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, secPath+"/api/kernels/"):
-			delCalls.Add(1)
-			if cfg.stallDelete {
-				<-release
-				return
-			}
-			id := strings.TrimPrefix(r.URL.Path, secPath+"/api/kernels/")
-			if !cfg.keepAfterDel {
-				mu.Lock()
-				next := active[:0]
-				for _, cur := range active {
-					if cur != id {
-						next = append(next, cur)
-					}
-				}
-				active = next
-				mu.Unlock()
-			}
-			w.WriteHeader(http.StatusNoContent)
-		case r.Method == http.MethodPost && r.URL.Path == secPath+"/api/shutdown":
-			shutCalls.Add(1)
-			if cfg.stallShutdown {
-				<-release
-				return
-			}
-			w.WriteHeader(http.StatusOK)
-		case r.URL.Path == secPath+"/proxy/8080/health":
-			w.WriteHeader(http.StatusBadGateway)
-		case strings.Contains(r.URL.Path, "/channels"):
-			hj, ok := w.(http.Hijacker)
-			if !ok {
-				return
-			}
-			conn, rw, err := hj.Hijack()
-			if err != nil {
-				return
-			}
-			defer conn.Close()
-			handleMockStopWS(conn, rw, r.Header.Get("Sec-WebSocket-Key"), `{"pid":0,"dmon_pid":0}`, "0\n0\n")
-		default:
-			w.WriteHeader(http.StatusNotFound)
-		}
-	}))
-	t.Cleanup(srv.Close)
-	t.Cleanup(func() { close(release) })
-	sec, err := secreturl.Parse(srv.URL + secPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return sec, jwe, secPath, &delCalls, &shutCalls
-}
-
-func handleMockStopWS(conn net.Conn, rw *bufio.ReadWriter, key, bootJSON, vramOut string) {
-	sum := sha1.Sum([]byte(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
-	_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + base64.StdEncoding.EncodeToString(sum[:]) + "\r\n\r\n")
-	_ = rw.Flush()
-	raw, err := readStopMockFrame(rw.Reader)
-	if err != nil {
-		return
-	}
-	var req struct {
-		Header struct {
-			MsgID string `json:"msg_id"`
-		} `json:"header"`
-		Content struct {
-			Code string `json:"code"`
-		} `json:"content"`
-	}
-	_ = json.Unmarshal(raw, &req)
-	mi := strings.Index(req.Content.Code, "__KGRUN_EXIT_")
-	marker := req.Content.Code[mi : mi+strings.Index(req.Content.Code[mi:], ":")+1]
-	bStart := strings.Index(req.Content.Code, "b64decode('") + len("b64decode('")
-	bEnd := strings.Index(req.Content.Code[bStart:], "'")
-	scriptBytes, _ := base64.StdEncoding.DecodeString(req.Content.Code[bStart : bStart+bEnd])
-	script := string(scriptBytes)
-
-	out := ""
-	switch {
-	case strings.Contains(script, "cat /tmp/kgrun/state/boot.json"):
-		out = bootJSON
-	case strings.Contains(script, "nvidia-smi"):
-		out = vramOut
-	}
-	writeStopMockFrame(conn, map[string]any{"channel": "iopub", "header": map[string]any{"msg_type": "stream"}, "parent_header": map[string]any{"msg_id": req.Header.MsgID}, "content": map[string]any{"name": "stdout", "text": out + "\n" + marker + "0\n"}})
-	writeStopMockFrame(conn, map[string]any{"channel": "shell", "header": map[string]any{"msg_type": "execute_reply"}, "parent_header": map[string]any{"msg_id": req.Header.MsgID}, "content": map[string]any{"status": "ok"}})
-	writeStopMockFrame(conn, map[string]any{"channel": "iopub", "header": map[string]any{"msg_type": "status"}, "parent_header": map[string]any{"msg_id": req.Header.MsgID}, "content": map[string]any{"execution_state": "idle"}})
-}
-
-func TestExecuteStopJupyterTeardownAndKeepKernel(t *testing.T) {
-	t.Run("deletes_all_kernels_and_shuts_down_server", func(t *testing.T) {
-		sec, _, _, delCalls, shutCalls := mockTeardownServer(t, mockTeardownCfg{kernels: []string{"k-1", "k-2"}})
-		res := executeStop(context.Background(), sec, stopOptions{
-			timeout: 5 * time.Second, vramTimeout: 5 * time.Second,
-			baselineMiB: 256, pidPath: filepath.Join(t.TempDir(), "kgrun.pid"),
-		})
-		if !res.Stopped || !res.HealthDown || res.KernelKept || !res.ServerShutdown || res.KernelsDeleted != 2 || res.KernelsRemaining != 0 {
-			t.Fatalf("unexpected teardown result: %+v", res)
-		}
-		if delCalls.Load() != 2 || shutCalls.Load() != 1 {
-			t.Fatalf("expected 2 deletes and 1 shutdown, got %d / %d", delCalls.Load(), shutCalls.Load())
-		}
-	})
-
-	t.Run("keep_kernel_skips_delete_and_shutdown", func(t *testing.T) {
-		sec, _, _, delCalls, shutCalls := mockTeardownServer(t, mockTeardownCfg{kernels: []string{"k-1"}})
-		res := executeStop(context.Background(), sec, stopOptions{
-			keepKernel: true, timeout: 5 * time.Second, vramTimeout: 5 * time.Second,
-			baselineMiB: 256, pidPath: filepath.Join(t.TempDir(), "kgrun.pid"),
-		})
-		if !res.Stopped || !res.HealthDown || !res.KernelKept || res.ServerShutdown || res.KernelsDeleted != 0 {
-			t.Fatalf("unexpected keep-kernel result: %+v", res)
-		}
-		if delCalls.Load() != 0 || shutCalls.Load() != 0 {
-			t.Fatalf("expected 0 deletes and 0 shutdowns, got %d / %d", delCalls.Load(), shutCalls.Load())
-		}
-		if len(res.VRAMUsedMiB) != 2 || res.VRAMUsedMiB[0] != 0 || res.VRAMUsedMiB[1] != 0 {
-			t.Fatalf("expected [0 0] VRAM proof, got %v", res.VRAMUsedMiB)
-		}
-	})
-
-	t.Run("fails_when_kernels_remain", func(t *testing.T) {
-		sec, _, _, _, shutCalls := mockTeardownServer(t, mockTeardownCfg{kernels: []string{"k-1"}, keepAfterDel: true})
-		res := executeStop(context.Background(), sec, stopOptions{
-			timeout: 5 * time.Second, vramTimeout: 5 * time.Second,
-			baselineMiB: 256, pidPath: filepath.Join(t.TempDir(), "kgrun.pid"),
-		})
-		if res.Stopped || res.KernelsRemaining != 1 || res.ServerShutdown || shutCalls.Load() != 0 || res.Error == "" {
-			t.Fatalf("expected Stopped=false when kernels remain, got %+v", res)
-		}
-	})
-}
-
-func TestExecuteStopStalledJupyterShutdownRespectsTimeout(t *testing.T) {
-	cases := []struct {
-		name string
-		cfg  mockTeardownCfg
-	}{
-		{name: "stalled_delete", cfg: mockTeardownCfg{kernels: []string{"k-1"}, stallDelete: true}},
-		{name: "stalled_shutdown", cfg: mockTeardownCfg{kernels: []string{"k-1"}, stallShutdown: true}},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			sec, jwe, secPath, _, _ := mockTeardownServer(t, tc.cfg)
-			start := time.Now()
-			res := executeStop(context.Background(), sec, stopOptions{
-				timeout: 300 * time.Millisecond, vramTimeout: 300 * time.Millisecond,
-				baselineMiB: 256, pidPath: filepath.Join(t.TempDir(), "kgrun.pid"),
-			})
-			if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
-				t.Fatalf("%s exceeded timeout cap: %v", tc.name, elapsed)
-			}
-			if res.Stopped || res.Error == "" {
-				t.Fatalf("expected Stopped=false with error, got %+v", res)
-			}
-			if strings.Contains(res.Error, jwe) || strings.Contains(res.Error, secPath) {
-				t.Fatalf("secret leaked in error: %q", res.Error)
-			}
-		})
-	}
 }

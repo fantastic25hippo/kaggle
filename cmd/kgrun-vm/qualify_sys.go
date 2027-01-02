@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -157,13 +158,13 @@ func readProcIO(procRoot string, pid int) procIOResult {
 	return out
 }
 
-func ggufFdsOpen(procRoot string, pid int) int {
+func ggufFdsOpen(procRoot string, pid int) (int, error) {
 	if pid <= 0 {
-		return 0
+		return 0, fmt.Errorf("invalid pid %d", pid)
 	}
 	fds, err := os.ReadDir(filepath.Join(procRoot, strconv.Itoa(pid), "fd"))
 	if err != nil {
-		return 0
+		return 0, err
 	}
 	count := 0
 	for _, fd := range fds {
@@ -172,5 +173,5 @@ func ggufFdsOpen(procRoot string, pid int) int {
 			count++
 		}
 	}
-	return count
+	return count, nil
 }

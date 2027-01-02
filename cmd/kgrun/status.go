@@ -93,7 +93,7 @@ func executeStatus(parent context.Context, fullArgs []string, opts statusOptions
 	ctx, cancel := context.WithTimeout(parent, opts.timeout)
 	defer cancel()
 	rep := statusReport{LocalProxy: probeLocalProxy(ctx, opts.pidPath, opts.listen, opts.timeout)}
-	secret, err := loadSecretFallback(fullArgs, false)
+	secret, err := secreturl.Resolve(secreturl.ResolveOptions{Args: fullArgs})
 	if err != nil {
 		rep.RemoteErr = err.Error()
 		return rep, 1

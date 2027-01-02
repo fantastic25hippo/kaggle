@@ -46,7 +46,7 @@ func writeBuildTestConfigs(t *testing.T, withBuildCache bool) string {
 	if withBuildCache {
 		buildCache = `,"build_cache":{"kaggle_dataset":"owner1/cache-slug","archive_name":"cache.tar.gz","archive_sha256":"` + testSHA256 + `"}`
 	}
-	write("engines/eng-a.json", `{"schema_version":2,"id":"eng-a","kind":"llamacpp","version":"v1","commit":"abc1234","artifact_formats":["gguf"],"allowed_kv_types_by_arch":{"sm_75":["f16"]},"disallowed_dtypes_by_arch":{"sm_75":["bf16"]},"artifacts":{"kaggle_dataset":"","kaggle_input_path":"","kaggle_binary_path":"bin/srv","hf_url":"","archive_sha256":"","binary_sha256":""}`+
+	write("engines/eng-a.json", `{"schema_version":2,"id":"eng-a","kind":"llamacpp","version":"v1","commit":"abc1234","artifact_formats":["gguf"],"allowed_kv_types_by_arch":{"sm_75":["f16"]},"disallowed_dtypes_by_arch":{"sm_75":["bf16"]},"artifacts":{"kaggle_dataset":"","kaggle_input_path":"","kaggle_binary_path":"bin/srv","hf_url":"","archive_sha256":"","binary_sha256":"`+testSHA256+`"}`+
 		buildCache+
 		`,"runtime":{"health_path":"/health","metrics_path":"/metrics","openai_base":"/v1","stderr_sink":"file","defaults":{"kv_type":"f16","parallel_slots":1},"default_args":["--host","127.0.0.1"],"default_env":{},"flag_map":{"kv_type":["-ctk","-ctv"]}},"p2p_overrides":{"true":{},"false":{}},"metric_map":{},"capabilities":{"tensor_split":true,"spec_decode":false,"parallel_slots":true}}`)
 	write("suites/suite-a.json", `{"schema_version":2,"id":"suite-a","fixture_id":"fix-1","fixture_sha256":null,"tool_call_max_tokens":512,"min_tool_parity":"10/10","min_soak_turns":20,"experimental_vram_bar_mib":13887}`)
@@ -68,7 +68,7 @@ func TestRunBuildCacheHitJSON(t *testing.T) {
 	if fr.calls != 1 {
 		t.Fatalf("runner calls=%d want 1", fr.calls)
 	}
-	for _, want := range []string{"datasets/$BC_OWNER/$BC_SLUG/$BC_ARCHIVE", "'abc1234'", "/usr/local/cuda/include"} {
+	for _, want := range []string{"datasets/$BC_OWNER/$BC_SLUG/$BC_ARCHIVE", "BC_EXPECTED_BIN_SHA='" + testSHA256 + "'", "'abc1234'", "/usr/local/cuda/include"} {
 		if !strings.Contains(fr.script, want) {
 			t.Fatalf("script missing %q\n%s", want, fr.script)
 		}
