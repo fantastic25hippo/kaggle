@@ -35,12 +35,14 @@ jobs:
       - name: Lint shell scripts
         run: make lint-sh
       - name: Install build tools
-        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build
+        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build clang
       - name: CMake build and CTest
         run: |
           cmake -S t4x2-kaggle-engine -B t4x2-kaggle-engine/build -G Ninja -DT4X2_ENABLE_CUDA=OFF
           cmake --build t4x2-kaggle-engine/build
           ctest --test-dir t4x2-kaggle-engine/build --output-on-failure
+      - name: Zero-GPU C++/CUDA patch syntax and CMake include check
+        run: go test -v -count=1 -run TestCUDAPatchLint ./tests
       - name: Go tests and repo hygiene
         run: go test -race -count=1 ./... && go vet ./...
 

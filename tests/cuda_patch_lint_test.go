@@ -177,6 +177,130 @@ func TestCUDAPatchLint(t *testing.T) {
 		if len(findings) > 0 {
 			t.Fatalf("CUDA patch lint failed (%d findings):\n%s", len(findings), strings.Join(findings, "\n"))
 		}
+		syntaxFindings, checkedUnits := lintCUDAPatchSyntax(patchesDir)
+		if checkedUnits < 10 {
+			t.Fatalf("expected at least 10 CUDA/header syntax units checked in %s, got %d", patchesDir, checkedUnits)
+		}
+		if len(syntaxFindings) > 0 {
+			t.Fatalf("CUDA patch clang++ -fsyntax-only failed (%d findings):\n%s", len(syntaxFindings), strings.Join(syntaxFindings, "\n"))
+		}
+		cmakeFindings, cmakeChecked := lintPatchedCMakeCUDAIncludes(patchesDir)
+		if cmakeChecked < 3 {
+			t.Fatalf("expected at least 3 patches checked for CMake CUDA includes, got %d", cmakeChecked)
+		}
+		if len(cmakeFindings) > 0 {
+			t.Fatalf("CMake CUDA include path check failed (%d findings):\n%s", len(cmakeFindings), strings.Join(cmakeFindings, "\n"))
+		}
+	})
+
+	t.Run("cuda_syntax_and_cmake_include_regressions", func(t *testing.T) {
+		t.Parallel()
+
+		// O4a regression: missing struct member st.n_hot on cache_state must fail clang++ -fsyntax-only.
+		t.Run("missing_struct_member_st_n_hot", func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			badPatch := strings.Join([]string{
+				"diff --git a/ggml/src/ggml-cuda/internal-ops.cu b/ggml/src/ggml-cuda/internal-ops.cu",
+				"--- a/ggml/src/ggml-cuda/internal-ops.cu",
+				"+++ b/ggml/src/ggml-cuda/internal-ops.cu",
+				"@@ -429,2 +429,6 @@ static __global__ void cache_assign(",
+				"     // existing context",
+				"+    if (fx_addr != 0) {",
+				"+        const int32_t slot = dst[0];",
+				"+        if (slot < st.n_hot) { dst[0] = -1; }",
+				"+    }",
+				"",
+			}, "\n")
+			writePatchFixture(t, dir, "bad_member.patch", badPatch)
+			findings, units := lintCUDAPatchSyntax(dir)
+			joined := strings.Join(findings, "\n")
+			if units == 0 || len(findings) == 0 || !strings.Contains(joined, "n_hot") {
+				t.Fatalf("expected clang++ -fsyntax-only to reject st.n_hot on cache_state, got units=%d findings=%v", units, findings)
+			}
+		})
+
+		// O4a regression: bare __forceinline typo fails clang++ -fsyntax-only in addition to regex lint.
+		t.Run("bare_forceinline_clang_syntax", func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			badPatch := strings.Join([]string{
+				"diff --git a/ggml/src/ggml-cuda/internal-ops.cu b/ggml/src/ggml-cuda/internal-ops.cu",
+				"--- a/ggml/src/ggml-cuda/internal-ops.cu",
+				"+++ b/ggml/src/ggml-cuda/internal-ops.cu",
+				"@@ -157,2 +157,5 @@ static bool cache_state_supported(",
+				"+static __device__ __forceinline int bad_helper(int x) {",
+				"+    return x + 1;",
+				"+}",
+				"",
+			}, "\n")
+			writePatchFixture(t, dir, "bad_qual.patch", badPatch)
+			findings, units := lintCUDAPatchSyntax(dir)
+			if units == 0 || len(findings) == 0 {
+				t.Fatalf("expected clang++ -fsyntax-only to reject bare __forceinline, got units=%d findings=%v", units, findings)
+			}
+		})
+
+		// O4a regression: patched src/*.cpp including <cuda_runtime.h> without CUDAToolkit_INCLUDE_DIRS in src/CMakeLists.txt must fail closed.
+		t.Run("missing_cmake_cuda_include_dir", func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			badCMakePatch := strings.Join([]string{
+				"diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt",
+				"--- a/src/CMakeLists.txt",
+				"+++ b/src/CMakeLists.txt",
+				"@@ -29,2 +29,3 @@ set(LLAMA_CORE_SOURCES",
+				"+    t4x2-cuda-caller.cpp",
+				"diff --git a/src/t4x2-cuda-caller.cpp b/src/t4x2-cuda-caller.cpp",
+				"new file mode 100644",
+				"--- /dev/null",
+				"+++ b/src/t4x2-cuda-caller.cpp",
+				"@@ -0,0 +1,4 @@",
+				"+#if defined(GGML_USE_CUDA)",
+				"+#include <cuda_runtime.h>",
+				"+#endif",
+				"+void t4x2_noop() {}",
+				"",
+			}, "\n")
+			writePatchFixture(t, dir, "missing_inc.patch", badCMakePatch)
+			findings, checked := lintPatchedCMakeCUDAIncludes(dir)
+			joined := strings.Join(findings, "\n")
+			if checked != 1 || len(findings) == 0 || !strings.Contains(joined, "CUDAToolkit_INCLUDE_DIRS") {
+				t.Fatalf("expected missing CUDAToolkit_INCLUDE_DIRS to fail closed, got checked=%d findings=%v", checked, findings)
+			}
+		})
+
+		// Positive control: patched src/*.cpp including <cuda_runtime.h> WITH CUDAToolkit_INCLUDE_DIRS passes.
+		t.Run("valid_cmake_cuda_include_dir", func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			goodCMakePatch := strings.Join([]string{
+				"diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt",
+				"--- a/src/CMakeLists.txt",
+				"+++ b/src/CMakeLists.txt",
+				"@@ -29,2 +29,3 @@ set(LLAMA_CORE_SOURCES",
+				"+    t4x2-cuda-caller.cpp",
+				"@@ -72,2 +73,5 @@ target_link_libraries(llama PUBLIC ggml PRIVATE Threads::Threads)",
+				"+if (GGML_CUDA)",
+				"+    target_include_directories(llama PRIVATE ${CUDAToolkit_INCLUDE_DIRS})",
+				"+endif()",
+				"diff --git a/src/t4x2-cuda-caller.cpp b/src/t4x2-cuda-caller.cpp",
+				"new file mode 100644",
+				"--- /dev/null",
+				"+++ b/src/t4x2-cuda-caller.cpp",
+				"@@ -0,0 +1,4 @@",
+				"+#if defined(GGML_USE_CUDA)",
+				"+#include <cuda_runtime.h>",
+				"+#endif",
+				"+void t4x2_noop() {}",
+				"",
+			}, "\n")
+			writePatchFixture(t, dir, "good_inc.patch", goodCMakePatch)
+			findings, checked := lintPatchedCMakeCUDAIncludes(dir)
+			if checked != 1 || len(findings) > 0 {
+				t.Fatalf("expected valid CMake CUDA include patch to pass, got checked=%d findings=%v", checked, findings)
+			}
+		})
 	})
 
 	t.Run("clean_synthetic", func(t *testing.T) {
