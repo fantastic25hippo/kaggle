@@ -1,4 +1,4 @@
-.PHONY: install install-pi-provider test kgrun-vm
+.PHONY: install install-pi-provider test kgrun-vm lint-sh
 
 PREFIX ?= $(HOME)/.local
 BIN_DIR ?= $(PREFIX)/bin
@@ -25,3 +25,14 @@ install-pi-provider: install
 
 test:
 	go test -race ./... && go vet ./...
+
+lint-sh:
+	@command -v shellcheck >/dev/null 2>&1 || { echo "error: shellcheck not found in PATH (install via 'sudo apt-get install shellcheck' or 'brew install shellcheck')" >&2; exit 1; }
+	@set -eu; \
+	files="$$(git ls-files '*.sh')"; \
+	if [ -z "$$files" ]; then echo "error: no tracked .sh files found" >&2; exit 1; fi; \
+	printf '%s\n' "$$files" | while IFS= read -r f; do \
+		[ -n "$$f" ] || continue; \
+		bash -n "$$f"; \
+		shellcheck "$$f"; \
+	done

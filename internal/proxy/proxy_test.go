@@ -304,3 +304,196 @@ func TestStrictProxyPathValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestSSEPostKeepAliveNon200Errors(t *testing.T) {
+	t.Parallel()
+	const jweToken = "eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2R0NNIn0..IV01.CT02.TAG03"
+
+	cases := []struct {
+		name            string
+		status          int
+		contentType     string
+		body            string
+		delay           time.Duration
+		wantHeadersSent bool
+		wantContains    []string
+		wantExactJSON   string
+	}{
+		{
+			name:            "slow_503_json_loading_model",
+			status:          http.StatusServiceUnavailable,
+			contentType:     "application/json",
+			body:            "{\n  \"error\": {\n    \"code\": 503,\n    \"message\": \"Loading model\",\n    \"type\": \"unavailable_error\"\n  }\n}",
+			delay:           45 * time.Millisecond,
+			wantHeadersSent: true,
+			wantExactJSON:   `{"error":{"code":503,"message":"Loading model","type":"unavailable_error"}}`,
+		},
+		{
+			name:            "slow_400_json",
+			status:          http.StatusBadRequest,
+			contentType:     "application/json",
+			body:            `{"error":{"message":"invalid prompt","type":"invalid_request_error"}}`,
+			delay:           45 * time.Millisecond,
+			wantHeadersSent: true,
+			wantExactJSON:   `{"error":{"message":"invalid prompt","type":"invalid_request_error"}}`,
+		},
+		{
+			name:            "slow_429_json",
+			status:          http.StatusTooManyRequests,
+			contentType:     "application/json",
+			body:            `{"error":{"message":"rate limit exceeded","type":"rate_limit_error"}}`,
+			delay:           45 * time.Millisecond,
+			wantHeadersSent: true,
+			wantExactJSON:   `{"error":{"message":"rate limit exceeded","type":"rate_limit_error"}}`,
+		},
+		{
+			name:            "slow_500_non_error_json",
+			status:          http.StatusInternalServerError,
+			contentType:     "application/json",
+			body:            `{"detail":"internal crash"}`,
+			delay:           45 * time.Millisecond,
+			wantHeadersSent: true,
+			wantContains:    []string{`"code":"upstream_http_error"`, `"status":500`, `internal crash`},
+		},
+		{
+			name:            "slow_504_multiline_plain_text_secret_echo",
+			status:          http.StatusGatewayTimeout,
+			contentType:     "text/plain",
+			body:            "504 Gateway Timeout\nupstream https://example.com" + testProxyPath + "/proxy/8080 failed\nplease retry",
+			delay:           45 * time.Millisecond,
+			wantHeadersSent: true,
+			wantContains:    []string{`"code":"upstream_http_error"`, `"status":504`, `[REDACTED]`, `504 Gateway Timeout\n`},
+		},
+		{
+			name:            "slow_503_empty_body_fallback",
+			status:          http.StatusServiceUnavailable,
+			contentType:     "text/plain",
+			body:            "   \n",
+			delay:           45 * time.Millisecond,
+			wantHeadersSent: true,
+			wantExactJSON:   `{"error":{"code":"upstream_http_error","status":503,"message":"Service Unavailable"}}`,
+		},
+		{
+			name:            "fast_503_pre_keepalive_passthrough",
+			status:          http.StatusServiceUnavailable,
+			contentType:     "application/json",
+			body:            `{"error":{"code":503,"message":"Loading model at ` + testProxyPath + `"}}`,
+			delay:           0,
+			wantHeadersSent: false,
+			wantContains:    []string{`Loading model at [REDACTED]`},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.delay > 0 {
+					time.Sleep(tc.delay)
+				}
+				w.Header().Set("Content-Type", tc.contentType)
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer srv.Close()
+
+			var logBuf bytes.Buffer
+			sec, err := secreturl.Parse(srv.URL + testProxyPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			h, err := proxy.New(proxy.Config{
+				Secret:                   sec,
+				KeepAliveCommentInterval: 15 * time.Millisecond,
+				Logger:                   slog.New(slog.NewTextHandler(&logBuf, nil)),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18080/v1/chat/completions", strings.NewReader(`{"stream":true,"messages":[]}`))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+
+			respBody := rec.Body.String()
+			logs := logBuf.String()
+
+			for _, secret := range []string{testProxyPath, jweToken} {
+				if strings.Contains(respBody, secret) {
+					t.Fatalf("response leaked secret %q: %s", secret, respBody)
+				}
+				if strings.Contains(logs, secret) {
+					t.Fatalf("logs leaked secret %q: %s", secret, logs)
+				}
+			}
+
+			for _, want := range []string{
+				"level=WARN",
+				"msg=upstream_error",
+				"stream=true",
+				fmt.Sprintf("headers_sent=%t", tc.wantHeadersSent),
+				fmt.Sprintf("upstream_status=%d", tc.status),
+				"session_expired=false",
+			} {
+				if !strings.Contains(logs, want) {
+					t.Fatalf("logs missing %q:\n%s", want, logs)
+				}
+			}
+			if strings.Contains(logs, "upstream_timings") {
+				t.Fatalf("unexpected upstream_timings log on error:\n%s", logs)
+			}
+
+			if !tc.wantHeadersSent {
+				if rec.Code != tc.status {
+					t.Fatalf("expected status %d, got %d: %s", tc.status, rec.Code, respBody)
+				}
+				if gotCT := rec.Header().Get("Content-Type"); gotCT != tc.contentType {
+					t.Fatalf("expected Content-Type %q, got %q", tc.contentType, gotCT)
+				}
+				for _, want := range tc.wantContains {
+					if !strings.Contains(respBody, want) {
+						t.Fatalf("response missing %q: %s", want, respBody)
+					}
+				}
+				return
+			}
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("expected HTTP 200 SSE stream, got %d: %s", rec.Code, respBody)
+			}
+			if gotCT := rec.Header().Get("Content-Type"); gotCT != "text/event-stream" {
+				t.Fatalf("expected text/event-stream, got %q", gotCT)
+			}
+			if !strings.Contains(respBody, ": keep-alive\n\n") {
+				t.Fatalf("expected keep-alive comment in body: %q", respBody)
+			}
+			if strings.Contains(respBody, "chat.completion.chunk") || strings.Contains(respBody, "[DONE]") {
+				t.Fatalf("unexpected completion chunk or [DONE] in error stream: %q", respBody)
+			}
+
+			var dataLines []string
+			for _, line := range strings.Split(respBody, "\n") {
+				if strings.HasPrefix(line, "data: ") {
+					dataLines = append(dataLines, strings.TrimPrefix(line, "data: "))
+				}
+			}
+			if len(dataLines) != 1 {
+				t.Fatalf("expected exactly 1 data frame, got %d (%q)", len(dataLines), respBody)
+			}
+			payload := dataLines[0]
+			var parsed map[string]any
+			if err := json.Unmarshal([]byte(payload), &parsed); err != nil || parsed["error"] == nil {
+				t.Fatalf("data frame is not valid error JSON: err=%v payload=%q", err, payload)
+			}
+			if tc.wantExactJSON != "" && payload != tc.wantExactJSON {
+				t.Fatalf("payload=%s, want %s", payload, tc.wantExactJSON)
+			}
+			for _, want := range tc.wantContains {
+				if !strings.Contains(payload, want) {
+					t.Fatalf("payload missing %q: %s", want, payload)
+				}
+			}
+		})
+	}
+}
