@@ -109,7 +109,7 @@ Detail log: [2026-12-24-discovery.md](2026-12-24-discovery.md). No JWE URLs, tok
   - Local `kgrun probe` returned `{"ok":true,"kernels":{"ok":true,"status":200},"health":{"ok":true,"status":200}}`.
   - `kgrun serve --listen 127.0.0.1:18080` streaming `POST /v1/chat/completions` (`stream: true`, `include_usage: true`, `tools: [get_weather]`) on `Mellum2.1-12B-A2.5B-Thinking` delivered `97.68 tok/s` decode (`138` tok in `1.40s`), `433.86 tok/s` prompt eval (`167` tok in `0.38s`), valid `reasoning_content`, `tool_calls` with `"index": 0` and `{"city": "Kolkata"}`, `finish_reason: "tool_calls"`, `usage`, and `data: [DONE]`.
 - **Bootstrap `SIGHUP` Bug & Fix (`MEASURED`):**
-  - Plain `&` in `internal/supervisor/supervisor.sh` caused IPython `!curl ... | bash` exit to kill `llama-server` (`health: 500`).
+  - Plain `&` in `kaggle/bootstrap.sh` (since replaced by `internal/supervisor/supervisor.sh`) caused IPython `!curl ... | bash` exit to kill `llama-server` (`health: 500`).
   - Wrapping with `nohup env CUDA_VISIBLE_DEVICES=0 ... </dev/null` kept `PID 215` alive and healthy in `5s`.
 - **Revised `0d` Idle Cutoff (`MEASURED`):**
   - Earlier `23-min` soak was a false positive. Kaggle's true idle cutoff is `~40 min` (`MEASURED`): `5-min` `GET /api/kernels` pings returned `HTTP 200` through `15:37:39 IST` and flipped to `HTTP 404` at `15:42:40 IST` (`~42 min` after the `15:00:45` cell) when Kaggle prompted `"continue editing?"`.
@@ -165,8 +165,8 @@ Detail log: [2026-12-24-discovery.md](2026-12-24-discovery.md). No JWE URLs, tok
 ### 7.4 Tooling Landed (`PRs #10`–`#14`, `main @ 944e559`) & Kaggle Operational Gotchas (`MEASURED` / `DOCUMENTED`)
 - **Tooling summary (`DOCUMENTED`, `888/900` Go LOC):**
   - PR `#10` (`3672ce8`): RAM-only `$XDG_RUNTIME_DIR/kgrun.url` + `save-url`; fast `/kaggle/input` GGUF byte-size + 4-byte magic verify (`<0.05s`; `KGRUN_STRICT_LOCAL_SHA=1` for full SHA-256).
-  - PR `#11` (`1d3c14a`): pinned `b13710` + `--flash-attn on --metrics --spec-type ngram-mod`, `telemetry_boot.json` + bounded `dmon` FIFO rotator (`KGRUN_TELEMETRY=1`), initial `internal/qualify/runner.go` profiling flow, Session 1 `G0 PASS` CSV row.
-  - PRs `#12` (`8880edc`), `#13` (`e0d83d4`), `#14` (`944e559`): reusable profiling (`internal/qualify/runner.go`) with read-only `/kaggle/input` staging, `b13710` `/metrics` names, `dmon_active` vs `dmon_overall`, isolated `nsys` prefill/decode, unified `hardware_profile` in `internal/supervisor/supervisor.sh` + `internal/qualify/runner.go`, and `-lv 4` `log_hints`.
+  - PR `#11` (`1d3c14a`): pinned `b13710` + `--flash-attn on --metrics --spec-type ngram-mod`, `telemetry_boot.json` + bounded `dmon` FIFO rotator (`KGRUN_TELEMETRY=1`), initial `kaggle/profile.sh` (since replaced by `internal/qualify/runner.go` profiling flow), Session 1 `G0 PASS` CSV row.
+  - PRs `#12` (`8880edc`), `#13` (`e0d83d4`), `#14` (`944e559`): reusable pure-Bash+awk `kaggle/profile.sh` (since replaced by `internal/qualify/runner.go` profiling) with read-only `/kaggle/input` staging, `b13710` `/metrics` names, `dmon_active` vs `dmon_overall`, isolated `nsys` prefill/decode, unified `hardware_profile` in `bootstrap.sh` + `profile.sh` (since replaced by `internal/supervisor/supervisor.sh` + `internal/qualify/runner.go`), and `-lv 4` `log_hints`.
 - **5 Operational Gotchas (do NOT re-hit):**
   1. `/kaggle/input` mounts `0444`/read-only — binaries must be staged into `/tmp/kgrun/bin` with `chmod +x`.
   2. `b13710` renamed Prometheus speculative counters to `llamacpp:spec_decode_num_draft_tokens_total` / `llamacpp:spec_decode_num_accepted_tokens_total`.

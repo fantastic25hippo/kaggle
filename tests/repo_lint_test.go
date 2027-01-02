@@ -57,17 +57,18 @@ func firstSecretOrPIIViolation(data []byte) (string, string) {
 }
 
 func isTrackedTextLintTarget(rel string) bool {
-	base := filepath.Base(rel)
-	if strings.HasPrefix(rel, ".git/") || strings.HasSuffix(base, "_test.go") ||
+	slash := filepath.ToSlash(rel)
+	base := filepath.Base(slash)
+	if strings.HasPrefix(slash, ".git/") || strings.HasSuffix(base, "_test.go") ||
 		strings.HasPrefix(base, "test_") && strings.HasSuffix(base, ".cpp") ||
 		strings.HasSuffix(base, "_test.cpp") {
 		return false
 	}
-	if base == "Makefile" {
+	if strings.HasPrefix(slash, ".githooks/") || base == "Makefile" {
 		return true
 	}
 	switch filepath.Ext(base) {
-	case ".md", ".csv", ".json", ".sh", ".go", ".cpp", ".hpp", ".c", ".h", ".cu", ".patch":
+	case ".md", ".csv", ".json", ".sh", ".go", ".cpp", ".hpp", ".c", ".h", ".cu", ".patch", ".yml", ".yaml", ".toml":
 		return true
 	default:
 		return false
@@ -152,6 +153,19 @@ func TestTrackedFilesNoSecretsOrPII(t *testing.T) {
 	}
 	if m, _ := firstSecretOrPIIViolation([]byte("placeholder user@example.com and ~/.t3/scratch")); m != "" {
 		t.Fatalf("unexpected secret/PII match on clean placeholder text: %q", m)
+	}
+
+	// Workflow/hook/YAML surfaces added by S1 must be scanned: a synthetic
+	// token in a .yml-shaped line is caught, and the predicates must cover
+	// .yml/.yaml/.toml plus extensionless .githooks entries.
+	ymlToken := "env:\n  TOKEN: ghp_1234567890abcdefghij1234\n"
+	if m, _ := firstSecretOrPIIViolation([]byte(ymlToken)); m == "" {
+		t.Fatalf("expected secret scanner to reject synthetic .yml token %q", ymlToken)
+	}
+	for _, target := range []string{".github/workflows/ci.yml", "ci.yaml", "config.toml", ".githooks/pre-commit"} {
+		if !isTrackedTextLintTarget(target) {
+			t.Fatalf("expected %s to be a secret-scan target", target)
+		}
 	}
 }
 
@@ -248,21 +262,29 @@ func TestModelAgnosticCode(t *testing.T) {
 	}
 }
 
-// repoDeadScriptRefs lists deleted Python/shell scripts that must not be
-// referenced in any tracked Markdown documentation.
-var repoDeadScriptRefs = []string{
+// deadScriptRefs is the single canonical list of deleted Python/shell
+// scripts that must not be referenced live in tracked docs/code. Subsumed
+// variants are dropped: "verify_e2e." covers verify_e2e.py and
+// verify_e2e.evaluate_receipt_ok; "check_no_legacy_paging_hooks.sh" covers
+// the test_-prefixed variant. Dated historical lines annotated with
+// "(since replaced by ...)" are exempt (see deadRefExemptLine).
+var deadScriptRefs = []string{
 	"kaggle/bootstrap.sh",
 	"kaggle/profile.sh",
 	"/tmp/kgrun/prewarm.py",
 	"verify_e2e.",
-	"test_check_no_legacy_paging_hooks.sh",
-	"verify_e2e.py",
 	"lint_receipts.py",
 	"analyze_forensics.py",
 	"doc_lint.sh",
 	"check_no_legacy_paging_hooks.sh",
 	"install-pi-provider.sh",
 	"install-t3-rule.sh",
+}
+
+// deadRefExemptLine reports whether a dated historical line legitimately
+// restores a deleted script name with a "(since replaced by ...)" note.
+func deadRefExemptLine(line string) bool {
+	return strings.Contains(line, "(since replaced by")
 }
 
 func trackedMarkdownFiles(t *testing.T, root string) []string {
@@ -293,10 +315,14 @@ func checkDocsNoDeadScriptRefs(root string, relPaths []string) []string {
 			errs = append(errs, fmt.Sprintf("read %s: %v", rel, err))
 			continue
 		}
-		text := string(data)
-		for _, ref := range repoDeadScriptRefs {
-			if strings.Contains(text, ref) {
-				errs = append(errs, fmt.Sprintf("%s references deleted script %q", rel, ref))
+		for _, line := range strings.Split(string(data), "\n") {
+			if deadRefExemptLine(line) {
+				continue
+			}
+			for _, ref := range deadScriptRefs {
+				if strings.Contains(line, ref) {
+					errs = append(errs, fmt.Sprintf("%s references deleted script %q", rel, ref))
+				}
 			}
 		}
 	}
@@ -386,7 +412,7 @@ func TestAllDocsNoDeadScriptRefs(t *testing.T) {
 
 	// Negative fixtures: every deleted script token must be flagged.
 	dir := t.TempDir()
-	for i, ref := range repoDeadScriptRefs {
+	for i, ref := range deadScriptRefs {
 		name := fmt.Sprintf("dead_%d.md", i)
 		docLintWrite(t, dir, name, fmt.Sprintf("See %s for details.\n", ref))
 		errs := checkDocsNoDeadScriptRefs(dir, []string{name})
@@ -399,6 +425,18 @@ func TestAllDocsNoDeadScriptRefs(t *testing.T) {
 	docLintWrite(t, dir, "live.md", "Live: internal/supervisor/supervisor.sh, internal/qualify/runner.go, kgrun-vm prewarm, kgrun qualify, tests/engine_hygiene_test.go, make install-pi-provider.\n")
 	if errs := checkDocsNoDeadScriptRefs(dir, []string{"live.md"}); len(errs) != 0 {
 		t.Fatalf("live references falsely flagged: %v", errs)
+	}
+
+	// Positive control: dated historical lines restored with an explicit
+	// "(since replaced by ...)" annotation are exempt; the same reference
+	// without the annotation must still fail.
+	docLintWrite(t, dir, "hist.md", "Launching in `kaggle/bootstrap.sh` (since replaced by `internal/supervisor/supervisor.sh`) killed the server.\n")
+	if errs := checkDocsNoDeadScriptRefs(dir, []string{"hist.md"}); len(errs) != 0 {
+		t.Fatalf("annotated historical reference falsely flagged: %v", errs)
+	}
+	docLintWrite(t, dir, "hist.md", "Launching in `kaggle/bootstrap.sh` killed the server.\n")
+	if errs := checkDocsNoDeadScriptRefs(dir, []string{"hist.md"}); len(errs) == 0 {
+		t.Fatal("unannotated dead reference accepted")
 	}
 }
 

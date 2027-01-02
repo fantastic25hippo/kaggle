@@ -17,7 +17,7 @@
 | Cache policy | `hot_eviction_on_miss_count=0`, `spilled_expert_cpu_fallback_count=0` (**GAP**: Run 3/4 binary constants; real counters wired post-Run-4, live re-measure **GAP** at quota cap), `exposed_h2d_ms=0.0` (**GAP**: constant `0.000` from Run 3/4 binary; real `exposed_h2d_ns` wiring landed post-Run-4 in `t4x2_tp_moe_cache.patch`) | Run 3 / Run 4 receipts |
 | Parity | `64/64` exact greedy x3 prompts on Full & Cap20 (prefix-64; `p2_math` EOS at 81 tok), `first_diff=-1`, `max_abs_lp_diff_prefix64` Full `0.056623 / 0.103533 / 0.027370` | Run 4 receipt |
 | AllReduce reduction | `-57.2%` `f32` ARs (`50,928 -> 21,808`); fused local `routed+shared` pre-AR = `42.6 ARs/tok` (`DERIVED`) | Run 3 / Run 4 receipts |
-| Legacy hook deletion | legacy `-lm mmap` spillover / `T4X2_DONTNEED` / `T4X2_POST_WARMUP_DONTNEED` / `T4X2_PINNED_STAGE` / `DIRECT_IO` removed; `tests/engine_hygiene_test.go` PASS | Run 4 receipt |
+| Legacy hook deletion | legacy `-lm mmap` spillover / `T4X2_DONTNEED` / `T4X2_POST_WARMUP_DONTNEED` / `T4X2_PINNED_STAGE` / `DIRECT_IO` removed; `test_check_no_legacy_paging_hooks.sh` PASS (since replaced by `tests/engine_hygiene_test.go`) | Run 4 receipt |
 
 ## `nsys <= 5%` Residual Waterfalls (`MEASURED`)
 

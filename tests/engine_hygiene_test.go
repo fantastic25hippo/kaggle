@@ -15,7 +15,6 @@ import (
 
 var (
 	legacyPagingHookRe = regexp.MustCompile(`T4X2_DONTNEED|T4X2_POST_WARMUP_DONTNEED|T4X2_PINNED_STAGE|LLAMA_MOE_CACHE_DIRECT_IO|DIRECT_IO|-lm\s+mmap|"mmap"|'mmap'|posix_fadvise|POSIX_FADV_DONTNEED|-lm\s+none`)
-	bareForceinlineRe  = regexp.MustCompile(`\b__forceinline\b`)
 	curlCmdRe          = regexp.MustCompile(`\bcurl\b`)
 	curlHealthTargetRe = regexp.MustCompile(`(/health\b|\$\{?HEALTH_PATH\}?)`)
 	curlFailFlagRe     = regexp.MustCompile(`(?:^|\s)(?:-[A-Za-z]*f|--fail(?:-with-body)?\b)`)
@@ -146,12 +145,13 @@ func checkNoCudaLaunchHostFunc(targets []string) (matches []string, checked int)
 	return matches, checked
 }
 
-// checkNoBareForceinline rejects bare __forceinline typos (valid CUDA is __forceinline__).
+// checkNoBareForceinline rejects bare/single-underscore CUDA qualifier
+// typos via the shared cudaQualifierTypoRe (valid CUDA is __forceinline__).
 func checkNoBareForceinline(targets []string) (matches []string, checked int) {
 	scanFile := func(path string) {
 		checked++
 		if err := scanLinesFailClosed(path, func(lineNo int, text string) {
-			if bareForceinlineRe.MatchString(text) {
+			if cudaQualifierTypoRe.MatchString(text) {
 				matches = append(matches, fmt.Sprintf("%s:%d:%s", path, lineNo, text))
 			}
 		}); err != nil {
@@ -243,15 +243,19 @@ func TestNoLegacyPagingHooks(t *testing.T) {
 		t.Fatalf("expected non-comment cudaLaunchHostFunc to fail, got matches=%v", matches)
 	}
 
-	// Real engine targets (the script's defaults) must be clean.
+	// Real targets: walk src/ recursively (not one hardcoded file) plus
+	// the hooks patch. Other patches legitimately contain these tokens in
+	// added v1 lines (posix_fadvise cold-pool in tp_moe_cache,
+	// cudaLaunchHostFunc in traps), so they are covered by the qualifier
+	// walk below, not the legacy/hostfunc scans.
 	defaults := []string{
-		filepath.Join(eng, "src", "t4x2_engine_main.cpp"),
+		filepath.Join(eng, "src"),
 		filepath.Join(eng, "patches", "ggml_t4x2_hooks.patch"),
 	}
-	if matches, checked := checkNoLegacyPagingHooks(defaults); len(matches) > 0 || checked != 2 {
+	if matches, checked := checkNoLegacyPagingHooks(defaults); len(matches) > 0 || checked < 2 {
 		t.Fatalf("real targets: expected PASS, got matches=%v checked=%d", matches, checked)
 	}
-	if matches, checked := checkNoCudaLaunchHostFunc(defaults); len(matches) > 0 || checked != 2 {
+	if matches, checked := checkNoCudaLaunchHostFunc(defaults); len(matches) > 0 || checked < 2 {
 		t.Fatalf("real targets cudaLaunchHostFunc: expected PASS, got matches=%v checked=%d", matches, checked)
 	}
 }
@@ -271,6 +275,10 @@ func TestEngineCudaTypoAndHealthProbeHygiene(t *testing.T) {
 	if matches, _ := checkNoBareForceinline([]string{dirtyCUDA}); len(matches) == 0 || !strings.Contains(strings.Join(matches, "\n"), "dirty.cu:1:") {
 		t.Fatalf("bare __forceinline did not fail: %v", matches)
 	}
+	dirtyCUDA1 := docLintWrite(t, dir, "dirty1.cu", "static __device_ __forceinline_ int f(int x) { return x; }\n")
+	if matches, _ := checkNoBareForceinline([]string{dirtyCUDA1}); len(matches) == 0 || !strings.Contains(strings.Join(matches, "\n"), "dirty1.cu:1:") {
+		t.Fatalf("single-underscore __forceinline_/__device_ did not fail: %v", matches)
+	}
 	if matches, _ := checkNoBareForceinline([]string{filepath.Join(dir, "missing-dir")}); len(matches) == 0 {
 		t.Fatal("missing target did not fail closed for __forceinline scan")
 	}
@@ -279,7 +287,7 @@ func TestEngineCudaTypoAndHealthProbeHygiene(t *testing.T) {
 		filepath.Join(eng, "src"),
 		filepath.Join(eng, "patches"),
 	}
-	if matches, checked := checkNoBareForceinline(cudaTargets); len(matches) > 0 || checked == 0 {
+	if matches, checked := checkNoBareForceinline(cudaTargets); len(matches) > 0 || checked < 2 {
 		t.Fatalf("real CUDA targets __forceinline: expected PASS, got matches=%v checked=%d", matches, checked)
 	}
 

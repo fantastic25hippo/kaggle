@@ -57,6 +57,29 @@ func splitYAMLKeyValue(trimmed string) (key, val string, ok bool) {
 	return key, val, key != ""
 }
 
+// parseInlinePerms parses "{contents: read}" flow maps or scalars.
+func parseInlinePerms(val string) (entries map[string]string, count int, scalar string) {
+	val = strings.TrimSpace(stripYAMLComment(val))
+	if strings.HasPrefix(val, "{") && strings.HasSuffix(val, "}") {
+		entries = map[string]string{}
+		inner := strings.TrimSpace(val[1 : len(val)-1])
+		if inner == "" {
+			return entries, 0, ""
+		}
+		for _, part := range strings.Split(inner, ",") {
+			k, v, ok := splitYAMLKeyValue(strings.TrimSpace(part))
+			if !ok {
+				scalar = val
+				return entries, count, scalar
+			}
+			entries[strings.TrimSpace(k)] = strings.Trim(strings.TrimSpace(stripYAMLComment(v)), `"'`)
+			count++
+		}
+		return entries, count, ""
+	}
+	return nil, 1, strings.Trim(val, `"'`)
+}
+
 func validateWorkflowHardening(name, src string) []string {
 	lines := strings.Split(strings.ReplaceAll(src, "\r\n", "\n"), "\n")
 
@@ -74,6 +97,15 @@ func validateWorkflowHardening(name, src string) []string {
 		jobTimeoutInvalid = map[string]bool{}
 		blockScalarIndent = -1
 		violations        []string
+		permEntries       = map[string]string{}
+		permCount         int
+		permScalar        string
+		cancelVal         string
+		hasCancel         bool
+		jobPermEntries    = map[string]map[string]string{}
+		jobPermCount      = map[string]int{}
+		jobPermScalar     = map[string]string{}
+		jobPermBlockInd   = -1
 	)
 
 	for _, raw := range lines {
@@ -110,6 +142,8 @@ func validateWorkflowHardening(name, src string) []string {
 				hasPermissionsKey = true
 				if cleanVal != "" {
 					hasPermissionsVal = true
+					e, c, s := parseInlinePerms(cleanVal)
+					permEntries, permCount, permScalar = e, c, s
 				} else {
 					section = "permissions"
 				}
@@ -117,6 +151,14 @@ func validateWorkflowHardening(name, src string) []string {
 				hasConcurrencyKey = true
 				if cleanVal != "" {
 					hasConcurrencyVal = true
+					if strings.HasPrefix(cleanVal, "{") {
+						// Flow map: extract cancel-in-progress if present.
+						if e, _, _ := parseInlinePerms(cleanVal); e != nil {
+							if v, present := e["cancel-in-progress"]; present {
+								cancelVal, hasCancel = v, true
+							}
+						}
+					}
 				} else {
 					section = "concurrency"
 				}
@@ -131,10 +173,15 @@ func validateWorkflowHardening(name, src string) []string {
 		case "permissions":
 			if ok && stripYAMLComment(val) != "" {
 				hasPermissionsVal = true
+				permEntries[key] = strings.Trim(stripYAMLComment(val), `"'`)
+				permCount++
 			}
 		case "concurrency":
 			if ok && key == "group" && stripYAMLComment(val) != "" {
 				hasConcurrencyVal = true
+			}
+			if ok && key == "cancel-in-progress" {
+				cancelVal, hasCancel = strings.TrimSpace(stripYAMLComment(val)), true
 			}
 		case "jobs":
 			if jobIndent == -1 {
@@ -143,6 +190,7 @@ func validateWorkflowHardening(name, src string) []string {
 			if indent == jobIndent {
 				currentJob = ""
 				jobPropIndent = -1
+				jobPermBlockInd = -1
 				if ok {
 					currentJob = key
 					jobOrder = append(jobOrder, currentJob)
@@ -155,6 +203,35 @@ func validateWorkflowHardening(name, src string) []string {
 			}
 			if jobPropIndent == -1 {
 				jobPropIndent = indent
+			}
+			if jobPermBlockInd >= 0 && indent > jobPermBlockInd && ok {
+				if jobPermEntries[currentJob] == nil {
+					jobPermEntries[currentJob] = map[string]string{}
+				}
+				jobPermEntries[currentJob][key] = strings.Trim(stripYAMLComment(val), `"'`)
+				jobPermCount[currentJob]++
+			}
+			if jobPermBlockInd >= 0 && indent <= jobPermBlockInd {
+				jobPermBlockInd = -1
+			}
+			if indent == jobPropIndent && ok && key == "permissions" {
+				cleanVal := stripYAMLComment(val)
+				if cleanVal != "" {
+					e, c, s := parseInlinePerms(cleanVal)
+					if e != nil {
+						jobPermEntries[currentJob] = e
+					}
+					jobPermCount[currentJob] = c
+					jobPermScalar[currentJob] = s
+				} else {
+					jobPermBlockInd = indent
+					if jobPermEntries[currentJob] == nil {
+						jobPermEntries[currentJob] = map[string]string{}
+					}
+					if _, seen := jobPermCount[currentJob]; !seen {
+						jobPermCount[currentJob] = 0
+					}
+				}
 			}
 			if indent == jobPropIndent && ok && key == "timeout-minutes" {
 				rawTimeout := strings.Trim(stripYAMLComment(val), `"'`)
@@ -171,9 +248,24 @@ func validateWorkflowHardening(name, src string) []string {
 
 	if !hasPermissionsKey || !hasPermissionsVal {
 		violations = append(violations, fmt.Sprintf("%s: missing top-level permissions", name))
+	} else if permScalar != "" || permCount != 1 || permEntries["contents"] != "read" {
+		violations = append(violations, fmt.Sprintf("%s: top-level permissions must be exactly contents: read (scalar=%q entries=%v count=%d)", name, permScalar, permEntries, permCount))
 	}
 	if !hasConcurrencyKey || !hasConcurrencyVal {
 		violations = append(violations, fmt.Sprintf("%s: missing top-level concurrency", name))
+	}
+	if !hasCancel || cancelVal != "${{ github.ref != 'refs/heads/main' }}" {
+		violations = append(violations, fmt.Sprintf("%s: concurrency cancel-in-progress must be exactly ${{ github.ref != 'refs/heads/main' }} (got %q)", name, cancelVal))
+	}
+	for _, job := range jobOrder {
+		entries, hasEntries := jobPermEntries[job]
+		_, hasCount := jobPermCount[job]
+		if !hasEntries && !hasCount && jobPermScalar[job] == "" {
+			continue
+		}
+		if jobPermScalar[job] != "" || jobPermCount[job] != 1 || entries["contents"] != "read" {
+			violations = append(violations, fmt.Sprintf("%s: job %q permissions must be exactly contents: read (scalar=%q entries=%v count=%d)", name, job, jobPermScalar[job], entries, jobPermCount[job]))
+		}
 	}
 	if len(jobOrder) == 0 {
 		violations = append(violations, fmt.Sprintf("%s: no jobs defined", name))
@@ -232,13 +324,11 @@ func TestWorkflowHardeningRejectsMissingControls(t *testing.T) {
 	}{
 		{
 			name: "valid workflow passes",
-			yaml: `name: CI
-on: [push]
-permissions:
+			yaml: `permissions:
   contents: read
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -263,9 +353,7 @@ jobs:
 		},
 		{
 			name: "missing concurrency",
-			yaml: `name: CI
-on: [push]
-permissions:
+			yaml: `permissions:
   contents: read
 jobs:
   build:
@@ -276,9 +364,7 @@ jobs:
 		},
 		{
 			name: "missing timeout-minutes on job",
-			yaml: `name: CI
-on: [push]
-permissions:
+			yaml: `permissions:
   contents: read
 concurrency:
   group: ci-${{ github.ref }}
@@ -294,9 +380,7 @@ jobs:
 		},
 		{
 			name: "non-positive timeout-minutes",
-			yaml: `name: CI
-on: [push]
-permissions: { contents: read }
+			yaml: `permissions: { contents: read }
 concurrency:
   group: ci-${{ github.ref }}
 jobs:
@@ -308,9 +392,7 @@ jobs:
 		},
 		{
 			name: "second job missing timeout-minutes",
-			yaml: `name: CI
-on: [push]
-permissions:
+			yaml: `permissions:
   contents: read
 concurrency:
   group: ci-${{ github.ref }}
@@ -322,6 +404,78 @@ jobs:
     runs-on: ubuntu-latest
 `,
 			wantContain: `job "test" missing positive timeout-minutes`,
+		},
+		{
+			name: "permissions write-all scalar rejected",
+			yaml: `permissions: write-all
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+`,
+			wantContain: "top-level permissions must be exactly contents: read",
+		},
+		{
+			name: "permissions contents write rejected",
+			yaml: `permissions:
+  contents: write
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+`,
+			wantContain: "top-level permissions must be exactly contents: read",
+		},
+		{
+			name: "permissions extra key rejected",
+			yaml: `permissions:
+  contents: read
+  id-token: write
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+`,
+			wantContain: "top-level permissions must be exactly contents: read",
+		},
+		{
+			name: "job permissions widening rejected",
+			yaml: `permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      id-token: write
+`,
+			wantContain: `job "build" permissions must be exactly contents: read`,
+		},
+		{
+			name: "cancel-in-progress true rejected",
+			yaml: `permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+`,
+			wantContain: "concurrency cancel-in-progress must be exactly",
 		},
 	}
 

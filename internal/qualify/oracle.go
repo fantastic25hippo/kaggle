@@ -89,7 +89,7 @@ func FindOracle(model, oraclePath, oracleDir string, extraDirs []string) (Oracle
 			if q == lf || (nq != "" && nq == nf) {
 				exact = true
 			}
-			if (q != "" && strings.Contains(lf, q)) || (nq != "" && nf != "" && (strings.Contains(nf, nq) || strings.Contains(nq, nf))) {
+			if (q != "" && strings.Contains(lf, q)) || (nq != "" && nf != "" && strings.Contains(nf, nq)) {
 				partial = true
 			}
 		}

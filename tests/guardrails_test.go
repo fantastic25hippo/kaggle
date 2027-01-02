@@ -148,7 +148,7 @@ func TestSentinelZeroLeak(t *testing.T) {
 	}()
 }
 
-var tosBannedPatterns = []*regexp.Regexp{
+var tosBannedPatterns = append([]*regexp.Regexp{
 	regexp.MustCompile(`(?i)\bngrok\b`),
 	regexp.MustCompile(`(?i)\bcloudflared\b`),
 	regexp.MustCompile(`(?i)\bcolrun\b`),
@@ -164,16 +164,7 @@ var tosBannedPatterns = []*regexp.Regexp{
 	// param, a separate `"--split-mode"` flag_map entry, or the
 	// boot-log detection string "split-mode tensor" are not matches.
 	regexp.MustCompile(`--split-mode[=\s]+tensor\b`),
-	// Secret-shaped literals (non-test targets only).
-	regexp.MustCompile(`-----BEGIN[^-]*PRIVATE KEY-----`),
-	regexp.MustCompile(`\bghp_[A-Za-z0-9]{20,}\b`),
-	regexp.MustCompile(`\bgithub_pat_[A-Za-z0-9_]{20,}\b`),
-	regexp.MustCompile(`\bAKIA[0-9A-Z]{16}\b`),
-	regexp.MustCompile(`\b(KAGGLE_API_KEY|API_KEY|ACCESS_TOKEN|CLIENT_SECRET)\s*[:=]\s*["'][^"'\n]{8,}["']`),
-	regexp.MustCompile(`(?i)"(kaggle_api_key|api[_-]?key|access[_-]?token|client[_-]?secret)"\s*[:=]\s*["'][^"'\n]{8,}["']`),
-	regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+`),
-	regexp.MustCompile(`jupyter-proxy\.kaggle\.net/k/[^"'\s]+`),
-}
+}, secretOrPIIPatterns...)
 
 func firstToSViolation(data []byte) (string, string) {
 	for _, re := range tosBannedPatterns {
@@ -186,13 +177,14 @@ func firstToSViolation(data []byte) (string, string) {
 
 func isStaticToSTarget(path string) bool {
 	base := filepath.Base(path)
-	if base == "Makefile" {
+	slashPath := filepath.ToSlash(path)
+	if base == "Makefile" || strings.Contains(slashPath, "/.githooks/") || strings.HasPrefix(slashPath, ".githooks/") {
 		return true
 	}
 	switch filepath.Ext(base) {
 	case ".go":
 		return !strings.HasSuffix(base, "_test.go")
-	case ".sh", ".patch":
+	case ".sh", ".patch", ".yml", ".yaml", ".toml":
 		return true
 	case ".cpp", ".hpp", ".c", ".h", ".cu":
 		return !strings.HasPrefix(base, "test_") && !strings.HasSuffix(base, "_test.cpp")
@@ -274,5 +266,18 @@ func TestStaticToSLintBlocksLocaltunnel(t *testing.T) {
 	match, _ := firstToSViolation([]byte("npx localtunnel --port 8080\n"))
 	if match == "" {
 		t.Fatal("expected localtunnel to trigger ToS lint")
+	}
+	// Synthetic .yml token must be caught via the shared secret list.
+	ymlToken := "env:\n  TOKEN: ghp_1234567890abcdefghij1234\n"
+	if m, _ := firstToSViolation([]byte(ymlToken)); m == "" {
+		t.Fatalf("expected ToS/secret lint to reject synthetic .yml token %q", ymlToken)
+	}
+	for _, target := range []string{
+		filepath.Join(".github", "workflows", "ci.yml"),
+		"ci.yaml", "config.toml", filepath.Join(".githooks", "pre-commit"),
+	} {
+		if !isStaticToSTarget(target) {
+			t.Fatalf("expected %s to be a ToS lint target", target)
+		}
 	}
 }
