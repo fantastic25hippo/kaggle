@@ -1,10 +1,8 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"flag"
-	"fmt"
 	"io"
 	"os"
 	"os/signal"
@@ -24,14 +22,15 @@ const tightPollInterval = 10 * time.Millisecond
 
 func isKgrunName(name string) bool { return name == "kgrun" || strings.HasPrefix(name, "kgrun-") }
 
-func isKgrunPID(pid int) bool {
-	if pid <= 0 {
+func isKgrunPSOutput(out []byte, err error) bool {
+	if err != nil {
 		return false
 	}
-	cl, _ := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
-	cm, _ := os.ReadFile(fmt.Sprintf("/proc/%d/comm", pid))
-	return (len(cl) > 0 && isKgrunName(filepath.Base(string(bytes.SplitN(cl, []byte{0}, 2)[0])))) ||
-		isKgrunName(strings.TrimSpace(string(cm)))
+	comm := strings.TrimSpace(string(out))
+	if comm == "" {
+		return false
+	}
+	return isKgrunName(filepath.Base(comm))
 }
 
 func stopLocalProxy(pidPath string) (bool, error) {
