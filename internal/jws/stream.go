@@ -41,9 +41,12 @@ var errDetachedNoVerifiedKill = errors.New("refusing PGID kill: pid_starttime un
 
 // detachedChunkHoldbackBytes bounds how much of a single over-long log line
 // the streaming scrubber holds back un-emitted. Complete lines are always
-// scrubbed and emitted whole; only a line longer than this is force-emitted
-// (through its last whitespace at or before the cut, so a secret token is
-// never split), keeping memory bounded for huge single-line outputs.
+// scrubbed and emitted whole; only a line longer than this is force-emitted,
+// and only through its last whitespace at or before the cut. If no
+// whitespace precedes the cut (one whitespace-free mega-token), buffering
+// continues until the next whitespace/newline/EOF instead of hard-cutting
+// mid-token, so a secret in such a token can never straddle an emit
+// boundary and leak at Flush.
 const detachedChunkHoldbackBytes = 32 << 10
 
 // chunkLineScrubber buffers streamed log bytes by newline and scrubs only
@@ -75,12 +78,11 @@ func (s *chunkLineScrubber) Write(chunk []byte) {
 	}
 	for len(s.pending) > detachedChunkHoldbackBytes {
 		cut := len(s.pending) - detachedChunkHoldbackBytes
-		if ws := strings.LastIndexAny(s.pending[:cut], " \t\r"); ws >= 0 {
-			cut = ws + 1
+		ws := strings.LastIndexAny(s.pending[:cut], " \t\r")
+		if ws < 0 {
+			break
 		}
-		if cut <= 0 {
-			cut = len(s.pending) - detachedChunkHoldbackBytes
-		}
+		cut = ws + 1
 		s.emit(s.scrub(s.pending[:cut]))
 		s.pending = s.pending[cut:]
 	}

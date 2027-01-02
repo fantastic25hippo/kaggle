@@ -74,6 +74,40 @@ func TestRunDetachedOnChunkSecretStraddlingChunkBoundary(t *testing.T) {
 	}
 }
 
+// Regression (R3, a2-delusional): a whitespace-free mega-line (>32KiB, no
+// newline until EOF) containing the secret past the holdback boundary must
+// not be hard-cut mid-token. The scrubber keeps buffering until EOF Flush,
+// so the whole token is scrubbed at once and nothing leaks.
+func TestRunDetachedOnChunkWhitespaceFreeMegaLineStraddle(t *testing.T) {
+	// Secret starts 10 bytes before the 32768 holdback boundary that the
+	// old hard-cut emitted at, so the old code split "/k/12345678/<JWE>"
+	// across two emitted blocks and leaked the JWE tail.
+	content := []byte(strings.Repeat("a", 32758) + testPath + strings.Repeat("b", 50000))
+	f := &fakeDetachedExec{}
+	f.handler = detChunkHandler(f, content, 0, 111)
+	c := detTestClient(t)
+
+	var streamed []string
+	res, err := c.RunDetached(context.Background(), "k", "echo hi", jws.DetachedOptions{
+		RemoteTimeout: time.Minute, JobID: "megastraddle", ChunkBytes: 8192,
+		PollInterval: time.Millisecond, Exec: f.exec,
+		OnChunk: func(chunk string) { streamed = append(streamed, chunk) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(streamed, "")
+	if strings.Contains(joined, testJWE) || strings.Contains(joined, "/k/12345678") {
+		t.Fatalf("secret in whitespace-free mega-line leaked to OnChunk near: %q", joined[max(0, strings.Index(joined, "/k/")-10):min(len(joined), strings.Index(joined, "/k/")+40)])
+	}
+	if !strings.Contains(joined, "[REDACTED]") {
+		t.Fatalf("expected redaction marker in streamed chunk")
+	}
+	if joined != res.Output {
+		t.Fatalf("streamed len=%d want res.Output len=%d", len(joined), len(res.Output))
+	}
+}
+
 func TestRunDetachedOnHeartbeatDuringSilence(t *testing.T) {
 	f := &fakeDetachedExec{}
 	polls := 0
