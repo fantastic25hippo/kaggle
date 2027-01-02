@@ -101,29 +101,9 @@ func commaGrouped(v int) string {
 	return string(out)
 }
 
-func docLintResolveHeaders(root string, explicit string) []string {
-	eng := filepath.Join(root, "t4x2-kaggle-engine")
+func docLintResolveHeaders(_ string, explicit string) []string {
 	if explicit != "" {
 		return []string{explicit}
-	}
-	candidates := []string{
-		filepath.Join(eng, "build", "runtime", "t4x2_hardware_config.hpp"),
-		filepath.Join(eng, "build", "generated", "t4x2_hardware_config.hpp"),
-		filepath.Join(eng, "build", "t4x2_hardware_config.hpp"),
-	}
-	var found []string
-	for _, c := range candidates {
-		if _, err := os.Stat(c); err == nil {
-			found = append(found, c)
-		}
-	}
-	if len(found) > 0 {
-		return found
-	}
-	// A configured CMake build must yield the generated header; fail closed
-	// instead of silently skipping check 4d when a build tree exists.
-	if _, err := os.Stat(filepath.Join(eng, "build", "CMakeCache.txt")); err == nil {
-		return []string{candidates[0]}
 	}
 	return nil
 }

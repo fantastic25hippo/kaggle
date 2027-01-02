@@ -1,16 +1,12 @@
 package qualify
 
 import (
-	"bytes"
-	"context"
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
-	"time"
 )
 
 // Go port of the verify_e2e.py laptop orchestrator: parse_args
@@ -26,7 +22,7 @@ type E2EOptions struct {
 	Model, Mode, PhaseProfile string
 	DryRun, AllowNoGPU        bool
 	Backend, BackendA         string
-	T4X2Engine, ModelPath     string
+	ModelPath                 string
 	OraclePath, OracleDir     string
 	ObsDir, Out               string
 	HardwareConfig            string
@@ -215,116 +211,147 @@ func LaunchHasSpill(l *Launch) bool {
 	return l.SpilledRoutedGiB > 1e-9
 }
 
-// EnginePlanLaunch mirrors engine_plan_launch (--plan-only probe).
+// guardMiBForCap computes the binding per-GPU VRAM guard from hardware config
+// (configs/hardware/t4x2.json): 0 -> full safety ceiling (13887 MiB),
+// 20000 -> Cap20 guard (9600 MiB), 19200..27200 -> min(full, ceil(cap/2)).
+func guardMiBForCap(hwCfg map[string]any, capMiB int) (int, error) {
+	fullGuard := int(FnumVal(hwCfg["safety_ceiling_mib"]))
+	if fullGuard <= 0 {
+		return 0, fmt.Errorf("hardware config missing valid safety_ceiling_mib")
+	}
+	cap20Guard := int(FnumVal(hwCfg["engine_cap20_guard_mib"]))
+	if cap20Guard <= 0 {
+		return 0, fmt.Errorf("hardware config missing valid engine_cap20_guard_mib")
+	}
+	if capMiB == 0 {
+		return fullGuard, nil
+	}
+	if capMiB < 19200 || capMiB > 27200 {
+		return 0, fmt.Errorf("invalid --cap-vram-mib: %d (must be 0 or in 19200..27200)", capMiB)
+	}
+	if capMiB == 20000 {
+		return cap20Guard, nil
+	}
+	half := (capMiB + 1) / 2
+	if half < fullGuard {
+		return half, nil
+	}
+	return fullGuard, nil
+}
+
+// EnginePlanLaunch computes the deterministic llama-server launch plan in Go
+// from configs/hardware/t4x2.json, E2EOptions, and Oracle metadata without
+// spawning an external C++17 binary.
 func EnginePlanLaunch(o E2EOptions, oracle Oracle, obsDir string, capMiB *int) (*Launch, error) {
-	if o.T4X2Engine == "" {
-		return nil, fmt.Errorf("t4x2-engine --plan-only returned no plan")
+	hwPath := o.HardwareConfig
+	if hwPath == "" && o.ConfigsDir != "" {
+		cand := filepath.Join(o.ConfigsDir, "hardware", "t4x2.json")
+		if _, statErr := os.Stat(cand); statErr == nil {
+			hwPath = cand
+		}
 	}
-	if _, err := os.Stat(o.T4X2Engine); err != nil {
-		return nil, fmt.Errorf("--t4x2-engine path does not exist: %s", o.T4X2Engine)
-	}
-	planObs := filepath.Join(obsDir, "plan_probe")
-	if err := os.MkdirAll(planObs, 0o755); err != nil {
+	hwCfg, err := LoadHardwareConfig(hwPath)
+	if err != nil {
 		return nil, err
 	}
-	arch := strVal(oracle.Data["architecture"])
-	if arch == "" {
-		arch = o.Model
+	ringMin := int(FnumVal(hwCfg["ring_min_mib"]))
+	pinHardCap := int(FnumVal(hwCfg["pinned_hard_cap_mib"]))
+	if ringMin > 0 && o.RingMiB < ringMin {
+		return nil, fmt.Errorf("--ring-mib %d below hardware ring_min_mib %d", o.RingMiB, ringMin)
 	}
-	timeout := o.TimeoutSec
-	if timeout <= 0 {
-		timeout = 900
-	}
-	cmd := []string{o.T4X2Engine, "--plan-only", "--model", arch,
-		"--obs-dir", planObs, "--ring-mib", strconv.Itoa(o.RingMiB),
-		"--t4x2-tp-cache", strconv.Itoa(o.T4X2TPCache),
-		"--p2p", o.P2P, "--profile", "step", "--parity-oracle", oracle.Path}
-	if o.ModelPath != "" {
-		cmd = append(cmd, "--model-path", o.ModelPath)
+	if pinHardCap > 0 && o.RingMiB > pinHardCap {
+		return nil, fmt.Errorf("--ring-mib %d exceeds pinned_hard_cap_mib %d", o.RingMiB, pinHardCap)
 	}
 	effCap := o.CapVRAMMiB
 	if capMiB != nil {
 		effCap = *capMiB
 	}
-	if effCap != 0 {
-		cmd = append(cmd, "--cap-vram-mib", strconv.Itoa(effCap))
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeout*float64(time.Second)))
-	defer cancel()
-	c := exec.CommandContext(ctx, cmd[0], cmd[1:]...)
-	var stderr bytes.Buffer
-	c.Stderr = &stderr
-	if err := c.Run(); err != nil {
-		code := -1
-		if ee, ok := err.(*exec.ExitError); ok {
-			code = ee.ExitCode()
-		}
-		return nil, fmt.Errorf("t4x2-engine --plan-only failed (%d): %s", code, strings.TrimSpace(stderr.String()))
-	}
-	raw, err := os.ReadFile(filepath.Join(planObs, "obs.jsonl"))
+	guardMiB, err := guardMiBForCap(hwCfg, effCap)
 	if err != nil {
-		return nil, fmt.Errorf("t4x2-engine --plan-only produced no memory_plan event")
+		return nil, err
 	}
-	var mem map[string]any
-	for _, line := range strings.Split(string(raw), "\n") {
-		var obj map[string]any
-		if json.Unmarshal([]byte(line), &obj) != nil || obj == nil {
-			continue
-		}
-		if obj["event"] == "memory_plan" {
-			mem = obj
-		}
+	var effectiveP2P bool
+	switch o.P2P {
+	case "on":
+		effectiveP2P = true
+	case "off", "auto", "":
+		effectiveP2P = false
+	default:
+		return nil, fmt.Errorf("invalid --p2p mode: %q (choose from 'auto', 'on', 'off')", o.P2P)
 	}
-	if mem == nil {
-		return nil, fmt.Errorf("t4x2-engine --plan-only produced no memory_plan event")
-	}
-	env := map[string]string{}
-	for _, kv := range asList(mem["env"]) {
-		s := strVal(kv)
-		if k, v, ok := strings.Cut(s, "="); ok {
-			env[k] = v
+	modelRef := o.ModelPath
+	if modelRef == "" {
+		modelRef = strVal(oracle.Data["model_filename"])
+		if modelRef == "" {
+			modelRef = "model.gguf"
 		}
 	}
-	spilled := FnumVal(mem["spilled_routed_gib"])
-	if spilled == 0 {
-		if capMap := asMap(mem["capacity"]); capMap != nil {
-			spilled = FnumVal(capMap["spilled_routed_gib"])
-		}
-	}
-	hasSpill := spilled > 1e-9
-	if b, ok := mem["has_spill"].(bool); ok {
-		hasSpill = b
-	}
+	sm75Flags := []string{"-t", "4", "-fa", "on", "-ctk", "f16", "-ctv", "f16",
+		"-ub", "1024", "-b", "2048", "-lv", "4"}
+	var splitMode string
 	var launchArgs []string
-	for _, a := range asList(mem["launch_args"]) {
-		launchArgs = append(launchArgs, pyStr(a))
+	env := map[string]string{
+		"T4X2_OBS_DIR":   obsDir,
+		"T4X2_OBS_LEVEL": "step",
 	}
-	capacity := asMap(mem["capacity"])
-	if capacity == nil {
-		capacity = map[string]any{}
+	if o.T4X2TPCache == 1 {
+		// v1 TP=2 cache: tensor split in both Regime A (P2P) and Regime C (SHM NCCL).
+		splitMode = "tensor"
+		launchArgs = []string{
+			"-m", modelRef, "-sm", "tensor", "-ngl", "99", "-ts", "1,1",
+			"--t4x2-tp-cache", "1", "-ot", `token_embd\.weight=CPU`,
+		}
+		env["T4X2_TP_CACHE"] = "1"
+		env["T4X2_TP_CACHE_GUARD_MIB"] = strconv.Itoa(guardMiB)
+		env["T4X2_RING_MIB"] = "256"
+		env["T4X2_OBS_MOE"] = "1"
+	} else {
+		if effectiveP2P {
+			splitMode = "tensor"
+		} else {
+			splitMode = "layer"
+		}
+		launchArgs = []string{
+			"-m", modelRef, "--split-mode", splitMode, "-ngl", "99", "-ts", "1,1",
+		}
+		env["T4X2_RING_MIB"] = strconv.Itoa(o.RingMiB)
+		env["T4X2_TP_CACHE"] = "0"
 	}
-	splitMode := strVal(mem["split_mode"])
-	if splitMode == "" {
-		splitMode = "layer"
+	launchArgs = append(launchArgs, sm75Flags...)
+	if effCap > 0 {
+		env["T4X2_VRAM_CAP_MIB"] = strconv.Itoa(effCap)
+	}
+	if effectiveP2P {
+		env["NCCL_P2P_LEVEL"] = "SYS"
+		env["NCCL_SHM_DISABLE"] = "1"
+	}
+	capacity := map[string]any{
+		"cap_mode":          effCap != 0,
+		"cap_vram_mib":      effCap,
+		"ring_mib":          o.RingMiB,
+		"guard_mib_per_gpu": guardMiB,
+	}
+	if ar := oracle.Data["ar_count"]; ar != nil {
+		capacity["ar_count"] = ar
 	}
 	return &Launch{
-		LaunchArgs: launchArgs, Env: env, SplitMode: splitMode,
-		MoeCacheMiB: int(FnumVal(mem["moe_cache_mib"])),
-		P2P:         pyTruthy(mem["p2p_matrix"]),
-		HasSpill:    hasSpill, SpilledRoutedGiB: spilled,
-		PinCapMiB:    int(FnumVal(mem["pin_cap_mib"])),
-		T4X2TPCache:  int(FnumVal(mem["t4x2_tp_cache"])),
-		VRAMGuardMiB: int(FnumVal(mem["vram_guard_mib"])),
-		Capacity:     capacity, Source: "t4x2-engine",
+		LaunchArgs:   launchArgs,
+		Env:          env,
+		SplitMode:    splitMode,
+		MoeCacheMiB:  0,
+		P2P:          effectiveP2P,
+		HasSpill:     false,
+		PinCapMiB:    0,
+		T4X2TPCache:  o.T4X2TPCache,
+		VRAMGuardMiB: guardMiB,
+		Capacity:     capacity,
+		Source:       "go-planner",
 	}, nil
 }
 
-// ResolveLaunch mirrors resolve_launch: plan-only is the single source
-// of truth (no fallback launch); tp-cache 1 requires -sm tensor.
+// ResolveLaunch computes the verified launch plan from configs/hardware/t4x2.json
+// and enforces fail-closed invariants for t4x2_tp_cache=1 (-sm tensor, required env).
 func ResolveLaunch(o E2EOptions, oracle Oracle, obsDir string, capMiB int) (*Launch, error) {
-	if o.T4X2Engine == "" {
-		return nil, fmt.Errorf("resolve_launch requires --t4x2-engine (plan-only is the single source of truth; fallback launch deleted)")
-	}
 	plan, err := EnginePlanLaunch(o, oracle, obsDir, &capMiB)
 	if err != nil {
 		return nil, err
