@@ -1408,6 +1408,37 @@ static void test_obs_producers_and_live_counters() {
     CHECK_TRUE(contains(js, "\"sched_copy_misses\":3"));
     CHECK_TRUE(contains(js, "\"gguf_fd_closed\":false"));
     CHECK_TRUE(contains(js, "\"gguf_post_boot_read_bytes\":0"));
+
+    // cache_json and to_step_profile_json must emit identical cache fields in identical order.
+    for (StepPhase phase : {StepPhase::PP, StepPhase::TG}) {
+      JsonObject cj = w.cache_json(phase);
+      JsonObject sj = w.to_step_profile_json(phase);
+      const auto& cf = cj.fields();
+      const auto& sf = sj.fields();
+      CHECK_TRUE(cf.size() > 1);
+      CHECK_TRUE(cf[0].first == "phase");
+      size_t start = 0;
+      while (start < sf.size() && sf[start].first != "expert_access_count") ++start;
+      CHECK_TRUE(start < sf.size());
+      CHECK_EQ_INT(sf.size() - start, cf.size() - 1);
+      for (size_t i = 1; i < cf.size() && (start + i - 1) < sf.size(); ++i) {
+        CHECK_TRUE(cf[i].first == sf[start + i - 1].first);
+        CHECK_TRUE(cf[i].second == sf[start + i - 1].second);
+      }
+    }
+  }
+  // Shared read_text_file: missing file preserves *out; valid file reads exact binary content.
+  {
+    TempDir td("read_text_file");
+    std::string content = "sentinel";
+    CHECK_TRUE(!read_text_file((td.path / "does_not_exist.txt").string(), &content));
+    CHECK_TRUE(content == "sentinel");
+
+    const auto valid_path = td.path / "sample.txt";
+    const std::string expected = "alpha\r\nbeta\ngamma";
+    write_file(valid_path, expected);
+    CHECK_TRUE(read_text_file(valid_path.string(), &content));
+    CHECK_TRUE(content == expected);
   }
 }
 

@@ -6,7 +6,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fstream>
 #include <sstream>
 #include <sys/resource.h>
 
@@ -17,15 +16,6 @@
 namespace t4x2 {
 
 namespace {
-
-bool read_text_file(const std::string& path, std::string* out) {
-  std::ifstream f(path, std::ios::binary);
-  if (!f.is_open()) return false;
-  std::ostringstream ss;
-  ss << f.rdbuf();
-  *out = ss.str();
-  return true;
-}
 
 std::string trim(const std::string& s) {
   size_t b = 0;
