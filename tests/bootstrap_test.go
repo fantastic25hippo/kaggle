@@ -42,3 +42,31 @@ func TestBootstrapSupervisorReplaced(t *testing.T) {
 		}
 	}
 }
+
+// TestTrackedShellScriptsSyntax verifies that every tracked *.sh script in the
+// repository passes `bash -n` syntax validation.
+func TestTrackedShellScriptsSyntax(t *testing.T) {
+	t.Parallel()
+	root := repoRoot(t)
+	cmd := exec.Command("git", "ls-files", "--", "*.sh")
+	cmd.Dir = root
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("git ls-files *.sh: %v", err)
+	}
+	var scripts []string
+	for _, line := range strings.Split(strings.ReplaceAll(string(out), "\r\n", "\n"), "\n") {
+		if p := strings.TrimSpace(line); p != "" {
+			scripts = append(scripts, p)
+		}
+	}
+	if len(scripts) == 0 {
+		t.Fatalf("git ls-files returned zero tracked .sh files")
+	}
+	for _, rel := range scripts {
+		abs := filepath.Join(root, filepath.FromSlash(rel))
+		if syntaxOut, err := exec.Command("bash", "-n", abs).CombinedOutput(); err != nil {
+			t.Errorf("bash -n %s failed: %v\n%s", rel, err, syntaxOut)
+		}
+	}
+}
