@@ -1,8 +1,13 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -125,5 +130,179 @@ func TestRunModelsSyncPiFlagErrors(t *testing.T) {
 	}
 	if ec := runModels([]string{"export-pi", "--configs-dir", cfg}); ec != 0 {
 		t.Fatalf("export-pi regression ec=%d", ec)
+	}
+}
+
+func captureSyncPiOutput(t *testing.T, fn func() int) (int, string, string) {
+	t.Helper()
+	origStdout := os.Stdout
+	origStderr := os.Stderr
+	origLog := stderrLog
+
+	rOut, wOut, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rErr, wErr, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = wOut
+	os.Stderr = wErr
+	stderrLog = slog.New(slog.NewTextHandler(wErr, nil))
+
+	var outBuf, errBuf bytes.Buffer
+	outDone := make(chan struct{})
+	errDone := make(chan struct{})
+	go func() {
+		_, _ = io.Copy(&outBuf, rOut)
+		close(outDone)
+	}()
+	go func() {
+		_, _ = io.Copy(&errBuf, rErr)
+		close(errDone)
+	}()
+
+	ec := fn()
+
+	_ = wOut.Close()
+	_ = wErr.Close()
+	os.Stdout = origStdout
+	os.Stderr = origStderr
+	stderrLog = origLog
+	<-outDone
+	<-errDone
+	_ = rOut.Close()
+	_ = rErr.Close()
+	return ec, outBuf.String(), errBuf.String()
+}
+
+func TestRunModelsSyncPiRealConfigsDefaultModelOverride(t *testing.T) {
+	repoConfigs := filepath.Join("..", "..", "configs")
+	target := filepath.Join(t.TempDir(), "models.json")
+	ec, stdout, stderr := captureSyncPiOutput(t, func() int {
+		return runModelsSyncPi([]string{"--configs-dir", repoConfigs, "--models-file", target, "--ctx", "65536"})
+	})
+	if ec != 0 {
+		t.Fatalf("ec=%d stdout=%q stderr=%q", ec, stdout, stderr)
+	}
+	if !strings.Contains(stdout, "qwen3.6-35b-a3b-ud-q4km") {
+		t.Fatalf("expected overridden default model ID in stdout, got: %q", stdout)
+	}
+	raw, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	prov := doc["providers"].(map[string]any)["kaggle"].(map[string]any)
+	models := prov["models"].([]any)
+	foundDefault := false
+	foundCandidate := false
+	for _, item := range models {
+		m := item.(map[string]any)
+		switch m["id"] {
+		case "qwen3.6-35b-a3b-ud-q4km":
+			foundDefault = true
+			if m["contextWindow"] != float64(65536) {
+				t.Fatalf("default model contextWindow=%v want 65536", m["contextWindow"])
+			}
+		case "muse-glimmer-1.5-30b-ud-q4xl":
+			foundCandidate = true
+			if m["contextWindow"] == float64(65536) {
+				t.Fatalf("candidate model was unexpectedly overridden to 65536: %#v", m)
+			}
+		}
+	}
+	if !foundDefault || !foundCandidate {
+		t.Fatalf("expected both default and candidate models in exported models (foundDefault=%v foundCandidate=%v)", foundDefault, foundCandidate)
+	}
+}
+
+func TestRunModelsSyncPiDryRunStatusesAndErrors(t *testing.T) {
+	cfg := t.TempDir()
+	writeSyncPiTestConfigs(t, cfg)
+	target := filepath.Join(t.TempDir(), "models.json")
+
+	// Missing -> would create.
+	ec, stdout, stderr := captureSyncPiOutput(t, func() int {
+		return runModelsSyncPi([]string{"--configs-dir", cfg, "--models-file", target, "--dry-run"})
+	})
+	if ec != 0 || !strings.Contains(stdout, "would create "+target) {
+		t.Fatalf("dry-run missing ec=%d stdout=%q stderr=%q", ec, stdout, stderr)
+	}
+	if _, err := os.Stat(target); !os.IsNotExist(err) {
+		t.Fatal("dry-run created file")
+	}
+
+	// Existing different -> would update.
+	if err := os.WriteFile(target, []byte("{\"providers\": {}}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ec, stdout, stderr = captureSyncPiOutput(t, func() int {
+		return runModelsSyncPi([]string{"--configs-dir", cfg, "--models-file", target, "--dry-run"})
+	})
+	if ec != 0 || !strings.Contains(stdout, "would update "+target) {
+		t.Fatalf("dry-run update ec=%d stdout=%q stderr=%q", ec, stdout, stderr)
+	}
+
+	// Sync for real, then dry-run -> already up to date.
+	if ec := runModelsSyncPi([]string{"--configs-dir", cfg, "--models-file", target}); ec != 0 {
+		t.Fatalf("real sync ec=%d", ec)
+	}
+	ec, stdout, stderr = captureSyncPiOutput(t, func() int {
+		return runModelsSyncPi([]string{"--configs-dir", cfg, "--models-file", target, "--dry-run"})
+	})
+	if ec != 0 || !strings.Contains(stdout, "already up to date in "+target) {
+		t.Fatalf("dry-run up-to-date ec=%d stdout=%q stderr=%q", ec, stdout, stderr)
+	}
+
+	// Invalid JSON fails in dry-run with path in stderr.
+	bad := filepath.Join(t.TempDir(), "bad.json")
+	if err := os.WriteFile(bad, []byte("{bad"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ec, _, stderr = captureSyncPiOutput(t, func() int {
+		return runModelsSyncPi([]string{"--configs-dir", cfg, "--models-file", bad, "--dry-run"})
+	})
+	if ec != 1 || !strings.Contains(stderr, bad) {
+		t.Fatalf("dry-run bad json ec=%d stderr=%q", ec, stderr)
+	}
+}
+
+func TestRunModelsSyncPiPrintsWarningsAndTargetErrorsOnFailure(t *testing.T) {
+	cfg := t.TempDir()
+	writeSyncPiTestConfigs(t, cfg)
+	tmp := t.TempDir()
+	homeDir := filepath.Join(tmp, "home")
+	primary := filepath.Join(homeDir, ".pi", "agent", "models.json")
+	if err := os.MkdirAll(filepath.Dir(primary), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(primary, []byte("{broken"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	unreadableT3 := filepath.Join(tmp, "t3-dir")
+	if err := os.MkdirAll(unreadableT3, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", homeDir)
+	t.Setenv("PI_MODELS_FILE", "")
+	t.Setenv("PI_CODING_AGENT_DIR", "")
+	t.Setenv("T3_SETTINGS_FILE", unreadableT3)
+
+	ec, _, stderr := captureSyncPiOutput(t, func() int {
+		return runModelsSyncPi([]string{"--configs-dir", cfg})
+	})
+	if ec != 1 {
+		t.Fatalf("expected ec=1, got %d (stderr=%q)", ec, stderr)
+	}
+	if !strings.Contains(stderr, "warning:") || !strings.Contains(stderr, unreadableT3) {
+		t.Fatalf("expected T3 warning in stderr on failure, got: %q", stderr)
+	}
+	if !strings.Contains(stderr, primary) {
+		t.Fatalf("expected failing target path in stderr, got: %q", stderr)
 	}
 }

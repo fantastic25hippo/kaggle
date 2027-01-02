@@ -29,7 +29,7 @@ func buildModelsSyncPiFlagSet() (*flag.FlagSet, modelsSyncPiFlags) {
 		configsDir:      fs.String("configs-dir", "", "path to configs directory (default $KGRUN_CONFIGS_DIR or discovered configs)"),
 		modelsFile:      fs.String("models-file", "", "target Pi models.json (also $PI_MODELS_FILE; disables T3 profile auto-registration)"),
 		piDir:           &piDir,
-		modelID:         fs.String("model", "", "model ID for --ctx/--max-tokens overrides (default first exported model)"),
+		modelID:         fs.String("model", "", "model ID for --ctx/--max-tokens overrides (default: defaults.json default_model, else first exported model)"),
 		ctx:             &ctx,
 		maxTokens:       fs.Int("max-tokens", 0, "override maxTokens for target model (integer >= 1 and <= contextWindow)"),
 		kvType:          fs.String("kv-type", "", "optional KV cache type validation (must be f16)"),
@@ -77,29 +77,38 @@ func runModelsSyncPi(args []string) int {
 		PrintOnly:       *printOnly,
 	}
 	res, err := config.SyncPi(opts)
-	if err != nil {
-		return die(1, err)
-	}
-	if *printOnly {
-		if len(res.ProviderJSON) > 0 {
+	if *printOnly && err == nil {
+		if res != nil && len(res.ProviderJSON) > 0 {
 			fmt.Fprintln(os.Stdout, string(res.ProviderJSON))
 		}
 		return 0
 	}
-	for _, w := range res.Warnings {
-		stderrLog.Warn("kgrun models sync-pi: warning: " + w)
-	}
-	for _, t := range res.Targets {
-		switch t.Status {
-		case "created":
-			fmt.Fprintf(os.Stdout, "kgrun models sync-pi: created %s with opt-in %s provider\n", t.Path, res.ProviderID)
-		case "updated":
-			fmt.Fprintf(os.Stdout, "kgrun models sync-pi: updated opt-in %s provider in %s (backup created)\n", res.ProviderID, t.Path)
-		case "up-to-date":
-			fmt.Fprintf(os.Stdout, "kgrun models sync-pi: %s provider already up to date in %s\n", res.ProviderID, t.Path)
-		case "dry-run":
-			fmt.Fprintf(os.Stdout, "kgrun models sync-pi: would update %s\n", t.Path)
+	if res != nil {
+		for _, w := range res.Warnings {
+			stderrLog.Warn("kgrun models sync-pi: warning: " + w)
 		}
+		if res.OverrideModelID != "" && !*printOnly {
+			fmt.Fprintf(os.Stdout, "kgrun models sync-pi: applied override to model %s\n", res.OverrideModelID)
+		}
+		for _, t := range res.Targets {
+			switch t.Status {
+			case "created":
+				fmt.Fprintf(os.Stdout, "kgrun models sync-pi: created %s with opt-in %s provider\n", t.Path, res.ProviderID)
+			case "updated":
+				fmt.Fprintf(os.Stdout, "kgrun models sync-pi: updated opt-in %s provider in %s (backup created)\n", res.ProviderID, t.Path)
+			case "up-to-date":
+				fmt.Fprintf(os.Stdout, "kgrun models sync-pi: %s provider already up to date in %s\n", res.ProviderID, t.Path)
+			case "would-create":
+				fmt.Fprintf(os.Stdout, "kgrun models sync-pi: would create %s with opt-in %s provider\n", t.Path, res.ProviderID)
+			case "would-update":
+				fmt.Fprintf(os.Stdout, "kgrun models sync-pi: would update %s\n", t.Path)
+			case "error":
+				fmt.Fprintf(os.Stderr, "kgrun models sync-pi: failed %s: %s\n", t.Path, t.Error)
+			}
+		}
+	}
+	if err != nil {
+		return die(1, err)
 	}
 	return 0
 }
