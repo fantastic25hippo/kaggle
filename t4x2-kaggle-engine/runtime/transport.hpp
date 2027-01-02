@@ -35,6 +35,7 @@ struct TransportPlan {
     double max_handoff_ms = 0.0;
     bool grouped_dp4a_prefill = false;
     bool bf16_tc_allowed = false;
+    bool bf16_allreduce_allowed = false;
     double fallback_floor_fraction_of_regime_a = 1.0;
 };
 

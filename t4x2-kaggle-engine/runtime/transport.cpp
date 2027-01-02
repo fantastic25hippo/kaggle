@@ -19,8 +19,9 @@ TransportPlan TransportSelector::select(const BootProbeCaps & probe, bool prefil
     p.prefill = prefill;
     p.allreduce_per_block = probe.allreduce_per_block;
     p.gdp_allreduce_per_block = probe.gdp_allreduce_per_block;
-    p.grouped_dp4a_prefill = false; // HARD BAN in v0
-    p.bf16_tc_allowed = false;      // HARD BAN on sm_75
+    p.grouped_dp4a_prefill = false;    // HARD BAN in v0
+    p.bf16_tc_allowed = false;         // HARD BAN on sm_75
+    p.bf16_allreduce_allowed = false;  // HARD BAN on sm_75 (cc < 80; force FP16/FP32 collectives)
 
     if (probe.p2p_matrix) {
         p.use_p2p = true;
