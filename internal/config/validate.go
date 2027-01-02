@@ -41,15 +41,38 @@ func compileToSPatterns() []*regexp.Regexp {
 }
 
 func validateHardware(h Hardware) error {
-	if h.SchemaVersion != SchemaVersion || h.ID == "" || h.Arch == "" {
-		return fmt.Errorf("invalid hardware schema_version/id/arch")
+	if h.SchemaVersion != SchemaVersion {
+		return fmt.Errorf("hardware schema_version must be %d, got %d", SchemaVersion, h.SchemaVersion)
 	}
-	if h.GPUCount <= 0 || h.VRAMPerGPUMiB <= 0 || h.VRAMSafetyHeadroomMiB < 0 || h.SafetyCeilingMiB() <= 0 {
-		return fmt.Errorf("invalid hardware GPU/VRAM bounds")
+	if h.ID == "" {
+		return fmt.Errorf("hardware id must be non-empty")
 	}
-	for _, v := range []float64{h.PureReadBWGBSPerGPU, h.PureReadBWGBSDual, h.FP16C16FTFLOPSDual, h.FP16C32FTFLOPSDual} {
-		if v < 0 || math.IsNaN(v) || math.IsInf(v, 0) {
-			return fmt.Errorf("invalid hardware roofline value %v", v)
+	if h.Arch == "" {
+		return fmt.Errorf("hardware arch must be non-empty")
+	}
+	if h.GPUCount <= 0 {
+		return fmt.Errorf("hardware gpu_count must be positive, got %d", h.GPUCount)
+	}
+	if h.VRAMPerGPUMiB <= 0 {
+		return fmt.Errorf("hardware vram_per_gpu_mib must be positive, got %d", h.VRAMPerGPUMiB)
+	}
+	if h.VRAMSafetyHeadroomMiB < 0 {
+		return fmt.Errorf("hardware vram_safety_headroom_mib must be non-negative, got %d", h.VRAMSafetyHeadroomMiB)
+	}
+	if h.SafetyCeilingMiB() <= 0 {
+		return fmt.Errorf("hardware vram_safety_headroom_mib (%d) must be less than vram_per_gpu_mib (%d)", h.VRAMSafetyHeadroomMiB, h.VRAMPerGPUMiB)
+	}
+	for _, rf := range []struct {
+		name string
+		val  float64
+	}{
+		{"pure_read_bw_gb_s_per_gpu", h.PureReadBWGBSPerGPU},
+		{"pure_read_bw_gb_s_dual", h.PureReadBWGBSDual},
+		{"fp16_c16f_tflops_dual", h.FP16C16FTFLOPSDual},
+		{"fp16_c32f_tflops_dual", h.FP16C32FTFLOPSDual},
+	} {
+		if rf.val < 0 || math.IsNaN(rf.val) || math.IsInf(rf.val, 0) {
+			return fmt.Errorf("hardware %s must be finite and non-negative, got %v", rf.name, rf.val)
 		}
 	}
 	if h.PureReadBWGBSPerGPU > 0 && h.PureReadBWGBSDual > 0 && h.PureReadBWGBSDual < h.PureReadBWGBSPerGPU {
@@ -143,8 +166,14 @@ func validateSuite(s Suite) error {
 }
 
 func validateModel(m Model) error {
-	if m.SchemaVersion != SchemaVersion || m.ID == "" || m.ServedModelID == "" {
-		return fmt.Errorf("invalid model schema_version/id/served_model_id")
+	if m.SchemaVersion != SchemaVersion {
+		return fmt.Errorf("model schema_version must be %d, got %d", SchemaVersion, m.SchemaVersion)
+	}
+	if m.ID == "" {
+		return fmt.Errorf("model id must be non-empty")
+	}
+	if m.ServedModelID == "" {
+		return fmt.Errorf("model served_model_id must be non-empty")
 	}
 	if !slices.Contains(validModelStatuses, m.Status) {
 		return fmt.Errorf("invalid model status %q", m.Status)
@@ -159,8 +188,11 @@ func validateModel(m Model) error {
 		return fmt.Errorf("artifact.files must be non-empty")
 	}
 	for _, af := range m.Artifact.Files {
-		if af.Path == "" || !sha256Re.MatchString(af.SHA256) {
-			return fmt.Errorf("artifact file %q has invalid path or sha256", af.Path)
+		if af.Path == "" {
+			return fmt.Errorf("artifact file path must be non-empty")
+		}
+		if !sha256Re.MatchString(af.SHA256) {
+			return fmt.Errorf("artifact file %q sha256 must be 64-hex, got %q", af.Path, af.SHA256)
 		}
 		if af.SizeBytes < 0 || (af.SizeBytes == 0 && (m.Status != "archived" || m.Artifact.VerifyMode == "fast_size_magic")) {
 			return fmt.Errorf("artifact file %q size_bytes must be positive", af.Path)
@@ -169,8 +201,17 @@ func validateModel(m Model) error {
 			return fmt.Errorf("artifact file %q has invalid magic_hex", af.Path)
 		}
 	}
-	if m.MemoryBudget.MaxNCtx < 512 || m.MemoryBudget.RecommendedNCtx < 512 || m.MemoryBudget.RecommendedNCtx > m.MemoryBudget.MaxNCtx || m.MemoryBudget.MaxVRAMPerGPUMiB <= 0 {
-		return fmt.Errorf("invalid memory_budget bounds")
+	if m.MemoryBudget.MaxNCtx < 512 {
+		return fmt.Errorf("memory_budget.max_n_ctx must be >= 512, got %d", m.MemoryBudget.MaxNCtx)
+	}
+	if m.MemoryBudget.RecommendedNCtx < 512 {
+		return fmt.Errorf("memory_budget.recommended_n_ctx must be >= 512, got %d", m.MemoryBudget.RecommendedNCtx)
+	}
+	if m.MemoryBudget.RecommendedNCtx > m.MemoryBudget.MaxNCtx {
+		return fmt.Errorf("memory_budget.recommended_n_ctx (%d) exceeds memory_budget.max_n_ctx (%d)", m.MemoryBudget.RecommendedNCtx, m.MemoryBudget.MaxNCtx)
+	}
+	if m.MemoryBudget.MaxVRAMPerGPUMiB <= 0 {
+		return fmt.Errorf("memory_budget.max_vram_per_gpu_mib must be positive, got %d", m.MemoryBudget.MaxVRAMPerGPUMiB)
 	}
 	if m.ActiveBytesPerTok != nil && *m.ActiveBytesPerTok <= 0 {
 		return fmt.Errorf("active_bytes_per_tok must be positive")
@@ -283,7 +324,7 @@ func ValidateArchParams(hw Hardware, eng Engine, params map[string]any, args []s
 	if v, ok := params["spec_type"]; ok {
 		st := fmt.Sprint(v)
 		if slices.Contains([]string{"ngram-simple", "ngram-map-k4v"}, st) {
-			return fmt.Errorf("spec_type %v is killed", v)
+			return fmt.Errorf("spec_type %q is unsupported", st)
 		}
 		hasDraftDflash = strings.EqualFold(strings.TrimSpace(st), "draft-dflash")
 	}

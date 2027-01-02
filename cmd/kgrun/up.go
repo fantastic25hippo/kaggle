@@ -192,10 +192,31 @@ func runUp(args []string) int {
 	if err := secreturl.ValidateLoopbackListen(*listen); err != nil {
 		return die(2, err)
 	}
-	if err := validateUpFlags(*model, *ctxSize, *kvType, *skipBoot, *reconf || *force); err != nil {
+	ctxForPrecheck := *ctxSize
+	if !*skipBoot && ctxForPrecheck > 0 {
+		ctxForPrecheck = 0
+	}
+	if err := validateUpFlags(*model, ctxForPrecheck, *kvType, *skipBoot, *reconf || *force); err != nil {
 		return die(2, err)
 	}
 	resolvedConfigsDir := config.ResolveConfigsDir(*configsDir)
+	var bundle *config.Bundle
+	var configLoadMS int64
+	if !*skipBoot {
+		tCfg := time.Now()
+		bundle, err = config.Load(resolvedConfigsDir, config.LoadOptions{})
+		configLoadMS = time.Since(tCfg).Milliseconds()
+		if err != nil {
+			return die(1, err)
+		}
+		preflightReq := plan.Request{HardwareID: *hardware, EngineID: *engine, ModelID: *model, SuiteID: *suite, CtxOverride: *ctxSize}
+		if *kvType != "" {
+			preflightReq.ParamOverrides = map[string]any{"kv_type": *kvType}
+		}
+		if err := plan.ValidateLocal(bundle, preflightReq); err != nil {
+			return die(2, err)
+		}
+	}
 	var clipTool string
 	var clipFn func() (*secreturl.SecretURL, error)
 	if *fromClip {
@@ -260,12 +281,7 @@ func runUp(args []string) int {
 		ctx, cancel := context.WithTimeout(context.Background(), *bootTO)
 		defer cancel()
 		tPhase := prog.phaseStart("config_load")
-		bundle, err := config.Load(resolvedConfigsDir, config.LoadOptions{})
-		resp.UpTimingsMS.ConfigLoadMS = time.Since(tPhase).Milliseconds()
-		if err != nil {
-			prog.phaseFail("config_load", tPhase, err)
-			return fail("up_config_failed", "", sec.ScrubError(err).Error(), err)
-		}
+		resp.UpTimingsMS.ConfigLoadMS = configLoadMS
 		prog.phaseDone("config_load", tPhase, "")
 		defaultIdleTimeout = bundle.Defaults.IdleTimeout
 		eng, engOK := bundle.Engines[cmp.Or(*engine, bundle.Defaults.DefaultEngine)]

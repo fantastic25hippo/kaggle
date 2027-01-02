@@ -18,7 +18,7 @@ import (
 	"github.com/fantastic25hippo/kaggle/internal/secreturl"
 )
 
-const buildUsage = "usage: kgrun build [--engine id] [--compile-only] [--require-cache] [--remote-timeout 30m] [--patch-path path] [--allow-unpatched] [--configs-dir configs] [--json]"
+const buildUsage = "usage: kgrun build [--engine id] [--require-cache] [--remote-timeout 30m] [--patch-path path] [--allow-unpatched] [--configs-dir configs] [--json]"
 
 // jwsDetachedRunner adapts the Jupyter WS client to build.DetachedRunner at
 // integration time; build.Run only depends on the small interface.
@@ -100,7 +100,7 @@ func buildBuildFlagSet() (*flag.FlagSet, buildFlags) {
 	return fs, buildFlags{
 		engineID:       fs.String("engine", "", "engine config id (default: configs default_engine)"),
 		configsDir:     fs.String("configs-dir", "", "path to configs directory (default $KGRUN_CONFIGS_DIR or discovered configs)"),
-		compileOnly:    fs.Bool("compile-only", false, "compile (or restore) only; no deploy step"),
+		compileOnly:    fs.Bool("compile-only", false, "deprecated: no-op (kgrun build always compiles or restores only)"),
 		requireCache:   fs.Bool("require-cache", false, "fail closed unless the build-cache archive is present and its SHA-256 verifies"),
 		remoteTimeout:  fs.Duration("remote-timeout", build.DefaultRemoteTimeout, "timeout for the remote build script"),
 		patchPath:      fs.String("patch-path", "", "remote VM path to the TP MoE cache patch (required for cold compile unless --allow-unpatched)"),
@@ -128,17 +128,30 @@ func runBuildWithIO(args []string, runner build.DetachedRunner, stdout, stderr i
 	}
 	engineID, configsDir, compileOnly, requireCache := f.engineID, f.configsDir, f.compileOnly, f.requireCache
 	remoteTimeout, patchPath, allowUnpatched, jsonOut := f.remoteTimeout, f.patchPath, f.allowUnpatched, f.asJSON
+	if *compileOnly {
+		fmt.Fprintln(stderr, "kgrun build: warning: --compile-only is deprecated and has no effect (build always compiles or restores only)")
+	}
+	writeJSONErr := func(res build.Result, err error) int {
+		out := buildJSONOut{Result: res, OK: false, Error: err.Error()}
+		enc := json.NewEncoder(stdout)
+		enc.SetEscapeHTML(false)
+		_ = enc.Encode(out)
+		return 1
+	}
 	bundle, err := config.Load(config.ResolveConfigsDir(*configsDir), config.LoadOptions{})
 	if err != nil {
+		if *jsonOut {
+			return writeJSONErr(build.Result{Action: "unknown", CompileOnly: *compileOnly}, err)
+		}
 		return die(1, err)
 	}
 	id := *engineID
 	if id == "" {
 		id = bundle.Defaults.DefaultEngine
 	}
-	eng, ok := bundle.Engines[id]
-	if !ok {
-		return die(2, fmt.Sprintf("kgrun build: unknown engine %q", id))
+	eng, err := bundle.LookupEngine(id)
+	if err != nil {
+		return die(2, fmt.Sprintf("kgrun build: %v", err))
 	}
 	opts := build.Options{
 		EngineID:       id,
@@ -151,10 +164,19 @@ func runBuildWithIO(args []string, runner build.DetachedRunner, stdout, stderr i
 		PatchPath:      *patchPath,
 		RemoteTimeout:  *remoteTimeout,
 	}
+	if err := build.ValidateLocal(opts); err != nil {
+		if *jsonOut {
+			return writeJSONErr(build.Result{EngineID: id, Action: "unknown", CompileOnly: *compileOnly}, err)
+		}
+		return die(1, err)
+	}
 	var sec *secreturl.SecretURL
 	if runner == nil {
 		sec, err = secreturl.Resolve(secreturl.ResolveOptions{})
 		if err != nil {
+			if *jsonOut {
+				return writeJSONErr(build.Result{EngineID: id, Action: "unknown", CompileOnly: *compileOnly}, err)
+			}
 			return die(1, err)
 		}
 		runner = newJWSDetachedRunner(sec, stderr)
@@ -167,16 +189,13 @@ func runBuildWithIO(args []string, runner build.DetachedRunner, stdout, stderr i
 	defer stop()
 	res, runErr := build.Run(ctx, runner, opts)
 	if *jsonOut {
-		out := buildJSONOut{Result: res, OK: runErr == nil}
 		if runErr != nil {
-			out.Error = runErr.Error()
+			return writeJSONErr(res, runErr)
 		}
+		out := buildJSONOut{Result: res, OK: true}
 		enc := json.NewEncoder(stdout)
 		enc.SetEscapeHTML(false)
 		_ = enc.Encode(out)
-		if runErr != nil {
-			return die(1, runErr)
-		}
 		return 0
 	}
 	if runErr != nil {

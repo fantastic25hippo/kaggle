@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -170,22 +171,23 @@ type LoadOptions struct {
 }
 
 type Bundle struct {
-	Defaults Defaults
-	Hardware map[string]Hardware
-	Engines  map[string]Engine
-	Suites   map[string]Suite
-	Models   map[string]Model
+	Defaults   Defaults
+	Hardware   map[string]Hardware
+	Engines    map[string]Engine
+	Suites     map[string]Suite
+	Models     map[string]Model
+	configsDir string
 }
 
 // VRAMLimits returns the hardware hard safety ceiling and the suite experimental bar (in MiB/GPU).
 func (b *Bundle) VRAMLimits(hardwareID, suiteID string) (safetyCeilingMiB, experimentalBarMiB int, err error) {
-	hw, ok := b.Hardware[hardwareID]
-	if !ok {
-		return 0, 0, fmt.Errorf("unknown hardware %q", hardwareID)
+	hw, err := b.LookupHardware(hardwareID)
+	if err != nil {
+		return 0, 0, err
 	}
-	su, ok := b.Suites[suiteID]
-	if !ok {
-		return 0, 0, fmt.Errorf("unknown suite %q", suiteID)
+	su, err := b.LookupSuite(suiteID)
+	if err != nil {
+		return 0, 0, err
 	}
 	return hw.SafetyCeilingMiB(), su.ExperimentalVRAMBarMiB, nil
 }
@@ -193,12 +195,16 @@ func (b *Bundle) VRAMLimits(hardwareID, suiteID string) (safetyCeilingMiB, exper
 // Load reads and strictly validates a v2 configs directory.
 func Load(configsDir string, opts LoadOptions) (*Bundle, error) {
 	b := &Bundle{
-		Hardware: map[string]Hardware{},
-		Engines:  map[string]Engine{},
-		Suites:   map[string]Suite{},
-		Models:   map[string]Model{},
+		Hardware:   map[string]Hardware{},
+		Engines:    map[string]Engine{},
+		Suites:     map[string]Suite{},
+		Models:     map[string]Model{},
+		configsDir: configsDir,
 	}
 	if err := decodeFile(filepath.Join(configsDir, "defaults.json"), &b.Defaults); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, MissingConfigsError(configsDir, err)
+		}
 		return nil, err
 	}
 	if raw := strings.TrimSpace(b.Defaults.IdleTimeout); raw != "" {

@@ -28,7 +28,8 @@ type Options struct {
 	BinarySHA256 string // optional expected SHA-256 of extracted bin/llama-server
 	Commit       string
 	RequireCache bool
-	CompileOnly  bool // accepted for CLI parity; this command only ever compiles/restores
+	// Deprecated: no-op; kgrun build always compiles or restores only.
+	CompileOnly bool
 	// AllowUnpatched permits a cold compile with no TP MoE cache patch.
 	// Without it (and with empty PatchPath) a cold compile fails closed
 	// instead of silently building stock llama.cpp.
@@ -263,6 +264,22 @@ func tail(s string, n int) string {
 	return "..." + s[len(s)-n:]
 }
 
+// ValidateLocal checks local fail-closed build preconditions that do not
+// require Kaggle credentials or a remote kernel.
+func ValidateLocal(opts Options) error {
+	o := opts.normalized()
+	if o.RequireCache && o.BuildCache == nil {
+		return fmt.Errorf("build: --require-cache but engine has no build_cache configured")
+	}
+	// Guaranteed cold compile (no cache config to hit): refuse to build
+	// stock unpatched llama.cpp unless explicitly allowed. With a cache
+	// config the remote script gates at the actual cold-compile point.
+	if o.BuildCache == nil && !o.RequireCache && o.PatchPath == "" && !o.AllowUnpatched {
+		return fmt.Errorf("build: cold compile without a patch is refused (set --patch-path or pass --allow-unpatched)")
+	}
+	return nil
+}
+
 // Run executes the build script via runner and parses its markers into a
 // Result. --require-cache without a build_cache config fails closed before
 // the runner is invoked; all other require-cache enforcement happens in
@@ -274,14 +291,8 @@ func Run(ctx context.Context, runner DetachedRunner, opts Options) (Result, erro
 	if runner == nil {
 		return res, fmt.Errorf("build: nil DetachedRunner")
 	}
-	if o.RequireCache && o.BuildCache == nil {
-		return res, fmt.Errorf("build: --require-cache but engine has no build_cache configured")
-	}
-	// Guaranteed cold compile (no cache config to hit): refuse to build
-	// stock unpatched llama.cpp unless explicitly allowed. With a cache
-	// config the remote script gates at the actual cold-compile point.
-	if o.BuildCache == nil && !o.RequireCache && o.PatchPath == "" && !o.AllowUnpatched {
-		return res, fmt.Errorf("build: cold compile without a patch is refused (set --patch-path or pass --allow-unpatched)")
+	if err := ValidateLocal(o); err != nil {
+		return res, err
 	}
 	if ctx == nil {
 		ctx = context.Background()

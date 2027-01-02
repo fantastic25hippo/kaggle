@@ -45,7 +45,7 @@ func TestValidatorRejectsKilledFlagsAndDisallowedEnv(t *testing.T) {
 		{"ngram-simple", func(m map[string]any) {
 			ov := m["engine_overrides"].(map[string]any)["llamacpp"].(map[string]any)
 			ov["params"].(map[string]any)["spec_type"] = "ngram-simple"
-		}, "killed"},
+		}, "unsupported"},
 		{"ngram-map-k4v", func(m map[string]any) {
 			ov := m["engine_overrides"].(map[string]any)["llamacpp"].(map[string]any)
 			ov["extra_args"] = []string{"--spec-type", "ngram-map-k4v"}
