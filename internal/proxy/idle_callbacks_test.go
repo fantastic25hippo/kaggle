@@ -48,9 +48,10 @@ func TestInferenceCallbacksExcludeHealthAndTrackStreamingSSE(t *testing.T) {
 		Client:                   up.Client(),
 		KeepAliveCommentInterval: 15 * time.Millisecond,
 		OnActivity:               func() { actCount.Add(1) },
-		OnInferenceStart: func() {
+		OnInferenceStart: func() bool {
 			infStarts.Add(1)
 			inFlight.Add(1)
+			return true
 		},
 		OnInferenceEnd: func() {
 			inFlight.Add(-1)
@@ -114,5 +115,50 @@ func TestInferenceCallbacksExcludeHealthAndTrackStreamingSSE(t *testing.T) {
 	}
 	if got := inFlight.Load(); got != 0 || infStarts.Load() != 1 || infEnds.Load() != 1 {
 		t.Fatalf("after SSE stream: starts=%d ends=%d inFlight=%d, want 1/1/0", infStarts.Load(), infEnds.Load(), inFlight.Load())
+	}
+}
+
+func TestInferenceRejectedWhileIdleAutostopInProgress(t *testing.T) {
+	const basePath = "/k/123/a.b.c.d/proxy"
+	var upstreamHits atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer up.Close()
+	sec, err := secreturl.Parse(up.URL + basePath)
+	if err != nil {
+		t.Fatalf("secreturl.Parse: %v", err)
+	}
+	var infEnds atomic.Int32
+	h, err := New(Config{
+		Secret:           sec,
+		Client:           up.Client(),
+		OnInferenceStart: func() bool { return false },
+		OnInferenceEnd:   func() { infEnds.Add(1) },
+	})
+	if err != nil {
+		t.Fatalf("proxy.New: %v", err)
+	}
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+
+	resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatalf("POST: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503; body=%s", resp.StatusCode, body)
+	}
+	if !strings.Contains(string(body), "upstream_unavailable") || !strings.Contains(string(body), "idle_autostop_in_progress") {
+		t.Fatalf("body = %s, want upstream_unavailable/idle_autostop_in_progress", body)
+	}
+	if upstreamHits.Load() != 0 {
+		t.Fatalf("upstream hits = %d, want 0 (doomed request must not be forwarded)", upstreamHits.Load())
+	}
+	if infEnds.Load() != 0 {
+		t.Fatalf("OnInferenceEnd called %d times for a rejected begin, want 0", infEnds.Load())
 	}
 }

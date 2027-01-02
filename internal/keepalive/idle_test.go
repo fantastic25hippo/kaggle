@@ -82,6 +82,90 @@ func TestIdleWatcherInFlightBlocksAndCompletionResetsClock(t *testing.T) {
 	}
 }
 
+// TestIdleWatcherBeginVsTryBeginStopRace is the a4 TOCTOU regression test:
+// BeginInference and tryBeginStop are serialized under one mutex, so a
+// request can never be admitted while stopping is set, and the stop
+// transition can never be claimed while a request is in flight.
+func TestIdleWatcherBeginVsTryBeginStopRace(t *testing.T) {
+	var mu sync.Mutex
+	cur := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return cur
+	}
+	advance := func(d time.Duration) {
+		mu.Lock()
+		cur = cur.Add(d)
+		mu.Unlock()
+	}
+
+	// Sequential determinism: in-flight blocks the claim; after End and
+	// expiry the claim succeeds exactly once and rejects later begins.
+	w := NewIdleWatcher(time.Minute, nil, WithIdleNow(nowFn))
+	if !w.BeginInference() {
+		t.Fatal("BeginInference rejected before stopping")
+	}
+	advance(5 * time.Minute)
+	if w.tryBeginStop() {
+		t.Fatal("tryBeginStop claimed stop while inference in flight")
+	}
+	w.EndInference()
+	if w.tryBeginStop() {
+		t.Fatal("tryBeginStop claimed stop before idle window expired after End")
+	}
+	advance(2 * time.Minute)
+	if !w.tryBeginStop() {
+		t.Fatal("tryBeginStop did not claim stop after expiry with zero in-flight")
+	}
+	if w.BeginInference() {
+		t.Fatal("BeginInference admitted a request while stopping")
+	}
+	if w.tryBeginStop() {
+		t.Fatal("tryBeginStop claimed the stop transition twice")
+	}
+
+	// Concurrent invariant over many races: with an expired clock and no
+	// EndInference calls, a successful Begin and a successful claim are
+	// mutually exclusive (whichever takes mu first wins, the other loses).
+	for iter := 0; iter < 200; iter++ {
+		w2 := NewIdleWatcher(time.Minute, nil, WithIdleNow(nowFn))
+		advance(2 * time.Minute) // expire the idle window
+		start := make(chan struct{})
+		var begins, stops atomic.Int32
+		var wg sync.WaitGroup
+		for i := 0; i < 8; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				if w2.BeginInference() {
+					begins.Add(1)
+				}
+			}()
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				if w2.tryBeginStop() {
+					stops.Add(1)
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+		if stops.Load() > 1 {
+			t.Fatalf("iter %d: stop claimed %d times, want at most 1", iter, stops.Load())
+		}
+		if stops.Load() == 1 && begins.Load() > 0 {
+			t.Fatalf("iter %d: request admitted while stopping (begins=%d stops=%d)", iter, begins.Load(), stops.Load())
+		}
+		if got := w2.InFlight(); got != int64(begins.Load()) {
+			t.Fatalf("iter %d: InFlight=%d, want begins=%d", iter, got, begins.Load())
+		}
+	}
+}
+
 func TestIdleWatcherDisabledWhenZero(t *testing.T) {
 	var fired atomic.Bool
 	w := NewIdleWatcher(0, func(context.Context) { fired.Store(true) }, WithIdlePollInterval(5*time.Millisecond))

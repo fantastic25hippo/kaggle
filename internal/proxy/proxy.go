@@ -30,6 +30,7 @@ const (
 	ForbiddenOriginJSON      = `{"error":{"code":"forbidden_origin","message":"Cross-origin browser requests are not allowed"}}`
 	UnsupportedMediaTypeJSON = `{"error":{"code":"unsupported_media_type","message":"Content-Type must be application/json"}}`
 	UnauthorizedJSON         = `{"error":{"code":"unauthorized","message":"Missing or invalid bearer token"}}`
+	IdleAutostopJSON         = `{"error":{"code":"upstream_unavailable","message":"idle_autostop_in_progress"}}`
 )
 
 var errUpstreamTooLarge = errors.New("upstream response exceeds 16 MiB limit")
@@ -40,7 +41,7 @@ type Config struct {
 	KeepAliveCommentInterval time.Duration
 	UpstreamTimeout          time.Duration
 	OnActivity               func()
-	OnInferenceStart         func()
+	OnInferenceStart         func() bool
 	OnInferenceEnd           func()
 	Logger                   *slog.Logger
 	ServedModelID            string
@@ -53,7 +54,7 @@ type Handler struct {
 	c             *http.Client
 	iv            time.Duration
 	act           func()
-	onInfStart    func()
+	onInfStart    func() bool
 	onInfEnd      func()
 	log           *slog.Logger
 	servedModelID string
@@ -261,8 +262,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// and the cheap /v1/models listing must not reset the idle timer, while
 	// an in-flight /v1/ request holds off autostop until it completes.
 	if strings.HasPrefix(r.URL.Path, "/v1/") && r.URL.Path != "/v1/models" && !strings.HasPrefix(r.URL.Path, "/v1/models/") {
-		if h.onInfStart != nil {
-			h.onInfStart()
+		if h.onInfStart != nil && !h.onInfStart() {
+			// Idle autostop already claimed the stop transition: reject
+			// instead of forwarding a request that teardown would kill.
+			h.log.Warn("upstream_error", "status", http.StatusServiceUnavailable, "code", "idle_autostop_in_progress", "stream", false, "path", h.s.Scrub(r.URL.Path), "session_expired", false, "err", "")
+			writeJSON(w, http.StatusServiceUnavailable, IdleAutostopJSON)
+			return
 		}
 		if h.onInfEnd != nil {
 			defer h.onInfEnd()
