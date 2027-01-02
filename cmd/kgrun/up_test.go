@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"io"
 	"os"
+	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -221,4 +223,146 @@ func TestRunUpHelp(t *testing.T) {
 			}
 		})
 	}
+}
+
+func writeFakeClipBin(t *testing.T, dir, name, body string) {
+	t.Helper()
+	p := filepath.Join(dir, name)
+	if err := os.WriteFile(p, []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
+		t.Fatalf("write fake %s: %v", name, err)
+	}
+}
+
+func TestClipReadCmds(t *testing.T) {
+	cases := []struct {
+		name    string
+		goos    string
+		wayland bool
+		want    [][]string
+	}{
+		{
+			name:    "darwin_ignores_wayland_flag",
+			goos:    "darwin",
+			wayland: true,
+			want:    [][]string{{"pbpaste"}},
+		},
+		{
+			name:    "darwin_default",
+			goos:    "darwin",
+			wayland: false,
+			want:    [][]string{{"pbpaste"}},
+		},
+		{
+			name:    "linux_x11",
+			goos:    "linux",
+			wayland: false,
+			want:    [][]string{{"xclip", "-o", "-selection", "clipboard"}, {"xsel", "-ob"}, {"wl-paste", "--no-newline"}},
+		},
+		{
+			name:    "linux_wayland",
+			goos:    "linux",
+			wayland: true,
+			want:    [][]string{{"wl-paste", "--no-newline"}, {"xclip", "-o", "-selection", "clipboard"}, {"xsel", "-ob"}},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := clipReadCmds(tc.goos, tc.wayland)
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("clipReadCmds(%q, %v) = %v, want %v", tc.goos, tc.wayland, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestClipIOFor(t *testing.T) {
+	t.Run("darwin_read_and_clear", func(t *testing.T) {
+		binDir := t.TempDir()
+		logPath := filepath.Join(binDir, "clear.log")
+		writeFakeClipBin(t, binDir, "pbpaste", `printf 'https://example.test/darwin'`)
+		writeFakeClipBin(t, binDir, "pbcopy", `stdin="$(cat)"; printf 'pbcopy:%s:%s' "$*" "$stdin" > "`+logPath+`"`)
+		t.Setenv("PATH", binDir)
+
+		out, tool, ok, err := clipIOFor("darwin", false, "")
+		if err != nil || !ok || tool != "pbpaste" || out != "https://example.test/darwin" {
+			t.Fatalf("darwin read = (%q, %q, %v, %v)", out, tool, ok, err)
+		}
+		_, _, ok, err = clipIOFor("darwin", false, tool)
+		if err != nil || !ok {
+			t.Fatalf("darwin clear = (%v, %v), want (true, nil)", ok, err)
+		}
+		raw, rerr := os.ReadFile(logPath)
+		if rerr != nil {
+			t.Fatalf("read clear log: %v", rerr)
+		}
+		if string(raw) != "pbcopy::" {
+			t.Fatalf("pbcopy log = %q, want %q", string(raw), "pbcopy::")
+		}
+	})
+
+	t.Run("linux_x11_prefers_xclip_and_clears", func(t *testing.T) {
+		binDir := t.TempDir()
+		logPath := filepath.Join(binDir, "clear.log")
+		writeFakeClipBin(t, binDir, "xclip", `if [ "$1" = "-o" ]; then printf 'xclip-url'; else printf 'xclip:%s' "$*" > "`+logPath+`"; fi`)
+		writeFakeClipBin(t, binDir, "wl-paste", `printf 'wl-url'`)
+		t.Setenv("PATH", binDir)
+
+		out, tool, ok, err := clipIOFor("linux", false, "")
+		if err != nil || !ok || tool != "xclip" || out != "xclip-url" {
+			t.Fatalf("linux x11 read = (%q, %q, %v, %v)", out, tool, ok, err)
+		}
+		_, _, ok, err = clipIOFor("linux", false, tool)
+		if err != nil || !ok {
+			t.Fatalf("linux x11 clear = (%v, %v)", ok, err)
+		}
+		raw, rerr := os.ReadFile(logPath)
+		if rerr != nil {
+			t.Fatalf("read clear log: %v", rerr)
+		}
+		if string(raw) != "xclip:-i -selection clipboard" {
+			t.Fatalf("xclip clear log = %q", string(raw))
+		}
+	})
+
+	t.Run("linux_wayland_prefers_wl_paste_and_clears", func(t *testing.T) {
+		binDir := t.TempDir()
+		logPath := filepath.Join(binDir, "clear.log")
+		writeFakeClipBin(t, binDir, "xclip", `printf 'xclip-url'`)
+		writeFakeClipBin(t, binDir, "wl-paste", `printf 'wl-url'`)
+		writeFakeClipBin(t, binDir, "wl-copy", `printf 'wl-copy:%s' "$*" > "`+logPath+`"`)
+		t.Setenv("PATH", binDir)
+
+		out, tool, ok, err := clipIOFor("linux", true, "")
+		if err != nil || !ok || tool != "wl-paste" || out != "wl-url" {
+			t.Fatalf("linux wayland read = (%q, %q, %v, %v)", out, tool, ok, err)
+		}
+		_, _, ok, err = clipIOFor("linux", true, tool)
+		if err != nil || !ok {
+			t.Fatalf("linux wayland clear = (%v, %v)", ok, err)
+		}
+		raw, rerr := os.ReadFile(logPath)
+		if rerr != nil {
+			t.Fatalf("read clear log: %v", rerr)
+		}
+		if string(raw) != "wl-copy:--clear" {
+			t.Fatalf("wl-copy clear log = %q", string(raw))
+		}
+	})
+
+	t.Run("missing_binaries", func(t *testing.T) {
+		t.Setenv("PATH", t.TempDir())
+		for _, goos := range []string{"darwin", "linux"} {
+			out, tool, ok, err := clipIOFor(goos, false, "")
+			if err != nil || ok || tool != "" || out != "" {
+				t.Fatalf("missing binaries (%s) = (%q, %q, %v, %v), want empty/false/nil", goos, out, tool, ok, err)
+			}
+		}
+	})
+
+	t.Run("unrecognized_clear_tool_does_not_panic", func(t *testing.T) {
+		out, tool, ok, err := clipIOFor("darwin", false, "unknown-tool")
+		if err != nil || ok || tool != "" || out != "" {
+			t.Fatalf("unrecognized clearTool = (%q, %q, %v, %v), want empty/false/nil", out, tool, ok, err)
+		}
+	})
 }

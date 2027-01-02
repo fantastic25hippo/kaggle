@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -57,20 +58,37 @@ func writeFileNoFollow(path string, data []byte, perm os.FileMode) error {
 	return f.Chmod(perm)
 }
 
-func clipIO(clearTool string) (string, string, bool, error) {
+func clipReadCmds(goos string, wayland bool) [][]string {
+	if goos == "darwin" {
+		return [][]string{{"pbpaste"}}
+	}
+	if wayland {
+		return [][]string{{"wl-paste", "--no-newline"}, {"xclip", "-o", "-selection", "clipboard"}, {"xsel", "-ob"}}
+	}
+	return [][]string{{"xclip", "-o", "-selection", "clipboard"}, {"xsel", "-ob"}, {"wl-paste", "--no-newline"}}
+}
+
+func clipIOFor(goos string, wayland bool, clearTool string) (string, string, bool, error) {
 	if clearTool != "" {
-		cl := map[string][]string{"xclip": {"xclip", "-i", "-selection", "clipboard"}, "xsel": {"xsel", "-bc"}, "wl-paste": {"wl-copy", "--clear"}}[clearTool]
+		cl := map[string][]string{"pbpaste": {"pbcopy"}, "xclip": {"xclip", "-i", "-selection", "clipboard"}, "xsel": {"xsel", "-bc"}, "wl-paste": {"wl-copy", "--clear"}}[clearTool]
+		if len(cl) == 0 {
+			return "", "", false, nil
+		}
 		cc := exec.Command(cl[0], cl[1:]...)
 		cc.Stdin = bytes.NewReader(nil)
 		return "", "", true, cc.Run()
 	}
-	for _, c := range map[bool][][]string{false: {{"xclip", "-o", "-selection", "clipboard"}, {"xsel", "-ob"}, {"wl-paste", "--no-newline"}}, true: {{"wl-paste", "--no-newline"}, {"xclip", "-o", "-selection", "clipboard"}, {"xsel", "-ob"}}}[os.Getenv("WAYLAND_DISPLAY") != ""] {
+	for _, c := range clipReadCmds(goos, wayland) {
 		if _, e := exec.LookPath(c[0]); e == nil {
 			out, oe := exec.Command(c[0], c[1:]...).Output()
 			return string(out), c[0], true, oe
 		}
 	}
 	return "", "", false, nil
+}
+
+func clipIO(clearTool string) (string, string, bool, error) {
+	return clipIOFor(runtime.GOOS, os.Getenv("WAYLAND_DISPLAY") != "", clearTool)
 }
 
 func runSaveURL(args []string) int {
