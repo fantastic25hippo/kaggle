@@ -53,6 +53,48 @@ func TestScrubLogLineRedactsSecretsAndTokens(t *testing.T) {
 	}
 }
 
+func TestScrubLogLineRedactsQuotedSecrets(t *testing.T) {
+	t.Parallel()
+	sec, err := secreturl.Parse("https://kkb-production.jupyter-proxy.kaggle.net/k/98765/hdr.ek.iv.ct.tag/proxy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaks := []string{
+		`api_key="raw_key_88"`,
+		`"hf_token": "quotedhfvalue99"`,
+		`"api_key": "jsonkeyvalue1", "ok": true`,
+		`token: "colonquoted1"`,
+		`token='singlequoted1'`,
+		`access_token="accesstoken99"`,
+		`proxy-token: "proxytoken99"`,
+		`refresh_token="refreshtoken9"`,
+		`Authorization: Bearer "bearerquoted1"`,
+		`"Authorization": "Bearer jsonbearer1"`,
+	}
+	for _, in := range leaks {
+		got := scrubLogLine(sec, in)
+		if !strings.Contains(got, secreturl.Redacted) {
+			t.Fatalf("input %q: expected %s in %q", in, secreturl.Redacted, got)
+		}
+		for _, leak := range []string{"raw_key_88", "quotedhfvalue99", "jsonkeyvalue1", "colonquoted1", "singlequoted1", "accesstoken99", "proxytoken99", "refreshtoken9", "bearerquoted1", "jsonbearer1"} {
+			if strings.Contains(got, leak) {
+				t.Fatalf("input %q: leaked %q in %q", in, leak, got)
+			}
+		}
+	}
+	exact := map[string]string{
+		`"hf_token": "quotedhfvalue99"`:         `"hf_token": "[REDACTED]"`,
+		`api_key="raw_key_88"`:                  `api_key="[REDACTED]"`,
+		`Authorization: Bearer "bearerquoted1"`: `Authorization: Bearer "[REDACTED]"`,
+		`"Authorization": "Bearer jsonbearer1"`: `"Authorization": "Bearer [REDACTED]"`,
+	}
+	for in, want := range exact {
+		if got := scrubLogLine(sec, in); got != want {
+			t.Fatalf("scrub(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
 func TestRunLogsLocalProxyAndDaemonTailFollowAndSymlink(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("XDG_RUNTIME_DIR", dir)

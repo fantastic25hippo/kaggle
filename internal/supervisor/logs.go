@@ -114,7 +114,7 @@ func FetchEngineLogs(ctx context.Context, client *jws.Client, kernelID string, o
 		foundAny = true
 		tgt.offset = sz
 		if tailLines > 0 && len(data) > 0 {
-			if err := writeRemoteTailLines(out, data, tailLines, targetPrefix(prefix, tgt.label), scrub); err != nil {
+			if err := WriteTailLines(out, data, tailLines, targetPrefix(prefix, tgt.label), scrub); err != nil {
 				return err
 			}
 		}
@@ -317,7 +317,13 @@ func parseRemoteLogEnvelope(stdout string) (size int64, encoded string, errCode 
 	return size, encoded, "", nil
 }
 
-func writeRemoteTailLines(out io.Writer, data []byte, tailLines int, prefix string, scrub func(string) string) error {
+// WriteTailLines writes the last tailLines lines of data to out, trimming
+// trailing CRs, applying prefix+scrub per line. It is the single shared
+// log-tail writer for remote engine logs and local proxy/daemon logs.
+func WriteTailLines(out io.Writer, data []byte, tailLines int, prefix string, scrub func(string) string) error {
+	if scrub == nil {
+		scrub = func(s string) string { return s }
+	}
 	if tailLines <= 0 || len(data) == 0 {
 		return nil
 	}

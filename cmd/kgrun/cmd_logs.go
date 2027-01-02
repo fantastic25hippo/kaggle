@@ -23,23 +23,26 @@ const (
 )
 
 var (
-	logsStdout   io.Writer = os.Stdout
-	logsTokenRes           = []*regexp.Regexp{
-		regexp.MustCompile(`/k/[^/\s"'?#]+/[^/\s"'?#]+`),
-		regexp.MustCompile(`(?i)\b(authorization\s*[:=]\s*bearer\s+|bearer\s+)[^\s"',;]+`),
-		regexp.MustCompile(`(?i)\b(api[_-]?key|proxy[_-]?token|access[_-]?token|auth[_-]?token|refresh[_-]?token|hf[_-]?token|token)\s*([:=])\s*([^\s"',;&]+)`),
-		regexp.MustCompile(`\b(hf_[A-Za-z0-9]{8,}|ghp_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|sk-[A-Za-z0-9_-]{12,}|ya29\.[A-Za-z0-9._-]+)\b`),
-	}
+	logsStdout = os.Stdout
+	// Bearer/token patterns tolerate optional quotes around the key, the
+	// separator, and the value so JSON-quoted secrets ("api_key": "...",
+	// api_key="...", token: "...") are redacted with quotes preserved.
+	// Groups: bearer 1=prefix incl. bearer, 2=value lead quote, 3=value,
+	// 4=value trail quote; token 1=key lead quote, 2=key, 3=sep, 4=value
+	// lead quote, 5=value, 6=value trail quote.
+	logsBearerRe      = regexp.MustCompile(`(?i)\b((?:authorization["']?\s*[:=]\s*["']?)?bearer\s+)(["']?)([^\s"',;]+)(["']?)`)
+	logsTokenRe       = regexp.MustCompile(`(?i)(["']?)\b(api[_-]?key|proxy[_-]?token|access[_-]?token|auth[_-]?token|refresh[_-]?token|hf[_-]?token|token)(["']?\s*[:=]\s*)(["']?)([^\s"',;&]+)(["']?)`)
+	logsKnownSecretRe = regexp.MustCompile(`\b(hf_[A-Za-z0-9]{8,}|ghp_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|sk-[A-Za-z0-9_-]{12,}|ya29\.[A-Za-z0-9._-]+)\b`)
 )
 
 func scrubLogLine(sec *secreturl.SecretURL, line string) string {
 	if sec != nil {
 		line = sec.Scrub(line)
 	}
-	line = logsTokenRes[0].ReplaceAllString(line, secreturl.Redacted)
-	line = logsTokenRes[1].ReplaceAllString(line, "${1}"+secreturl.Redacted)
-	line = logsTokenRes[2].ReplaceAllString(line, "${1}${2}"+secreturl.Redacted)
-	line = logsTokenRes[3].ReplaceAllString(line, secreturl.Redacted)
+	line = secreturl.ScrubJWEPath(line)
+	line = logsBearerRe.ReplaceAllString(line, "${1}${2}"+secreturl.Redacted+"${4}")
+	line = logsTokenRe.ReplaceAllString(line, "${1}${2}${3}${4}"+secreturl.Redacted+"${6}")
+	line = logsKnownSecretRe.ReplaceAllString(line, secreturl.Redacted)
 	return line
 }
 
@@ -59,8 +62,9 @@ func runLogsWithContext(ctx context.Context, fullArgs, args []string, out io.Wri
 	logPath := fs.String("log", defaultRuntimeFile("kgrun.log", "/tmp/kgrun.log"), "local proxy/daemon log path")
 	remoteDir := fs.String("remote-dir", supervisor.DefaultRemoteDir, "remote kgrun state base directory")
 	pollInterval := fs.Duration("poll-interval", 0, "poll interval for --follow")
+	readStdin := fs.Bool("read-stdin", false, "read Kaggle URL from stdin")
 	if err := fs.Parse(args); err != nil || fs.NArg() > 0 {
-		return die(2, "usage: kgrun logs [--source engine|daemon|proxy] [--tail 200] [--follow] [--stream stderr|stdout|both] [--max-bytes 262144]")
+		return die(2, "usage: kgrun logs [--source engine|daemon|proxy] [--tail 200] [--follow] [--stream stderr|stdout|both] [--max-bytes 262144] [--read-stdin]")
 	}
 	if *tailLines < 0 || *maxBytes <= 0 {
 		return die(2, "invalid --tail or --max-bytes")
@@ -89,11 +93,7 @@ func runLogsWithContext(ctx context.Context, fullArgs, args []string, out io.Wri
 		}
 		return 0
 	}
-	readStdin := false
-	if fi, err := os.Stdin.Stat(); err == nil && fi.Mode()&os.ModeCharDevice == 0 {
-		readStdin = true
-	}
-	sec, err := secreturl.Resolve(secreturl.ResolveOptions{Args: fullArgs, ReadStdin: readStdin, Stdin: os.Stdin})
+	sec, err := secreturl.Resolve(secreturl.ResolveOptions{Args: fullArgs, ReadStdin: *readStdin, Stdin: os.Stdin})
 	if err != nil {
 		return die(1, fmt.Sprintf("no active Kaggle session URL (%v); set %s or run kgrun save-url", err, secreturl.EnvVar))
 	}
@@ -176,7 +176,7 @@ func readLocalProxyLog(ctx context.Context, path string, tailLines, maxBytes int
 			_ = f.Close()
 			return err
 		}
-		if err := writeScrubbedTail(out, data, tailLines, sec); err != nil {
+		if err := supervisor.WriteTailLines(out, data, tailLines, "", func(line string) string { return scrubLogLine(sec, line) }); err != nil {
 			_ = f.Close()
 			return err
 		}
@@ -246,22 +246,4 @@ func followLocalProxyLog(ctx context.Context, path string, offset int64, maxByte
 		}
 		_ = f.Close()
 	}
-}
-
-func writeScrubbedTail(out io.Writer, data []byte, tailLines int, sec *secreturl.SecretURL) error {
-	if tailLines <= 0 || len(data) == 0 {
-		return nil
-	}
-	text := strings.TrimSuffix(string(data), "\n")
-	lines := strings.Split(text, "\n")
-	if len(lines) > tailLines {
-		lines = lines[len(lines)-tailLines:]
-	}
-	for _, line := range lines {
-		line = strings.TrimSuffix(line, "\r")
-		if _, err := fmt.Fprintln(out, scrubLogLine(sec, line)); err != nil {
-			return err
-		}
-	}
-	return nil
 }
