@@ -87,9 +87,10 @@ type EngineRuntime struct {
 }
 
 type EngineCapabilities struct {
-	TensorSplit   bool `json:"tensor_split"`
-	SpecDecode    bool `json:"spec_decode"`
-	ParallelSlots bool `json:"parallel_slots"`
+	TensorSplit            bool `json:"tensor_split"`
+	SpecDecode             bool `json:"spec_decode"`
+	ParallelSlots          bool `json:"parallel_slots"`
+	DraftDflashTensorSplit bool `json:"draft_dflash_tensor_split,omitempty"`
 }
 
 type Engine struct {

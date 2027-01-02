@@ -305,8 +305,8 @@ func ValidateArchParams(hw Hardware, eng Engine, params map[string]any, args []s
 			}
 		}
 	}
-	if hasDraftDflash && isTensorSplit {
-		return fmt.Errorf("draft-dflash is incompatible with tensor split_mode")
+	if hasDraftDflash && isTensorSplit && !eng.Capabilities.DraftDflashTensorSplit {
+		return fmt.Errorf("engine %q does not support draft-dflash with tensor split_mode", eng.ID)
 	}
 	for k, v := range env {
 		lv := strings.ToLower(v)
