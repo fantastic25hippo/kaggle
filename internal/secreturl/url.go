@@ -158,8 +158,10 @@ type ResolveOptions struct {
 
 // Resolve loads a Kaggle Jupyter URL in strict order:
 //  1. Validate Args with RejectArgs (when non-empty).
-//  2. KAGGLE_JUPYTER_URL env var (always unset immediately).
-//  3. Optional Clipboard callback (returning (nil, nil) falls through).
+//  2. Unset KAGGLE_JUPYTER_URL immediately (capturing its value), then invoke
+//     optional Clipboard callback (returning (nil, nil) falls through; any
+//     error or non-nil URL returns immediately).
+//  3. Captured KAGGLE_JUPYTER_URL env var value.
 //  4. Saved runtime URL file safety check (0600 regular non-symlink; unsafe
 //     files fail closed, a missing file falls through).
 //  5. Optional Stdin (only when ReadStdin is true, Stdin is non-nil, and Stdin
@@ -174,9 +176,6 @@ func Resolve(opts ResolveOptions) (*SecretURL, error) {
 		}
 	}
 	val, _ := os.Getenv(EnvVar), os.Unsetenv(EnvVar)
-	if s := strings.TrimSpace(val); s != "" {
-		return Parse(s)
-	}
 	if opts.Clipboard != nil {
 		u, err := opts.Clipboard()
 		if err != nil {
@@ -185,6 +184,9 @@ func Resolve(opts ResolveOptions) (*SecretURL, error) {
 		if u != nil {
 			return u, nil
 		}
+	}
+	if s := strings.TrimSpace(val); s != "" {
+		return Parse(s)
 	}
 	path := opts.FilePath
 	if path == "" && !opts.SkipFile {

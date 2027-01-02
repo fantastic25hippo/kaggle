@@ -201,12 +201,15 @@ func runUp(args []string) int {
 	if *fromClip {
 		clipFn = func() (*secreturl.SecretURL, error) {
 			raw, t, ok, ce := clipIO("")
-			if !ok || ce != nil {
-				return nil, nil
+			if !ok {
+				return nil, errors.New("no clipboard CLI found (install xclip, xsel, or wl-paste, or pass URL via --read-stdin or 'kgrun save-url')")
+			}
+			if ce != nil {
+				return nil, errors.New("clipboard read failed (copy the Kaggle proxy URL or pass it via --read-stdin or 'kgrun save-url')")
 			}
 			u, pe := secreturl.Parse(raw)
 			if pe != nil {
-				return nil, nil
+				return nil, fmt.Errorf("clipboard URL invalid: %w", pe)
 			}
 			clipTool = t
 			return u, nil
