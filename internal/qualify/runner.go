@@ -18,6 +18,7 @@ import (
 	"github.com/fantastic25hippo/kaggle/internal/config"
 	"github.com/fantastic25hippo/kaggle/internal/jws"
 	"github.com/fantastic25hippo/kaggle/internal/plan"
+	"github.com/fantastic25hippo/kaggle/internal/shellquote"
 )
 
 type RunOptions struct {
@@ -282,8 +283,8 @@ func benchSuiteScript(payload []byte, vmBinPath string) string {
 		"if [ -z \"$bin\" ] || [ ! -x \"$bin\" ]; then echo %s; exit 0; fi\n"+
 		"echo %s\n"+
 		"printf '%%s' %s | base64 -d | \"$bin\" bench-suite\n",
-		shellQuote(vmBinPath), benchSuiteUnavailableMarker, benchSuiteUsedMarker,
-		shellQuote(base64.StdEncoding.EncodeToString(payload)))
+		shellquote.Quote(vmBinPath), benchSuiteUnavailableMarker, benchSuiteUsedMarker,
+		shellquote.Quote(base64.StdEncoding.EncodeToString(payload)))
 }
 
 // parseBenchSuiteResult classifies probe output: used=false means no

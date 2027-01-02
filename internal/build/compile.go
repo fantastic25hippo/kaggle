@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/fantastic25hippo/kaggle/internal/config"
+	"github.com/fantastic25hippo/kaggle/internal/shellquote"
 )
 
 // DefaultRemoteTimeout bounds a cold remote compile when none is configured.
@@ -71,10 +72,6 @@ type Result struct {
 	Stdout      string `json:"-"`
 }
 
-func shellQuote(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
-}
-
 func bool01(b bool) string {
 	if b {
 		return "1"
@@ -98,14 +95,14 @@ func BuildScript(opts Options) string {
 	var b strings.Builder
 	b.WriteString("set -euo pipefail\n")
 	fmt.Fprintf(&b, "SRC_DIR=%s\nBUILD_DIR=%s\nCOMMIT=%s\nREPO_URL=%s\nPATCH_PATH=%s\nINPUT_ROOT=%s\nREQUIRE_CACHE=%s\nALLOW_UNPATCHED=%s\n",
-		shellQuote(o.SourceDir), shellQuote(o.BuildDir), shellQuote(o.Commit), shellQuote(o.RepoURL),
-		shellQuote(o.PatchPath), shellQuote(o.InputRoot), bool01(o.RequireCache), bool01(o.AllowUnpatched))
+		shellquote.Quote(o.SourceDir), shellquote.Quote(o.BuildDir), shellquote.Quote(o.Commit), shellquote.Quote(o.RepoURL),
+		shellquote.Quote(o.PatchPath), shellquote.Quote(o.InputRoot), bool01(o.RequireCache), bool01(o.AllowUnpatched))
 	if o.BuildCache != nil {
 		owner, slug, _ := strings.Cut(o.BuildCache.KaggleDataset, "/")
 		fmt.Fprintf(&b, "BC_OWNER=%s\nBC_SLUG=%s\nBC_ARCHIVE=%s\nBC_EXPECTED_SHA=%s\nBC_EXPECTED_BIN_SHA=%s\n",
-			shellQuote(owner), shellQuote(slug), shellQuote(o.BuildCache.ArchiveName),
-			shellQuote(strings.ToLower(strings.TrimSpace(o.BuildCache.ArchiveSHA256))),
-			shellQuote(strings.ToLower(strings.TrimSpace(o.BinarySHA256))))
+			shellquote.Quote(owner), shellquote.Quote(slug), shellquote.Quote(o.BuildCache.ArchiveName),
+			shellquote.Quote(strings.ToLower(strings.TrimSpace(o.BuildCache.ArchiveSHA256))),
+			shellquote.Quote(strings.ToLower(strings.TrimSpace(o.BinarySHA256))))
 		b.WriteString(`
 CACHE_PATH=""
 for cand in "$INPUT_ROOT/datasets/$BC_OWNER/$BC_SLUG/$BC_ARCHIVE" "$INPUT_ROOT/$BC_SLUG/$BC_ARCHIVE"; do

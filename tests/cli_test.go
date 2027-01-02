@@ -221,7 +221,7 @@ func TestCLIProbeEnvAndStdin(t *testing.T) {
 	}
 	assertNoSecretLeak(t, rawURL, stdout, stderr)
 
-	stdout, stderr, code = runKgrun(t, bin, baseEnvWithoutURL(), rawURL+"\n", "probe")
+	stdout, stderr, code = runKgrun(t, bin, baseEnvWithoutURL(), rawURL+"\n", "probe", "--read-stdin")
 	if code != 0 {
 		t.Fatalf("probe via stdin exit=%d stdout=%q stderr=%q", code, stdout, stderr)
 	}

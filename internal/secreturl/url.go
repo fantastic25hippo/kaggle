@@ -34,7 +34,11 @@ var (
 	badExecArgRe = regexp.MustCompile(`/k/|/proxy|kaggle\.net|kaggle\.com|` + EnvVar + `|(?:^|[^a-zA-Z0-9])--?url|--jupyter-url|--token|-token`)
 )
 
-type SecretURL struct{ base, jwe, path string }
+type SecretURL struct {
+	base, jwe, path string
+	replacer        *strings.Replacer
+	baseHasJWE      bool
+}
 type scrubbedErr struct {
 	msg   string
 	cause error
@@ -60,7 +64,13 @@ func Parse(raw string) (*SecretURL, error) {
 	if (u.Scheme != "https" && !(u.Scheme == "http" && (h == "127.0.0.1" || h == "::1" || h == "localhost"))) || u.User != nil || u.RawQuery != "" || u.Fragment != "" || len(p) != 4 || p[0] != "k" || p[1] == "" || p[2] == "" || p[1] == ".." || p[2] == ".." || p[3] != "proxy" {
 		return nil, errors.New("URL must match /k/<id>/<jwe>/proxy")
 	}
-	return &SecretURL{cleaned, p[2], u.Path}, nil
+	return &SecretURL{
+		base:       cleaned,
+		jwe:        p[2],
+		path:       u.Path,
+		replacer:   strings.NewReplacer(cleaned, Redacted, p[2], Redacted, u.Path, Redacted),
+		baseHasJWE: strings.Contains(cleaned, p[2]),
+	}, nil
 }
 func RejectArgs(args []string) error {
 	for _, a := range args[min(1, len(args)):] {
@@ -113,21 +123,87 @@ func isLoopbackURLArg(s string) bool {
 	h := u.Hostname()
 	return h == "127.0.0.1" || h == "::1" || h == "localhost"
 }
-func Load(args []string, stdin io.Reader) (*SecretURL, error) {
-	if err := RejectArgs(args); err != nil {
-		return nil, err
+
+// ResolveOptions configures secreturl.Resolve.
+type ResolveOptions struct {
+	Args      []string
+	FilePath  string
+	Clipboard func() (*SecretURL, error)
+	ReadStdin bool
+	Stdin     io.Reader
+	SkipFile  bool
+}
+
+// Resolve loads a Kaggle Jupyter URL in strict order:
+//  1. Validate Args with RejectArgs (when non-empty).
+//  2. KAGGLE_JUPYTER_URL env var (always unset immediately).
+//  3. Optional Clipboard callback (returning (nil, nil) falls through).
+//  4. Saved runtime URL file safety check (0600 regular non-symlink; unsafe
+//     files fail closed, a missing file falls through).
+//  5. Optional Stdin (only when ReadStdin is true, Stdin is non-nil, and Stdin
+//     is not a TTY/character device; a TTY or unclosed pipe never blocks).
+//  6. Saved runtime URL file via LoadFile (when the step-4 check passed).
+//
+// Returns ErrMissingEnvVar when no source yields a URL.
+func Resolve(opts ResolveOptions) (*SecretURL, error) {
+	if len(opts.Args) > 0 {
+		if err := RejectArgs(opts.Args); err != nil {
+			return nil, err
+		}
 	}
 	val, _ := os.Getenv(EnvVar), os.Unsetenv(EnvVar)
 	if s := strings.TrimSpace(val); s != "" {
 		return Parse(s)
 	}
-	for sc := bufio.NewScanner(io.LimitReader(cmp.Or(stdin, io.Reader(strings.NewReader(""))), 16<<10)); sc.Scan(); {
-		if s := strings.TrimSpace(sc.Text()); s != "" {
-			return Parse(s)
+	if opts.Clipboard != nil {
+		u, err := opts.Clipboard()
+		if err != nil {
+			return nil, err
 		}
+		if u != nil {
+			return u, nil
+		}
+	}
+	path := opts.FilePath
+	if path == "" && !opts.SkipFile {
+		path = RuntimeURLPath()
+	}
+	fileExists := false
+	if path != "" {
+		if err := checkFile(path, true); err != nil {
+			if !os.IsNotExist(err) {
+				return nil, err
+			}
+		} else {
+			fileExists = true
+		}
+	}
+	if opts.ReadStdin && opts.Stdin != nil && !isTTYReader(opts.Stdin) {
+		for sc := bufio.NewScanner(io.LimitReader(opts.Stdin, 16<<10)); sc.Scan(); {
+			if s := strings.TrimSpace(sc.Text()); s != "" {
+				return Parse(s)
+			}
+		}
+	}
+	if fileExists {
+		return LoadFile(path)
 	}
 	return nil, ErrMissingEnvVar
 }
+
+// isTTYReader reports whether r is a terminal/character-device file (e.g.
+// an interactive TTY or PTY). Reading such a reader can block indefinitely,
+// so Resolve skips it. Non-file readers and stat errors are treated as
+// readable: a closed pipe fails its read immediately instead of hanging.
+func isTTYReader(r io.Reader) bool {
+	f, ok := r.(*os.File)
+	if !ok {
+		return false
+	}
+	fi, err := f.Stat()
+	return err == nil && fi.Mode()&os.ModeCharDevice != 0
+}
+
 func RuntimeURLPath() string {
 	return cmp.Or(os.Getenv("KGRUN_URL_FILE"), map[bool]string{true: filepath.Join(os.Getenv("XDG_RUNTIME_DIR"), "kgrun.url")}[os.Getenv("XDG_RUNTIME_DIR") != ""])
 }
@@ -200,7 +276,16 @@ func (u *SecretURL) NewRequest(ctx context.Context, method, relPath, rawQuery st
 	return req, u.ScrubError(err)
 }
 func (u *SecretURL) Scrub(s string) string {
-	return jwePathRe.ReplaceAllString(strings.NewReplacer(u.base, Redacted, u.jwe, Redacted, u.path, Redacted).Replace(s), Redacted)
+	if s == "" {
+		return ""
+	}
+	if u.replacer != nil && (strings.Contains(s, u.jwe) || (!u.baseHasJWE && strings.Contains(s, u.base))) {
+		s = u.replacer.Replace(s)
+	}
+	if strings.Contains(s, "/k/") {
+		s = jwePathRe.ReplaceAllString(s, Redacted)
+	}
+	return s
 }
 func (u *SecretURL) ScrubError(err error) error {
 	if err == nil {
