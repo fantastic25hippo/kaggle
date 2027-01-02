@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -118,6 +119,23 @@ func TestParseCompletionShapes(t *testing.T) {
 	direct := completionBody([]any{11751}, []any{map[string]any{"id": 11751, "logprob": -0.5}})
 	if resD, err := parseCompletionResponse(direct); err != nil || resD.Logprobs[0] != -0.5 {
 		t.Fatalf("direct logprob wrong: %+v err=%v", resD, err)
+	}
+	// Non-finite or non-numeric logprob falls through to the next candidate shape.
+	fallthroughBody := completionBody([]any{1, 2}, []any{
+		map[string]any{
+			"id":           1,
+			"logprob":      math.NaN(),
+			"top_logprobs": []any{map[string]any{"logprob": math.Inf(1)}},
+			"probs":        []any{map[string]any{"logprob": -0.75}},
+		},
+		map[string]any{
+			"id":           2,
+			"logprob":      "bad",
+			"top_logprobs": []any{map[string]any{"logprob": -0.25}},
+		},
+	})
+	if resF, err := parseCompletionResponse(fallthroughBody); err != nil || resF.Logprobs[0] != -0.75 || resF.Logprobs[1] != -0.25 {
+		t.Fatalf("fallthrough logprob wrong: %+v err=%v", resF, err)
 	}
 }
 

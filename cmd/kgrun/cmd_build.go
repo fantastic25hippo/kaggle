@@ -113,10 +113,6 @@ func runBuild(args []string) int {
 	return runBuildWithIO(args, nil, cliStdout, os.Stderr)
 }
 
-func runBuildWith(args []string, runner build.DetachedRunner, stdout io.Writer) int {
-	return runBuildWithIO(args, runner, stdout, os.Stderr)
-}
-
 func runBuildWithIO(args []string, runner build.DetachedRunner, stdout, stderr io.Writer) int {
 	fs, f := buildBuildFlagSet()
 	helped, err := parseKgrunFlagsTo(stdout, fs, args, "kgrun build [flags]", "Build or restore remote engine binaries")
