@@ -194,7 +194,7 @@ func CheckReceiptBytes(name string, raw []byte, strictAll bool, hw map[string]an
 
 // CheckReceiptFile lints one receipt file from disk.
 func CheckReceiptFile(path string, strictAll bool, hw map[string]any) []string {
-	raw, err := os.ReadFile(path)
+	raw, err := os.ReadFile(path) //nolint:gosec // reads caller-specified receipt file for linting
 	if err != nil {
 		return []string{fmt.Sprintf("%s: invalid JSON/text: %v", filepath.Base(path), err)}
 	}
@@ -260,7 +260,7 @@ func LintReceipts(args []string, strictAll bool) (checked []string, errs []strin
 		if hwErr != nil {
 			// Machine-gated receipts need the config; surface the same
 			// fail-closed reason Python's fail() would produce.
-			raw, rerr := os.ReadFile(p)
+			raw, rerr := os.ReadFile(p) //nolint:gosec // reads caller-specified receipt file for linting
 			if rerr == nil {
 				if dv, derr := decodeStrictJSON(raw); derr == nil {
 					if dm, ok := dv.(map[string]any); ok {

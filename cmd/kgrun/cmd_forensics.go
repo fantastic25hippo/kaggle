@@ -149,11 +149,11 @@ func runForensicsIO(args []string, stdin io.Reader, stdout, stderr io.Writer) in
 	if path == "-" {
 		input = stdin
 	} else {
-		f, err := os.Open(path)
+		f, err := os.Open(path) //nolint:gosec // user-specified forensics log path
 		if err != nil {
 			return fail(forensicsOpenError(path, err))
 		}
-		defer f.Close()
+		defer func() { _ = f.Close() }()
 		input = f
 	}
 	rec, err := qualify.LoadRecord(input)

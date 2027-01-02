@@ -102,7 +102,7 @@ func TestCLIServeKeepAliveExpiryLogAndAliasRewrite(t *testing.T) {
 		_ = cmd.Process.Kill()
 		t.Fatal(err)
 	}
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		_ = cmd.Process.Kill()
 		t.Fatalf("expected 200, got %d", resp.StatusCode)

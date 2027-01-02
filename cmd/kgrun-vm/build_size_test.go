@@ -26,11 +26,11 @@ func TestStaticBinarySizeGate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("static build failed: %v\n%s", err, out)
 	}
-	f, err := os.Open(bin) //nolint:gosec
+	f, err := os.Open(bin)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer f.Close() //nolint:errcheck
+	defer f.Close() //nolint:errcheck // best-effort close of read-only test binary
 	var gz bytes.Buffer
 	gw := gzip.NewWriter(&gz)
 	if _, err := io.Copy(gw, f); err != nil {

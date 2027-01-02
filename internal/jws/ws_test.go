@@ -27,12 +27,13 @@ func readClientFrameWithOp(br *bufio.Reader) (byte, []byte, error) {
 	op := h[0] & 0x0f
 	masked := h[1]&0x80 != 0
 	ln := uint64(h[1] & 0x7f)
-	if ln == 126 {
+	switch ln {
+	case 126:
 		if _, err := io.ReadFull(br, h[2:4]); err != nil {
 			return 0, nil, err
 		}
 		ln = uint64(binary.BigEndian.Uint16(h[2:4]))
-	} else if ln == 127 {
+	case 127:
 		if _, err := io.ReadFull(br, h[2:10]); err != nil {
 			return 0, nil, err
 		}
@@ -60,7 +61,7 @@ func TestExecPythonCoalesced101AndWSFrame(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
+	defer func() { _ = ln.Close() }()
 
 	const pingPayload = "coalesced-101-ping"
 	srvErrCh := make(chan error, 1)
@@ -70,7 +71,7 @@ func TestExecPythonCoalesced101AndWSFrame(t *testing.T) {
 			srvErrCh <- err
 			return
 		}
-		defer conn.Close()
+		defer func() { _ = conn.Close() }()
 		_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
 
 		br := bufio.NewReader(conn)
@@ -174,14 +175,14 @@ func TestExecPythonUpgradeSessionExpired(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer ln.Close()
+			defer func() { _ = ln.Close() }()
 
 			go func() {
 				conn, err := ln.Accept()
 				if err != nil {
 					return
 				}
-				defer conn.Close()
+				defer func() { _ = conn.Close() }()
 				_, _ = http.ReadRequest(bufio.NewReader(conn))
 				_, _ = io.WriteString(conn, tc.response)
 			}()

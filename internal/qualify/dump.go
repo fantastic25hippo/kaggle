@@ -128,7 +128,7 @@ func LoadDumpRecords(path string) []map[string]any {
 	}
 	var out []map[string]any
 	for _, f := range files {
-		raw, err := os.ReadFile(f)
+		raw, err := os.ReadFile(f) //nolint:gosec // reads caller-specified dump JSON/JSONL file
 		if err != nil {
 			continue
 		}
@@ -406,9 +406,7 @@ func CollectLayerDumps(dumpLayer, dumpLayerRef, mode, obsDir string, backendDump
 						refObj = robj
 						break
 					}
-					if rl == nil {
-						// indexed ref matching by position handled below
-					}
+					// indexed ref matching by position handled below
 				}
 			}
 			if refObj == nil {

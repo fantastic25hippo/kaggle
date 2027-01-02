@@ -228,7 +228,7 @@ func httpCompletion(ctx context.Context, baseURL, prompt string, nPredict, seed 
 	if err != nil {
 		return nil, fmt.Errorf("request failed %s: %w", url, err)
 	}
-	defer resp.Body.Close() //nolint:errcheck
+	defer resp.Body.Close() //nolint:errcheck // best-effort response body close
 	bodyRaw, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("HTTP %d from %s: %s", resp.StatusCode, url, truncate(string(bodyRaw), 500))

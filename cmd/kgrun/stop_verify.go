@@ -88,7 +88,7 @@ func checkHealthDown(ctx context.Context, secret *secreturl.SecretURL, hc *http.
 	if re != nil {
 		return false
 	}
-	resp, re := hc.Do(req)
+	resp, re := hc.Do(req) //nolint:bodyclose // closed by httpbody.DrainAndClose
 	if re != nil {
 		if errors.Is(re, context.DeadlineExceeded) || errors.Is(re, context.Canceled) || ctx.Err() != nil || hCtx.Err() != nil {
 			return false

@@ -208,8 +208,8 @@ func TestResolve(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer pr.Close()
-		defer pw.Close()
+		defer func() { _ = pr.Close() }()
+		defer func() { _ = pw.Close() }()
 
 		done := make(chan error, 1)
 		go func() {

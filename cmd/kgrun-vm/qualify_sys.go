@@ -30,7 +30,7 @@ func resolveCgroupDir(root, procSelfCgroup string) string {
 	if fileExists(filepath.Join(root, "memory.current")) || fileExists(filepath.Join(root, "memory.events")) {
 		return root
 	}
-	if data, err := os.ReadFile(procSelfCgroup); err == nil {
+	if data, err := os.ReadFile(procSelfCgroup); err == nil { //nolint:gosec // reads /proc/self/cgroup or test fixture path
 		for _, line := range strings.Split(string(data), "\n") {
 			parts := strings.SplitN(line, ":", 3)
 			if len(parts) == 3 && parts[0] == "0" {
@@ -52,12 +52,12 @@ func resolveCgroupDir(root, procSelfCgroup string) string {
 }
 
 func fileExists(p string) bool {
-	_, err := os.Stat(p)
+	_, err := os.Stat(p) //nolint:gosec // probes cgroupfs file path
 	return err == nil
 }
 
 func readCgroupFile(p string) *int64 {
-	data, err := os.ReadFile(p)
+	data, err := os.ReadFile(p) //nolint:gosec // reads cgroupfs memory counter file
 	if err != nil {
 		return nil
 	}
@@ -110,7 +110,7 @@ func readCgroup(root, procSelfCgroup string) cgroupResult {
 }
 
 func readKVFile(p string) map[string]int64 {
-	data, err := os.ReadFile(p)
+	data, err := os.ReadFile(p) //nolint:gosec // reads cgroupfs key-value stats file
 	if err != nil {
 		return nil
 	}

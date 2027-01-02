@@ -20,7 +20,6 @@ type benchMock struct {
 	alwaysFail  bool
 	plainJSON   bool
 	soakCalls   atomic.Int32
-	coldTemp    float64
 	sawStream   atomic.Int32
 	sawCacheLow atomic.Int32
 }

@@ -238,7 +238,7 @@ func mockTeardownServer(t *testing.T, cfg mockTeardownCfg) (*secreturl.SecretURL
 			if err != nil {
 				return
 			}
-			defer conn.Close()
+			defer func() { _ = conn.Close() }()
 			handleMockStopWS(conn, rw, r.Header.Get("Sec-WebSocket-Key"), `{"pid":0,"dmon_pid":0}`, "0\n0\n")
 		default:
 			w.WriteHeader(http.StatusNotFound)

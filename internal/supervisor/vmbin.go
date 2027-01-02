@@ -65,7 +65,7 @@ func (o VMBinStageOptions) withDefaults() VMBinStageOptions {
 }
 
 func checkExecutable(p string) (string, error) {
-	fi, err := os.Stat(p)
+	fi, err := os.Stat(p) //nolint:gosec // checks local kgrun-vm binary from KGRUN_VM_BIN or sibling path
 	if err != nil {
 		return "", fmt.Errorf("kgrun-vm not found at %s: %w", p, err)
 	}
@@ -103,11 +103,11 @@ func LocateVMBinFrom(envVal, exePath string) (string, error) {
 func VMBinSHA256(localPath string) (string, error) { return sha256FileHex(localPath) }
 
 func sha256FileHex(p string) (string, error) {
-	f, err := os.Open(p)
+	f, err := os.Open(p) //nolint:gosec // hashes local kgrun-vm binary
 	if err != nil {
 		return "", err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	h := sha256.New()
 	if _, err := io.Copy(h, f); err != nil {
 		return "", err
@@ -200,7 +200,7 @@ func StageVMBin(ctx context.Context, exec ShellExecutor, kernelID, localPath str
 }
 
 func uploadVMBinChunked(ctx context.Context, exec ShellExecutor, kernelID, localPath, remotePath string, opts VMBinStageOptions) error {
-	data, err := os.ReadFile(localPath)
+	data, err := os.ReadFile(localPath) //nolint:gosec // reads validated local kgrun-vm binary for staging
 	if err != nil {
 		return fmt.Errorf("stage kgrun-vm: read %s: %w", localPath, err)
 	}
@@ -241,7 +241,7 @@ func uploadVMBinChunked(ctx context.Context, exec ShellExecutor, kernelID, local
 // directory, live-verified on T4x2). Any failure returns an error and
 // the caller falls back to chunked.
 func uploadVMBinREST(ctx context.Context, exec ShellExecutor, kernelID string, putter contentsPutter, localPath, remotePath string, opts VMBinStageOptions) (string, error) {
-	data, err := os.ReadFile(localPath)
+	data, err := os.ReadFile(localPath) //nolint:gosec // reads validated local kgrun-vm binary for REST staging
 	if err != nil {
 		return "", err
 	}

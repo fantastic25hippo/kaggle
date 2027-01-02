@@ -64,7 +64,7 @@ func ResolveDefaultModel(configsDir string) (string, error) {
 		configsDir = "configs"
 	}
 	p := filepath.Join(configsDir, "defaults.json")
-	raw, err := os.ReadFile(p)
+	raw, err := os.ReadFile(p) //nolint:gosec // reads defaults.json from configured configs directory
 	if err != nil {
 		return "", fmt.Errorf("read %s: %w", p, err)
 	}
@@ -224,7 +224,7 @@ func EnginePlanLaunch(o E2EOptions, oracle Oracle, obsDir string, capMiB *int) (
 		return nil, fmt.Errorf("--t4x2-engine path does not exist: %s", o.T4X2Engine)
 	}
 	planObs := filepath.Join(obsDir, "plan_probe")
-	if err := os.MkdirAll(planObs, 0o755); err != nil {
+	if err := os.MkdirAll(planObs, 0o750); err != nil {
 		return nil, err
 	}
 	arch := strVal(oracle.Data["architecture"])
@@ -251,7 +251,7 @@ func EnginePlanLaunch(o E2EOptions, oracle Oracle, obsDir string, capMiB *int) (
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeout*float64(time.Second)))
 	defer cancel()
-	c := exec.CommandContext(ctx, cmd[0], cmd[1:]...)
+	c := exec.CommandContext(ctx, cmd[0], cmd[1:]...) //nolint:gosec // invokes operator-configured t4x2-engine binary for plan probe
 	var stderr bytes.Buffer
 	c.Stderr = &stderr
 	if err := c.Run(); err != nil {
@@ -261,7 +261,7 @@ func EnginePlanLaunch(o E2EOptions, oracle Oracle, obsDir string, capMiB *int) (
 		}
 		return nil, fmt.Errorf("t4x2-engine --plan-only failed (%d): %s", code, strings.TrimSpace(stderr.String()))
 	}
-	raw, err := os.ReadFile(filepath.Join(planObs, "obs.jsonl"))
+	raw, err := os.ReadFile(filepath.Join(planObs, "obs.jsonl")) //nolint:gosec // reads obs.jsonl produced in planObs directory above
 	if err != nil {
 		return nil, fmt.Errorf("t4x2-engine --plan-only produced no memory_plan event")
 	}

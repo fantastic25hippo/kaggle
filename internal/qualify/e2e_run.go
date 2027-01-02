@@ -71,7 +71,7 @@ func ExecQualifyVMRunner(ctx context.Context, vmBin string, req QualifyVMRequest
 	if err != nil {
 		return nil, err
 	}
-	c := exec.CommandContext(ctx, bin, "qualify-vm")
+	c := exec.CommandContext(ctx, bin, "qualify-vm") //nolint:gosec // invokes operator-configured kgrun-vm binary
 	c.Stdin = bytes.NewReader(raw)
 	var stdout, stderr bytes.Buffer
 	c.Stdout = &stdout
@@ -167,7 +167,7 @@ func RunE2E(ctx context.Context, o E2EOptions, vm QualifyVMRunner) (map[string]a
 	if obsDir == "" {
 		obsDir, _ = os.MkdirTemp("", "t4x2_verify_e2e_")
 	}
-	if err := os.MkdirAll(obsDir, 0o755); err != nil {
+	if err := os.MkdirAll(obsDir, 0o750); err != nil {
 		return nil, 2, err
 	}
 	outPath := o.Out
@@ -362,12 +362,8 @@ func mergeReceiptFragment(receipt, frag map[string]any, o E2EOptions, obsDir str
 		"roofline_present":      len(stepRecords) > 0,
 	}
 	var failures []any
-	for _, f := range asList(parity["failures"]) {
-		failures = append(failures, f)
-	}
-	for _, f := range asList(bench["failures"]) {
-		failures = append(failures, f)
-	}
+	failures = append(failures, asList(parity["failures"])...)
+	failures = append(failures, asList(bench["failures"])...)
 	receipt["failures"] = failures
 }
 

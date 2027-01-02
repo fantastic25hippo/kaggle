@@ -37,12 +37,13 @@ func readClientFrame(br *bufio.Reader) ([]byte, error) {
 	}
 	masked := h[1]&0x80 != 0
 	ln := uint64(h[1] & 0x7f)
-	if ln == 126 {
+	switch ln {
+	case 126:
 		if _, err := io.ReadFull(br, h[2:4]); err != nil {
 			return nil, err
 		}
 		ln = uint64(binary.BigEndian.Uint16(h[2:4]))
-	} else if ln == 127 {
+	case 127:
 		if _, err := io.ReadFull(br, h[2:10]); err != nil {
 			return nil, err
 		}
@@ -148,7 +149,7 @@ func TestExecShellDemuxScrubAndExitCode(t *testing.T) {
 			if err != nil {
 				return
 			}
-			defer conn.Close()
+			defer func() { _ = conn.Close() }()
 			_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + wsAccept(r.Header.Get("Sec-WebSocket-Key")) + "\r\n\r\n")
 			_ = rw.Flush()
 			rawReq, err := readClientFrame(rw.Reader)
@@ -249,7 +250,7 @@ func TestExecPythonTimeoutCallsInterrupt(t *testing.T) {
 			if err != nil {
 				return
 			}
-			defer conn.Close()
+			defer func() { _ = conn.Close() }()
 			_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + wsAccept(r.Header.Get("Sec-WebSocket-Key")) + "\r\n\r\n")
 			_ = rw.Flush()
 			_, _ = readClientFrame(rw.Reader)
@@ -294,7 +295,7 @@ func TestExecPythonCollectsLargeStdoutAfterExecuteReply(t *testing.T) {
 		if !ok {
 			return
 		}
-		defer conn.Close()
+		defer func() { _ = conn.Close() }()
 		mid, err := readExecRequestMsgID(rw)
 		if err != nil {
 			return
@@ -336,7 +337,7 @@ func TestExecPythonIgnoresForeignIdleStatus(t *testing.T) {
 		if !ok {
 			return
 		}
-		defer conn.Close()
+		defer func() { _ = conn.Close() }()
 		mid, err := readExecRequestMsgID(rw)
 		if err != nil {
 			return
@@ -385,7 +386,7 @@ func TestExecPythonPeerCloseAfterExecuteReply(t *testing.T) {
 				if !ok {
 					return
 				}
-				defer conn.Close()
+				defer func() { _ = conn.Close() }()
 				mid, err := readExecRequestMsgID(rw)
 				if err != nil {
 					return
@@ -441,7 +442,7 @@ func TestExecPythonCancelUnblocksStalledUpgradeHandshake(t *testing.T) {
 		}
 		if hj, ok := w.(http.Hijacker); ok {
 			if conn, _, err := hj.Hijack(); err == nil {
-				defer conn.Close()
+				defer func() { _ = conn.Close() }()
 				<-release
 			}
 		}

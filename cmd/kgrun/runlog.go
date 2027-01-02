@@ -45,7 +45,7 @@ func checkV1ModelsReady(listen, expectedModelID string) bool {
 	if tok := os.Getenv("KGRUN_BEARER_TOKEN"); tok != "" {
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}
-	resp, err := client.Do(req)
+	resp, err := client.Do(req) //nolint:bodyclose // closed by httpbody.DrainAndClose
 	if err != nil {
 		return false
 	}
@@ -127,7 +127,7 @@ func ensureRealDir0700(path string) error {
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	return f.Chmod(0o700)
 }
 

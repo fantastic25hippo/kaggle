@@ -35,8 +35,8 @@ func testProcStarttime(t *testing.T, pid int) string {
 
 func waitProcessGone(t *testing.T, cmd *exec.Cmd, pid int) {
 	t.Helper()
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
+	done := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(done) }()
 	select {
 	case <-done:
 	case <-time.After(3 * time.Second):
@@ -261,7 +261,7 @@ func mockStopServer(t *testing.T, cfg mockStopCfg) (*secreturl.SecretURL, string
 			if err != nil {
 				return
 			}
-			defer conn.Close()
+			defer func() { _ = conn.Close() }()
 			if cfg.stallWS {
 				<-release
 				return
@@ -335,10 +335,11 @@ func readStopMockFrame(br *bufio.Reader) ([]byte, error) {
 		return nil, err
 	}
 	ln := uint64(h[1] & 0x7f)
-	if ln == 126 {
+	switch ln {
+	case 126:
 		_, _ = io.ReadFull(br, h[2:4])
 		ln = uint64(binary.BigEndian.Uint16(h[2:4]))
-	} else if ln == 127 {
+	case 127:
 		_, _ = io.ReadFull(br, h[2:10])
 		ln = binary.BigEndian.Uint64(h[2:10])
 	}

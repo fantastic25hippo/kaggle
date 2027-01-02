@@ -162,7 +162,7 @@ func TestCLIServeEndToEndPathBSSE(t *testing.T) {
 		_ = cmd.Process.Kill()
 		t.Fatalf("post: %v", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK || !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
 		_ = cmd.Process.Kill()
 		t.Fatalf("unexpected response status=%d ct=%q", resp.StatusCode, resp.Header.Get("Content-Type"))
@@ -280,7 +280,7 @@ func TestCLIServeSingleLineOpenPipe(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer stdinPipe.Close()
+	defer func() { _ = stdinPipe.Close() }()
 	stderrPipe, err := cmd.StderrPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -315,7 +315,7 @@ func TestCLIServeSingleLineOpenPipe(t *testing.T) {
 		_ = cmd.Process.Kill()
 		t.Fatalf("health GET failed: %v", err)
 	}
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		_ = cmd.Process.Kill()
 		t.Fatalf("expected 200 /health, got %d", resp.StatusCode)
@@ -336,7 +336,7 @@ func TestCLIServeBindFailureStructuredUTC(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
+	defer func() { _ = ln.Close() }()
 	busy := ln.Addr().String()
 	env := append(baseEnvWithoutURL(), secreturl.EnvVar+"="+rawURL)
 	stdout, stderr, code := runKgrun(t, bin, env, "", "serve", "--listen", busy)

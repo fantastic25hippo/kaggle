@@ -56,7 +56,7 @@ func probeLocalProxy(ctx context.Context, pidPath, listen string, timeout time.D
 		st.IdleTimeout = idleSt.IdleTimeout
 		st.LastActivity = idleSt.LastActivity
 	}
-	if b, err := os.ReadFile(pidPath); err == nil {
+	if b, err := os.ReadFile(pidPath); err == nil { //nolint:gosec // reads user-configured local proxy pidfile
 		if pid, pe := strconv.Atoi(strings.TrimSpace(string(b))); pe == nil && isKgrunPID(pid) {
 			st.PID = pid
 			p, _ := os.FindProcess(pid)
@@ -80,7 +80,7 @@ func probeLocalProxy(ctx context.Context, pidPath, listen string, timeout time.D
 			return http.ErrUseLastResponse
 		},
 	}
-	resp, err := hc.Do(req)
+	resp, err := hc.Do(req) //nolint:bodyclose // closed by httpbody.DrainAndClose
 	if err != nil {
 		st.Error = err.Error()
 		return st

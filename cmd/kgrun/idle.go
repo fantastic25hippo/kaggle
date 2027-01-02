@@ -52,7 +52,7 @@ func readIdleState(pidPath string) (idleState, bool) {
 	if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
 		return idleState{}, false
 	}
-	raw, err := os.ReadFile(p)
+	raw, err := os.ReadFile(p) //nolint:gosec // regular non-symlink local idle state file verified via Lstat above
 	if err != nil {
 		return idleState{}, false
 	}

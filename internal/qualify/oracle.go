@@ -65,7 +65,7 @@ func FindOracle(model, oraclePath, oracleDir string, extraDirs []string) (Oracle
 	nq := norm(model)
 	var best *Oracle
 	for _, path := range candidates {
-		raw, err := os.ReadFile(path)
+		raw, err := os.ReadFile(path) //nolint:gosec // reads discovered parity oracle JSON file
 		if err != nil {
 			return Oracle{}, fmt.Errorf("cannot parse oracle %s: %v", path, err)
 		}

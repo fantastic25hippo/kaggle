@@ -53,7 +53,7 @@ func TestHTTPClientGuardrails(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Do ok: %v", err)
 	}
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if gotUA != secreturl.UserAgent {
 		t.Fatalf("expected forced User-Agent %q, got %q", secreturl.UserAgent, gotUA)
 	}
@@ -67,7 +67,7 @@ func TestHTTPClientGuardrails(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Do redirect: %v", err)
 	}
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusFound {
 		t.Fatalf("expected 302 not followed, got %d", resp.StatusCode)
 	}
@@ -86,7 +86,7 @@ func TestHTTPClientGuardrails(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Do %s: %v", p, err)
 		}
-		resp.Body.Close()
+		_ = resp.Body.Close()
 		if !secreturl.IsSessionExpired(resp) {
 			t.Fatalf("expected %s to be session expired", p)
 		}
@@ -96,7 +96,7 @@ func TestHTTPClientGuardrails(t *testing.T) {
 	ctxCanceled, cancel := context.WithCancel(context.Background())
 	cancel()
 	req, _ = u.NewRequest(ctxCanceled, http.MethodGet, "/v1/models", "", nil)
-	_, err = client.Transport.RoundTrip(req)
+	_, err = client.Transport.RoundTrip(req) //nolint:bodyclose // request expected to fail with context.Canceled
 	if err == nil {
 		t.Fatalf("expected canceled error from RoundTrip")
 	}
@@ -104,7 +104,7 @@ func TestHTTPClientGuardrails(t *testing.T) {
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected errors.Is(err, context.Canceled) from RoundTrip, got %v", err)
 	}
-	_, err = client.Do(req)
+	_, err = client.Do(req) //nolint:bodyclose // request expected to fail with context.Canceled
 	if err == nil {
 		t.Fatalf("expected canceled error from Do")
 	}
@@ -117,7 +117,7 @@ func TestHTTPClientGuardrails(t *testing.T) {
 	ctxDeadline, cancelDeadline := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
 	defer cancelDeadline()
 	req, _ = u.NewRequest(ctxDeadline, http.MethodGet, "/v1/models", "", nil)
-	_, err = client.Do(req)
+	_, err = client.Do(req) //nolint:bodyclose // request expected to fail with context.DeadlineExceeded
 	if err == nil {
 		t.Fatalf("expected deadline error")
 	}
@@ -130,7 +130,7 @@ func TestHTTPClientGuardrails(t *testing.T) {
 	// Closed server (*url.Error) scrubbed
 	srv.Close()
 	req, _ = u.NewRequest(context.Background(), http.MethodGet, "/v1/models", "", nil)
-	_, err = client.Do(req)
+	_, err = client.Do(req) //nolint:bodyclose // request expected to fail against closed server
 	if err == nil {
 		t.Fatalf("expected connection error on closed server")
 	}
@@ -216,7 +216,7 @@ func TestRejectArgsAndLoad(t *testing.T) {
 	if err := os.Setenv(secreturl.EnvVar, sentinelURL); err != nil {
 		t.Fatal(err)
 	}
-	defer os.Unsetenv(secreturl.EnvVar)
+	defer func() { _ = os.Unsetenv(secreturl.EnvVar) }()
 	if _, err := secreturl.Resolve(secreturl.ResolveOptions{Args: []string{"kgrun", "--url"}, SkipFile: true}); err == nil {
 		t.Fatalf("expected Resolve to reject forbidden arg")
 	}

@@ -72,7 +72,7 @@ func TestCLIUpStdinSkipAndFullBootstrap(t *testing.T) {
 	if err != nil || resp.StatusCode != http.StatusOK {
 		t.Fatalf("proxy /health failed: resp=%v err=%v", resp, err)
 	}
-	resp.Body.Close()
+	_ = resp.Body.Close()
 
 	// 2) Second kgrun up with --skip-bootstrap replaces old kgrun PID
 	stdout, stderr, code = runKgrun(t, bin, baseEnvWithoutURL(), rawURL+"\n",

@@ -32,12 +32,6 @@ func jwsQualifyExec(c *jws.Client, label string) qualifyShellExec {
 	}
 }
 
-// fetchRemoteBootJSON reads the remote supervisor boot.json, retrying once on
-// transient JWS failure or empty output so live verify never silently keeps a placeholder state.
-func fetchRemoteBootJSON(ctx context.Context, jwsClient *jws.Client, kernelID string) (string, error) {
-	return fetchRemoteBootJSONWith(ctx, jwsQualifyExec(jwsClient, "boot.json"), kernelID)
-}
-
 func fetchRemoteBootJSONWith(ctx context.Context, exec qualifyShellExec, kernelID string) (string, error) {
 	if exec == nil {
 		return "", fmt.Errorf("nil boot shell exec")

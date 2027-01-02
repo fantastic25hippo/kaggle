@@ -54,7 +54,7 @@ func LoadHardwareConfig(path string) (map[string]any, error) {
 			return nil, err
 		}
 	}
-	raw, err := os.ReadFile(p)
+	raw, err := os.ReadFile(p) //nolint:gosec // reads repository/user hardware config JSON
 	if err != nil {
 		return nil, fmt.Errorf("cannot read hardware config %s: %w", p, err)
 	}
@@ -249,7 +249,7 @@ func ThroughputBarsFor(phaseProfile string, p2pMatrix any, arCount *int64, mode 
 	var decode float64
 	if mode == "full" {
 		if arCount == nil {
-			return ThroughputBars{}, fmt.Errorf("Regime C full decode bar requires ar_count")
+			return ThroughputBars{}, fmt.Errorf("regime C full decode bar requires ar_count")
 		}
 		decode = math.Floor(80 * 12.5 / (12.5 + float64(*arCount)*0.02618))
 	} else {

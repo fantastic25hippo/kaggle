@@ -166,7 +166,7 @@ func LoadModelPhysics(activeOverride, flopsOverride float64, modelName string, o
 			normNames[i] = norm(n)
 		}
 		for _, cfg := range cfgs {
-			raw, err := os.ReadFile(cfg)
+			raw, err := os.ReadFile(cfg) //nolint:gosec // reads discovered local model config JSON
 			if err != nil {
 				continue
 			}
@@ -298,7 +298,7 @@ func BuildStepProfiles(moeLines []map[string]any, phaseTokS, phaseElapsedS map[s
 
 // WriteStepProfiles mirrors write_step_profiles (compact JSONL).
 func WriteStepProfiles(obsDir string, records []map[string]any) (string, error) {
-	if err := os.MkdirAll(obsDir, 0o755); err != nil {
+	if err := os.MkdirAll(obsDir, 0o750); err != nil {
 		return "", err
 	}
 	path := filepath.Join(obsDir, "step_profiles.jsonl")
@@ -311,7 +311,7 @@ func WriteStepProfiles(obsDir string, records []map[string]any) (string, error) 
 		b.Write(raw)
 		b.WriteByte('\n')
 	}
-	if err := os.WriteFile(path, []byte(b.String()), 0o644); err != nil {
+	if err := os.WriteFile(path, []byte(b.String()), 0o600); err != nil {
 		return "", err
 	}
 	return path, nil
@@ -420,15 +420,15 @@ func AppendImpossibleEntry(path string, receipt map[string]any, diagnosis, goal,
 		return "", err
 	}
 	if dir := filepath.Dir(path); dir != "" && dir != "." {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
+		if err := os.MkdirAll(dir, 0o750); err != nil {
 			return "", err
 		}
 	}
-	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600) //nolint:gosec // caller-specified ledger output path
 	if err != nil {
 		return "", err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	if _, err := f.WriteString(entry + "\n"); err != nil {
 		return "", err
 	}
@@ -453,7 +453,7 @@ func DiagnoseFailure(receipt map[string]any) string {
 // WriteReceipt mirrors write_receipt (compact JSON + trailing newline).
 func WriteReceipt(path string, receipt map[string]any) error {
 	if dir := filepath.Dir(path); dir != "" && dir != "." {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
+		if err := os.MkdirAll(dir, 0o750); err != nil {
 			return err
 		}
 	}
@@ -461,5 +461,5 @@ func WriteReceipt(path string, receipt map[string]any) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, append(raw, '\n'), 0o644)
+	return os.WriteFile(path, append(raw, '\n'), 0o600)
 }

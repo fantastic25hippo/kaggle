@@ -53,7 +53,7 @@ func scanLinesFailClosed(path string, onLine func(lineNo int, text string)) erro
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	// bufio.Reader (not Scanner): arbitrarily long lines must never
 	// truncate the scan and hide a later match (fail-closed).
 	r := bufio.NewReaderSize(f, 64*1024)

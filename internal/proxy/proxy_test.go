@@ -214,7 +214,7 @@ func TestStrictProxyPathValidation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("dial %q: %v", target, err)
 		}
-		defer conn.Close()
+		defer func() { _ = conn.Close() }()
 		_, err = fmt.Fprintf(conn, "GET %s HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", target)
 		if err != nil {
 			t.Fatalf("write %q: %v", target, err)
@@ -252,7 +252,7 @@ func TestStrictProxyPathValidation(t *testing.T) {
 	}
 
 	for _, target := range rejectedTargets {
-		resp, body := sendRaw(target)
+		resp, body := sendRaw(target) //nolint:bodyclose // sendRaw already closes resp.Body
 		if resp.StatusCode != http.StatusNotFound {
 			t.Fatalf("target %q: expected 404, got %d (body=%q)", target, resp.StatusCode, body)
 		}
@@ -295,7 +295,7 @@ func TestStrictProxyPathValidation(t *testing.T) {
 		{"/v1/completions", testProxyPath + "/proxy/8080/v1/completions", ""},
 	}
 	for _, tc := range allowed {
-		resp, body := sendRaw(tc.target)
+		resp, body := sendRaw(tc.target) //nolint:bodyclose // sendRaw already closes resp.Body
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("allowed target %q: expected 200, got %d (body=%q)", tc.target, resp.StatusCode, body)
 		}

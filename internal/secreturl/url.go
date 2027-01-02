@@ -63,7 +63,7 @@ func Parse(raw string) (*SecretURL, error) {
 		return nil, errors.New("invalid Kaggle Jupyter URL")
 	}
 	p := strings.Split(strings.TrimPrefix(u.Path, "/"), "/")
-	if (u.Scheme != "https" && !(u.Scheme == "http" && IsLoopbackHost(u.Hostname()))) || u.User != nil || u.RawQuery != "" || u.Fragment != "" || len(p) != 4 || p[0] != "k" || p[1] == "" || p[2] == "" || p[1] == ".." || p[2] == ".." || p[3] != "proxy" {
+	if (u.Scheme != "https" && (u.Scheme != "http" || !IsLoopbackHost(u.Hostname()))) || u.User != nil || u.RawQuery != "" || u.Fragment != "" || len(p) != 4 || p[0] != "k" || p[1] == "" || p[2] == "" || p[1] == ".." || p[2] == ".." || p[3] != "proxy" {
 		return nil, errors.New("URL must match /k/<id>/<jwe>/proxy")
 	}
 	return &SecretURL{
@@ -240,7 +240,7 @@ func LoadFile(path string) (*SecretURL, error) {
 	if err := checkFile(path, true); err != nil {
 		return nil, err
 	}
-	b, err := os.ReadFile(path)
+	b, err := os.ReadFile(path) //nolint:gosec // regular non-symlink secret URL file verified by checkFile above
 	return map[bool]func() (*SecretURL, error){true: func() (*SecretURL, error) { return Parse(string(b)) }, false: func() (*SecretURL, error) { return nil, err }}[err == nil]()
 }
 func SaveFile(path string, u *SecretURL) error {

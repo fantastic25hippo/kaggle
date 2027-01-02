@@ -75,11 +75,11 @@ func (p *osBackendProc) Wait() (int, error) {
 type backendStarter func(name, binary string, argv, env []string, logPath string) (backendProc, error)
 
 func defaultBackendStarter(_, binary string, argv, env []string, logPath string) (backendProc, error) {
-	f, err := os.Create(logPath)
+	f, err := os.Create(logPath) //nolint:gosec // log path under operator-configured observation dir
 	if err != nil {
 		return nil, err
 	}
-	cmd := exec.Command(binary, argv...)
+	cmd := exec.Command(binary, argv...) //nolint:gosec // launches configured inference backend binary
 	cmd.Stdout = f
 	cmd.Stderr = f
 	cmd.Stdin = nil
@@ -98,7 +98,7 @@ func pickFreePort(host string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	defer ln.Close() //nolint:errcheck
+	defer ln.Close() //nolint:errcheck // best-effort close of ephemeral port probe listener
 	return ln.Addr().(*net.TCPAddr).Port, nil
 }
 
@@ -143,7 +143,7 @@ func (d *backendDaemon) httpHealth(timeout time.Duration) bool {
 	if err != nil {
 		return false
 	}
-	resp, err := d.httpClient.Do(req)
+	resp, err := d.httpClient.Do(req) //nolint:bodyclose // closed by httpbody.DrainAndClose
 	if err != nil {
 		return false
 	}
@@ -159,7 +159,7 @@ func (d *backendDaemon) start() error {
 		}
 		d.port = port
 	}
-	if err := os.MkdirAll(d.obsDir, 0o755); err != nil {
+	if err := os.MkdirAll(d.obsDir, 0o750); err != nil {
 		return err
 	}
 	argv := append([]string{}, d.launchArgs...)

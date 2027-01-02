@@ -237,44 +237,42 @@ func TestCollectGPUAndLiveP2P(t *testing.T) {
 			if err != nil {
 				return
 			}
-			defer conn.Close()
+			defer func() { _ = conn.Close() }()
 			sum := sha1.Sum([]byte(r.Header.Get("Sec-WebSocket-Key") + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
 			_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + base64.StdEncoding.EncodeToString(sum[:]) + "\r\n\r\n")
 			_ = rw.Flush()
-			for {
-				rawReq, err := readClientFrame(rw.Reader)
-				if err != nil {
-					return
-				}
-				var req struct {
-					Header struct {
-						MsgID string `json:"msg_id"`
-					} `json:"header"`
-					Content struct {
-						Code string `json:"code"`
-					} `json:"content"`
-				}
-				_ = json.Unmarshal(rawReq, &req)
-				_, marker, pfx := decodeExecShellInner(req.Content.Code)
-				out := pfx + "SMI\n" +
-					"0, Tesla T4, 580.178.04, 00000000:00:04.0, 3, 16, Disabled, 70, 1590, 5001, 1470, 5000, 62, 0x0, Not Active, Not Active\n" +
-					pfx + "CUDA\n" +
-					`{"p2p_matrix":[[true,true],[true,true]],"rlimit_memlock_bytes":67108864}` + "\n" +
-					pfx + "END\n" + marker + "0\n"
-				_ = writeServerTextFrame(conn, map[string]any{
-					"channel":       "iopub",
-					"header":        map[string]any{"msg_type": "stream"},
-					"parent_header": map[string]any{"msg_id": req.Header.MsgID},
-					"content":       map[string]any{"name": "stdout", "text": out},
-				})
-				_ = writeServerTextFrame(conn, map[string]any{
-					"channel":       "shell",
-					"header":        map[string]any{"msg_type": "execute_reply"},
-					"parent_header": map[string]any{"msg_id": req.Header.MsgID},
-					"content":       map[string]any{"status": "ok"},
-				})
+			rawReq, err := readClientFrame(rw.Reader)
+			if err != nil {
 				return
 			}
+			var req struct {
+				Header struct {
+					MsgID string `json:"msg_id"`
+				} `json:"header"`
+				Content struct {
+					Code string `json:"code"`
+				} `json:"content"`
+			}
+			_ = json.Unmarshal(rawReq, &req)
+			_, marker, pfx := decodeExecShellInner(req.Content.Code)
+			out := pfx + "SMI\n" +
+				"0, Tesla T4, 580.178.04, 00000000:00:04.0, 3, 16, Disabled, 70, 1590, 5001, 1470, 5000, 62, 0x0, Not Active, Not Active\n" +
+				pfx + "CUDA\n" +
+				`{"p2p_matrix":[[true,true],[true,true]],"rlimit_memlock_bytes":67108864}` + "\n" +
+				pfx + "END\n" + marker + "0\n"
+			_ = writeServerTextFrame(conn, map[string]any{
+				"channel":       "iopub",
+				"header":        map[string]any{"msg_type": "stream"},
+				"parent_header": map[string]any{"msg_id": req.Header.MsgID},
+				"content":       map[string]any{"name": "stdout", "text": out},
+			})
+			_ = writeServerTextFrame(conn, map[string]any{
+				"channel":       "shell",
+				"header":        map[string]any{"msg_type": "execute_reply"},
+				"parent_header": map[string]any{"msg_id": req.Header.MsgID},
+				"content":       map[string]any{"status": "ok"},
+			})
+			return
 		}
 		w.WriteHeader(http.StatusNotFound)
 	}))
@@ -305,7 +303,7 @@ func TestCollectGPUUsesCtypesCUDARTProbe(t *testing.T) {
 			if err != nil {
 				return
 			}
-			defer conn.Close()
+			defer func() { _ = conn.Close() }()
 			sum := sha1.Sum([]byte(r.Header.Get("Sec-WebSocket-Key") + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
 			_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + base64.StdEncoding.EncodeToString(sum[:]) + "\r\n\r\n")
 			_ = rw.Flush()
@@ -391,10 +389,11 @@ func readClientFrame(br *bufio.Reader) ([]byte, error) {
 	}
 	masked := h[1]&0x80 != 0
 	ln := uint64(h[1] & 0x7f)
-	if ln == 126 {
+	switch ln {
+	case 126:
 		_, _ = io.ReadFull(br, h[2:4])
 		ln = uint64(binary.BigEndian.Uint16(h[2:4]))
-	} else if ln == 127 {
+	case 127:
 		_, _ = io.ReadFull(br, h[2:10])
 		ln = binary.BigEndian.Uint64(h[2:10])
 	}
