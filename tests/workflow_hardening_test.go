@@ -105,6 +105,7 @@ func validateWorkflowHardening(name, src string) []string {
 		jobPermEntries    = map[string]map[string]string{}
 		jobPermCount      = map[string]int{}
 		jobPermScalar     = map[string]string{}
+		jobIf             = map[string]string{}
 		jobPermBlockInd   = -1
 	)
 
@@ -233,6 +234,9 @@ func validateWorkflowHardening(name, src string) []string {
 					}
 				}
 			}
+			if indent == jobPropIndent && ok && key == "if" {
+				jobIf[currentJob] = stripYAMLComment(val)
+			}
 			if indent == jobPropIndent && ok && key == "timeout-minutes" {
 				rawTimeout := strings.Trim(stripYAMLComment(val), `"'`)
 				n, err := strconv.Atoi(rawTimeout)
@@ -254,19 +258,10 @@ func validateWorkflowHardening(name, src string) []string {
 	if !hasConcurrencyKey || !hasConcurrencyVal {
 		violations = append(violations, fmt.Sprintf("%s: missing top-level concurrency", name))
 	}
-	if !hasCancel || cancelVal != "${{ github.ref != 'refs/heads/main' }}" {
-		violations = append(violations, fmt.Sprintf("%s: concurrency cancel-in-progress must be exactly ${{ github.ref != 'refs/heads/main' }} (got %q)", name, cancelVal))
-	}
-	for _, job := range jobOrder {
-		entries, hasEntries := jobPermEntries[job]
-		_, hasCount := jobPermCount[job]
-		if !hasEntries && !hasCount && jobPermScalar[job] == "" {
-			continue
-		}
-		if jobPermScalar[job] != "" || jobPermCount[job] != 1 || entries["contents"] != "read" {
-			violations = append(violations, fmt.Sprintf("%s: job %q permissions must be exactly contents: read (scalar=%q entries=%v count=%d)", name, job, jobPermScalar[job], entries, jobPermCount[job]))
-		}
-	}
+	isTagRelease := isReleaseWorkflowFile(name) && isTagOnlyPushTrigger(src)
+	violations = append(violations, validateConcurrencyCancel(name, isTagRelease, hasCancel, cancelVal)...)
+	violations = append(violations, validateJobPermissions(name, isTagRelease, jobOrder, jobPermEntries, jobPermCount, jobPermScalar, jobIf)...)
+	violations = append(violations, validateWorkflowPinsAndShell(name, src)...)
 	if len(jobOrder) == 0 {
 		violations = append(violations, fmt.Sprintf("%s: no jobs defined", name))
 	}
