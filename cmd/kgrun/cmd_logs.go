@@ -49,7 +49,8 @@ func scrubLogLine(sec *secreturl.SecretURL, line string) string {
 type logsFlags struct {
 	source, stream, logPath, remoteDir *string
 	tailLines, maxBytes                *int
-	follow, readStdin                  *bool
+	follow                             *bool
+	urlInput                           urlInputFlags
 	pollInterval                       *time.Duration
 }
 
@@ -64,7 +65,7 @@ func buildLogsFlagSet() (*flag.FlagSet, logsFlags) {
 		logPath:      fs.String("log", defaultRuntimeFile("kgrun.log", "/tmp/kgrun.log"), "local proxy/daemon log path"),
 		remoteDir:    fs.String("remote-dir", supervisor.DefaultRemoteDir, "remote kgrun state base directory"),
 		pollInterval: fs.Duration("poll-interval", 0, "poll interval for --follow"),
-		readStdin:    fs.Bool("read-stdin", false, "read Kaggle URL from stdin"),
+		urlInput:     registerURLInputFlags(fs),
 	}
 }
 
@@ -73,7 +74,7 @@ func runLogs(fullArgs, args []string) int {
 	defer stop()
 	var out io.Writer = logsStdout
 	if logsStdout == os.Stdout {
-		out = cliStdout
+		out = stdoutWriter()
 	}
 	return runLogsWithContext(ctx, fullArgs, args, out)
 }
@@ -85,10 +86,10 @@ func runLogsWithContext(ctx context.Context, fullArgs, args []string, out io.Wri
 		return 0
 	}
 	if err != nil || fs.NArg() > 0 {
-		return die(2, "usage: kgrun logs [--source engine|daemon|proxy] [--tail 200] [--follow] [--stream stderr|stdout|both] [--max-bytes 262144] [--read-stdin]")
+		return die(2, "usage: kgrun logs [--source engine|daemon|proxy] [--tail 200] [--follow] [--stream stderr|stdout|both] [--max-bytes 262144] [--read-stdin] [--from-clipboard]")
 	}
 	source, tailLines, follow, stream := f.source, f.tailLines, f.follow, f.stream
-	maxBytes, logPath, remoteDir, pollInterval, readStdin := f.maxBytes, f.logPath, f.remoteDir, f.pollInterval, f.readStdin
+	maxBytes, logPath, remoteDir, pollInterval := f.maxBytes, f.logPath, f.remoteDir, f.pollInterval
 	if *tailLines < 0 || *maxBytes <= 0 {
 		return die(2, "invalid --tail or --max-bytes")
 	}
@@ -116,10 +117,11 @@ func runLogsWithContext(ctx context.Context, fullArgs, args []string, out io.Wri
 		}
 		return 0
 	}
-	sec, err := secreturl.Resolve(secreturl.ResolveOptions{Args: fullArgs, ReadStdin: *readStdin, Stdin: os.Stdin})
+	sec, clipTool, err := resolveSecretURL(fullArgs, f.urlInput)
 	if err != nil {
 		return die(1, fmt.Sprintf("no active Kaggle session URL (%v); set %s or run kgrun save-url", err, secreturl.EnvVar))
 	}
+	clearClipboardIfUsed(clipTool)
 	hc := sec.HTTPClient(nil, 20*time.Second)
 	jc := jws.New(sec, hc)
 	kid, err := jc.EnsureKernel(ctx)

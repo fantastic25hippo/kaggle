@@ -22,6 +22,7 @@ type qualifyFlags struct {
 	ringMiB, repeats, capVRAM                                   *int
 	vmBin, configsDir, engine, backend, dumpLayer, dumpLayerRef *string
 	dryRun, asJSON                                              *bool
+	urlInput                                                    urlInputFlags
 }
 
 func buildQualifyFlagSet() (*flag.FlagSet, qualifyFlags) {
@@ -52,7 +53,8 @@ func buildQualifyFlagSet() (*flag.FlagSet, qualifyFlags) {
 	_ = fs.String("hardware", "", "hardware config id (used when --profile is omitted)")
 	_ = fs.String("nsys", "auto", "nsys profiling mode: auto|on|off (used when --profile is omitted)")
 	_ = fs.String("proxy-url", "http://127.0.0.1:18080", "loopback proxy base URL (used when --profile is omitted)")
-	f.asJSON = fs.Bool("json", true, jsonOnlyFlagUsage)
+	f.asJSON = fs.Bool("json", true, jsonFlagUsage)
+	f.urlInput = registerURLInputFlags(fs)
 	return fs, f
 }
 
@@ -84,9 +86,6 @@ func runQualifyProfile(args []string) int {
 }
 
 func runQualifyWithFlags(f qualifyFlags) int {
-	if code := requireJSONOnly(*f.asJSON); code != 0 {
-		return code
-	}
 	profile, dryRun, model, mode := f.profile, f.dryRun, f.model, f.mode
 	out, obsDir, oracle, oracleDir, hwCfg := f.out, f.obsDir, f.oracle, f.oracleDir, f.hwCfg
 	ringMiB, repeats, capVRAM, vmBin, configsDir := f.ringMiB, f.repeats, f.capVRAM, f.vmBin, f.configsDir
@@ -125,9 +124,15 @@ func runQualifyWithFlags(f qualifyFlags) int {
 	ctx := context.Background()
 	receipt, code, err := qualify.RunE2E(ctx, opts, nil)
 	if receipt != nil {
-		fmt.Fprintf(os.Stderr, "verify_e2e: ok=%v phase_profile=%s receipt=%s\n",
+		fmt.Fprintf(os.Stderr, "kgrun qualify: ok=%v phase_profile=%s receipt=%s\n",
 			receipt["ok"], receipt["phase_profile"], receipt["receipt_path"])
-		if werr := writeJSON(receipt); werr != nil {
+		var werr error
+		if *f.asJSON {
+			werr = writeJSON(receipt)
+		} else {
+			werr = writeQualifyText(stdoutWriter(), receipt)
+		}
+		if werr != nil {
 			return die(1, werr)
 		}
 	}

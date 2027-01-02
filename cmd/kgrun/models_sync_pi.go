@@ -3,18 +3,28 @@ package main
 import (
 	"flag"
 	"fmt"
-	"os"
 	"path/filepath"
 
 	"github.com/fantastic25hippo/kaggle/internal/config"
 )
 
-const syncPiUsage = "usage: kgrun models sync-pi [--configs-dir configs] [--models-file path|--pi-dir dir] [--model id] [--ctx n] [--max-tokens n] [--kv-type f16] [--include-archived] [--dry-run] [--print-only]"
+const syncPiUsage = "usage: kgrun models sync-pi [--configs-dir configs] [--models-file path|--pi-dir dir] [--model id] [--ctx n] [--max-tokens n] [--kv-type f16] [--include-archived] [--dry-run] [--print-only] [--json]"
+
+type syncPiTargetJSON struct {
+	Path   string `json:"path"`
+	Status string `json:"status"`
+}
+
+type syncPiJSONOut struct {
+	ProviderID string             `json:"provider_id"`
+	Targets    []syncPiTargetJSON `json:"targets"`
+	Warnings   []string           `json:"warnings,omitempty"`
+}
 
 type modelsSyncPiFlags struct {
 	configsDir, modelsFile, piDir, modelID, kvType *string
 	ctx, maxTokens                                 *int
-	includeArchived, dryRun, printOnly             *bool
+	includeArchived, dryRun, printOnly, asJSON     *bool
 }
 
 func buildModelsSyncPiFlagSet() (*flag.FlagSet, modelsSyncPiFlags) {
@@ -36,6 +46,7 @@ func buildModelsSyncPiFlagSet() (*flag.FlagSet, modelsSyncPiFlags) {
 		includeArchived: fs.Bool("include-archived", false, "include archived models"),
 		dryRun:          fs.Bool("dry-run", false, "validate and report planned targets without writing"),
 		printOnly:       fs.Bool("print-only", false, "print the exported provider JSON without writing files"),
+		asJSON:          fs.Bool("json", false, "output JSON result"),
 	}
 }
 
@@ -82,7 +93,21 @@ func runModelsSyncPi(args []string) int {
 	}
 	if *printOnly {
 		if len(res.ProviderJSON) > 0 {
-			fmt.Fprintln(os.Stdout, string(res.ProviderJSON))
+			fmt.Fprintln(stdoutWriter(), string(res.ProviderJSON))
+		}
+		return 0
+	}
+	if *f.asJSON {
+		out := syncPiJSONOut{
+			ProviderID: res.ProviderID,
+			Targets:    make([]syncPiTargetJSON, 0, len(res.Targets)),
+			Warnings:   res.Warnings,
+		}
+		for _, t := range res.Targets {
+			out.Targets = append(out.Targets, syncPiTargetJSON{Path: t.Path, Status: t.Status})
+		}
+		if err := writeJSON(out); err != nil {
+			return die(1, err)
 		}
 		return 0
 	}
@@ -92,13 +117,13 @@ func runModelsSyncPi(args []string) int {
 	for _, t := range res.Targets {
 		switch t.Status {
 		case "created":
-			fmt.Fprintf(os.Stdout, "kgrun models sync-pi: created %s with opt-in %s provider\n", t.Path, res.ProviderID)
+			fmt.Fprintf(stdoutWriter(), "kgrun models sync-pi: created %s with opt-in %s provider\n", t.Path, res.ProviderID)
 		case "updated":
-			fmt.Fprintf(os.Stdout, "kgrun models sync-pi: updated opt-in %s provider in %s (backup created)\n", res.ProviderID, t.Path)
+			fmt.Fprintf(stdoutWriter(), "kgrun models sync-pi: updated opt-in %s provider in %s (backup created)\n", res.ProviderID, t.Path)
 		case "up-to-date":
-			fmt.Fprintf(os.Stdout, "kgrun models sync-pi: %s provider already up to date in %s\n", res.ProviderID, t.Path)
+			fmt.Fprintf(stdoutWriter(), "kgrun models sync-pi: %s provider already up to date in %s\n", res.ProviderID, t.Path)
 		case "dry-run":
-			fmt.Fprintf(os.Stdout, "kgrun models sync-pi: would update %s\n", t.Path)
+			fmt.Fprintf(stdoutWriter(), "kgrun models sync-pi: would update %s\n", t.Path)
 		}
 	}
 	return 0

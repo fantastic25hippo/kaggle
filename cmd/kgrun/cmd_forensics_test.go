@@ -96,14 +96,20 @@ func TestRunForensicsFileAndRemote(t *testing.T) {
 			t.Fatalf("args=%v code=%d err=%q out=%q", args, code, errOut, out)
 		}
 	}
-	// Interspersed flag after positional + --json parses as JSON.
-	code, out, _ := fxRunForensics([]string{path, "--json"}, "")
-	if code != 0 || !strings.Contains(out, `"verdict": "GO_PHASE_B"`) {
-		t.Fatalf("interspersed json code=%d out=%.200q", code, out)
+	// Interspersed flag after positional + --json / --json=true / --json=false.
+	for _, args := range [][]string{{path, "--json"}, {path, "--json=true"}, {"--json=true", path}} {
+		code, out, errOut := fxRunForensics(args, "")
+		if code != 0 || errOut != "" || !strings.Contains(out, `"verdict": "GO_PHASE_B"`) {
+			t.Fatalf("args=%v code=%d err=%q out=%.200q", args, code, errOut, out)
+		}
 	}
-	// Positional + --remote conflict -> exit 2 with ERROR prefix.
-	code, _, errOut := fxRunForensics([]string{path, "--remote", path}, "")
-	if code != 2 || !strings.HasPrefix(errOut, "analyze_forensics: ERROR: ") {
+	code, out, errOut := fxRunForensics([]string{path, "--json=false"}, "")
+	if code != 0 || errOut != "" || out != fxSkewedHuman {
+		t.Fatalf("path --json=false code=%d err=%q out=%q", code, errOut, out)
+	}
+	// Positional + --remote conflict -> exit 2 with kgrun forensics: prefix.
+	code, _, errOut = fxRunForensics([]string{path, "--remote", path}, "")
+	if code != 2 || !strings.HasPrefix(errOut, "kgrun forensics: ") {
 		t.Fatalf("conflict code=%d err=%q", code, errOut)
 	}
 }
@@ -158,7 +164,7 @@ func TestRunForensicsThresholdsAndErrors(t *testing.T) {
 	if code != 0 || !strings.Contains(out, "VERDICT STOP_FLAT_ROUTING") || !strings.Contains(out, "(threshold 101.0pp)") {
 		t.Fatalf("code=%d out=%q", code, out)
 	}
-	// Errors: exit 2, "analyze_forensics: ERROR:" prefix on stderr.
+	// Errors: exit 2, "kgrun forensics:" prefix on stderr.
 	cases := []struct {
 		name string
 		args []string
@@ -168,21 +174,21 @@ func TestRunForensicsThresholdsAndErrors(t *testing.T) {
 		{"empty", nil, "", "zero forensics records (no JSON lines found)"},
 		{"badjson", nil, "{not json\n", "malformed final forensics record"},
 		{"broken_tail", nil, fxCmdText(t) + "{broken\n", "malformed final forensics record"},
-		{"unknown_flag", []string{"--bogus"}, "", "unrecognized arguments: --bogus"},
-		{"bad_cap20", []string{"--cap20-n-hot", "x"}, "", "invalid int value"},
-		{"bad_gain", []string{"--min-gain-pct", "x"}, "", "invalid float value"},
-		{"extra_positional", []string{"a", "b"}, "", "unrecognized arguments: b"},
+		{"unknown_flag", []string{"--bogus"}, "", "flag provided but not defined: -bogus"},
+		{"bad_cap20", []string{"--cap20-n-hot", "x"}, "", "invalid value"},
+		{"bad_gain", []string{"--min-gain-pct", "x"}, "", "invalid value"},
+		{"extra_positional", []string{"a", "b"}, "", "unexpected positional argument: b"},
 	}
 	for _, tc := range cases {
 		code, out, errOut := fxRunForensics(tc.args, tc.in)
-		if code != 2 || out != "" || !strings.HasPrefix(errOut, "analyze_forensics: ERROR: ") || !strings.Contains(errOut, tc.want) {
+		if code != 2 || out != "" || !strings.HasPrefix(errOut, "kgrun forensics: ") || !strings.Contains(errOut, tc.want) {
 			t.Fatalf("%s: code=%d out=%q err=%q want contains %q", tc.name, code, out, errOut, tc.want)
 		}
 	}
-	// Missing file: Python-style Errno message.
+	// Missing file: standard readable file error without Python Errno prefix.
 	missing := filepath.Join(t.TempDir(), "nope.jsonl")
 	code, _, errOut := fxRunForensics([]string{missing}, "")
-	if code != 2 || !strings.Contains(errOut, "[Errno 2] No such file or directory: '"+missing+"'") {
+	if code != 2 || !strings.HasPrefix(errOut, "kgrun forensics: ") || !strings.Contains(errOut, missing) || strings.Contains(errOut, "[Errno") {
 		t.Fatalf("missing code=%d err=%q", code, errOut)
 	}
 }
@@ -190,7 +196,7 @@ func TestRunForensicsThresholdsAndErrors(t *testing.T) {
 func TestRunForensicsHelp(t *testing.T) {
 	for _, args := range [][]string{{"--help"}, {"-h"}} {
 		code, out, errOut := fxRunForensics(args, "")
-		if code != 0 || errOut != "" || !strings.Contains(out, "T4X2_OBS_FORENSICS") || !strings.Contains(out, "--cap20-n-hot") || !strings.Contains(out, "--remote") {
+		if code != 0 || errOut != "" || !strings.Contains(out, "T4X2_OBS_FORENSICS") || !strings.Contains(out, "-cap20-n-hot") || !strings.Contains(out, "-remote") {
 			t.Fatalf("args=%v code=%d err=%q out=%.200q", args, code, errOut, out)
 		}
 	}

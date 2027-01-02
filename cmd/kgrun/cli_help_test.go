@@ -111,26 +111,124 @@ func TestKgrunQualifyHelpShowsQualifyFlags(t *testing.T) {
 	}
 }
 
-func TestKgrunJSONOnlyCommandsRejectJSONFalse(t *testing.T) {
-	cases := [][]string{
-		{"up", "--json=false"},
-		{"probe", "--json=false"},
-		{"stop", "--json=false"},
-		{"status", "--json=false"},
-		{"verify", "--json=false"},
-		{"qualify", "--profile", "phase2", "--json=false"},
-		{"qualify", "--profile", "phase3", "--json=false"},
-		{"verify", "--profile", "phase2", "--json=false"},
+func TestKgrunStructuredCommandsSupportJSONTrueAndFalse(t *testing.T) {
+	cases := []struct {
+		name        string
+		build       func() *flag.FlagSet
+		wantDefault string
+	}{
+		{"up", func() *flag.FlagSet { fs, _ := buildUpFlagSet(); return fs }, "true"},
+		{"probe", func() *flag.FlagSet { fs, _ := buildProbeFlagSet(); return fs }, "true"},
+		{"status", func() *flag.FlagSet { fs, _ := buildStatusFlagSet(); return fs }, "true"},
+		{"stop", func() *flag.FlagSet { fs, _ := buildStopFlagSet(); return fs }, "true"},
+		{"verify", func() *flag.FlagSet { fs, _ := buildVerifyFlagSet(); return fs }, "true"},
+		{"qualify", func() *flag.FlagSet { fs, _ := buildQualifyFlagSet(); return fs }, "true"},
+		{"save-url", func() *flag.FlagSet { fs, _ := buildSaveURLFlagSet(); return fs }, "true"},
+		{"models export-pi", func() *flag.FlagSet { fs, _ := buildModelsExportPiFlagSet(); return fs }, "true"},
+		{"exec", func() *flag.FlagSet { fs, _ := buildExecFlagSet(); return fs }, "false"},
+		{"build", func() *flag.FlagSet { fs, _ := buildBuildFlagSet(); return fs }, "false"},
+		{"models list", func() *flag.FlagSet { fs, _ := buildModelsListFlagSet(); return fs }, "false"},
+		{"models sync-pi", func() *flag.FlagSet { fs, _ := buildModelsSyncPiFlagSet(); return fs }, "false"},
+		{"forensics", func() *flag.FlagSet { fs, _ := buildForensicsFlagSet(); return fs }, "false"},
 	}
-	for _, args := range cases {
-		name := strings.Join(args, " ")
-		t.Run(name, func(t *testing.T) {
-			code, out, errLog := runKgrunCaptured(t, append([]string{"kgrun"}, args...))
-			if code != 2 {
-				t.Fatalf("kgrun %s exited %d, want 2 (out=%q err=%q)", name, code, out, errLog)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fs := tc.build()
+			fl := fs.Lookup("json")
+			if fl == nil {
+				t.Fatalf("%s: missing --json flag", tc.name)
 			}
-			if !strings.Contains(errLog, "--json=false") {
-				t.Fatalf("kgrun %s expected clear --json=false error, got %q", name, errLog)
+			if fl.DefValue != tc.wantDefault {
+				t.Fatalf("%s: --json default = %q, want %q", tc.name, fl.DefValue, tc.wantDefault)
+			}
+			for _, arg := range []string{"--json=true", "--json=false"} {
+				pfs := tc.build()
+				if err := pfs.Parse([]string{arg}); err != nil {
+					t.Fatalf("%s %s parse failed: %v", tc.name, arg, err)
+				}
+			}
+		})
+	}
+}
+
+func TestKgrunURLInputFlagsAndExecStdinConflict(t *testing.T) {
+	connected := []struct {
+		name  string
+		build func() *flag.FlagSet
+	}{
+		{"serve", func() *flag.FlagSet { fs, _ := buildServeFlagSet(); return fs }},
+		{"probe", func() *flag.FlagSet { fs, _ := buildProbeFlagSet(); return fs }},
+		{"up", func() *flag.FlagSet { fs, _ := buildUpFlagSet(); return fs }},
+		{"exec", func() *flag.FlagSet { fs, _ := buildExecFlagSet(); return fs }},
+		{"logs", func() *flag.FlagSet { fs, _ := buildLogsFlagSet(); return fs }},
+		{"status", func() *flag.FlagSet { fs, _ := buildStatusFlagSet(); return fs }},
+		{"stop", func() *flag.FlagSet { fs, _ := buildStopFlagSet(); return fs }},
+		{"build", func() *flag.FlagSet { fs, _ := buildBuildFlagSet(); return fs }},
+		{"verify", func() *flag.FlagSet { fs, _ := buildVerifyFlagSet(); return fs }},
+		{"qualify", func() *flag.FlagSet { fs, _ := buildQualifyFlagSet(); return fs }},
+	}
+	for _, tc := range connected {
+		t.Run(tc.name, func(t *testing.T) {
+			fs := tc.build()
+			for _, flagName := range []string{"read-stdin", "from-clipboard"} {
+				if fs.Lookup(flagName) == nil {
+					t.Fatalf("%s: missing --%s flag", tc.name, flagName)
+				}
+			}
+		})
+	}
+
+	execFS, _ := buildExecFlagSet()
+	for _, flagName := range []string{"script-stdin", "stdin"} {
+		if execFS.Lookup(flagName) == nil {
+			t.Fatalf("exec: missing --%s flag", flagName)
+		}
+	}
+
+	for _, conflictArgs := range [][]string{
+		{"kgrun", "exec", "--read-stdin", "--script-stdin"},
+		{"kgrun", "exec", "--read-stdin", "--stdin"},
+	} {
+		t.Run(strings.Join(conflictArgs[1:], "_"), func(t *testing.T) {
+			code, _, errLog := runKgrunCaptured(t, conflictArgs)
+			if code != 2 {
+				t.Fatalf("expected exit 2 for %v, got %d (err=%q)", conflictArgs, code, errLog)
+			}
+			if !strings.Contains(errLog, "--read-stdin") {
+				t.Fatalf("expected clear conflict message for %v, got %q", conflictArgs, errLog)
+			}
+		})
+	}
+}
+
+func TestKgrunHelpNoInternalJargonOrRetiredScripts(t *testing.T) {
+	forbidden := []string{
+		"cmd_qualify",
+		"ExecResult",
+		"plan_sha256",
+		"model cartridge",
+		"verify_e2e",
+		"analyze_forensics",
+	}
+	checkHelp := func(t *testing.T, args []string) {
+		t.Helper()
+		code, out, errLog := runKgrunCaptured(t, args)
+		if code != 0 || errLog != "" {
+			t.Fatalf("%v failed: code=%d err=%q", args, code, errLog)
+		}
+		for _, term := range forbidden {
+			if strings.Contains(out, term) {
+				t.Errorf("%v help output contains forbidden term %q:\n%s", args, term, out)
+			}
+		}
+	}
+
+	checkHelp(t, []string{"kgrun", "--help"})
+	for _, cmd := range kgrunCommands() {
+		t.Run(cmd.name, func(t *testing.T) {
+			checkHelp(t, []string{"kgrun", cmd.name, "--help"})
+			for _, sub := range cmd.subcommands {
+				checkHelp(t, []string{"kgrun", cmd.name, sub.name, "--help"})
 			}
 		})
 	}

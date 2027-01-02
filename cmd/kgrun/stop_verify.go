@@ -259,6 +259,7 @@ type stopFlags struct {
 	timeout, vramTO                               *time.Duration
 	baseline                                      *int
 	pidPath                                       *string
+	urlInput                                      urlInputFlags
 }
 
 func buildStopFlagSet() (*flag.FlagSet, stopFlags) {
@@ -271,7 +272,8 @@ func buildStopFlagSet() (*flag.FlagSet, stopFlags) {
 		baseline:       fs.Int("vram-baseline-mib", 256, "per-GPU VRAM baseline MiB"),
 		pidPath:        fs.String("pidfile", defaultRuntimeFile("kgrun.pid", "/tmp/kgrun.pid"), "local proxy pidfile"),
 		allowEmptyVRAM: fs.Bool("allow-empty-vram", false, "allow empty nvidia-smi output (CPU/mock runs)"),
-		asJSON:         fs.Bool("json", true, jsonOnlyFlagUsage),
+		asJSON:         fs.Bool("json", true, jsonFlagUsage),
+		urlInput:       registerURLInputFlags(fs),
 	}
 }
 
@@ -282,25 +284,29 @@ func runStop(fullArgs, args []string) int {
 		return 0
 	}
 	if err != nil || fs.NArg() > 0 || *f.timeout <= 0 || *f.vramTO <= 0 || *f.baseline < 0 {
-		return die(2, "usage: kgrun stop [--keep-proxy] [--keep-kernel] [--timeout 30s] [--vram-timeout 15s] [--vram-baseline-mib 256] [--allow-empty-vram] [--json]")
-	}
-	if code := requireJSONOnly(*f.asJSON); code != 0 {
-		return code
+		return die(2, "usage: kgrun stop [--keep-proxy] [--keep-kernel] [--timeout 30s] [--vram-timeout 15s] [--vram-baseline-mib 256] [--allow-empty-vram] [--read-stdin] [--from-clipboard] [--json]")
 	}
 	keepProxy, keepKernel, timeout, vramTO, baseline, pidPath, allowEmptyVRAM := f.keepProxy, f.keepKernel, f.timeout, f.vramTO, f.baseline, f.pidPath, f.allowEmptyVRAM
 	*timeout = min(*timeout, stopHardTimeoutCap)
 	*vramTO = min(*vramTO, *timeout)
-	secret, err := secreturl.Resolve(secreturl.ResolveOptions{Args: fullArgs})
+	secret, clipTool, err := resolveSecretURL(fullArgs, f.urlInput)
 	if err != nil {
 		return die(1, err)
 	}
+	clearClipboardIfUsed(clipTool)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	out := executeStop(ctx, secret, stopOptions{
 		keepProxy: *keepProxy, keepKernel: *keepKernel, allowEmptyVRAM: *allowEmptyVRAM,
 		timeout: *timeout, vramTimeout: *vramTO, baselineMiB: *baseline, pidPath: *pidPath,
 	})
-	if err := writeJSON(out); err != nil || !out.Stopped {
+	var writeErr error
+	if *f.asJSON {
+		writeErr = writeJSON(out)
+	} else {
+		writeErr = writeStopText(stdoutWriter(), out)
+	}
+	if writeErr != nil || !out.Stopped {
 		return 1
 	}
 	return 0
@@ -363,13 +369,14 @@ func hasProfileFlag(args []string) bool {
 type verifyFlags struct {
 	suiteID, modelID, engineID, hwID, configsDir, nsysMode, outDir, proxyURL, vmBin, profile *string
 	dryRun, asJSON                                                                           *bool
+	urlInput                                                                                 urlInputFlags
 }
 
 func buildVerifyFlagSet() (*flag.FlagSet, verifyFlags) {
 	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
 	return fs, verifyFlags{
 		suiteID:    fs.String("suite", "", "verification suite id (defaults to configs/defaults.json)"),
-		modelID:    fs.String("model", "", "model cartridge id"),
+		modelID:    fs.String("model", "", "model config ID"),
 		engineID:   fs.String("engine", "", "engine config id"),
 		hwID:       fs.String("hardware", "", "hardware config id"),
 		configsDir: fs.String("configs-dir", "", "path to configs directory (default $KGRUN_CONFIGS_DIR or discovered configs)"),
@@ -378,8 +385,9 @@ func buildVerifyFlagSet() (*flag.FlagSet, verifyFlags) {
 		outDir:     fs.String("out", "", "directory to write boot.json, gpu.json, workload.json"),
 		proxyURL:   fs.String("proxy-url", "http://127.0.0.1:18080", "loopback proxy base URL for Pi E2E"),
 		vmBin:      fs.String("vm-bin", "", "remote staged kgrun-vm path for bench-suite (empty discovers /tmp/kgrun/bin/kgrun-vm-*)"),
-		profile:    fs.String("profile", "", "9-clause qualification profile (phase2|phase3); delegates to cmd_qualify laptop orchestrator"),
-		asJSON:     fs.Bool("json", true, jsonOnlyFlagUsage),
+		profile:    fs.String("profile", "", "qualification profile (phase2|phase3); runs the qualification workflow"),
+		asJSON:     fs.Bool("json", true, jsonFlagUsage),
+		urlInput:   registerURLInputFlags(fs),
 	}
 }
 
@@ -393,10 +401,7 @@ func runVerify(fullArgs, args []string) int {
 		return 0
 	}
 	if err != nil || fs.NArg() > 0 {
-		return die(2, "usage: kgrun verify [--suite id] [--model id] [--engine id] [--hardware id] [--configs-dir configs] [--nsys auto|on|off] [--dry-run] [--out dir] [--proxy-url http://127.0.0.1:18080] [--profile phase2|phase3] [--json]")
-	}
-	if code := requireJSONOnly(*f.asJSON); code != 0 {
-		return code
+		return die(2, "usage: kgrun verify [--suite id] [--model id] [--engine id] [--hardware id] [--configs-dir configs] [--nsys auto|on|off] [--dry-run] [--out dir] [--proxy-url http://127.0.0.1:18080] [--profile phase2|phase3] [--read-stdin] [--from-clipboard] [--json]")
 	}
 	suiteID, modelID, engineID, hwID, configsDir := f.suiteID, f.modelID, f.engineID, f.hwID, f.configsDir
 	nsysMode, dryRun, outDir, proxyURL, vmBin, profile := f.nsysMode, f.dryRun, f.outDir, f.proxyURL, f.vmBin, f.profile
@@ -416,20 +421,27 @@ func runVerify(fullArgs, args []string) int {
 		SuiteID: *suiteID, HardwareID: *hwID, EngineID: *engineID, ModelID: *modelID,
 		ConfigsDir: config.ResolveConfigsDir(*configsDir), NsysMode: *nsysMode, OutDir: *outDir, ProxyBaseURL: *proxyURL, DryRun: *dryRun, VMBinPath: *vmBin,
 	}
+	writeResult := func(res *qualify.VerifyResult) error {
+		if *f.asJSON {
+			return writeJSON(res)
+		}
+		return writeVerifyText(stdoutWriter(), res)
+	}
 	if *dryRun {
 		res, err := qualify.Run(context.Background(), qualify.RunDeps{}, opts)
 		if err != nil {
 			return die(1, err)
 		}
-		if err := writeJSON(res); err != nil {
+		if err := writeResult(res); err != nil {
 			return die(1, err)
 		}
 		return 0
 	}
-	secret, err := secreturl.Resolve(secreturl.ResolveOptions{})
+	secret, clipTool, err := resolveSecretURL(nil, f.urlInput)
 	if err != nil {
 		return die(1, err)
 	}
+	clearClipboardIfUsed(clipTool)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	hc := secret.HTTPClient(nil, 2*time.Minute)
@@ -442,7 +454,7 @@ func runVerify(fullArgs, args []string) int {
 	if err != nil {
 		return die(1, secret.ScrubError(err))
 	}
-	if err := writeJSON(res); err != nil {
+	if err := writeResult(res); err != nil {
 		return die(1, secret.ScrubError(err))
 	}
 	if res.Workload == nil || !res.Workload.Gates.OverallPass {

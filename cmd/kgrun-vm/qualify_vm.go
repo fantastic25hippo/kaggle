@@ -424,7 +424,7 @@ func runQualifyVMWith(ctx context.Context, cfg qualifyConfig, deps qualifyDeps) 
 	return out, nil
 }
 
-const qualifyVMUsage = "usage: kgrun-vm qualify-vm [--config path] [--base-url url]  (config JSON on stdin when --config omitted; QualifyVMRequest JSON with launch_a/launch_b+prompts selects fragment mode, --base-url selects single-shot)\n"
+const qualifyVMUsage = "usage: kgrun-vm qualify-vm [--config path] [--base-url url]  (reads config JSON from stdin when --config is omitted; JSON with launch_a/launch_b and prompts selects fragment mode, --base-url selects single-shot)\n"
 
 func runQualifyVM(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	cfg, baseURL, code, ok := loadJSONConfigCLI[qualifyConfig]("qualify-vm", qualifyVMUsage, args, stdin, stdout, stderr)

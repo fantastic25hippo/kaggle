@@ -74,13 +74,13 @@ func clipIO(clearTool string) (string, string, bool, error) {
 }
 
 func runSaveURL(args []string) int {
-	fs := buildSaveURLFlagSet()
-	helped, err := parseKgrunFlags(fs, args, "kgrun save-url", "Save Kaggle proxy URL from stdin or clipboard to runtime file")
+	fs, f := buildSaveURLFlagSet()
+	helped, err := parseKgrunFlags(fs, args, "kgrun save-url [flags]", "Save Kaggle proxy URL from stdin or clipboard to runtime file")
 	if helped {
 		return 0
 	}
 	if err != nil || fs.NArg() != 0 {
-		return die(2, "usage: kgrun save-url")
+		return die(2, "usage: kgrun save-url [--json]")
 	}
 	urlPath := secreturl.RuntimeURLPath()
 	if urlPath == "" {
@@ -115,7 +115,11 @@ func runSaveURL(args []string) int {
 	if clipTool != "" {
 		_, _, _, _ = clipIO(clipTool)
 	}
-	fmt.Println(`{"saved":true}`)
+	if *f.asJSON {
+		fmt.Fprintln(stdoutWriter(), `{"saved":true}`)
+	} else {
+		fmt.Fprintf(stdoutWriter(), "Saved Kaggle proxy URL to %s\n", urlPath)
+	}
 	return 0
 }
 
@@ -169,11 +173,8 @@ func runUp(args []string) int {
 	if err != nil {
 		return die(2, err)
 	}
-	if code := requireJSONOnly(*f.json); code != 0 {
-		return code
-	}
 	listen, configsDir, logPath, pidPath := f.listen, f.configsDir, f.logPath, f.pidPath
-	fromClip, skipBoot, readStdin, bootTO := f.fromClip, f.skipBoot, f.readStdin, f.bootTO
+	skipBoot, bootTO := f.skipBoot, f.bootTO
 	model, engine, hardware, suite := f.model, f.engine, f.hardware, f.suite
 	kvType, ctxSize, force, reconf := f.kvType, f.ctxSize, f.force, f.reconf
 	collectGPU, saveStderr := f.collectGPU, f.saveStderr
@@ -196,27 +197,7 @@ func runUp(args []string) int {
 		return die(2, err)
 	}
 	resolvedConfigsDir := config.ResolveConfigsDir(*configsDir)
-	var clipTool string
-	var clipFn func() (*secreturl.SecretURL, error)
-	if *fromClip {
-		clipFn = func() (*secreturl.SecretURL, error) {
-			raw, t, ok, ce := clipIO("")
-			if !ok || ce != nil {
-				return nil, nil
-			}
-			u, pe := secreturl.Parse(raw)
-			if pe != nil {
-				return nil, nil
-			}
-			clipTool = t
-			return u, nil
-		}
-	}
-	sec, err := secreturl.Resolve(secreturl.ResolveOptions{
-		Clipboard: clipFn,
-		ReadStdin: *readStdin,
-		Stdin:     os.Stdin,
-	})
+	sec, clipTool, err := resolveSecretURL(nil, f.urlInput)
 	if err != nil {
 		return die(1, err)
 	}
@@ -225,9 +206,7 @@ func runUp(args []string) int {
 			return die(1, err)
 		}
 	}
-	if clipTool != "" {
-		_, _, _, _ = clipIO(clipTool)
-	}
+	clearClipboardIfUsed(clipTool)
 	started, runID := time.Now(), time.Now().UTC().Format("20060102T150405.000000Z")
 	var engineLog, expectedModelID, defaultIdleTimeout string
 	var modelAliases map[string]string
@@ -426,7 +405,11 @@ func runUp(args []string) int {
 			} else if _, serr := saveRunArtifacts(runsDir, runID, sec, resp, engineLog); serr != nil {
 				flog.Warn("runlog_save_failed", "event", "runlog_save_failed", "err", sec.ScrubError(serr))
 			}
-			_ = writeJSON(resp)
+			if *f.json {
+				_ = writeJSON(resp)
+			} else {
+				_ = writeUpText(stdoutWriter(), resp)
+			}
 			if !resp.Ready {
 				return 1
 			}
