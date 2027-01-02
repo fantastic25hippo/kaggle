@@ -134,13 +134,14 @@ func FetchEngineLogs(ctx context.Context, client *jws.Client, kernelID string, o
 			return nil
 		case <-ticker.C:
 		}
-		for _, tgt := range targets {
-			if err := pollRemoteTarget(ctx, execFn, kernelID, tgt, maxBytes, pollTimeout, targetPrefix(prefix, tgt.label), scrub, out); err != nil {
-				if ctx.Err() != nil {
-					return nil
-				}
-				return err
+		if ctx.Err() != nil {
+			return nil
+		}
+		if err := pollRemoteTargets(ctx, execFn, kernelID, targets, maxBytes, pollTimeout, prefix, scrub, out); err != nil {
+			if ctx.Err() != nil {
+				return nil
 			}
+			return err
 		}
 	}
 }
@@ -210,14 +211,39 @@ func fetchRemoteTail(ctx context.Context, execFn jws.ShellExecFunc, kernelID, re
 }
 
 func pollRemoteTarget(ctx context.Context, execFn jws.ShellExecFunc, kernelID string, tgt *remoteLogTarget, chunkBytes int, timeout time.Duration, prefix string, scrub func(string) string, out io.Writer) error {
-	sizeScript := fmt.Sprintf(
-		"f=%s; if [ -L \"$f\" ]; then echo 'KGRUN_ERR:symlink'; exit 0; fi; "+
-			"if [ ! -e \"$f\" ]; then echo 'KGRUN_ERR:missing'; exit 0; fi; "+
-			"if [ ! -f \"$f\" ]; then echo 'KGRUN_ERR:nonregular'; exit 0; fi; "+
-			"printf 'KGRUN_SIZE:%%s\\n' \"$(wc -c < \"$f\" | tr -d ' ')\"",
-		shellquote.Quote(tgt.remotePath),
-	)
-	res, err := execFn(ctx, kernelID, sizeScript, timeout)
+	return pollRemoteTargets(ctx, execFn, kernelID, []*remoteLogTarget{tgt}, chunkBytes, timeout, prefix != "", scrub, out)
+}
+
+func buildRemoteLogPollScript(targets []*remoteLogTarget, chunkBytes int) string {
+	parts := make([]string, 0, len(targets))
+	for _, tgt := range targets {
+		parts = append(parts, fmt.Sprintf(
+			"printf 'KGRUN_STREAM:%%s\\n' %s; "+
+				"f=%s; off=%d; "+
+				"if [ -L \"$f\" ]; then printf 'KGRUN_ERR:symlink\\n'; "+
+				"elif [ ! -e \"$f\" ]; then printf 'KGRUN_ERR:missing\\n'; "+
+				"elif [ ! -f \"$f\" ]; then printf 'KGRUN_ERR:nonregular\\n'; "+
+				"else sz=$(wc -c < \"$f\" | tr -d ' '); printf 'KGRUN_SIZE:%%s\\n' \"$sz\"; "+
+				"if [ \"$sz\" -lt \"$off\" ]; then off=0; fi; "+
+				"if [ \"$sz\" -gt \"$off\" ]; then printf 'KGRUN_DATA:'; "+
+				"tail -c +\"$((off + 1))\" \"$f\" | head -c %d | base64 -w 0 | tr '+/' '-_'; "+
+				"printf '\\n'; fi; fi",
+			shellquote.Quote(tgt.label), shellquote.Quote(tgt.remotePath), tgt.offset, chunkBytes,
+		))
+	}
+	return strings.Join(parts, "\n")
+}
+
+type remoteLogEnvelope struct {
+	size    int64
+	encoded string
+	errCode string
+	hasData bool
+}
+
+func pollRemoteTargets(ctx context.Context, execFn jws.ShellExecFunc, kernelID string, targets []*remoteLogTarget, chunkBytes int, timeout time.Duration, prefixEnabled bool, scrub func(string) string, out io.Writer) error {
+	script := buildRemoteLogPollScript(targets, chunkBytes)
+	res, err := execFn(ctx, kernelID, script, timeout)
 	if err != nil {
 		return err
 	}
@@ -227,69 +253,105 @@ func pollRemoteTarget(ctx context.Context, execFn jws.ShellExecFunc, kernelID st
 	if res.ExitCode != 0 {
 		return fmt.Errorf("remote log poll exited %d: %s", res.ExitCode, strings.TrimSpace(res.Stderr))
 	}
-	size, _, errCode, err := parseRemoteLogEnvelope(res.Stdout)
+	envelopes, err := parseBatchedRemoteLogEnvelopes(res.Stdout, targets)
 	if err != nil {
 		return err
 	}
-	switch errCode {
-	case "symlink":
-		return fmt.Errorf("refusing remote symlink log target: %s", tgt.remotePath)
-	case "nonregular":
-		return fmt.Errorf("refusing non-regular remote log target: %s", tgt.remotePath)
-	case "missing":
-		return nil
-	}
-	if size < tgt.offset {
-		tgt.offset = 0
-		tgt.pending = ""
-	}
-	if size == tgt.offset {
-		return nil
-	}
-	// Bounded byte-offset drain per poll cycle (reusing jws/stream.go pattern).
-	chunkScript := fmt.Sprintf(
-		"f=%s; if [ -L \"$f\" ]; then echo 'KGRUN_ERR:symlink'; exit 0; fi; "+
-			"printf 'KGRUN_DATA:'; tail -c +%d \"$f\" | head -c %d | base64 -w 0 | tr '+/' '-_'; printf '\\n'",
-		shellquote.Quote(tgt.remotePath), tgt.offset+1, chunkBytes,
-	)
-	cres, err := execFn(ctx, kernelID, chunkScript, timeout)
-	if err != nil {
-		return err
-	}
-	if cres == nil {
-		return errors.New("nil jws chunk result")
-	}
-	if cres.ExitCode != 0 {
-		return fmt.Errorf("remote log chunk exited %d: %s", cres.ExitCode, strings.TrimSpace(cres.Stderr))
-	}
-	_, encoded, cerrCode, err := parseRemoteLogEnvelope(cres.Stdout)
-	if err != nil {
-		return err
-	}
-	if cerrCode == "symlink" {
-		return fmt.Errorf("refusing remote symlink log target: %s", tgt.remotePath)
-	}
-	if encoded == "" {
-		return nil
-	}
-	chunk, err := base64.URLEncoding.DecodeString(encoded)
-	if err != nil {
-		return fmt.Errorf("decode remote log chunk at offset %d: %w", tgt.offset, err)
-	}
-	tgt.offset += int64(len(chunk))
-	tgt.pending += string(chunk)
-	for {
-		idx := strings.IndexByte(tgt.pending, '\n')
-		if idx < 0 {
-			break
+	for _, tgt := range targets {
+		env := envelopes[tgt.label]
+		switch env.errCode {
+		case "symlink":
+			return fmt.Errorf("refusing remote symlink log target: %s", tgt.remotePath)
+		case "nonregular":
+			return fmt.Errorf("refusing non-regular remote log target: %s", tgt.remotePath)
+		case "missing":
+			continue
 		}
-		line := strings.TrimSuffix(tgt.pending[:idx], "\r")
-		tgt.pending = tgt.pending[idx+1:]
-		if _, err := fmt.Fprintln(out, prefix+scrub(line)); err != nil {
-			return err
+		if env.size >= 0 && env.size < tgt.offset {
+			tgt.offset = 0
+			tgt.pending = ""
+		}
+		if env.encoded == "" {
+			continue
+		}
+		chunk, err := base64.URLEncoding.DecodeString(env.encoded)
+		if err != nil {
+			return fmt.Errorf("decode remote log chunk at offset %d: %w", tgt.offset, err)
+		}
+		tgt.offset += int64(len(chunk))
+		tgt.pending += string(chunk)
+		prefix := targetPrefix(prefixEnabled, tgt.label)
+		for {
+			idx := strings.IndexByte(tgt.pending, '\n')
+			if idx < 0 {
+				break
+			}
+			line := strings.TrimSuffix(tgt.pending[:idx], "\r")
+			tgt.pending = tgt.pending[idx+1:]
+			if _, err := fmt.Fprintln(out, prefix+scrub(line)); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
+}
+
+func parseBatchedRemoteLogEnvelopes(stdout string, targets []*remoteLogTarget) (map[string]*remoteLogEnvelope, error) {
+	byLabel := make(map[string]*remoteLogEnvelope, len(targets))
+	ensure := func(label string) *remoteLogEnvelope {
+		env := byLabel[label]
+		if env == nil {
+			env = &remoteLogEnvelope{size: -1}
+			byLabel[label] = env
+		}
+		return env
+	}
+	var currentLabel string
+	for _, rawLine := range strings.Split(stdout, "\n") {
+		line := strings.TrimSpace(rawLine)
+		switch {
+		case strings.HasPrefix(line, "KGRUN_STREAM:"):
+			currentLabel = strings.TrimSpace(strings.TrimPrefix(line, "KGRUN_STREAM:"))
+			ensure(currentLabel)
+		case strings.HasPrefix(line, "KGRUN_ERR:"):
+			if currentLabel == "" && len(targets) == 1 {
+				currentLabel = targets[0].label
+			}
+			if currentLabel != "" {
+				ensure(currentLabel).errCode = strings.TrimSpace(strings.TrimPrefix(line, "KGRUN_ERR:"))
+			}
+		case strings.HasPrefix(line, "KGRUN_SIZE:"):
+			v, perr := strconv.ParseInt(strings.TrimSpace(strings.TrimPrefix(line, "KGRUN_SIZE:")), 10, 64)
+			if perr != nil || v < 0 {
+				return nil, fmt.Errorf("invalid remote log size marker %q", line)
+			}
+			if currentLabel == "" && len(targets) == 1 {
+				currentLabel = targets[0].label
+			}
+			if currentLabel != "" {
+				ensure(currentLabel).size = v
+			}
+		case strings.HasPrefix(line, "KGRUN_DATA:"):
+			if currentLabel == "" && len(targets) == 1 {
+				currentLabel = targets[0].label
+			}
+			if currentLabel != "" {
+				env := ensure(currentLabel)
+				env.encoded = strings.TrimSpace(strings.TrimPrefix(line, "KGRUN_DATA:"))
+				env.hasData = true
+			}
+		}
+	}
+	for _, tgt := range targets {
+		env := byLabel[tgt.label]
+		if env == nil {
+			return nil, fmt.Errorf("remote log response missing KGRUN_SIZE/KGRUN_DATA markers for stream %q", tgt.label)
+		}
+		if env.errCode == "" && env.size < 0 && !env.hasData {
+			return nil, errors.New("remote log response missing KGRUN_SIZE/KGRUN_DATA markers")
+		}
+	}
+	return byLabel, nil
 }
 
 func parseRemoteLogEnvelope(stdout string) (size int64, encoded string, errCode string, err error) {

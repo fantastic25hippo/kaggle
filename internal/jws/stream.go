@@ -35,6 +35,7 @@ const (
 
 	detachedRCMarker   = "KGRUN_RC:"
 	detachedSizeMarker = "KGRUN_SIZE:"
+	detachedDataMarker = "KGRUN_DATA:"
 )
 
 var errDetachedNoVerifiedKill = errors.New("refusing PGID kill: pid_starttime unverified")
@@ -304,16 +305,25 @@ func (c *Client) RunDetached(ctx context.Context, kernelID, script string, opts 
 		if ctx.Err() != nil {
 			return fail(ctx.Err())
 		}
-		pollOut, err := run(ctx, detachedPollScript(job.dir), opts.PollTimeout)
+		pollOut, err := run(ctx, detachedPollScript(job.dir, offset, opts.ChunkBytes), opts.PollTimeout)
 		if err != nil {
 			return fail(err)
 		}
-		rc, rcFound, size, err := parsePollOutput(pollOut)
+		rc, rcFound, size, inlineChunk, err := parsePollOutput(pollOut)
 		if err != nil {
 			return fail(err)
 		}
 		if size < offset {
 			return fail(fmt.Errorf("detached log size %d shrank below offset %d", size, offset))
+		}
+		if len(inlineChunk) > 0 {
+			if int64(output.Len())+int64(len(inlineChunk)) > opts.MaxOutputBytes {
+				return fail(fmt.Errorf("detached output exceeds %d bytes", opts.MaxOutputBytes))
+			}
+			output.Write(inlineChunk)
+			offset += int64(len(inlineChunk))
+			lastActivity = time.Now()
+			streamer.Write(inlineChunk)
 		}
 		for offset < size {
 			if ctx.Err() != nil {
@@ -354,7 +364,7 @@ func (c *Client) RunDetached(ctx context.Context, kernelID, script string, opts 
 	}
 }
 
-func parsePollOutput(out string) (rc int, rcFound bool, size int64, err error) {
+func parsePollOutput(out string) (rc int, rcFound bool, size int64, data []byte, err error) {
 	size = -1
 	for _, line := range strings.Split(out, "\n") {
 		line = strings.TrimSpace(line)
@@ -362,21 +372,30 @@ func parsePollOutput(out string) (rc int, rcFound bool, size int64, err error) {
 		case strings.HasPrefix(line, detachedRCMarker):
 			v, verr := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(line, detachedRCMarker)))
 			if verr != nil {
-				return 0, false, 0, fmt.Errorf("bad detached rc marker %q", line)
+				return 0, false, 0, nil, fmt.Errorf("bad detached rc marker %q", line)
 			}
 			rc, rcFound = v, true
 		case strings.HasPrefix(line, detachedSizeMarker):
 			v, verr := strconv.ParseInt(strings.TrimSpace(strings.TrimPrefix(line, detachedSizeMarker)), 10, 64)
 			if verr != nil {
-				return 0, false, 0, fmt.Errorf("bad detached size marker %q", line)
+				return 0, false, 0, nil, fmt.Errorf("bad detached size marker %q", line)
 			}
 			size = v
+		case strings.HasPrefix(line, detachedDataMarker):
+			enc := strings.TrimSpace(strings.TrimPrefix(line, detachedDataMarker))
+			if enc != "" {
+				decoded, derr := base64.URLEncoding.DecodeString(enc)
+				if derr != nil {
+					return 0, false, 0, nil, fmt.Errorf("decode detached poll chunk: %w", derr)
+				}
+				data = decoded
+			}
 		}
 	}
 	if size < 0 {
-		return 0, false, 0, errors.New("detached poll missing KGRUN_SIZE marker")
+		return 0, false, 0, nil, errors.New("detached poll missing KGRUN_SIZE marker")
 	}
-	return rc, rcFound, size, nil
+	return rc, rcFound, size, data, nil
 }
 
 func fetchDetachedChunk(ctx context.Context, run func(context.Context, string, time.Duration) (string, error), dir string, offset int64, chunkBytes int, timeout time.Duration) ([]byte, error) {
