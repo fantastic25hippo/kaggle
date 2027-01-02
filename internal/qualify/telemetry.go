@@ -3,7 +3,8 @@ package qualify
 import (
 	"encoding/json"
 	"math"
-	"strings"
+
+	"github.com/fantastic25hippo/kaggle/internal/qualifycore"
 )
 
 // Host receipt telemetry helpers: constants, JSON object decoding,
@@ -11,22 +12,14 @@ import (
 
 const (
 	// LocalBarMiB mirrors LOCAL_BAR_MIB (post-teardown VRAM hard bar).
-	LocalBarMiB = 256.0
+	LocalBarMiB = qualifycore.LocalBarMiB
 	// H2DBWBytesPerSec mirrors H2D_BW_BYTES_PER_SEC (PCIe Gen3 roof).
 	H2DBWBytesPerSec = 12.34e9
 )
 
 // DecodeObjectAt mirrors _decode_obj_at via a streaming JSON decoder.
 func DecodeObjectAt(text string, start int) map[string]any {
-	if start < 0 || start >= len(text) {
-		return nil
-	}
-	dec := json.NewDecoder(strings.NewReader(text[start:]))
-	var obj map[string]any
-	if err := dec.Decode(&obj); err != nil || obj == nil {
-		return nil
-	}
-	return obj
+	return qualifycore.DecodeObjectAt(text, start)
 }
 
 func firstIntVal(raw map[string]any, keys ...string) *int64 {

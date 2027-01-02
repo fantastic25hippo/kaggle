@@ -3,8 +3,9 @@ package main
 import (
 	"fmt"
 	"math"
-	"sort"
 	"strings"
+
+	"github.com/fantastic25hippo/kaggle/internal/qualifycore"
 )
 
 // ---- bench (case planning + interleaved A/B/A sweep) ----
@@ -57,25 +58,9 @@ func vmBuildCases(cfg qualifyConfig) []vmBenchCase {
 	return cases
 }
 
-func vmMedianOf(vals []float64) float64 {
-	if len(vals) == 0 {
-		return 0
-	}
-	sorted := append([]float64{}, vals...)
-	sort.Float64s(sorted)
-	mid := len(sorted) / 2
-	if len(sorted)%2 == 1 {
-		return sorted[mid]
-	}
-	return (sorted[mid-1] + sorted[mid]) / 2
-}
-
 func vmRunBench(cfg qualifyConfig, daemons map[string]vmCompleter) map[string]any {
 	cases := vmBuildCases(cfg)
-	var order []string
-	for i := 0; i < cfg.Repeats; i++ {
-		order = append(order, "A", "B", "A")
-	}
+	order := qualifycore.InterleavedOrder(cfg.Repeats)
 	caseResults := map[string]any{}
 	var failures []string
 	for _, tc := range cases {
@@ -153,7 +138,7 @@ func vmRunBench(cfg qualifyConfig, daemons map[string]vmCompleter) map[string]an
 					}
 				}
 				summary[label] = map[string]any{
-					"median_tok_s": vmMedianOf(vals), "min_tok_s": mn, "max_tok_s": mx, "n": len(vals),
+					"median_tok_s": qualifycore.MedianFloat64(vals), "min_tok_s": mn, "max_tok_s": mx, "n": len(vals),
 				}
 			}
 		}

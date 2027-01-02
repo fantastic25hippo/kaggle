@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/fantastic25hippo/kaggle/internal/qualifycore"
 )
 
 // Go port of the verify_e2e.py laptop orchestrator: parse_args
@@ -129,33 +131,14 @@ func CandidateCapMiB(o E2EOptions) int {
 
 // InterleavedOrder mirrors interleaved_order (A,B,A per repeat).
 func InterleavedOrder(repeats int) []string {
-	var order []string
-	for i := 0; i < repeats; i++ {
-		order = append(order, "A", "B", "A")
-	}
-	return order
+	return qualifycore.InterleavedOrder(repeats)
 }
 
 // BackendEnv mirrors backend_env: os environ + plan env + obs vars;
 // tp-cache 1 unsets GGML_CUDA_DISABLE_GRAPHS (never =0) and pins
 // T4X2_TP_CACHE=1.
 func BackendEnv(tpCache int, launchEnv map[string]string, obsSubdir string) map[string]string {
-	env := map[string]string{}
-	for _, kv := range os.Environ() {
-		if k, v, ok := strings.Cut(kv, "="); ok {
-			env[k] = v
-		}
-	}
-	for k, v := range launchEnv {
-		env[k] = v
-	}
-	env["T4X2_OBS_DIR"] = obsSubdir
-	env["T4X2_OBS_LEVEL"] = "step"
-	if tpCache == 1 {
-		delete(env, "GGML_CUDA_DISABLE_GRAPHS")
-		env["T4X2_TP_CACHE"] = "1"
-	}
-	return env
+	return qualifycore.BuildBackendEnv(tpCache, launchEnv, obsSubdir, true)
 }
 
 var daemonForbiddenFlags = []string{"-p", "--prompt", "-n", "--n-predict"}
@@ -207,12 +190,14 @@ func LaunchHasSpill(l *Launch) bool {
 	if l == nil {
 		return false
 	}
-	if l.HasSpill {
-		return true
-	}
 	// python: has_spill present wins; Go zero-value cannot distinguish
-	// absent from false, so fall back to spilled_routed_gib only.
-	return l.SpilledRoutedGiB > 1e-9
+	// absent from false, so pass nil when false to fall back to spilled_routed_gib.
+	var explicit *bool
+	if l.HasSpill {
+		t := true
+		explicit = &t
+	}
+	return qualifycore.HasSpill(explicit, l.SpilledRoutedGiB)
 }
 
 // EnginePlanLaunch mirrors engine_plan_launch (--plan-only probe).

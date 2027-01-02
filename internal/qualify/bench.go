@@ -3,22 +3,11 @@ package qualify
 import (
 	"fmt"
 	"sort"
+
+	"github.com/fantastic25hippo/kaggle/internal/qualifycore"
 )
 
 // Bench phase metric helpers (split from e2e.go, <=500-line rule).
-
-func medianOf(vals []float64) float64 {
-	if len(vals) == 0 {
-		return 0
-	}
-	sorted := append([]float64{}, vals...)
-	sort.Float64s(sorted)
-	mid := len(sorted) / 2
-	if len(sorted)%2 == 1 {
-		return sorted[mid]
-	}
-	return (sorted[mid-1] + sorted[mid]) / 2
-}
 
 func FnumVal(v any) float64 {
 	if f := Fnum(v); f != nil {
@@ -114,11 +103,11 @@ func BenchPhaseMetrics(o E2EOptions, bench map[string]any) (map[string]*float64,
 			}
 		}
 		if len(runToks) > 0 {
-			v := medianOf(runToks)
+			v := qualifycore.MedianFloat64(runToks)
 			phaseTokS[kind] = &v
 		}
 		if len(runElapsed) > 0 {
-			v := medianOf(runElapsed)
+			v := qualifycore.MedianFloat64(runElapsed)
 			phaseElapsedS[kind] = &v
 		}
 	}
