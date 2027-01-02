@@ -219,7 +219,9 @@ func StageAndStart(ctx context.Context, client *jws.Client, kernelID string, p *
 func preambleScript(cfg StageConfig, p *plan.RunPlan, eng config.Engine) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "RD=%s\nBOOT=\"$RD/state/boot.json\"\n", shellquote.Quote(cfg.RemoteDir))
-	if !cfg.Force {
+	if cfg.Force {
+		b.WriteString("rm -rf \"$RD/cache\"\n")
+	} else {
 		healthURL := fmt.Sprintf("http://127.0.0.1:%d%s", cfg.EnginePort, cmp.Or(eng.Runtime.HealthPath, "/health"))
 		b.WriteString("hurl=" + shellquote.Quote(healthURL) + "\n")
 		// Hardened reuse health check: require HTTP 200 AND a valid JSON
