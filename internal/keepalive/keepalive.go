@@ -9,12 +9,16 @@ import (
 	"time"
 
 	"github.com/fantastic25hippo/kaggle/internal/httpbody"
+	"github.com/fantastic25hippo/kaggle/internal/jws"
 	"github.com/fantastic25hippo/kaggle/internal/secreturl"
 )
 
 const DefaultInterval = 5 * time.Minute
 
-var ErrSessionExpired = errors.New("kaggle session expired")
+// ErrSessionExpired is the shared dual-sentinel for an expired Kaggle
+// session; it aliases jws.ErrSessionExpired so errors.Is matches either
+// package's sentinel (no import cycle: jws does not import keepalive).
+var ErrSessionExpired = jws.ErrSessionExpired
 
 type Keeper struct {
 	s  *secreturl.SecretURL

@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 const (
@@ -20,6 +21,7 @@ type Defaults struct {
 	DefaultSuite    string  `json:"default_suite"`
 	ProxyListen     string  `json:"proxy_listen"`
 	ProviderID      string  `json:"provider_id"`
+	IdleTimeout     string  `json:"idle_timeout,omitempty"`
 }
 
 type Hardware struct {
@@ -198,6 +200,12 @@ func Load(configsDir string, opts LoadOptions) (*Bundle, error) {
 	}
 	if err := decodeFile(filepath.Join(configsDir, "defaults.json"), &b.Defaults); err != nil {
 		return nil, err
+	}
+	if raw := strings.TrimSpace(b.Defaults.IdleTimeout); raw != "" {
+		d, err := time.ParseDuration(raw)
+		if err != nil || d < 0 {
+			return nil, fmt.Errorf("defaults.json: invalid idle_timeout %q", raw)
+		}
 	}
 	if err := loadDir(filepath.Join(configsDir, "hardware"), func(p string) error {
 		var h Hardware
