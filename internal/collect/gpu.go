@@ -10,6 +10,7 @@ import (
 
 	"github.com/fantastic25hippo/kaggle/internal/config"
 	"github.com/fantastic25hippo/kaggle/internal/jws"
+	"github.com/fantastic25hippo/kaggle/internal/shellquote"
 )
 
 // NvidiaSMIQueryFields uses driver 580.178.04+ field names strictly:
@@ -237,7 +238,7 @@ done`
 	// merged fail-open: any failure leaves those fields zero and the lean
 	// inline CUDA probe below still runs.
 	vmBin := opts.VMBinPath
-	sysScript := "bin=" + shellQuoteCollect(vmBin) + "; if [ -z \"$bin\" ]; then bin=$(ls /tmp/kgrun/bin/kgrun-vm-* 2>/dev/null | head -n1); fi; if [ -n \"$bin\" ] && [ -x \"$bin\" ]; then \"$bin\" probe-sys; fi"
+	sysScript := "bin=" + shellquote.Quote(vmBin) + "; if [ -z \"$bin\" ]; then bin=$(ls /tmp/kgrun/bin/kgrun-vm-* 2>/dev/null | head -n1); fi; if [ -n \"$bin\" ] && [ -x \"$bin\" ]; then \"$bin\" probe-sys; fi"
 	if res, err := client.ExecShell(ctx, kernelID, sysScript, timeout); err == nil && res != nil {
 		if po, perr := ParseProbeOutput(res.Stdout); perr == nil && po != nil {
 			mergeProbeSysValues(&art.Host, po)

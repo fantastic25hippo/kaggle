@@ -8,7 +8,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"os"
@@ -73,51 +72,42 @@ func clipIO(clearTool string) (string, string, bool, error) {
 	return "", "", false, nil
 }
 
-func resolveSecret(fromClip, saveMode bool) (*secreturl.SecretURL, error) {
-	urlPath, tool, sec, err := secreturl.RuntimeURLPath(), "", (*secreturl.SecretURL)(nil), error(nil)
-	if saveMode && urlPath == "" {
-		return nil, fmt.Errorf("KGRUN_URL_FILE or XDG_RUNTIME_DIR not set")
-	}
-	if !fromClip {
-		fi, fe := os.Stdin.Stat()
-		if sec, err = secreturl.Load(nil, map[bool]io.Reader{true: os.Stdin}[fe == nil && fi.Mode()&os.ModeCharDevice == 0]); err != nil && !errors.Is(err, secreturl.ErrMissingEnvVar) {
-			return nil, err
-		}
-		err = nil
-	}
-	if sec == nil && (fromClip || saveMode) {
-		raw, t, ok, ce := clipIO("")
-		if ok && ce == nil {
-			sec, err = secreturl.Parse(raw)
-			tool = map[bool]string{true: t}[err == nil]
-		}
-		if saveMode && (!ok || ce != nil || err != nil) {
-			return nil, cmp.Or(err, fmt.Errorf(map[bool]string{true: "no clipboard CLI found", false: "clipboard read failed"}[!ok]))
-		}
-	}
-	if sec == nil {
-		if urlPath != "" {
-			return secreturl.LoadFile(urlPath)
-		}
-		return nil, fmt.Errorf("missing " + secreturl.EnvVar)
-	}
-	if urlPath != "" {
-		if err = secreturl.SaveFile(urlPath, sec); err != nil {
-			return nil, err
-		}
-	}
-	if tool != "" {
-		_, _, _, _ = clipIO(tool)
-	}
-	return sec, nil
-}
-
 func runSaveURL(args []string) int {
 	if len(args) != 0 {
 		return die(2, "usage: kgrun save-url")
 	}
-	if _, err := resolveSecret(false, true); err != nil {
+	urlPath := secreturl.RuntimeURLPath()
+	if urlPath == "" {
+		return die(1, "KGRUN_URL_FILE or XDG_RUNTIME_DIR not set")
+	}
+	fi, fe := os.Stdin.Stat()
+	sec, err := secreturl.Resolve(secreturl.ResolveOptions{
+		ReadStdin: fe == nil && fi.Mode()&os.ModeCharDevice == 0,
+		Stdin:     os.Stdin,
+		SkipFile:  true,
+	})
+	var clipTool string
+	if errors.Is(err, secreturl.ErrMissingEnvVar) {
+		raw, t, ok, ce := clipIO("")
+		if !ok {
+			return die(1, "no clipboard CLI found")
+		}
+		if ce != nil {
+			return die(1, "clipboard read failed")
+		}
+		sec, err = secreturl.Parse(raw)
+		if err != nil {
+			return die(1, err)
+		}
+		clipTool = t
+	} else if err != nil {
 		return die(1, err)
+	}
+	if err := secreturl.SaveFile(urlPath, sec); err != nil {
+		return die(1, err)
+	}
+	if clipTool != "" {
+		_, _, _, _ = clipIO(clipTool)
 	}
 	fmt.Println(`{"saved":true}`)
 	return 0
@@ -168,6 +158,7 @@ func runUp(args []string) int {
 	listen, configsDir := fs.String("listen", "127.0.0.1:18080", "loopback listen address"), fs.String("configs-dir", "configs", "path to configs directory")
 	logPath, pidPath := fs.String("log", defaultRuntimeFile("kgrun.log", "/tmp/kgrun.log"), "local proxy log path"), fs.String("pidfile", defaultRuntimeFile("kgrun.pid", "/tmp/kgrun.pid"), "local proxy pidfile path")
 	fromClip, skipBoot := fs.Bool("from-clipboard", false, "read Kaggle URL from clipboard"), fs.Bool("skip-bootstrap", false, "skip remote probe/bootstrap")
+	readStdin := fs.Bool("read-stdin", false, "read Kaggle URL from stdin")
 	bootTO := fs.Duration("bootstrap-timeout", 3*time.Minute, "remote bootstrap timeout")
 	model, engine := fs.String("model", "", "model cartridge id"), fs.String("engine", "", "engine config id")
 	hardware, suite := fs.String("hardware", "", "hardware config id"), fs.String("suite", "", "suite config id")
@@ -178,9 +169,37 @@ func runUp(args []string) int {
 	if fs.Parse(args) != nil || fs.NArg() > 0 || secreturl.ValidateLoopbackListen(*listen) != nil || !validUp(*model, *ctxSize, *kvType, *skipBoot, *reconf || *force) {
 		return die(2, "invalid flags or arguments")
 	}
-	sec, err := resolveSecret(*fromClip, false)
+	var clipTool string
+	var clipFn func() (*secreturl.SecretURL, error)
+	if *fromClip {
+		clipFn = func() (*secreturl.SecretURL, error) {
+			raw, t, ok, ce := clipIO("")
+			if !ok || ce != nil {
+				return nil, nil
+			}
+			u, pe := secreturl.Parse(raw)
+			if pe != nil {
+				return nil, nil
+			}
+			clipTool = t
+			return u, nil
+		}
+	}
+	sec, err := secreturl.Resolve(secreturl.ResolveOptions{
+		Clipboard: clipFn,
+		ReadStdin: *readStdin,
+		Stdin:     os.Stdin,
+	})
 	if err != nil {
 		return die(1, err)
+	}
+	if urlPath := secreturl.RuntimeURLPath(); urlPath != "" {
+		if err := secreturl.SaveFile(urlPath, sec); err != nil {
+			return die(1, err)
+		}
+	}
+	if clipTool != "" {
+		_, _, _, _ = clipIO(clipTool)
 	}
 	started, runID := time.Now(), time.Now().UTC().Format("20060102T150405.000000Z")
 	var engineLog, expectedModelID string
@@ -313,7 +332,7 @@ func runUp(args []string) int {
 	useSD := os.Getenv("KGRUN_NO_SYSTEMD") != "1" && func() bool { _, e := exec.LookPath("systemd-run"); return e == nil }() && (os.Getenv("DBUS_SESSION_BUS_ADDRESS") != "" || (os.Getenv("XDG_RUNTIME_DIR") != "" && func() bool { _, e := os.Stat(filepath.Join(os.Getenv("XDG_RUNTIME_DIR"), "bus")); return e == nil }()))
 	for _, sd := range map[bool][]bool{true: {true, false}, false: {false}}[useSD] {
 		launcher := map[bool]string{true: "systemd", false: "setsid"}[sd]
-		cmd := map[bool]*exec.Cmd{true: exec.Command("systemd-run", "--user", "--scope", "--unit=kgrun-serve-"+strconv.Itoa(os.Getpid()), "--collect", "--", exe, "serve", "--listen", *listen), false: exec.Command(exe, "serve", "--listen", *listen)}[sd]
+		cmd := map[bool]*exec.Cmd{true: exec.Command("systemd-run", "--user", "--scope", "--unit=kgrun-serve-"+strconv.Itoa(os.Getpid()), "--collect", "--", exe, "serve", "--read-stdin", "--listen", *listen), false: exec.Command(exe, "serve", "--read-stdin", "--listen", *listen)}[sd]
 		if !sd {
 			cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 		}

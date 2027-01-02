@@ -132,7 +132,7 @@ func runBuildWithIO(args []string, runner build.DetachedRunner, stdout, stderr i
 	}
 	var sec *secreturl.SecretURL
 	if runner == nil {
-		sec, err = resolveSecret(false, false)
+		sec, err = secreturl.Resolve(secreturl.ResolveOptions{})
 		if err != nil {
 			return die(1, err)
 		}

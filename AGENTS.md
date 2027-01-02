@@ -6,3 +6,4 @@
 4. **Evidence Labels Only**: Tag quantitative claims `MEASURED`, `DOCUMENTED`, `ESTIMATE`, `DERIVED`, or `GAP`.
 5. **Model-Agnostic Configs & Promotion Gates**: Keep all models, engines, and hardware purely in `configs/` (zero hardcoded model IDs in Go/rules). Promoting a model to `status: "active"` requires passing live `T4 x2` `boot.json`/`gpu.json`/`workload.json` suite gates.
 6. **Memory Store**: Persistent memory is OptMem store `kaggle` (`.optmem` → `store=kaggle`). Wake on turn 1; 1–3 dense notes per task; only the implementing session writes; subagents read-only.
+7. **Verification Gate**: Before merge, run `gofmt -l .` (must be empty), `go vet ./...`, and `go test -race -count=1 ./...`; enable local pre-commit hooks with `git config core.hooksPath .githooks`.

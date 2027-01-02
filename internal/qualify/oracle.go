@@ -53,6 +53,16 @@ func FindOracle(model, oraclePath, oracleDir string, extraDirs []string) (Oracle
 		return Oracle{}, fmt.Errorf("no oracle JSON files found (set --oracle or --oracle-dir)")
 	}
 	q := strings.ToLower(strings.TrimSpace(model))
+	norm := func(s string) string {
+		var b strings.Builder
+		for _, r := range strings.ToLower(s) {
+			if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+				b.WriteRune(r)
+			}
+		}
+		return b.String()
+	}
+	nq := norm(model)
 	var best *Oracle
 	for _, path := range candidates {
 		raw, err := os.ReadFile(path)
@@ -75,10 +85,11 @@ func FindOracle(model, oraclePath, oracleDir string, extraDirs []string) (Oracle
 		partial := false
 		for _, f := range fields {
 			lf := strings.ToLower(f)
-			if q == lf {
+			nf := norm(f)
+			if q == lf || (nq != "" && nq == nf) {
 				exact = true
 			}
-			if q != "" && strings.Contains(lf, q) {
+			if (q != "" && strings.Contains(lf, q)) || (nq != "" && nf != "" && strings.Contains(nf, nq)) {
 				partial = true
 			}
 		}

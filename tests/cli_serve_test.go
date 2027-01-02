@@ -260,7 +260,7 @@ func TestCLIServeSingleLineOpenPipe(t *testing.T) {
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, bin, "serve", "--listen", "127.0.0.1:0")
+	cmd := exec.CommandContext(ctx, bin, "serve", "--read-stdin", "--listen", "127.0.0.1:0")
 	cmd.Env = baseEnvWithoutURL()
 	stdinPipe, err := cmd.StdinPipe()
 	if err != nil {

@@ -76,10 +76,15 @@ func run(args []string) int {
 	}
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	listen, kaInt, cInt := fs.String("listen", "127.0.0.1:18080", "loopback listen address"), fs.Duration("keepalive-interval", keepalive.DefaultInterval, "keep-alive interval"), fs.Duration("keepalive-comment-interval", proxy.DefaultKeepAliveCommentInterval, "SSE comment interval")
+	readStdin := fs.Bool("read-stdin", false, "read Kaggle URL from stdin")
 	if fs.Parse(args[2:]) != nil || fs.NArg() > 0 || secreturl.ValidateLoopbackListen(*listen) != nil {
 		return die(2, "invalid flags or arguments")
 	}
-	secret, err := secreturl.Load(args, os.Stdin)
+	secret, err := secreturl.Resolve(secreturl.ResolveOptions{
+		Args:      args,
+		ReadStdin: *readStdin,
+		Stdin:     os.Stdin,
+	})
 	if err != nil {
 		return die(1, err)
 	}

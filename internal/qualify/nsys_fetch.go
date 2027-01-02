@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/fantastic25hippo/kaggle/internal/jws"
+	"github.com/fantastic25hippo/kaggle/internal/shellquote"
 )
 
 const (
@@ -21,34 +22,9 @@ const (
 	nsysEmptyMarker = "NSYS_EMPTY"
 )
 
-type nsysShellExec func(ctx context.Context, kernelID, script string, timeout time.Duration) (string, error)
-
-func jwsNsysExec(c *jws.Client) nsysShellExec {
-	return func(ctx context.Context, kernelID, script string, timeout time.Duration) (string, error) {
-		if c == nil {
-			return "", fmt.Errorf("nil jws client")
-		}
-		res, err := c.ExecShell(ctx, kernelID, script, timeout)
-		if err != nil {
-			return "", err
-		}
-		if res == nil {
-			return "", fmt.Errorf("nil jws exec result")
-		}
-		if res.ExitCode != 0 {
-			return res.Stdout, fmt.Errorf("nsys shell command exited %d", res.ExitCode)
-		}
-		return res.Stdout, nil
-	}
-}
-
-func shellQuote(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
-}
-
 func nsysPrepareScript(remotePath string) string {
-	q := shellQuote(remotePath)
-	tmp := shellQuote(nsysTmpB64Path)
+	q := shellquote.Quote(remotePath)
+	tmp := shellquote.Quote(nsysTmpB64Path)
 	return fmt.Sprintf(`mkdir -p /tmp/kgrun/state
 rm -f %s
 if [ ! -s %s ]; then
@@ -65,7 +41,7 @@ echo "%s$(wc -c < %s | tr -d ' ')"
 }
 
 func nsysChunkScript(offset int64, chunkBytes int) string {
-	return fmt.Sprintf("tail -c +%d %s | head -c %d", offset+1, shellQuote(nsysTmpB64Path), chunkBytes)
+	return fmt.Sprintf("tail -c +%d %s | head -c %d", offset+1, shellquote.Quote(nsysTmpB64Path), chunkBytes)
 }
 
 const nsysCleanupScript = "rm -f " + nsysTmpB64Path
@@ -113,10 +89,10 @@ func parseNsysPrepareOutput(out string) (total int64, empty bool, found bool) {
 // fetchRemoteNsysCSV downloads a remote nsys CSV without pulling raw .nsys-rep
 // files, using gzip+base64 chunks well below the 4 MiB Kaggle WS frame ceiling.
 func fetchRemoteNsysCSV(ctx context.Context, jwsClient *jws.Client, kernelID, remotePath string) (string, error) {
-	return fetchRemoteNsysCSVWith(ctx, jwsNsysExec(jwsClient), kernelID, remotePath, nsysChunkBytes)
+	return fetchRemoteNsysCSVWith(ctx, jwsQualifyExec(jwsClient, "nsys"), kernelID, remotePath, nsysChunkBytes)
 }
 
-func fetchRemoteNsysCSVWith(ctx context.Context, exec nsysShellExec, kernelID, remotePath string, chunkBytes int) (string, error) {
+func fetchRemoteNsysCSVWith(ctx context.Context, exec qualifyShellExec, kernelID, remotePath string, chunkBytes int) (string, error) {
 	if exec == nil {
 		return "", fmt.Errorf("nil nsys shell exec")
 	}
@@ -181,10 +157,10 @@ func fetchRemoteNsysCSVWith(ctx context.Context, exec nsysShellExec, kernelID, r
 }
 
 func collectRemoteNsys(ctx context.Context, jwsClient *jws.Client, kernelID string, w *WorkloadArtifact, decodeSteps int) {
-	collectRemoteNsysWith(ctx, jwsNsysExec(jwsClient), kernelID, w, decodeSteps, nsysChunkBytes)
+	collectRemoteNsysWith(ctx, jwsQualifyExec(jwsClient, "nsys"), kernelID, w, decodeSteps, nsysChunkBytes)
 }
 
-func collectRemoteNsysWith(ctx context.Context, exec nsysShellExec, kernelID string, w *WorkloadArtifact, decodeSteps, chunkBytes int) {
+func collectRemoteNsysWith(ctx context.Context, exec qualifyShellExec, kernelID string, w *WorkloadArtifact, decodeSteps, chunkBytes int) {
 	if w == nil {
 		return
 	}

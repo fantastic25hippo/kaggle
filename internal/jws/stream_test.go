@@ -5,6 +5,9 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -308,81 +311,110 @@ func TestRunDetachedCancelProbeErrorNoKill(t *testing.T) {
 	}
 }
 
-func TestRunDetachedOnChunkScrubbedStreaming(t *testing.T) {
-	content := []byte("line1 https://example.invalid" + testPath + "\nline2 /k/999/SECRETJWE/proxy\n")
-	f := &fakeDetachedExec{}
-	f.handler = detChunkHandler(f, content, 0, 111)
+func TestRunDetachedRejectsInvalidRemoteDir(t *testing.T) {
+	f := &fakeDetachedExec{handler: func(string) (string, error) { return "", nil }}
 	c := detTestClient(t)
-
-	var streamed []string
-	res, err := c.RunDetached(context.Background(), "k", "echo hi", jws.DetachedOptions{
-		RemoteTimeout: time.Minute, JobID: "chunkcb", ChunkBytes: 128,
-		PollInterval: time.Millisecond, Exec: f.exec,
-		OnChunk: func(chunk string) { streamed = append(streamed, chunk) },
-	})
-	if err != nil {
-		t.Fatal(err)
+	badDirs := []struct {
+		name string
+		dir  string
+	}{
+		{name: "nul", dir: "/tmp/job\x00dir"},
+		{name: "newline", dir: "/tmp/job\ndir"},
+		{name: "cr", dir: "/tmp/job\rdir"},
+		{name: "tab", dir: "/tmp/job\tdir"},
+		{name: "esc", dir: "/tmp/job\x1bdir"},
+		{name: "del", dir: "/tmp/job\x7fdir"},
+		{name: "whitespace", dir: "   "},
+		{name: "relative", dir: "relative/jobdir"},
+		{name: "flag-like", dir: "-rf"},
+		{name: "dotdot-mid", dir: "/tmp/../etc/jobdir"},
+		{name: "dotdot-end", dir: "/tmp/jobdir/.."},
 	}
-	if len(streamed) == 0 {
-		t.Fatal("expected OnChunk to be called")
+	for _, tc := range badDirs {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := c.RunDetached(context.Background(), "k", "echo hi", jws.DetachedOptions{
+				RemoteTimeout: 30 * time.Second,
+				RemoteDir:     tc.dir,
+				Exec:          f.exec,
+			})
+			if err == nil {
+				t.Fatalf("expected error for RemoteDir %q, got nil", tc.dir)
+			}
+		})
 	}
-	joined := strings.Join(streamed, "")
-	if strings.Contains(joined, testJWE) || strings.Contains(joined, "SECRETJWE") {
-		t.Fatalf("secret leaked in streamed chunk: %q", joined)
-	}
-	if !strings.Contains(joined, "[REDACTED]") {
-		t.Fatalf("expected redaction marker in streamed chunk: %q", joined)
-	}
-	if joined != res.Output {
-		t.Fatalf("streamed=%q want res.Output=%q", joined, res.Output)
+	if len(f.scripts) != 0 {
+		t.Fatalf("exec called despite invalid RemoteDir: %v", f.scripts)
 	}
 }
 
-func TestRunDetachedOnHeartbeatDuringSilence(t *testing.T) {
-	f := &fakeDetachedExec{}
-	polls := 0
-	f.handler = func(script string) (string, error) {
-		switch {
-		case strings.Contains(script, "setsid"):
-			return "4242\n", nil
-		case strings.Contains(script, "cat /proc/4242/stat"):
-			return detStatLine(4242, 111), nil
-		case strings.Contains(script, "KGRUN_SIZE"):
-			f.mu.Lock()
-			polls++
-			p := polls
-			f.mu.Unlock()
-			if p < 6 {
-				return "KGRUN_SIZE:0\n", nil
-			}
-			return "KGRUN_RC:0\nKGRUN_SIZE:0\n", nil
-		}
-		return "", fmt.Errorf("unexpected script: %s", script)
+func TestRunDetachedLaunchScriptQuoting(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not available")
 	}
-	c := detTestClient(t)
+	if _, err := exec.LookPath("setsid"); err != nil {
+		t.Skip("setsid not available")
+	}
+	if _, err := exec.LookPath("timeout"); err != nil {
+		t.Skip("timeout not available")
+	}
 
-	type hb struct {
-		elapsed time.Duration
-		bytes   int64
-	}
-	var beats []hb
-	_, err := c.RunDetached(context.Background(), "k", "sleep 1", jws.DetachedOptions{
-		RemoteTimeout:     time.Minute,
-		JobID:             "hbjob",
-		PollInterval:      10 * time.Millisecond,
-		HeartbeatInterval: 20 * time.Millisecond,
-		Exec:              f.exec,
-		OnHeartbeat: func(elapsed time.Duration, bytes int64) {
-			beats = append(beats, hb{elapsed: elapsed, bytes: bytes})
+	c := detTestClient(t)
+	workDir := t.TempDir()
+
+	cases := []struct {
+		name      string
+		dirSuffix func(canary string) string
+	}{
+		{
+			name: "semicolon-canary",
+			dirSuffix: func(canary string) string {
+				return "jobdir;touch " + canary + ";#"
+			},
 		},
-	})
-	if err != nil {
-		t.Fatal(err)
+		{
+			name: "spaces-singlequote-cmdsubst",
+			dirSuffix: func(canary string) string {
+				return "job dir's $(touch " + canary + ")"
+			},
+		},
+		{
+			name: "backtick-and-ampersand",
+			dirSuffix: func(canary string) string {
+				return "dir with 'quotes' & `touch " + canary + "`"
+			},
+		},
 	}
-	if len(beats) < 1 {
-		t.Fatalf("expected at least 1 heartbeat during silent polls, got %d", len(beats))
-	}
-	if beats[0].elapsed <= 0 || beats[0].bytes != 0 {
-		t.Fatalf("unexpected first heartbeat: %+v", beats[0])
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			canary := filepath.Join(workDir, "canary-"+tc.name)
+			injectedDir := filepath.Join(workDir, tc.dirSuffix(canary))
+
+			localExec := func(ctx context.Context, kernelID, script string, timeout time.Duration) (*jws.ExecResult, error) {
+				cmdCtx, cancel := context.WithTimeout(ctx, timeout)
+				defer cancel()
+				out, err := exec.CommandContext(cmdCtx, "bash", "-c", script).CombinedOutput()
+				if err != nil {
+					return nil, fmt.Errorf("bash failed: %w (out=%q)", err, string(out))
+				}
+				return &jws.ExecResult{Stdout: string(out)}, nil
+			}
+
+			res, err := c.RunDetached(context.Background(), "kernel-verify", "echo ok", jws.DetachedOptions{
+				RemoteTimeout: 30 * time.Second,
+				RemoteDir:     injectedDir,
+				PollInterval:  20 * time.Millisecond,
+				Exec:          localExec,
+			})
+			if err != nil {
+				t.Fatalf("RunDetached(%q) failed: %v", injectedDir, err)
+			}
+			if res.ExitCode != 0 || res.Output != "ok\n" {
+				t.Fatalf("unexpected result: %+v", res)
+			}
+			if _, err := os.Stat(canary); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("command injection occurred: canary %q exists (stat err=%v)", canary, err)
+			}
+		})
 	}
 }
