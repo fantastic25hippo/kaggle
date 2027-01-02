@@ -57,7 +57,9 @@ func writeFileNoFollow(path string, data []byte, perm os.FileMode) error {
 	return f.Chmod(perm)
 }
 
-func clipIO(clearTool string) (string, string, bool, error) {
+var clipIO = defaultClipIO
+
+func defaultClipIO(clearTool string) (string, string, bool, error) {
 	if clearTool != "" {
 		cl := map[string][]string{"xclip": {"xclip", "-i", "-selection", "clipboard"}, "xsel": {"xsel", "-bc"}, "wl-paste": {"wl-copy", "--clear"}}[clearTool]
 		cc := exec.Command(cl[0], cl[1:]...)
@@ -71,6 +73,21 @@ func clipIO(clearTool string) (string, string, bool, error) {
 		}
 	}
 	return "", "", false, nil
+}
+
+func readClipboardURL() (*secreturl.SecretURL, string, error) {
+	raw, t, ok, ce := clipIO("")
+	if !ok {
+		return nil, "", errors.New("no clipboard CLI found")
+	}
+	if ce != nil {
+		return nil, "", errors.New("clipboard read failed")
+	}
+	sec, err := secreturl.Parse(raw)
+	if err != nil {
+		return nil, "", err
+	}
+	return sec, t, nil
 }
 
 func runSaveURL(args []string) int {
@@ -94,18 +111,10 @@ func runSaveURL(args []string) int {
 	})
 	var clipTool string
 	if errors.Is(err, secreturl.ErrMissingEnvVar) {
-		raw, t, ok, ce := clipIO("")
-		if !ok {
-			return die(1, "no clipboard CLI found")
-		}
-		if ce != nil {
-			return die(1, "clipboard read failed")
-		}
-		sec, err = secreturl.Parse(raw)
+		sec, clipTool, err = readClipboardURL()
 		if err != nil {
 			return die(1, err)
 		}
-		clipTool = t
 	} else if err != nil {
 		return die(1, err)
 	}
@@ -200,13 +209,9 @@ func runUp(args []string) int {
 	var clipFn func() (*secreturl.SecretURL, error)
 	if *fromClip {
 		clipFn = func() (*secreturl.SecretURL, error) {
-			raw, t, ok, ce := clipIO("")
-			if !ok || ce != nil {
-				return nil, nil
-			}
-			u, pe := secreturl.Parse(raw)
-			if pe != nil {
-				return nil, nil
+			u, t, ce := readClipboardURL()
+			if ce != nil {
+				return nil, ce
 			}
 			clipTool = t
 			return u, nil
