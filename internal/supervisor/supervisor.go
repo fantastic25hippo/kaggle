@@ -12,7 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"path"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -348,7 +348,7 @@ func buildPlanEnv(p *plan.RunPlan, eng config.Engine, model config.Model, cfg St
 	for k := range p.Env {
 		keys = append(keys, k)
 	}
-	sort.Strings(keys)
+	slices.Sort(keys)
 	for _, k := range keys {
 		fmt.Fprintf(&buf, "export %s=%s\n", k, shellquote.Quote(p.Env[k]))
 	}

@@ -9,7 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -90,7 +90,7 @@ func trackedFiles(t *testing.T, root string) []string {
 				files = append(files, rel)
 			}
 		}
-		sort.Strings(files)
+		slices.Sort(files)
 		return files
 	}
 	var files []string
@@ -114,7 +114,7 @@ func trackedFiles(t *testing.T, root string) []string {
 	if walkErr != nil {
 		t.Fatalf("walk tracked files: %v", walkErr)
 	}
-	sort.Strings(files)
+	slices.Sort(files)
 	return files
 }
 
@@ -206,7 +206,7 @@ func loadModelTokens(t *testing.T, root string) []string {
 	for tok := range seen {
 		tokens = append(tokens, tok)
 	}
-	sort.Strings(tokens)
+	slices.Sort(tokens)
 	return tokens
 }
 

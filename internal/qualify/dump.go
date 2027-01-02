@@ -6,7 +6,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 )
 
@@ -122,7 +122,7 @@ func LoadDumpRecords(path string) []map[string]any {
 			}
 			return nil
 		})
-		sort.Strings(files)
+		slices.Sort(files)
 	} else {
 		files = []string{path}
 	}

@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -296,7 +296,7 @@ func TestWorkflowHardening(t *testing.T) {
 			workflows = append(workflows, e.Name())
 		}
 	}
-	sort.Strings(workflows)
+	slices.Sort(workflows)
 	if len(workflows) == 0 {
 		t.Fatalf("no workflow files found in %s", dir)
 	}

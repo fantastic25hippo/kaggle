@@ -1,7 +1,7 @@
 package qualify
 
 import (
-	"sort"
+	"slices"
 	"strings"
 )
 
@@ -16,7 +16,7 @@ func medianFloat(vals any) any {
 	if len(fs) == 0 {
 		return nil
 	}
-	sort.Float64s(fs)
+	slices.Sort(fs)
 	mid := len(fs) / 2
 	if len(fs)%2 == 1 {
 		return fs[mid]
@@ -236,7 +236,7 @@ func MachinePredicateEvaluation(data map[string]any, hw map[string]any) (*Machin
 			failed = append(failed, k)
 		}
 	}
-	sort.Strings(failed)
+	slices.Sort(failed)
 	if failed == nil {
 		failed = []string{}
 	}

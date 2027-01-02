@@ -3,12 +3,13 @@ package qualify
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -225,7 +226,7 @@ func Gini(counts []int64) float64 {
 		return 0.0
 	}
 	xs := append([]int64(nil), counts...)
-	sort.Slice(xs, func(i, j int) bool { return xs[i] < xs[j] })
+	slices.Sort(xs)
 	var cum int64
 	for i, x := range xs {
 		cum += int64(i+1) * x
@@ -252,12 +253,11 @@ func orderByCountDesc(counts []int64) []int {
 	for i := range order {
 		order[i] = i
 	}
-	sort.Slice(order, func(a, b int) bool {
-		ea, eb := order[a], order[b]
-		if counts[ea] != counts[eb] {
-			return counts[ea] > counts[eb]
+	slices.SortFunc(order, func(ea, eb int) int {
+		if c := cmp.Compare(counts[eb], counts[ea]); c != 0 {
+			return c
 		}
-		return ea < eb
+		return cmp.Compare(ea, eb)
 	})
 	return order
 }

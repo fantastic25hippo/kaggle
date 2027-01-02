@@ -2,7 +2,7 @@ package qualify
 
 import (
 	"fmt"
-	"sort"
+	"slices"
 )
 
 // Bench phase metric helpers (split from e2e.go, <=500-line rule).
@@ -12,7 +12,7 @@ func medianOf(vals []float64) float64 {
 		return 0
 	}
 	sorted := append([]float64{}, vals...)
-	sort.Float64s(sorted)
+	slices.Sort(sorted)
 	mid := len(sorted) / 2
 	if len(sorted)%2 == 1 {
 		return sorted[mid]
@@ -37,7 +37,7 @@ func selectPhaseCase(o E2EOptions, cases map[string]any, kind string) string {
 	if len(ids) == 0 {
 		return ""
 	}
-	sort.Strings(ids)
+	slices.Sort(ids)
 	wanted := ""
 	if kind == "pp" {
 		mx := 0

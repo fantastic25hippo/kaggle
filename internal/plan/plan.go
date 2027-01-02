@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"sort"
 	"strings"
 
 	"github.com/fantastic25hippo/kaggle/internal/config"
@@ -181,7 +180,7 @@ func Compile(bundle *config.Bundle, req Request) (*RunPlan, error) {
 	for _, f := range model.Artifact.Files {
 		shas = append(shas, f.SHA256)
 	}
-	sort.Strings(shas)
+	slices.Sort(shas)
 
 	rp := &RunPlan{
 		SchemaVersion:          config.SchemaVersion,
@@ -223,7 +222,7 @@ func renderArgv(flagMap map[string][]string, params map[string]any, extraArgs []
 	for k := range params {
 		keys = append(keys, k)
 	}
-	sort.Strings(keys)
+	slices.Sort(keys)
 
 	var paramArgv []string
 	for _, k := range keys {

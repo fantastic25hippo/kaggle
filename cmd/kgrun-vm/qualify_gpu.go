@@ -6,7 +6,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -286,7 +286,7 @@ func (m *gpuMonitor) teardownVRAMMiB() []float64 {
 	for idx := range snap {
 		idxs = append(idxs, idx)
 	}
-	sort.Ints(idxs)
+	slices.Sort(idxs)
 	out := make([]float64, 0, len(idxs))
 	for _, idx := range idxs {
 		out = append(out, snap[idx].UsedMiB)

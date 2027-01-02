@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 )
 
@@ -45,7 +45,7 @@ func FindOracle(model, oraclePath, oracleDir string, extraDirs []string) (Oracle
 			}
 			seen[resolved] = true
 			matches, _ := filepath.Glob(filepath.Join(d, "*.json"))
-			sort.Strings(matches)
+			slices.Sort(matches)
 			candidates = append(candidates, matches...)
 		}
 	}

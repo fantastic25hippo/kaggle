@@ -7,7 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 )
 
@@ -156,7 +156,7 @@ func LoadModelPhysics(activeOverride, flopsOverride float64, modelName string, o
 			return b.String()
 		}
 		cfgs, _ := filepath.Glob(filepath.Join(modelsDir, "*.json"))
-		sort.Strings(cfgs)
+		slices.Sort(cfgs)
 		arch := strVal(oracleData["architecture"])
 		names := []string{strVal(oracleData["model"]), strVal(oracleData["model_filename"]),
 			filepath.Base(strings.TrimSuffix(strVal(oracleData["model_filename"]), filepath.Ext(strVal(oracleData["model_filename"])))),

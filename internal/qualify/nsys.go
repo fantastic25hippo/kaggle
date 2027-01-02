@@ -1,11 +1,12 @@
 package qualify
 
 import (
+	"cmp"
 	"encoding/csv"
 	"fmt"
 	"io"
 	"math"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -139,7 +140,7 @@ func ParseNsysGPUTraceCSV(raw string, decodeSteps int) (*NsysSummary, error) {
 	for id := range byGPU {
 		devIDs = append(devIDs, id)
 	}
-	sort.Ints(devIDs)
+	slices.Sort(devIDs)
 
 	mergedByGPU := make([][]interval, 0, len(devIDs))
 	sum.ComputeMSByGPU = make([]float64, 0, len(devIDs))
@@ -175,11 +176,11 @@ func ParseNsysGPUTraceCSV(raw string, decodeSteps int) (*NsysSummary, error) {
 		}
 		top = append(top, *ks)
 	}
-	sort.Slice(top, func(i, j int) bool {
-		if top[i].TimeNS != top[j].TimeNS {
-			return top[i].TimeNS > top[j].TimeNS
+	slices.SortFunc(top, func(a, b KernelStat) int {
+		if c := cmp.Compare(b.TimeNS, a.TimeNS); c != 0 {
+			return c
 		}
-		return top[i].Name < top[j].Name
+		return cmp.Compare(a.Name, b.Name)
 	})
 	if len(top) > 10 {
 		top = top[:10]
@@ -279,11 +280,11 @@ func mergeIntervals(in []interval) []interval {
 		return nil
 	}
 	cp := append([]interval(nil), in...)
-	sort.Slice(cp, func(i, j int) bool {
-		if cp[i].start != cp[j].start {
-			return cp[i].start < cp[j].start
+	slices.SortFunc(cp, func(a, b interval) int {
+		if c := cmp.Compare(a.start, b.start); c != 0 {
+			return c
 		}
-		return cp[i].end < cp[j].end
+		return cmp.Compare(a.end, b.end)
 	})
 	out := []interval{cp[0]}
 	for _, cur := range cp[1:] {

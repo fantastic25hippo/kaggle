@@ -3,7 +3,7 @@ package main
 import (
 	"fmt"
 	"math"
-	"sort"
+	"slices"
 	"strings"
 )
 
@@ -62,7 +62,7 @@ func vmMedianOf(vals []float64) float64 {
 		return 0
 	}
 	sorted := append([]float64{}, vals...)
-	sort.Float64s(sorted)
+	slices.Sort(sorted)
 	mid := len(sorted) / 2
 	if len(sorted)%2 == 1 {
 		return sorted[mid]

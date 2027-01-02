@@ -7,7 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -176,7 +176,7 @@ func saveRunArtifacts(runsDir, runID string, sec *secreturl.SecretURL, resp upRe
 				dirs = append(dirs, entry.Name())
 			}
 		}
-		sort.Strings(dirs)
+		slices.Sort(dirs)
 		if len(dirs) > maxSavedRuns {
 			for _, old := range dirs[:len(dirs)-maxSavedRuns] {
 				_ = os.RemoveAll(filepath.Join(runsDir, old))
