@@ -3,10 +3,14 @@ package config
 import (
 	"fmt"
 	"sort"
+
+	"github.com/fantastic25hippo/kaggle/internal/secreturl"
 )
 
 type PiExportOptions struct {
 	IncludeArchived bool
+	ProxyListen     string
+	BearerAuth      bool
 }
 
 type PiModelCost struct {
@@ -41,7 +45,14 @@ func ExportPiProvider(bundle *Bundle, opts PiExportOptions) (*PiProviderConfig, 
 	if bundle == nil {
 		return nil, fmt.Errorf("nil config bundle")
 	}
-	if bundle.Defaults.ProxyListen == "" {
+	listen := bundle.Defaults.ProxyListen
+	if opts.ProxyListen != "" {
+		if err := secreturl.ValidateLoopbackListen(opts.ProxyListen); err != nil {
+			return nil, err
+		}
+		listen = opts.ProxyListen
+	}
+	if listen == "" {
 		return nil, fmt.Errorf("defaults.proxy_listen is required")
 	}
 	if bundle.Defaults.ProviderID == "" {
@@ -83,11 +94,18 @@ func ExportPiProvider(bundle *Bundle, opts PiExportOptions) (*PiProviderConfig, 
 		})
 	}
 
+	apiKey := "kgrun-local"
+	authHeader := false
+	if opts.BearerAuth {
+		apiKey = "KGRUN_BEARER_TOKEN"
+		authHeader = true
+	}
+
 	return &PiProviderConfig{
-		BaseURL:    "http://" + bundle.Defaults.ProxyListen + "/v1",
-		APIKey:     "kgrun-local",
+		BaseURL:    "http://" + listen + "/v1",
+		APIKey:     apiKey,
 		API:        "openai-completions",
-		AuthHeader: false,
+		AuthHeader: authHeader,
 		Models:     models,
 	}, nil
 }

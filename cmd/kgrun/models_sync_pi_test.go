@@ -1,8 +1,11 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -103,6 +106,9 @@ func TestRunModelsSyncPiFlagErrors(t *testing.T) {
 		{"unknown", []string{"--bogus"}, 2},
 		{"empty_models_file", []string{"--models-file="}, 2},
 		{"empty_pi_dir", []string{"--pi-dir="}, 2},
+		{"empty_listen", []string{"--configs-dir", cfg, "--models-file", target, "--listen="}, 2},
+		{"non_loopback_listen", []string{"--configs-dir", cfg, "--models-file", target, "--listen", "0.0.0.0:18080"}, 2},
+		{"localhost_listen", []string{"--configs-dir", cfg, "--models-file", target, "--listen", "localhost:18080"}, 2},
 		{"both_targets", []string{"--models-file", target, "--pi-dir", "/tmp"}, 2},
 		{"bad_ctx_type", []string{"--configs-dir", cfg, "--models-file", target, "--ctx", "abc"}, 2},
 		{"positional", []string{"extra"}, 2},
@@ -125,5 +131,107 @@ func TestRunModelsSyncPiFlagErrors(t *testing.T) {
 	}
 	if ec := runModels([]string{"export-pi", "--configs-dir", cfg}); ec != 0 {
 		t.Fatalf("export-pi regression ec=%d", ec)
+	}
+}
+
+func TestRunModelsSyncPiListenAndBearerEnvNoSecretLeak(t *testing.T) {
+	cfg := t.TempDir()
+	writeSyncPiTestConfigs(t, cfg)
+	target := filepath.Join(t.TempDir(), "models.json")
+	secretToken := "super-secret-kgrun-bearer-token-do-not-write"
+	t.Setenv("KGRUN_BEARER_TOKEN", secretToken)
+
+	if ec := runModelsSyncPi([]string{"--configs-dir", cfg, "--models-file", target, "--listen", "127.0.0.1:19090"}); ec != 0 {
+		t.Fatalf("sync-pi with --listen and bearer env ec=%d", ec)
+	}
+	raw, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatalf("read target: %v", err)
+	}
+	if strings.Contains(string(raw), secretToken) {
+		t.Fatalf("models.json leaked raw KGRUN_BEARER_TOKEN")
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("unmarshal target: %v", err)
+	}
+	prov := doc["providers"].(map[string]any)["kaggle"].(map[string]any)
+	if prov["baseUrl"] != "http://127.0.0.1:19090/v1" {
+		t.Fatalf("baseUrl = %v, want http://127.0.0.1:19090/v1", prov["baseUrl"])
+	}
+	if prov["apiKey"] != "KGRUN_BEARER_TOKEN" || prov["authHeader"] != true {
+		t.Fatalf("auth fields = apiKey:%v authHeader:%v", prov["apiKey"], prov["authHeader"])
+	}
+
+	// Idempotent re-sync should not create backups.
+	if ec := runModelsSyncPi([]string{"--configs-dir", cfg, "--models-file", target, "--listen", "127.0.0.1:19090"}); ec != 0 {
+		t.Fatalf("idempotent sync-pi ec=%d", ec)
+	}
+	if baks, _ := filepath.Glob(target + ".bak.*"); len(baks) != 0 {
+		t.Fatalf("idempotent run created backups: %v", baks)
+	}
+
+	// Unsetting KGRUN_BEARER_TOKEN transitions back to unauthenticated and creates a clean backup.
+	t.Setenv("KGRUN_BEARER_TOKEN", "")
+	if ec := runModelsSyncPi([]string{"--configs-dir", cfg, "--models-file", target, "--listen", "127.0.0.1:19090"}); ec != 0 {
+		t.Fatalf("unauth transition sync-pi ec=%d", ec)
+	}
+	raw2, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatalf("read target after unauth: %v", err)
+	}
+	if strings.Contains(string(raw2), secretToken) {
+		t.Fatalf("models.json leaked raw token after transition")
+	}
+	var doc2 map[string]any
+	if err := json.Unmarshal(raw2, &doc2); err != nil {
+		t.Fatalf("unmarshal target2: %v", err)
+	}
+	prov2 := doc2["providers"].(map[string]any)["kaggle"].(map[string]any)
+	if prov2["apiKey"] != "kgrun-local" || prov2["authHeader"] != false {
+		t.Fatalf("unauth fields = apiKey:%v authHeader:%v", prov2["apiKey"], prov2["authHeader"])
+	}
+	baks, _ := filepath.Glob(target + ".bak.*")
+	if len(baks) != 1 {
+		t.Fatalf("expected 1 backup, got %v", baks)
+	}
+	bakRaw, err := os.ReadFile(baks[0])
+	if err != nil {
+		t.Fatalf("read backup: %v", err)
+	}
+	if strings.Contains(string(bakRaw), secretToken) {
+		t.Fatalf("backup file leaked raw KGRUN_BEARER_TOKEN")
+	}
+}
+
+func TestSyncPiOnUpPropagatesListenAndBearerAuth(t *testing.T) {
+	cfg := t.TempDir()
+	writeSyncPiTestConfigs(t, cfg)
+	piDir := t.TempDir()
+	var logBuf, progBuf bytes.Buffer
+	flog := newLogger(&logBuf)
+	prog := newProgressReporter(&progBuf, nil, "kgrun")
+
+	res, err := syncPiOnUp(cfg, piDir, "model-a", 32768, "f16", "127.0.0.1:19191", true, flog, prog)
+	if err != nil {
+		t.Fatalf("syncPiOnUp: %v", err)
+	}
+	if len(res.Targets) != 1 {
+		t.Fatalf("targets=%+v", res.Targets)
+	}
+	raw, err := os.ReadFile(filepath.Join(piDir, "models.json"))
+	if err != nil {
+		t.Fatalf("read models.json: %v", err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	prov := doc["providers"].(map[string]any)["kaggle"].(map[string]any)
+	if prov["baseUrl"] != "http://127.0.0.1:19191/v1" || prov["apiKey"] != "KGRUN_BEARER_TOKEN" || prov["authHeader"] != true {
+		t.Fatalf("unexpected provider from syncPiOnUp: %#v", prov)
+	}
+	if !strings.Contains(logBuf.String(), "up_sync_pi_warning") || !strings.Contains(logBuf.String(), "KGRUN_BEARER_TOKEN") {
+		t.Fatalf("expected bearer auth warning in log, got %q", logBuf.String())
 	}
 }

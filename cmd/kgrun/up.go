@@ -413,7 +413,7 @@ func runUp(args []string) int {
 			resp.UpTimingsMS.V1ModelsReadyMS = time.Since(tV1).Milliseconds()
 			resp.Ready, resp.UpTimingsMS.TotalMS = resp.LocalBound && resp.UpstreamReady && resp.V1ModelsReady, time.Since(started).Milliseconds()
 			if *installPi && resp.Ready {
-				if _, serr := syncPiOnUp(resolvedConfigsDir, *piDir, syncPiModelID(*model, resp.ModelID), *ctxSize, *kvType, flog, prog); serr != nil {
+				if _, serr := syncPiOnUp(resolvedConfigsDir, *piDir, syncPiModelID(*model, resp.ModelID), *ctxSize, *kvType, *listen, os.Getenv("KGRUN_BEARER_TOKEN") != "", flog, prog); serr != nil {
 					return fail("up_sync_pi_failed", launcher, sec.ScrubError(serr).Error(), serr)
 				}
 				resp.PiSynced = true

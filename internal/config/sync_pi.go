@@ -37,7 +37,11 @@ type SyncPiOptions struct {
 	// <= effective contextWindow.
 	MaxTokens int
 	// KVType, when set, must be "f16".
-	KVType          string
+	KVType string
+	// ProxyListen, when set, overrides defaults.proxy_listen (must be loopback IP:port).
+	ProxyListen string
+	// BearerAuth configures exported provider authHeader=true with apiKey="KGRUN_BEARER_TOKEN".
+	BearerAuth      bool
 	IncludeArchived bool
 	// DryRun validates and resolves targets without writing any file.
 	DryRun bool
@@ -81,7 +85,11 @@ func SyncPi(opts SyncPiOptions) (*SyncPiResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	provider, err := ExportPiProvider(bundle, PiExportOptions{IncludeArchived: opts.IncludeArchived})
+	provider, err := ExportPiProvider(bundle, PiExportOptions{
+		IncludeArchived: opts.IncludeArchived,
+		ProxyListen:     opts.ProxyListen,
+		BearerAuth:      opts.BearerAuth,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -125,6 +133,9 @@ func SyncPi(opts SyncPiOptions) (*SyncPiResult, error) {
 	}
 	if len(targets) == 0 {
 		return nil, fmt.Errorf("no Pi models.json targets resolved")
+	}
+	if opts.BearerAuth {
+		warnings = append(warnings, "KGRUN_BEARER_TOKEN is set; ensure KGRUN_BEARER_TOKEN is exported in Pi's environment for authenticated requests")
 	}
 
 	now := time.Now
