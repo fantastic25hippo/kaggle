@@ -191,6 +191,20 @@ void emit_live_counters(JsonObject& j, const CachePhaseStats& s) {
   else j.null("gguf_post_boot_read_bytes");
 }
 
+void emit_cache_stats(JsonObject& j, const CachePhaseStats& s) {
+  j.u64("expert_access_count", s.expert_access_count)
+      .u64("expert_hit_count", s.expert_hit_count)
+      .u64("expert_access_bytes", s.expert_access_bytes)
+      .u64("expert_hit_bytes", s.expert_hit_bytes)
+      .dbl("global_hit_pct_count", WaterfallTracker::hit_pct_count(s))
+      .dbl("global_hit_pct_bytes", WaterfallTracker::hit_pct_bytes(s))
+      .dbl_array("per_gpu_hit_pct",
+                 {WaterfallTracker::per_gpu_hit_pct(s, 0),
+                  WaterfallTracker::per_gpu_hit_pct(s, 1)})
+      .u64("h2d_miss_bytes", s.h2d_miss_bytes);
+  emit_live_counters(j, s);
+}
+
 }  // namespace
 
 void WaterfallTracker::set_live_counters(StepPhase phase, uint64_t sync_counter,
@@ -332,17 +346,8 @@ JsonObject WaterfallTracker::waterfall_json() const {
 JsonObject WaterfallTracker::cache_json(StepPhase phase) const {
   const CachePhaseStats& s = cache_[static_cast<int>(phase)];
   JsonObject j;
-  j.str("phase", step_phase_name(phase))
-      .u64("expert_access_count", s.expert_access_count)
-      .u64("expert_hit_count", s.expert_hit_count)
-      .u64("expert_access_bytes", s.expert_access_bytes)
-      .u64("expert_hit_bytes", s.expert_hit_bytes)
-      .dbl("global_hit_pct_count", hit_pct_count(s))
-      .dbl("global_hit_pct_bytes", hit_pct_bytes(s))
-      .dbl_array("per_gpu_hit_pct",
-                 {per_gpu_hit_pct(s, 0), per_gpu_hit_pct(s, 1)})
-      .u64("h2d_miss_bytes", s.h2d_miss_bytes);
-  emit_live_counters(j, s);
+  j.str("phase", step_phase_name(phase));
+  emit_cache_stats(j, s);
   return j;
 }
 
@@ -359,17 +364,8 @@ JsonObject WaterfallTracker::to_step_profile_json(StepPhase phase) const {
       .raw("buckets", buckets.dump())
       .dbl("sum_buckets_ms", sum_buckets_ms())
       .boolean("invariant_ok", invariant_ok_)
-      .str("waterfall_error", error_)
-      .u64("expert_access_count", s.expert_access_count)
-      .u64("expert_hit_count", s.expert_hit_count)
-      .u64("expert_access_bytes", s.expert_access_bytes)
-      .u64("expert_hit_bytes", s.expert_hit_bytes)
-      .dbl("global_hit_pct_count", hit_pct_count(s))
-      .dbl("global_hit_pct_bytes", hit_pct_bytes(s))
-      .dbl_array("per_gpu_hit_pct",
-                 {per_gpu_hit_pct(s, 0), per_gpu_hit_pct(s, 1)})
-      .u64("h2d_miss_bytes", s.h2d_miss_bytes);
-  emit_live_counters(j, s);
+      .str("waterfall_error", error_);
+  emit_cache_stats(j, s);
   return j;
 }
 

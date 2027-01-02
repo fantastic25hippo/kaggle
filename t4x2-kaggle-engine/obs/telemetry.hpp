@@ -89,6 +89,10 @@ struct ProcIoSnapshot {
   bool ok = false;
 };
 
+// Reads an entire file in binary mode into *out. Returns false without mutating
+// *out if the file cannot be opened.
+bool read_text_file(const std::string& path, std::string* out);
+
 bool parse_proc_io_text(const std::string& text, ProcIoSnapshot* out);
 bool read_proc_io_for_pid(int pid, ProcIoSnapshot* out, std::string* err = nullptr);
 bool read_proc_io_self(ProcIoSnapshot* out, std::string* err = nullptr);

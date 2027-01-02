@@ -394,15 +394,6 @@ struct JsonParser {
   }
 };
 
-bool read_small_text_file(const std::string& path, std::string* out) {
-  std::ifstream f(path, std::ios::binary);
-  if (!f.is_open()) return false;
-  std::ostringstream ss;
-  ss << f.rdbuf();
-  *out = ss.str();
-  return true;
-}
-
 bool assign_io_field(const std::string& key, uint64_t v, ProcIoSnapshot* out) {
   if (key == "rchar") { out->rchar = v; out->rchar_found = true; return true; }
   if (key == "wchar") out->wchar = v;
@@ -484,6 +475,15 @@ bool parse_json(const std::string& text, JsonValue* out, std::string* err) {
   return true;
 }
 
+bool read_text_file(const std::string& path, std::string* out) {
+  std::ifstream f(path, std::ios::binary);
+  if (!f.is_open()) return false;
+  std::ostringstream ss;
+  ss << f.rdbuf();
+  *out = ss.str();
+  return true;
+}
+
 bool parse_proc_io_text(const std::string& text, ProcIoSnapshot* out) {
   ProcIoSnapshot snap;
   std::istringstream iss(text);
@@ -505,7 +505,7 @@ bool parse_proc_io_text(const std::string& text, ProcIoSnapshot* out) {
 bool read_proc_io_for_pid(int pid, ProcIoSnapshot* out, std::string* err) {
   std::string text;
   const std::string path = "/proc/" + std::to_string(pid) + "/io";
-  if (!read_small_text_file(path, &text)) {
+  if (!read_text_file(path, &text)) {
     if (err) *err = "cannot read " + path;
     return false;
   }
@@ -518,7 +518,7 @@ bool read_proc_io_for_pid(int pid, ProcIoSnapshot* out, std::string* err) {
 
 bool read_proc_io_self(ProcIoSnapshot* out, std::string* err) {
   std::string text;
-  if (!read_small_text_file("/proc/self/io", &text)) {
+  if (!read_text_file("/proc/self/io", &text)) {
     if (err) *err = "cannot read /proc/self/io";
     return false;
   }
