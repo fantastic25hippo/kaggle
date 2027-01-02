@@ -34,6 +34,13 @@ jobs:
           fi
       - name: Lint shell scripts
         run: make lint-sh
+      - name: Verify Makefile install
+        run: |
+          tmp_prefix="$(mktemp -d)"
+          trap 'rm -rf "$tmp_prefix"' EXIT
+          make PREFIX="$tmp_prefix" install
+          out="$(cd "$tmp_prefix" && env -u KGRUN_CONFIGS_DIR "$tmp_prefix/bin/kgrun" models export-pi)"
+          grep -Fq '"models"' <<< "$out"
       - name: Install build tools
         run: sudo apt-get update && sudo apt-get install -y cmake ninja-build
       - name: CMake build and CTest
