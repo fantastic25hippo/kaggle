@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -354,4 +355,130 @@ func TestCUDAPatchLint(t *testing.T) {
 			t.Fatalf("empty directory did not fail closed: %v", findings)
 		}
 	})
+}
+
+var orderedEnginePatches = []string{
+	"ggml_t4x2_hooks.patch",
+	"t4x2_traps_a1_c.patch",
+	"t4x2_tp_moe_cache.patch",
+}
+
+// checkPatchesApply clones repoDir into an isolated temporary checkout and runs
+// `git apply --check` followed by `git apply` for each patch in order so the
+// caller's cached checkout is never mutated.
+func checkPatchesApply(repoDir string, patchPaths []string) error {
+	if _, err := os.Stat(filepath.Join(repoDir, ".git")); err != nil {
+		return fmt.Errorf("not a git checkout: %s (%v)", repoDir, err)
+	}
+	tmpDir, err := os.MkdirTemp("", "t4x2-patch-apply-*")
+	if err != nil {
+		return fmt.Errorf("mktemp: %w", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	workDir := filepath.Join(tmpDir, "work")
+	if out, err := exec.Command("git", "clone", "--shared", "--no-checkout", repoDir, workDir).CombinedOutput(); err != nil {
+		return fmt.Errorf("git clone --shared %s: %v\n%s", repoDir, err, string(out))
+	}
+	headOut, err := exec.Command("git", "-C", repoDir, "rev-parse", "HEAD").CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("git rev-parse HEAD in %s: %v\n%s", repoDir, err, string(headOut))
+	}
+	head := strings.TrimSpace(string(headOut))
+	if out, err := exec.Command("git", "-C", workDir, "checkout", "--detach", head).CombinedOutput(); err != nil {
+		return fmt.Errorf("git checkout %s: %v\n%s", head, err, string(out))
+	}
+	for _, patch := range patchPaths {
+		if out, err := exec.Command("git", "-C", workDir, "apply", "--check", patch).CombinedOutput(); err != nil {
+			return fmt.Errorf("git apply --check %s failed: %v\n%s", filepath.Base(patch), err, string(out))
+		}
+		if out, err := exec.Command("git", "-C", workDir, "apply", patch).CombinedOutput(); err != nil {
+			return fmt.Errorf("git apply %s failed: %v\n%s", filepath.Base(patch), err, string(out))
+		}
+	}
+	return nil
+}
+
+func TestCUDAPatchApplySynthetic(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	repo := filepath.Join(dir, "repo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit("init")
+	if err := os.WriteFile(filepath.Join(repo, "kernel.cu"), []byte("int a = 1;\nint b = 2;\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "kernel.cu")
+	runGit("commit", "-m", "base")
+
+	p1 := writePatchFixture(t, dir, "01.patch", strings.Join([]string{
+		"diff --git a/kernel.cu b/kernel.cu",
+		"--- a/kernel.cu",
+		"+++ b/kernel.cu",
+		"@@ -1,2 +1,3 @@",
+		" int a = 1;",
+		"+int mid = 10;",
+		" int b = 2;",
+		"",
+	}, "\n"))
+	p2 := writePatchFixture(t, dir, "02.patch", strings.Join([]string{
+		"diff --git a/kernel.cu b/kernel.cu",
+		"--- a/kernel.cu",
+		"+++ b/kernel.cu",
+		"@@ -1,3 +1,3 @@",
+		" int a = 1;",
+		"-int mid = 10;",
+		"+int mid = 20;",
+		" int b = 2;",
+		"",
+	}, "\n"))
+	if err := checkPatchesApply(repo, []string{p1, p2}); err != nil {
+		t.Fatalf("stacked synthetic patches failed: %v", err)
+	}
+	bad := writePatchFixture(t, dir, "bad.patch", strings.Join([]string{
+		"diff --git a/kernel.cu b/kernel.cu",
+		"--- a/kernel.cu",
+		"+++ b/kernel.cu",
+		"@@ -1,2 +1,2 @@",
+		"-int nonexistent = 99;",
+		"+int nonexistent = 100;",
+		"",
+	}, "\n"))
+	if err := checkPatchesApply(repo, []string{bad}); err == nil {
+		t.Fatal("expected corrupted patch to fail git apply --check")
+	}
+}
+
+func TestCUDAPatchApplyWhenCheckoutPresent(t *testing.T) {
+	t.Parallel()
+	llamaDir := strings.TrimSpace(os.Getenv("T4X2_LLAMACPP_DIR"))
+	if llamaDir == "" {
+		t.Skip("T4X2_LLAMACPP_DIR not set; skipping git apply --check against llama.cpp")
+	}
+	if _, err := os.Stat(filepath.Join(llamaDir, ".git")); err != nil {
+		t.Skipf("T4X2_LLAMACPP_DIR=%s is not a git checkout: %v", llamaDir, err)
+	}
+	patchesDir := filepath.Join(repoRoot(t), "t4x2-kaggle-engine", "patches")
+	var patches []string
+	for _, name := range orderedEnginePatches {
+		patches = append(patches, filepath.Join(patchesDir, name))
+	}
+	if err := checkPatchesApply(llamaDir, patches); err != nil {
+		t.Fatalf("engine patches failed git apply --check against %s: %v", llamaDir, err)
+	}
 }
