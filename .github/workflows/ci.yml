@@ -13,16 +13,15 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
-  zero-gpu-gates:
+  lint:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-          cache: true
-          cache-dependency-path: go.mod
+          cache: false
       - name: Check Go formatting
         run: |
           unformatted="$(gofmt -l .)"
@@ -34,13 +33,77 @@ jobs:
           fi
       - name: Lint shell scripts
         run: make lint-sh
-      - name: Install build tools
-        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build
-      - name: CMake build and CTest
-        run: |
-          cmake -S t4x2-kaggle-engine -B t4x2-kaggle-engine/build -G Ninja -DT4X2_ENABLE_CUDA=OFF
-          cmake --build t4x2-kaggle-engine/build
-          ctest --test-dir t4x2-kaggle-engine/build --output-on-failure
+
+  go-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Cache Go build cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/go-build
+          key: ${{ runner.os }}-go-build-${{ hashFiles('go.mod', '**/*.go') }}
+          restore-keys: |
+            ${{ runner.os }}-go-build-
       - name: Go tests and repo hygiene
         run: go test -race -count=1 ./... && go vet ./...
+
+  cmake-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Ensure CMake build tools
+        run: |
+          missing=""
+          command -v cmake >/dev/null 2>&1 || missing="$missing cmake"
+          command -v ninja >/dev/null 2>&1 || missing="$missing ninja-build"
+          command -v ccache >/dev/null 2>&1 || missing="$missing ccache"
+          if [ -n "$missing" ]; then
+            sudo apt-get update
+            # shellcheck disable=SC2086
+            sudo apt-get install -y --no-install-recommends $missing
+          fi
+      - name: Cache ccache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ccache
+          key: ${{ runner.os }}-ccache-${{ hashFiles('t4x2-kaggle-engine/**') }}
+          restore-keys: |
+            ${{ runner.os }}-ccache-
+      - name: CMake build and CTest
+        run: |
+          export CCACHE_DIR="$HOME/.cache/ccache"
+          ccache --zero-stats
+          cmake -S t4x2-kaggle-engine -B t4x2-kaggle-engine/build -G Ninja \
+            -DT4X2_ENABLE_CUDA=OFF \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake --build t4x2-kaggle-engine/build
+          ctest --test-dir t4x2-kaggle-engine/build --output-on-failure
+          ccache --show-stats
+
+  zero-gpu-gates:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: [lint, go-tests, cmake-tests]
+    if: always()
+    steps:
+      - name: Verify required CI gates
+        env:
+          LINT_RESULT: ${{ needs.lint.result }}
+          GO_TESTS_RESULT: ${{ needs.go-tests.result }}
+          CMAKE_TESTS_RESULT: ${{ needs.cmake-tests.result }}
+        run: |
+          echo "lint=${LINT_RESULT}"
+          echo "go-tests=${GO_TESTS_RESULT}"
+          echo "cmake-tests=${CMAKE_TESTS_RESULT}"
+          if [ "${LINT_RESULT}" != "success" ] || [ "${GO_TESTS_RESULT}" != "success" ] || [ "${CMAKE_TESTS_RESULT}" != "success" ]; then
+            echo "One or more required CI jobs did not succeed."
+            exit 1
+          fi
 
