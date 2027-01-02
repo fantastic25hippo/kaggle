@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -24,7 +25,15 @@ import (
 // schema ({cold,warm:{ms,timings},prefill_smi,decode_smi,tools,
 // soak_ok,soak_http_err,soak_timeout}) plus per-phase ttft_ms/tok_s.
 // Requests stream (SSE); a plain JSON response is also accepted.
-const defaultBenchBaseURL = "http://127.0.0.1:8080"
+const (
+	defaultBenchBaseURL = "http://127.0.0.1:8080"
+	defaultChunkTimeout = 30 * time.Second
+)
+
+var (
+	errStreamHang       = errors.New("stream idle hang")
+	defaultSMIStarterFn = defaultSMIStarter
+)
 
 // benchSMIArgs matches localBenchPython's smi command exactly (PR-4a
 // integration alignment): collect.ParseSMIWindow expects the 4-column
@@ -115,10 +124,11 @@ func defaultSMIStarter() (func() string, error) {
 
 // benchRunner executes the suite against baseURL.
 type benchRunner struct {
-	baseURL  string
-	client   *http.Client
-	startSMI smiStarter
-	timeout  time.Duration // per-request; python urlopen used 120s
+	baseURL      string
+	client       *http.Client
+	startSMI     smiStarter
+	timeout      time.Duration // per-request; python urlopen used 120s
+	chunkTimeout time.Duration // per-SSE-chunk idle read watchdog
 }
 
 func newBenchRunner(baseURL string) *benchRunner {
@@ -126,10 +136,11 @@ func newBenchRunner(baseURL string) *benchRunner {
 		baseURL = defaultBenchBaseURL
 	}
 	return &benchRunner{
-		baseURL:  strings.TrimRight(baseURL, "/"),
-		client:   &http.Client{},
-		startSMI: defaultSMIStarter,
-		timeout:  120 * time.Second,
+		baseURL:      strings.TrimRight(baseURL, "/"),
+		client:       &http.Client{},
+		startSMI:     defaultSMIStarterFn,
+		timeout:      120 * time.Second,
+		chunkTimeout: defaultChunkTimeout,
 	}
 }
 
@@ -193,7 +204,9 @@ func (r *benchRunner) postStream(ctx context.Context, payload map[string]any) (*
 		reqCtx, cancel = context.WithTimeout(ctx, r.timeout)
 		defer cancel()
 	}
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, r.baseURL+"/v1/chat/completions", bytes.NewReader(body))
+	streamCtx, cancelStream := context.WithCancel(reqCtx)
+	defer cancelStream()
+	req, err := http.NewRequestWithContext(streamCtx, http.MethodPost, r.baseURL+"/v1/chat/completions", bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
@@ -258,9 +271,29 @@ func (r *benchRunner) postStream(ctx context.Context, payload map[string]any) (*
 	}
 	ct := resp.Header.Get("Content-Type")
 	if strings.Contains(ct, "text/event-stream") {
+		var hung atomic.Bool
+		var watchdog *time.Timer
+		if r.chunkTimeout > 0 {
+			watchdog = time.AfterFunc(r.chunkTimeout, func() {
+				hung.Store(true)
+				cancelStream()
+			})
+			defer watchdog.Stop()
+		}
 		reader := bufio.NewReader(resp.Body)
 		for {
+			if watchdog != nil {
+				watchdog.Reset(r.chunkTimeout)
+			}
 			line, rerr := reader.ReadString('\n')
+			if rerr != nil {
+				if reqCtx.Err() != nil {
+					return nil, reqCtx.Err()
+				}
+				if hung.Load() {
+					return nil, fmt.Errorf("%w: no SSE chunk for %s", errStreamHang, r.chunkTimeout)
+				}
+			}
 			line = strings.TrimSpace(line)
 			if strings.HasPrefix(line, "data:") {
 				data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
@@ -269,9 +302,10 @@ func (r *benchRunner) postStream(ctx context.Context, payload map[string]any) (*
 				}
 				if data != "" {
 					var ch sseChunk
-					if jerr := json.Unmarshal([]byte(data), &ch); jerr == nil {
-						apply(&ch)
+					if jerr := json.Unmarshal([]byte(data), &ch); jerr != nil {
+						return nil, fmt.Errorf("parse SSE data chunk: %w", jerr)
 					}
+					apply(&ch)
 				}
 			}
 			if rerr != nil {
@@ -358,7 +392,13 @@ func isTimeoutErr(err error) bool {
 func (r *benchRunner) runBenchSuiteWith(ctx context.Context, cfg benchConfig) (*benchResult, error) {
 	out := &benchResult{Tools: []benchToolResult{}}
 	runPhase := func(cachePrompt bool) (*streamResult, string, error) {
-		stop, _ := r.startSMI()
+		if r.startSMI == nil {
+			return nil, "", fmt.Errorf("start nvidia-smi: nil smi starter")
+		}
+		stop, err := r.startSMI()
+		if err != nil {
+			return nil, "", fmt.Errorf("start nvidia-smi: %w", err)
+		}
 		var smiOut string
 		res, err := r.postStream(ctx, chatPayload(
 			[]map[string]any{userMsg(cfg.ColdPrompt)}, 32,
@@ -413,6 +453,8 @@ func (r *benchRunner) runBenchSuiteWith(ctx context.Context, cfg benchConfig) (*
 			switch {
 			case strings.Contains(low, "out of memory") || strings.Contains(low, "cudamalloc") || strings.Contains(low, "oom_kill"):
 				out.SoakOOM++
+			case errors.Is(err, errStreamHang):
+				out.SoakHang++
 			case isTimeoutErr(err):
 				out.SoakTimeout++
 			default:

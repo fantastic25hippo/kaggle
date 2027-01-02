@@ -184,7 +184,7 @@ func TestAssembleBoot(t *testing.T) {
 	}
 	const twentyGiB = int64(20) * 1024 * 1024 * 1024
 	leakedPath := "/k/" + "99887766/" + "eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2R0NNIn0..IV01.CT02.TAG03"
-	remote := []byte(`{"state":"READY","engine_source":"kaggle_input","model_source":"kaggle_input","verify_mode":"fast_size_magic","model_size_bytes":21474836480,"stderr_tail":"cuda graph enabled\nurl=` + leakedPath + `/proxy","vram_pre_mib":[0,0],"vram_post_mib":[12000,12000],"timings_ms":{"launch_to_ready":10000,"total":14200}}`)
+	remote := []byte(`{"state":"READY","engine_source":"kaggle_input","model_source":"kaggle_input","verify_mode":"fast_size_magic","model_size_bytes":21474836480,"stderr_sink":"file","stderr_tail":"cuda graph enabled\nurl=` + leakedPath + `/proxy","vram_pre_mib":[0,0],"vram_post_mib":[12000,12000],"timings_ms":{"launch_to_ready":10000,"total":14200}}`)
 	art, err := collect.AssembleBoot(p, remote, "", "run-1")
 	if err != nil {
 		t.Fatalf("AssembleBoot: %v", err)
@@ -201,6 +201,22 @@ func TestAssembleBoot(t *testing.T) {
 	}
 	if art.ModelSizeBytes != twentyGiB || art.EffectiveLoadGiBS != 2.0 {
 		t.Fatalf("unexpected load metrics: size=%d gib_s=%v", art.ModelSizeBytes, art.EffectiveLoadGiBS)
+	}
+
+	omittedArt, err := collect.AssembleBoot(p, []byte(`{"state":"READY"}`), "", "run-2")
+	if err != nil {
+		t.Fatalf("AssembleBoot omitted stderr_sink: %v", err)
+	}
+	if omittedArt.StderrSink != "" {
+		t.Fatalf("omitted stderr_sink must remain empty (no silent fallback to file), got %q", omittedArt.StderrSink)
+	}
+
+	pipeArt, err := collect.AssembleBoot(p, []byte(`{"state":"READY","stderr_sink":"pipe"}`), "", "run-3")
+	if err != nil {
+		t.Fatalf("AssembleBoot pipe stderr_sink: %v", err)
+	}
+	if pipeArt.StderrSink != "pipe" {
+		t.Fatalf("non-file stderr_sink must be preserved, got %q", pipeArt.StderrSink)
 	}
 }
 

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -169,6 +170,10 @@ func TestBenchSuiteFullRun(t *testing.T) {
 }
 
 func TestBenchSuiteCLIStdinAndConfigFile(t *testing.T) {
+	origSMI := defaultSMIStarterFn
+	t.Cleanup(func() { defaultSMIStarterFn = origSMI })
+	defaultSMIStarterFn = fakeSMIStarter(&atomic.Int32{})
+
 	mock := &benchMock{}
 	srv := httptest.NewServer(mock.handler(t))
 	defer srv.Close()
@@ -240,6 +245,10 @@ func TestBenchSuiteSoakErrors(t *testing.T) {
 }
 
 func TestBenchSuiteColdFailureFatal(t *testing.T) {
+	origSMI := defaultSMIStarterFn
+	t.Cleanup(func() { defaultSMIStarterFn = origSMI })
+	defaultSMIStarterFn = fakeSMIStarter(&atomic.Int32{})
+
 	mock := &benchMock{alwaysFail: true}
 	srv := httptest.NewServer(mock.handler(t))
 	defer srv.Close()
@@ -278,5 +287,164 @@ func TestBenchSuitePlainJSONFallback(t *testing.T) {
 	}
 	if res.Cold.TokS != 42.5 || res.Warm.TokS != 43.5 {
 		t.Fatalf("plain JSON tok/s wrong: cold=%+v warm=%+v", res.Cold, res.Warm)
+	}
+}
+
+func TestBenchSuiteSoakHangVsTimeout(t *testing.T) {
+	// Mid-stream SSE stall (> chunkTimeout, < total timeout) must increment SoakHang, not SoakTimeout.
+	stallSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "bad json", http.StatusBadRequest)
+			return
+		}
+		maxTok, _ := req["max_tokens"].(float64)
+		if maxTok == 32 {
+			sseWrite(t, w,
+				`{"choices":[{"delta":{"content":"ok"}}]}`,
+				`{"choices":[{"delta":{},"finish_reason":"stop"}],"timings":{"predicted_per_second":40}}`,
+			)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fl, _ := w.(http.Flusher)
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n")
+		if fl != nil {
+			fl.Flush()
+		}
+		select {
+		case <-r.Context().Done():
+		case <-time.After(2 * time.Second):
+		}
+	}))
+	defer stallSrv.Close()
+
+	runner := newBenchRunner(stallSrv.URL)
+	runner.startSMI = fakeSMIStarter(&atomic.Int32{})
+	runner.timeout = 1 * time.Second
+	runner.chunkTimeout = 50 * time.Millisecond
+	cfg := benchConfig{
+		ColdPrompt: "cold",
+		SoakTurns:  []string{"turn-1", "turn-2"},
+	}
+	res, err := runner.runBenchSuiteWith(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("runBenchSuiteWith stall: %v", err)
+	}
+	if res.SoakHang != 2 || res.SoakTimeout != 0 || res.SoakHTTPErr != 0 || res.SoakOK != 0 {
+		t.Fatalf("stalled SSE stream counters wrong: ok=%d hang=%d timeout=%d http=%d", res.SoakOK, res.SoakHang, res.SoakTimeout, res.SoakHTTPErr)
+	}
+
+	// Full-request timeout before SSE completes (timeout < chunkTimeout) must increment SoakTimeout, not SoakHang.
+	mockTimeout := &benchMock{soakDelay: 400 * time.Millisecond}
+	timeoutSrv := httptest.NewServer(mockTimeout.handler(t))
+	defer timeoutSrv.Close()
+	runner2 := newBenchRunner(timeoutSrv.URL)
+	runner2.startSMI = fakeSMIStarter(&atomic.Int32{})
+	runner2.timeout = 60 * time.Millisecond
+	runner2.chunkTimeout = 500 * time.Millisecond
+	res2, err := runner2.runBenchSuiteWith(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("runBenchSuiteWith timeout: %v", err)
+	}
+	if res2.SoakTimeout != 2 || res2.SoakHang != 0 || res2.SoakHTTPErr != 0 || res2.SoakOK != 0 {
+		t.Fatalf("full-request timeout counters wrong: ok=%d hang=%d timeout=%d http=%d", res2.SoakOK, res2.SoakHang, res2.SoakTimeout, res2.SoakHTTPErr)
+	}
+}
+
+func TestBenchSuiteFailsOnStartSMIError(t *testing.T) {
+	mock := &benchMock{}
+	srv := httptest.NewServer(mock.handler(t))
+	defer srv.Close()
+
+	// Cold phase SMI startup failure.
+	runner := newBenchRunner(srv.URL)
+	runner.startSMI = func() (func() string, error) {
+		return nil, errors.New("nvidia-smi executable not found")
+	}
+	_, err := runner.runBenchSuiteWith(context.Background(), testBenchConfig())
+	if err == nil || !strings.Contains(err.Error(), "cold phase") || !strings.Contains(err.Error(), "nvidia-smi") {
+		t.Fatalf("expected cold phase startSMI error, got %v", err)
+	}
+
+	// Warm phase SMI startup failure.
+	var calls atomic.Int32
+	runner2 := newBenchRunner(srv.URL)
+	runner2.startSMI = func() (func() string, error) {
+		if calls.Add(1) == 1 {
+			return func() string { return "1020, 5000, 69.5, Active\n" }, nil
+		}
+		return nil, errors.New("nvidia-smi exited early")
+	}
+	_, err = runner2.runBenchSuiteWith(context.Background(), testBenchConfig())
+	if err == nil || !strings.Contains(err.Error(), "warm phase") || !strings.Contains(err.Error(), "nvidia-smi") {
+		t.Fatalf("expected warm phase startSMI error, got %v", err)
+	}
+}
+
+func TestBenchSuiteMalformedSSEDataFailsAndCountsInSoak(t *testing.T) {
+	// 1. Direct postStream returns an error on malformed JSON in a data: line.
+	badSSESrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, ": keepalive comment\n\n")
+		fmt.Fprint(w, "data: {not-valid-json\n\n")
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer badSSESrv.Close()
+
+	r := newBenchRunner(badSSESrv.URL)
+	if _, err := r.postStream(context.Background(), chatPayload([]map[string]any{userMsg("hi")}, 16, nil)); err == nil || !strings.Contains(err.Error(), "SSE") {
+		t.Fatalf("expected postStream error on malformed SSE JSON, got %v", err)
+	}
+
+	// 2. Valid SSE comments and empty keepalive lines still parse cleanly.
+	commentSSESrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, ": keepalive\n\n")
+		fmt.Fprint(w, "event: message\n")
+		fmt.Fprint(w, "data: \n\n")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"clean\"}}]}\n\n")
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer commentSSESrv.Close()
+
+	rClean := newBenchRunner(commentSSESrv.URL)
+	sr, err := rClean.postStream(context.Background(), chatPayload([]map[string]any{userMsg("hi")}, 16, nil))
+	if err != nil || sr.content != "clean" {
+		t.Fatalf("SSE comments/keepalives must parse cleanly: err=%v sr=%+v", err, sr)
+	}
+
+	// 3. During soak turns, malformed SSE JSON counts as a soak failure (not SoakOK).
+	soakBadSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "bad json", http.StatusBadRequest)
+			return
+		}
+		maxTok, _ := req["max_tokens"].(float64)
+		if maxTok == 32 {
+			sseWrite(t, w,
+				`{"choices":[{"delta":{"content":"ok"}}]}`,
+				`{"choices":[{"delta":{},"finish_reason":"stop"}],"timings":{"predicted_per_second":40}}`,
+			)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {corrupted\n\n")
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer soakBadSrv.Close()
+
+	runner := newBenchRunner(soakBadSrv.URL)
+	runner.startSMI = fakeSMIStarter(&atomic.Int32{})
+	res, err := runner.runBenchSuiteWith(context.Background(), benchConfig{
+		ColdPrompt: "cold",
+		SoakTurns:  []string{"turn-1", "turn-2"},
+	})
+	if err != nil {
+		t.Fatalf("runBenchSuiteWith malformed soak SSE: %v", err)
+	}
+	if res.SoakOK != 0 || res.SoakHTTPErr != 2 || res.SoakHang != 0 || res.SoakTimeout != 0 {
+		t.Fatalf("malformed SSE soak counters wrong: ok=%d http=%d hang=%d timeout=%d", res.SoakOK, res.SoakHTTPErr, res.SoakHang, res.SoakTimeout)
 	}
 }
