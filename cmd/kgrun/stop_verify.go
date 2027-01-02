@@ -115,6 +115,7 @@ func executeStop(parent context.Context, secret *secreturl.SecretURL, opts stopO
 	defer cancel()
 	hc := secret.HTTPClient(nil, opts.timeout)
 	jc := jws.New(secret, hc)
+	defer jc.Close()
 	out := stopResult{KeptProxy: opts.keepProxy, KernelKept: opts.keepKernel}
 	stopProxy := func() {
 		if !opts.keepProxy {
@@ -434,6 +435,7 @@ func runVerify(fullArgs, args []string) int {
 	defer stop()
 	hc := secret.HTTPClient(nil, 2*time.Minute)
 	jc := jws.New(secret, hc)
+	defer jc.Close()
 	kid, err := jc.EnsureKernel(ctx)
 	if err != nil {
 		return die(1, secret.ScrubError(err))

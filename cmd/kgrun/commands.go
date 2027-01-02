@@ -97,6 +97,7 @@ func runProbe(fullArgs, args []string) int {
 	defer stop()
 	hc := secret.HTTPClient(nil, *timeout)
 	jc := jws.New(secret, hc)
+	defer jc.Close()
 	rep := probe.RunWithBoot(ctx, secret, hc, jc)
 	if err := writeJSON(rep); err != nil || !rep.OK {
 		return 1
@@ -155,6 +156,7 @@ func runExec(fullArgs, args []string) int {
 	defer stop()
 	hc := secret.HTTPClient(nil, *timeout+5*time.Second)
 	jc := jws.New(secret, hc)
+	defer jc.Close()
 	kid, err := jc.EnsureKernel(ctx)
 	if err != nil {
 		return die(1, secret.ScrubError(err))

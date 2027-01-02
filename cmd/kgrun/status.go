@@ -108,6 +108,7 @@ func executeStatus(parent context.Context, fullArgs []string, opts statusOptions
 	}
 	hc := secret.HTTPClient(nil, opts.timeout)
 	jc := jws.New(secret, hc)
+	defer jc.Close()
 	kernels, err := jc.ListKernels(ctx)
 	if err != nil {
 		rep.RemoteErr = secret.ScrubError(err).Error()

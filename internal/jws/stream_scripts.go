@@ -14,6 +14,8 @@ const (
 	detachedPIDMarker   = "KGRUN_PID:"
 	detachedStartMarker = "KGRUN_START:"
 	detachedKillMarker  = "KGRUN_KILL:"
+	tailErrMarker       = "KGRUN_ERR:"
+	tailDataMarker      = "KGRUN_DATA:"
 )
 
 func detachedLaunchScript(job *detachedJob, script string, remoteTimeout time.Duration) string {
@@ -31,16 +33,71 @@ if [ -n "$st" ]; then printf 'KGRUN_START:%%s\n' "$st"; fi
 `, dir, encoded, remoteTimeoutString(remoteTimeout))
 }
 
-func detachedPollScript(dir string) string {
-	q := shellquote.Quote(dir)
-	return fmt.Sprintf(`if [ -f %[1]s/job.rc ]; then printf 'KGRUN_RC:%%s\n' "$(cat %[1]s/job.rc)"; fi
-if [ -f %[1]s/job.log ]; then printf 'KGRUN_SIZE:%%s\n' "$(wc -c < %[1]s/job.log | tr -d ' ')"; else printf 'KGRUN_SIZE:0\n'; fi
-`, q)
+// tailPollScript builds a single combined remote script that checks optional
+// job.rc, verifies file guards (symlink/missing/non-regular), reads byte size,
+// and emits one bounded URL-safe base64 chunk in one ExecShell call.
+func tailPollScript(req TailPollRequest) string {
+	var b strings.Builder
+	if req.RCPath != "" {
+		rcq := shellquote.Quote(req.RCPath)
+		fmt.Fprintf(&b, "if [ -f %[1]s ]; then printf 'KGRUN_RC:%%s\\n' \"$(cat %[1]s)\"; fi\n", rcq)
+	}
+	fmt.Fprintf(&b, "f=%s\n", shellquote.Quote(req.Path))
+	b.WriteString("if [ -L \"$f\" ]; then echo 'KGRUN_ERR:symlink'; exit 0; fi\n")
+	b.WriteString("if [ ! -e \"$f\" ]; then echo 'KGRUN_ERR:missing'; exit 0; fi\n")
+	b.WriteString("if [ ! -f \"$f\" ]; then echo 'KGRUN_ERR:nonregular'; exit 0; fi\n")
+	b.WriteString("sz=$(wc -c < \"$f\" | tr -d ' ')\n")
+	b.WriteString("printf 'KGRUN_SIZE:%s\\n' \"$sz\"\n")
+	switch {
+	case req.TailLastBytes > 0:
+		fmt.Fprintf(&b, "printf 'KGRUN_DATA:'; tail -c %d \"$f\" | base64 -w 0 | tr '+/' '-_'; printf '\\n'\n", req.TailLastBytes)
+	case req.ResetOnShrink:
+		fmt.Fprintf(&b, "off=%d\nif [ \"$sz\" -lt \"$off\" ]; then off=0; fi\nif [ \"$sz\" -gt \"$off\" ]; then printf 'KGRUN_DATA:'; tail -c +$((off + 1)) \"$f\" | head -c %d | base64 -w 0 | tr '+/' '-_'; printf '\\n'; fi\n", req.Offset, req.ChunkBytes)
+	default:
+		fmt.Fprintf(&b, "if [ \"$sz\" -gt %d ]; then printf 'KGRUN_DATA:'; tail -c +%d \"$f\" | head -c %d | base64 -w 0 | tr '+/' '-_'; printf '\\n'; fi\n", req.Offset, req.Offset+1, req.ChunkBytes)
+	}
+	return b.String()
 }
 
-func detachedChunkScript(dir string, offset int64, chunkBytes int) string {
-	return fmt.Sprintf("tail -c +%d %s/job.log | head -c %d | base64 -w 0 | tr '+/' '-_'",
-		offset+1, shellquote.Quote(dir), chunkBytes)
+func parseTailPollOutput(out, remotePath string) (rc int, rcFound bool, size int64, encoded string, missing bool, err error) {
+	size = -1
+	var errCode string
+	for _, rawLine := range strings.Split(out, "\n") {
+		line := strings.TrimSpace(rawLine)
+		switch {
+		case strings.HasPrefix(line, detachedRCMarker):
+			v, verr := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(line, detachedRCMarker)))
+			if verr != nil {
+				return 0, false, 0, "", false, fmt.Errorf("bad detached rc marker %q", line)
+			}
+			rc, rcFound = v, true
+		case strings.HasPrefix(line, tailErrMarker):
+			errCode = strings.TrimSpace(strings.TrimPrefix(line, tailErrMarker))
+		case strings.HasPrefix(line, detachedSizeMarker):
+			v, verr := strconv.ParseInt(strings.TrimSpace(strings.TrimPrefix(line, detachedSizeMarker)), 10, 64)
+			if verr != nil || v < 0 {
+				return 0, false, 0, "", false, fmt.Errorf("bad remote log size marker %q", line)
+			}
+			size = v
+		case strings.HasPrefix(line, tailDataMarker):
+			encoded = strings.TrimSpace(strings.TrimPrefix(line, tailDataMarker))
+		}
+	}
+	switch errCode {
+	case "symlink":
+		return 0, false, 0, "", false, fmt.Errorf("refusing remote symlink log target: %s", remotePath)
+	case "nonregular":
+		return 0, false, 0, "", false, fmt.Errorf("refusing non-regular remote log target: %s", remotePath)
+	case "missing":
+		return rc, rcFound, 0, "", true, nil
+	case "":
+	default:
+		return 0, false, 0, "", false, fmt.Errorf("remote log error %q: %s", errCode, remotePath)
+	}
+	if size < 0 {
+		return 0, false, 0, "", false, fmt.Errorf("remote log poll missing %s marker", detachedSizeMarker)
+	}
+	return rc, rcFound, size, encoded, false, nil
 }
 
 func parseLaunchOutput(out string) (pid int, start uint64, haveStart, ok bool) {

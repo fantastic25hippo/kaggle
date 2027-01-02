@@ -38,6 +38,13 @@ func newJWSDetachedRunner(sec *secreturl.SecretURL, stderr io.Writer) *jwsDetach
 	}
 }
 
+func (r *jwsDetachedRunner) Close() error {
+	if r == nil || r.client == nil {
+		return nil
+	}
+	return r.client.Close()
+}
+
 func (r *jwsDetachedRunner) RunDetached(ctx context.Context, script string, timeout time.Duration) (string, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -157,7 +164,9 @@ func runBuildWithIO(args []string, runner build.DetachedRunner, stdout, stderr i
 		if err != nil {
 			return die(1, err)
 		}
-		runner = newJWSDetachedRunner(sec, stderr)
+		jr := newJWSDetachedRunner(sec, stderr)
+		defer jr.Close()
+		runner = jr
 	}
 	prog := newProgressReporter(stderr, sec, "kgrun build")
 	prog.logf("phase=build status=start engine=%s require_cache=%t", id, *requireCache)
