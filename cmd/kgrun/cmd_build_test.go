@@ -59,11 +59,11 @@ func TestRunBuildCacheHitJSON(t *testing.T) {
 	fr := &fakeBuildRunner{out: "KGRUN_BUILD_CACHE_HIT path=/kaggle/input/datasets/owner1/cache-slug/cache.tar.gz sha256=" + testSHA256 +
 		"\nKGRUN_BUILD_OK bin=/tmp/llama.cpp/build/bin/llama-server\n"}
 	var stdout bytes.Buffer
-	code := runBuildWith([]string{
+	code := runBuildWithIO([]string{
 		"--configs-dir", dir, "--json", "--compile-only", "--require-cache", "--remote-timeout", "1m",
-	}, fr, &stdout)
+	}, fr, &stdout, os.Stderr)
 	if code != 0 {
-		t.Fatalf("runBuildWith code=%d stdout=%s", code, stdout.String())
+		t.Fatalf("runBuildWithIO code=%d stdout=%s", code, stdout.String())
 	}
 	if fr.calls != 1 {
 		t.Fatalf("runner calls=%d want 1", fr.calls)
@@ -86,7 +86,7 @@ func TestRunBuildRequireCacheNoBuildCacheFailsClosed(t *testing.T) {
 	dir := writeBuildTestConfigs(t, false)
 	fr := &fakeBuildRunner{}
 	var stdout bytes.Buffer
-	code := runBuildWith([]string{"--configs-dir", dir, "--require-cache"}, fr, &stdout)
+	code := runBuildWithIO([]string{"--configs-dir", dir, "--require-cache"}, fr, &stdout, os.Stderr)
 	if code == 0 {
 		t.Fatal("expected nonzero exit for --require-cache without build_cache")
 	}
@@ -99,10 +99,10 @@ func TestRunBuildFlagErrors(t *testing.T) {
 	dir := writeBuildTestConfigs(t, true)
 	fr := &fakeBuildRunner{out: "KGRUN_BUILD_OK bin=/tmp/x/bin/llama-server\n"}
 	var stdout bytes.Buffer
-	if code := runBuildWith([]string{"--configs-dir", dir, "--engine", "nope"}, fr, &stdout); code != 2 {
+	if code := runBuildWithIO([]string{"--configs-dir", dir, "--engine", "nope"}, fr, &stdout, os.Stderr); code != 2 {
 		t.Fatalf("unknown engine code=%d want 2", code)
 	}
-	if code := runBuildWith([]string{"--bogus-flag"}, fr, &stdout); code != 2 {
+	if code := runBuildWithIO([]string{"--bogus-flag"}, fr, &stdout, os.Stderr); code != 2 {
 		t.Fatalf("bad flag code=%d want 2", code)
 	}
 	if fr.calls != 0 {
@@ -117,19 +117,19 @@ func TestRunBuildPatchFlags(t *testing.T) {
 	// No patch configured and not allowed: fail closed before the runner.
 	fr := &fakeBuildRunner{out: coldOut}
 	var buf bytes.Buffer
-	if ec := runBuildWith([]string{"--configs-dir", dir}, fr, &buf); ec != 1 || fr.calls != 0 {
+	if ec := runBuildWithIO([]string{"--configs-dir", dir}, fr, &buf, os.Stderr); ec != 1 || fr.calls != 0 {
 		t.Fatalf("unpatched cold ec=%d calls=%d out=%s", ec, fr.calls, buf.String())
 	}
 	// --allow-unpatched permits the guaranteed cold compile.
 	fr = &fakeBuildRunner{out: coldOut}
 	buf.Reset()
-	if ec := runBuildWith([]string{"--configs-dir", dir, "--allow-unpatched"}, fr, &buf); ec != 0 || fr.calls != 1 {
+	if ec := runBuildWithIO([]string{"--configs-dir", dir, "--allow-unpatched"}, fr, &buf, os.Stderr); ec != 0 || fr.calls != 1 {
 		t.Fatalf("allow-unpatched ec=%d calls=%d out=%s", ec, fr.calls, buf.String())
 	}
 	// --patch-path is carried into the remote script.
 	fr = &fakeBuildRunner{out: coldOut}
 	buf.Reset()
-	if ec := runBuildWith([]string{"--configs-dir", dir, "--patch-path", "/tmp/x.patch"}, fr, &buf); ec != 0 || fr.calls != 1 {
+	if ec := runBuildWithIO([]string{"--configs-dir", dir, "--patch-path", "/tmp/x.patch"}, fr, &buf, os.Stderr); ec != 0 || fr.calls != 1 {
 		t.Fatalf("patch-path ec=%d calls=%d out=%s", ec, fr.calls, buf.String())
 	}
 	if !strings.Contains(fr.script, "PATCH_PATH='/tmp/x.patch'") {

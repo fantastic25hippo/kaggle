@@ -290,7 +290,7 @@ func (c *Client) RunDetached(ctx context.Context, kernelID, script string, opts 
 		res.Output = c.Base.Scrub(output.String())
 		res.Bytes = int64(len(output.String()))
 		if ctx.Err() != nil {
-			if kerr := c.killDetachedJob(ctx, kernelID, job, run, opts); kerr != nil {
+			if kerr := c.killDetachedJob(ctx, job, run); kerr != nil {
 				return res, c.Base.ScrubError(fmt.Errorf("%v (cleanup: %v)", cause, kerr))
 			}
 		}
@@ -399,7 +399,7 @@ func fetchDetachedChunk(ctx context.Context, run func(context.Context, string, t
 // killDetachedJob runs the bounded WithoutCancel cleanup in one remote shell
 // script: verify job.pid and /proc/<pid>/stat (pgrp == pid, starttime match),
 // TERM the PGID, wait TermGrace, re-verify, and KILL the PGID if still alive.
-func (c *Client) killDetachedJob(ctx context.Context, kernelID string, job *detachedJob, run func(context.Context, string, time.Duration) (string, error), opts DetachedOptions) error {
+func (c *Client) killDetachedJob(ctx context.Context, job *detachedJob, run func(context.Context, string, time.Duration) (string, error)) error {
 	if job.pid <= 0 || !job.haveStart {
 		return errDetachedNoVerifiedKill
 	}

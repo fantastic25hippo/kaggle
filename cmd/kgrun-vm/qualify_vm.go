@@ -60,27 +60,23 @@ type completionResult struct {
 // chosenLogprob extracts the chosen-token logprob across shapes:
 // logprob, top_logprobs[0].logprob, probs[0].logprob.
 func chosenLogprob(item map[string]any, idx int) (float64, error) {
-	type cand struct {
-		label string
-		val   any
-	}
-	var candidates []cand
 	if v, ok := item["logprob"]; ok {
-		candidates = append(candidates, cand{fmt.Sprintf("completion_probabilities[%d].logprob", idx), v})
+		if f, ok := finiteNumber(v); ok {
+			return f, nil
+		}
 	}
 	if top, ok := item["top_logprobs"].([]any); ok && len(top) > 0 {
 		if m, ok := top[0].(map[string]any); ok {
-			candidates = append(candidates, cand{fmt.Sprintf("completion_probabilities[%d].top_logprobs[0].logprob", idx), m["logprob"]})
+			if f, ok := finiteNumber(m["logprob"]); ok {
+				return f, nil
+			}
 		}
 	}
 	if probs, ok := item["probs"].([]any); ok && len(probs) > 0 {
 		if m, ok := probs[0].(map[string]any); ok {
-			candidates = append(candidates, cand{fmt.Sprintf("completion_probabilities[%d].probs[0].logprob", idx), m["logprob"]})
-		}
-	}
-	for _, c := range candidates {
-		if f, ok := finiteNumber(c.val); ok {
-			return f, nil
+			if f, ok := finiteNumber(m["logprob"]); ok {
+				return f, nil
+			}
 		}
 	}
 	return 0, fmt.Errorf("completion_probabilities[%d] logprob missing (checked logprob, top_logprobs[0].logprob, probs[0].logprob)", idx)
