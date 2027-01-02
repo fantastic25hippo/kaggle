@@ -9,8 +9,9 @@ import (
 )
 
 const (
-	SchemaVersion = 2
-	StderrFile    = "file"
+	SchemaVersion     = 2
+	StderrFile        = "file"
+	DefaultProviderID = "kaggle"
 )
 
 type Defaults struct {

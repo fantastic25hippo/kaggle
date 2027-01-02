@@ -195,7 +195,7 @@ func runUp(args []string) int {
 	if err := validateUpFlags(*model, *ctxSize, *kvType, *skipBoot, *reconf || *force); err != nil {
 		return die(2, err)
 	}
-	resolvedConfigsDir := config.ResolveConfigsDir(*configsDir)
+	var resolvedConfigsDir string
 	var clipTool string
 	var clipFn func() (*secreturl.SecretURL, error)
 	if *fromClip {
@@ -260,6 +260,13 @@ func runUp(args []string) int {
 		ctx, cancel := context.WithTimeout(context.Background(), *bootTO)
 		defer cancel()
 		tPhase := prog.phaseStart("config_load")
+		var err error
+		resolvedConfigsDir, err = config.ResolveConfigsDir(*configsDir)
+		if err != nil {
+			resp.UpTimingsMS.ConfigLoadMS = time.Since(tPhase).Milliseconds()
+			prog.phaseFail("config_load", tPhase, err)
+			return fail("up_config_failed", "", sec.ScrubError(err).Error(), err)
+		}
 		bundle, err := config.Load(resolvedConfigsDir, config.LoadOptions{})
 		resp.UpTimingsMS.ConfigLoadMS = time.Since(tPhase).Milliseconds()
 		if err != nil {
@@ -413,7 +420,7 @@ func runUp(args []string) int {
 			resp.UpTimingsMS.V1ModelsReadyMS = time.Since(tV1).Milliseconds()
 			resp.Ready, resp.UpTimingsMS.TotalMS = resp.LocalBound && resp.UpstreamReady && resp.V1ModelsReady, time.Since(started).Milliseconds()
 			if *installPi && resp.Ready {
-				if _, serr := syncPiOnUp(resolvedConfigsDir, *piDir, syncPiModelID(*model, resp.ModelID), *ctxSize, *kvType, flog, prog); serr != nil {
+				if _, serr := syncPiOnUp(cmp.Or(resolvedConfigsDir, *configsDir), *piDir, syncPiModelID(*model, resp.ModelID), *ctxSize, *kvType, flog, prog); serr != nil {
 					return fail("up_sync_pi_failed", launcher, sec.ScrubError(serr).Error(), serr)
 				}
 				resp.PiSynced = true

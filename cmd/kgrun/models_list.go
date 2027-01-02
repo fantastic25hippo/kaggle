@@ -53,7 +53,10 @@ func runModelsListTo(w io.Writer, args []string) int {
 		return die(2, modelsListUsage)
 	}
 	configsDir, includeArchived, engineFilter, asJSON := f.configsDir, f.includeArchived, f.engineFilter, f.asJSON
-	cfgDir := config.ResolveConfigsDir(*configsDir)
+	cfgDir, err := config.ResolveConfigsDir(*configsDir)
+	if err != nil {
+		return die(1, err)
+	}
 	bundle, err := config.Load(cfgDir, config.LoadOptions{IncludeArchived: *includeArchived})
 	if err != nil {
 		return die(1, err)

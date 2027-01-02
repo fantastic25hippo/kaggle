@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -18,13 +19,14 @@ import (
 )
 
 var (
-	kaggleOwnerSlugRe  = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
-	buildArchiveNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
-	sha256Re           = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
-	parityRe           = regexp.MustCompile(`^[0-9]+/[0-9]+$`)
-	tosBanRe           = compileToSPatterns()
-	validModelStatuses = []string{"active", "experimental", "candidate", "archived"}
-	validFormats       = []string{"gguf", "safetensors_dir"}
+	kaggleOwnerSlugRe    = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
+	buildArchiveNameRe   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+	sha256Re             = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
+	parityRe             = regexp.MustCompile(`^[0-9]+/[0-9]+$`)
+	tosBanRe             = compileToSPatterns()
+	validModelStatuses   = []string{"active", "experimental", "candidate", "archived"}
+	validFormats         = []string{"gguf", "safetensors_dir"}
+	allowedEngineHFHosts = []string{"huggingface.co", "hf.co"}
 )
 
 // compileToSPatterns builds banned-tool regexes from fragments so static repo ToS
@@ -107,6 +109,14 @@ func validateEngine(e Engine) error {
 	if (e.Artifacts.ArchiveSHA256 != "" && !sha256Re.MatchString(e.Artifacts.ArchiveSHA256)) || (e.Artifacts.BinarySHA256 != "" && !sha256Re.MatchString(e.Artifacts.BinarySHA256)) {
 		return fmt.Errorf("invalid engine artifact sha256")
 	}
+	if e.Artifacts.HFURL != "" {
+		if err := validateEngineHFURL(e.Artifacts.HFURL); err != nil {
+			return err
+		}
+		if e.Artifacts.ArchiveSHA256 == "" && e.Artifacts.BinarySHA256 == "" {
+			return fmt.Errorf("artifacts.hf_url requires a non-empty 64-hex archive_sha256 or binary_sha256")
+		}
+	}
 	if e.BuildCache != nil {
 		if err := ValidateBuildCache(*e.BuildCache); err != nil {
 			return err
@@ -122,6 +132,27 @@ func validateEngine(e Engine) error {
 		if err := ValidateToS(ov.ExtraArgs, ov.Env); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+func validateEngineHFURL(raw string) error {
+	if raw != strings.TrimSpace(raw) || secreturl.HasControlChars(raw) {
+		return fmt.Errorf("invalid artifacts.hf_url %q", raw)
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.User != nil || u.Host == "" {
+		return fmt.Errorf("artifacts.hf_url must be an HTTPS URL without userinfo, got %q", raw)
+	}
+	if port := u.Port(); port != "" && port != "443" {
+		return fmt.Errorf("artifacts.hf_url must not use non-standard port %q", port)
+	}
+	host := strings.ToLower(u.Hostname())
+	if !slices.Contains(allowedEngineHFHosts, host) {
+		return fmt.Errorf("artifacts.hf_url host %q is not in allowlist %v", host, allowedEngineHFHosts)
+	}
+	if u.Path == "" || u.Path == "/" || secreturl.HasForbiddenSegment(u.Path, "..") {
+		return fmt.Errorf("artifacts.hf_url must have a valid artifact path, got %q", raw)
 	}
 	return nil
 }
@@ -193,6 +224,9 @@ func validateBundle(b *Bundle) error {
 	}
 	if err := secreturl.ValidateLoopbackListen(d.ProxyListen); err != nil {
 		return fmt.Errorf("defaults.json: invalid proxy_listen %q: %w", d.ProxyListen, err)
+	}
+	if d.ProviderID != DefaultProviderID {
+		return fmt.Errorf("defaults.json: provider_id must be %q, got %q", DefaultProviderID, d.ProviderID)
 	}
 	hw, ok := b.Hardware[d.DefaultHardware]
 	if !ok {

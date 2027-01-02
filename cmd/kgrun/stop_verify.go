@@ -412,9 +412,13 @@ func runVerify(fullArgs, args []string) int {
 		}
 		return runQualifyProfile(args)
 	}
+	cfgDir, err := config.ResolveConfigsDir(*configsDir)
+	if err != nil {
+		return die(1, err)
+	}
 	opts := qualify.RunOptions{
 		SuiteID: *suiteID, HardwareID: *hwID, EngineID: *engineID, ModelID: *modelID,
-		ConfigsDir: config.ResolveConfigsDir(*configsDir), NsysMode: *nsysMode, OutDir: *outDir, ProxyBaseURL: *proxyURL, DryRun: *dryRun, VMBinPath: *vmBin,
+		ConfigsDir: cfgDir, NsysMode: *nsysMode, OutDir: *outDir, ProxyBaseURL: *proxyURL, DryRun: *dryRun, VMBinPath: *vmBin,
 	}
 	if *dryRun {
 		res, err := qualify.Run(context.Background(), qualify.RunDeps{}, opts)
