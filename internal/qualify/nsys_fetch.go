@@ -88,12 +88,6 @@ func parseNsysPrepareOutput(out string) (total int64, empty bool, found bool) {
 	return 0, empty, false
 }
 
-// fetchRemoteNsysCSV downloads a remote nsys CSV without pulling raw .nsys-rep
-// files, using gzip+base64 chunks well below the 4 MiB Kaggle WS frame ceiling.
-func fetchRemoteNsysCSV(ctx context.Context, jwsClient *jws.Client, kernelID, remotePath string) (string, error) {
-	return fetchRemoteNsysCSVWith(ctx, jwsQualifyExec(jwsClient, "nsys"), kernelID, remotePath, nsysChunkBytes)
-}
-
 func fetchRemoteNsysCSVWith(ctx context.Context, exec qualifyShellExec, kernelID, remotePath string, chunkBytes int) (string, error) {
 	if exec == nil {
 		return "", fmt.Errorf("nil nsys shell exec")

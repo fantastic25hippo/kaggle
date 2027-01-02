@@ -457,5 +457,3 @@ func lastJSONLine(s string) string {
 	}
 	return ""
 }
-
-func quotePythonString(s string) string { b, _ := json.Marshal(s); return string(b) }

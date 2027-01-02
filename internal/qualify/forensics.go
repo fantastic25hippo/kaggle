@@ -28,8 +28,6 @@ func ferr(format string, args ...any) error {
 	return &ForensicsError{Msg: fmt.Sprintf(format, args...)}
 }
 
-var errEOF = errors.New("EOF")
-
 // ParseRecords reads candidates (lines containing '{') from r using a
 // bufio.Reader (no Scanner token limit), failing closed exactly like the
 // Python parse_records: a malformed or non-forensics final candidate is an
