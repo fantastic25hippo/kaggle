@@ -2,87 +2,15 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/fantastic25hippo/kaggle/internal/vmutil"
 )
-
-// ---- backend log telemetry (MOE lines + layer dumps) ----
-
-func vmDecodeObjAt(text string, start int) map[string]any {
-	if start < 0 || start >= len(text) {
-		return nil
-	}
-	dec := json.NewDecoder(strings.NewReader(text[start:]))
-	var obj map[string]any
-	if err := dec.Decode(&obj); err != nil || obj == nil {
-		return nil
-	}
-	return obj
-}
-
-func vmParseMoeLines(text string) []map[string]any {
-	out := []map[string]any{}
-	for _, line := range strings.Split(text, "\n") {
-		if !strings.Contains(line, "T4X2_OBS_MOE") {
-			continue
-		}
-		phase := ""
-		if strings.Contains(line, "T4X2_OBS_MOE_PP") {
-			phase = "pp"
-		} else if strings.Contains(line, "T4X2_OBS_MOE_TG") {
-			phase = "tg"
-		}
-		marker := strings.Index(line, "T4X2_OBS_MOE")
-		rest := line[marker+len("T4X2_OBS_MOE"):]
-		brace := strings.Index(rest, "{")
-		if brace < 0 {
-			continue
-		}
-		obj := vmDecodeObjAt(line, marker+len("T4X2_OBS_MOE")+brace)
-		if obj == nil {
-			continue
-		}
-		if ep, ok := obj["phase"].(string); ok {
-			switch strings.ToLower(ep) {
-			case "pp", "prefill":
-				phase = "pp"
-			case "tg", "decode":
-				phase = "tg"
-			}
-		}
-		if phase != "" {
-			obj["phase"] = phase
-		}
-		out = append(out, obj)
-	}
-	return out
-}
-
-func vmParseDumpLines(text string) []map[string]any {
-	out := []map[string]any{}
-	for _, line := range strings.Split(text, "\n") {
-		for _, marker := range []string{"T4X2_LAYER_TAP", "T4X2_CB_EVAL", "T4X2_LAYER_DUMP"} {
-			mi := strings.Index(line, marker)
-			if mi < 0 {
-				continue
-			}
-			brace := strings.Index(line[mi:], "{")
-			if brace < 0 {
-				break
-			}
-			if obj := vmDecodeObjAt(line, mi+brace); obj != nil {
-				out = append(out, obj)
-			}
-			break
-		}
-	}
-	return out
-}
 
 func vmReadRchar(procRoot string, pid int) *int64 {
 	if pid <= 0 {
@@ -169,7 +97,7 @@ func vmTeardownCheck(mon *gpuMonitor, post map[int]gpuRow) (map[string]any, []fl
 	peakByIdx := map[int]float64{}
 	for idx, row := range post {
 		p := row.UsedMiB
-		if f, ok := finiteNumber(snap.PeakMiB[fmt.Sprint(idx)]); ok && f > p {
+		if f, ok := vmutil.FiniteFloat(snap.PeakMiB[fmt.Sprint(idx)]); ok && f > p {
 			p = f
 		}
 		peakByIdx[idx] = p
@@ -316,9 +244,9 @@ func runQualifyFragment(ctx context.Context, cfg qualifyConfig, deps qualifyDeps
 	}
 	gpuCheck, peakList, postList := vmTeardownCheck(mon, post)
 	cgEnd := readCgroup(deps.cgroupRoot, deps.procSelf)
-	moeB := vmParseMoeLines(logB)
-	moeA := vmParseMoeLines(logA)
-	dumps := append(vmParseDumpLines(logB), vmParseDumpLines(logA)...)
+	moeB := vmutil.ParseMoeLines(logB)
+	moeA := vmutil.ParseMoeLines(logA)
+	dumps := append(vmutil.ParseDumpLines(logB), vmutil.ParseDumpLines(logA)...)
 	required := vmLaunchHasSpill(cfg.LaunchB)
 	moeSummary := map[string]any{
 		"present": len(moeB) > 0, "lines": len(moeB),
@@ -329,7 +257,7 @@ func runQualifyFragment(ctx context.Context, cfg qualifyConfig, deps qualifyDeps
 	if len(moeB) > 0 {
 		lastMoe = moeB[len(moeB)-1]
 		for _, k := range []string{"sync_counter", "graph_recapture_count", "spilled_expert_cpu_fallback_count", "hot_eviction_on_miss_count", "exposed_h2d_ms"} {
-			moeSummary[k] = vmFirstInt(lastMoe, k)
+			moeSummary[k] = vmFirstIntAny(lastMoe, k)
 			if k == "exposed_h2d_ms" {
 				moeSummary[k] = vmNullableFloat(lastMoe[k])
 			}
@@ -351,12 +279,12 @@ func runQualifyFragment(ctx context.Context, cfg qualifyConfig, deps qualifyDeps
 					moeSummary[k] = nil
 				}
 			case "meta_split1_syncs":
-				moeSummary[k] = vmFirstInt(lastMoe, k)
+				moeSummary[k] = vmFirstIntAny(lastMoe, k)
 			default:
 				moeSummary[k] = vmNullableFloat(lastMoe[k])
 			}
 		}
-		moeSummary["gguf_post_boot_read_bytes"] = vmFirstInt(lastMoe, "gguf_post_boot_read_bytes")
+		moeSummary["gguf_post_boot_read_bytes"] = vmFirstIntAny(lastMoe, "gguf_post_boot_read_bytes")
 	}
 	ggufClosed := ggufClosedLive
 	if lastMoe != nil {

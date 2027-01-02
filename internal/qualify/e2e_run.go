@@ -3,12 +3,18 @@ package qualify
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
+
+	"github.com/fantastic25hippo/kaggle/internal/config"
+	"github.com/fantastic25hippo/kaggle/internal/jws"
+	"github.com/fantastic25hippo/kaggle/internal/shellquote"
 )
 
 // Laptop orchestrator (verify_e2e.main receipt assembly) driving the
@@ -56,20 +62,24 @@ type QualifyVMRequest struct {
 // QualifyVMRunner executes qualify-vm (injected in tests).
 type QualifyVMRunner func(ctx context.Context, req QualifyVMRequest) (map[string]any, error)
 
-// ExecQualifyVMRunner runs the staged kgrun-vm binary locally:
-// `kgrun-vm qualify-vm` with the JSON request on stdin, parsing the
-// JSON object on stdout (last-JSON-line fallback for log noise).
-func ExecQualifyVMRunner(ctx context.Context, vmBin string, req QualifyVMRequest) (map[string]any, error) {
+// ExecQualifyVMRunner runs the staged kgrun-vm binary either over JWS
+// (when jc != nil && kernelID != "", discovering /tmp/kgrun/bin/kgrun-vm-*
+// if vmBin is empty and failing closed if unstaged) or locally via
+// exec.CommandContext (for local invocations and tests).
+func ExecQualifyVMRunner(ctx context.Context, jc *jws.Client, kernelID, vmBin string, req QualifyVMRequest) (map[string]any, error) {
+	raw, err := json.Marshal(req)
+	if err != nil {
+		return nil, err
+	}
+	if jc != nil && kernelID != "" {
+		return execQualifyVMOverJWS(ctx, jc, kernelID, vmBin, raw)
+	}
 	bin := vmBin
 	if bin == "" {
 		bin = os.Getenv("KGRUN_VM_BIN")
 	}
 	if bin == "" {
 		bin = "kgrun-vm"
-	}
-	raw, err := json.Marshal(req)
-	if err != nil {
-		return nil, err
 	}
 	c := exec.CommandContext(ctx, bin, "qualify-vm")
 	c.Stdin = bytes.NewReader(raw)
@@ -83,7 +93,36 @@ func ExecQualifyVMRunner(ctx context.Context, vmBin string, req QualifyVMRequest
 		}
 		return nil, fmt.Errorf("kgrun-vm qualify-vm exited %d: %s", code, strings.TrimSpace(stderr.String()))
 	}
-	text := strings.TrimSpace(stdout.String())
+	return parseQualifyVMStdout(stdout.String())
+}
+
+func execQualifyVMOverJWS(ctx context.Context, jc *jws.Client, kernelID, vmBin string, reqJSON []byte) (map[string]any, error) {
+	b64 := base64.StdEncoding.EncodeToString(reqJSON)
+	var vmResolve string
+	if strings.TrimSpace(vmBin) != "" {
+		vmResolve = fmt.Sprintf("VM=%s; [ -x \"$VM\" ] || { echo 'kgrun-vm not staged on VM' >&2; exit 127; }", shellquote.Quote(vmBin))
+	} else {
+		vmResolve = "VM=$(ls -t /tmp/kgrun/bin/kgrun-vm-* 2>/dev/null | head -n1); [ -n \"$VM\" ] && [ -x \"$VM\" ] || { echo 'kgrun-vm not staged on VM' >&2; exit 127; }"
+	}
+	cmd := fmt.Sprintf("%s; printf '%%s' %s | base64 -d | \"$VM\" qualify-vm", vmResolve, shellquote.Quote(b64))
+	res, err := jc.ExecShell(ctx, kernelID, cmd, 15*time.Minute)
+	if err != nil {
+		return nil, fmt.Errorf("jws kgrun-vm qualify-vm: %w", err)
+	}
+	if res == nil {
+		return nil, fmt.Errorf("kgrun-vm qualify-vm failed over JWS: nil result")
+	}
+	if res.TimedOut {
+		return nil, fmt.Errorf("kgrun-vm qualify-vm timed out over JWS: %s", strings.TrimSpace(res.Stderr))
+	}
+	if res.ExitCode != 0 {
+		return nil, fmt.Errorf("kgrun-vm qualify-vm failed over JWS (exit=%d): %s", res.ExitCode, strings.TrimSpace(res.Stderr))
+	}
+	return parseQualifyVMStdout(res.Stdout)
+}
+
+func parseQualifyVMStdout(out string) (map[string]any, error) {
+	text := strings.TrimSpace(out)
 	var frag map[string]any
 	if err := json.Unmarshal([]byte(text), &frag); err == nil && frag != nil {
 		return frag, nil
@@ -136,15 +175,19 @@ func RunE2E(ctx context.Context, o E2EOptions, vm QualifyVMRunner) (map[string]a
 			hwPath = cand
 		}
 	}
+	hw, err := LoadHardware(hwPath)
+	if err != nil {
+		return nil, 2, err
+	}
 	hwCfg, err := LoadHardwareConfig(hwPath)
 	if err != nil {
 		return nil, 2, err
 	}
-	if ringMin := Fnum(hwCfg["ring_min_mib"]); ringMin != nil && float64(o.RingMiB) < *ringMin {
-		return nil, 2, fmt.Errorf("--ring-mib %d below hardware ring_min_mib %v", o.RingMiB, *ringMin)
+	if hw.RingMinMiB > 0 && o.RingMiB < hw.RingMinMiB {
+		return nil, 2, fmt.Errorf("--ring-mib %d below hardware ring_min_mib %d", o.RingMiB, hw.RingMinMiB)
 	}
-	if pinHard := Fnum(hwCfg["pinned_hard_cap_mib"]); pinHard != nil && float64(o.RingMiB) > *pinHard {
-		return nil, 2, fmt.Errorf("--ring-mib %d exceeds pinned_hard_cap_mib %v", o.RingMiB, *pinHard)
+	if hw.PinnedHardCapMiB > 0 && o.RingMiB > hw.PinnedHardCapMiB {
+		return nil, 2, fmt.Errorf("--ring-mib %d exceeds pinned_hard_cap_mib %d", o.RingMiB, hw.PinnedHardCapMiB)
 	}
 	dirs := o.OracleDirs
 	if len(dirs) == 0 {
@@ -207,7 +250,7 @@ func RunE2E(ctx context.Context, o E2EOptions, vm QualifyVMRunner) (map[string]a
 		"hardware_config": hwSubset(hwCfg), "p2p_matrix": p2pMatrix, "ar_count": arCount,
 		"baseline_key": baselineKey, "dry_run": o.DryRun,
 		"config":        receiptConfig(o, candCap, launchToMap(launchA), launchToMap(launchB)),
-		"model_physics": physics, "roofline_constants": RooflineConstants(),
+		"model_physics": physics, "roofline_constants": RooflineConstants(hw),
 		"checks": map[string]any{}, "failures": []any{},
 	}
 	if o.DryRun {
@@ -226,7 +269,7 @@ func RunE2E(ctx context.Context, o E2EOptions, vm QualifyVMRunner) (map[string]a
 			"path": stepPath, "count": 0, "written": true, "records": []any{},
 		}
 		receipt["roofline"] = map[string]any{
-			"constants": RooflineConstants(), "model_physics": physics, "phase_metrics": map[string]any{},
+			"constants": RooflineConstants(hw), "model_physics": physics, "phase_metrics": map[string]any{},
 		}
 		receipt["checks"] = map[string]any{
 			"dry_run": true, "oracle_loaded": true, "launch_resolved": launchA != nil,
@@ -246,7 +289,7 @@ func RunE2E(ctx context.Context, o E2EOptions, vm QualifyVMRunner) (map[string]a
 	}
 	if vm == nil {
 		vm = func(ctx context.Context, req QualifyVMRequest) (map[string]any, error) {
-			return ExecQualifyVMRunner(ctx, o.VMBinPath, req)
+			return ExecQualifyVMRunner(ctx, o.JWS, o.KernelID, o.VMBinPath, req)
 		}
 	}
 	req := QualifyVMRequest{
@@ -261,7 +304,7 @@ func RunE2E(ctx context.Context, o E2EOptions, vm QualifyVMRunner) (map[string]a
 	if err != nil {
 		return receipt, 1, err
 	}
-	mergeReceiptFragment(receipt, frag, o, obsDir, physics, outPath, baseline)
+	mergeReceiptFragment(receipt, frag, o, hw, obsDir, physics, outPath, baseline)
 	if _, err := EvaluateReceiptOK(receipt, hwCfg, o.PhaseProfile); err != nil {
 		return receipt, 1, err
 	}
@@ -279,7 +322,7 @@ func RunE2E(ctx context.Context, o E2EOptions, vm QualifyVMRunner) (map[string]a
 	return receipt, 1, nil
 }
 
-func mergeReceiptFragment(receipt, frag map[string]any, o E2EOptions, obsDir string, physics map[string]any, outPath string, baseline map[string]any) {
+func mergeReceiptFragment(receipt, frag map[string]any, o E2EOptions, hw config.Hardware, obsDir string, physics map[string]any, outPath string, baseline map[string]any) {
 	parity := asMap(frag["parity"])
 	if parity == nil {
 		parity = map[string]any{"mode": o.Mode, "max_abs_limit": FnumVal(map[string]any{"x": FullMaxAbsLogP}), "prompts": []any{}, "pass": false, "failures": []any{"not run"}}
@@ -293,7 +336,7 @@ func mergeReceiptFragment(receipt, frag map[string]any, o E2EOptions, obsDir str
 	}
 	receipt["parity"] = parity
 	receipt["benchmark"] = bench
-	// Step profiles from raw MOE lines + bench phase medians (python main).
+	// Step profiles from raw MOE lines + bench phase medians.
 	var moeLines []map[string]any
 	for _, m := range asList(frag["moe"]) {
 		if mm := asMap(m); mm != nil {
@@ -301,7 +344,7 @@ func mergeReceiptFragment(receipt, frag map[string]any, o E2EOptions, obsDir str
 		}
 	}
 	phaseTokS, phaseElapsedS := BenchPhaseMetrics(o, bench)
-	stepRecords := BuildStepProfiles(moeLines, phaseTokS, phaseElapsedS, physics, "candidate_B:llama-server_log:T4X2_OBS_MOE")
+	stepRecords := BuildStepProfiles(hw, moeLines, phaseTokS, phaseElapsedS, physics, "candidate_B:llama-server_log:T4X2_OBS_MOE")
 	stepPath, _ := WriteStepProfiles(obsDir, stepRecords)
 	phaseMetrics := map[string]any{}
 	for _, rec := range stepRecords {
@@ -313,7 +356,7 @@ func mergeReceiptFragment(receipt, frag map[string]any, o E2EOptions, obsDir str
 		"records": stepRecords,
 	}
 	receipt["roofline"] = map[string]any{
-		"constants": RooflineConstants(), "model_physics": physics, "phase_metrics": phaseMetrics,
+		"constants": RooflineConstants(hw), "model_physics": physics, "phase_metrics": phaseMetrics,
 	}
 	// Dump check: fragment records win; else collect from backend objs/files.
 	if fragDump := asMap(frag["dump_layer"]); fragDump != nil && asList(fragDump["records"]) != nil {

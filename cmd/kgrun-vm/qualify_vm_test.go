@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -269,117 +268,14 @@ func TestPsCleanCheckFake(t *testing.T) {
 	}
 }
 
-const fakeBackendPy = `
-import json, sys
-from http.server import BaseHTTPRequestHandler, HTTPServer
-port = 0
-args = sys.argv[1:]
-for i, a in enumerate(args):
-    if a == "--port" and i + 1 < len(args):
-        port = int(args[i+1])
-class H(BaseHTTPRequestHandler):
-    def log_message(self, *a): pass
-    def do_GET(self):
-        self.send_response(200); self.send_header("Content-Type","application/json"); self.end_headers()
-        self.wfile.write(b'{"status":"ok"}')
-    def do_POST(self):
-        ln = int(self.headers.get("Content-Length") or 0)
-        self.rfile.read(ln)
-        body = b'{"tokens":[1,2],"completion_probabilities":[{"id":1,"logprob":-0.1,"top_logprobs":[{"logprob":-0.1},{"logprob":-1.1}]},{"id":2,"probs":[{"logprob":-0.2}]}],"timings":{"prompt_per_second":10,"predicted_per_second":20,"prompt_ms":1,"predicted_ms":2}}'
-        self.send_response(200); self.send_header("Content-Type","application/json"); self.send_header("Content-Length",str(len(body))); self.end_headers()
-        self.wfile.write(body)
-HTTPServer(("127.0.0.1", port), H).serve_forever()
-`
-
-func TestQualifyLifecycleFakeBackends(t *testing.T) {
-	if _, err := exec.LookPath("python3"); err != nil {
-		t.Skip("python3 required for fake backend")
-	}
-	helper := filepath.Join(t.TempDir(), "fake_backend.py")
-	if err := os.WriteFile(helper, []byte(fakeBackendPy), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	starter := func(_, _ string, argv, env []string, logPath string) (backendProc, error) {
-		f, err := os.Create(logPath)
-		if err != nil {
-			return nil, err
-		}
-		full := append([]string{helper}, argv...)
-		cmd := exec.Command("python3", full...)
-		cmd.Stdout = f
-		cmd.Stderr = f
-		cmd.Env = env
-		if err := cmd.Start(); err != nil {
-			return nil, err
-		}
-		return &osBackendProc{cmd: cmd}, nil
-	}
-	deps := defaultQualifyDeps()
-	deps.startBackend = starter
-	deps.gpuQueryFn = func() map[int]gpuRow {
-		return map[int]gpuRow{0: {UsedMiB: 0, TotalMiB: 15360}, 1: {UsedMiB: 0, TotalMiB: 15360}}
-	}
-	deps.psRun = func() (string, error) { return " 101 bash x\n", nil }
-	deps.cgroupRoot = t.TempDir()
-	deps.procSelf = filepath.Join(t.TempDir(), "absent")
-	cfg := qualifyConfig{
-		Prompt: "hi", NPredict: 2, ObsDir: t.TempDir(), StartupTimeoutSec: 10, TimeoutSec: 10,
-		Backends: []qualifyBackend{
-			{Name: "a", Binary: "fake-a"},
-			{Name: "b", Binary: "fake-b"},
-		},
-	}
-	out, err := runQualifyVMWith(context.Background(), cfg, deps)
-	if err != nil {
-		t.Fatalf("lifecycle: %v", err)
-	}
-	if out.Mode != "lifecycle" || len(out.Results) != 3 {
-		t.Fatalf("expected A/B/A 3 results, got mode=%q n=%d", out.Mode, len(out.Results))
-	}
-	names := []string{out.Results[0].Name, out.Results[1].Name, out.Results[2].Name}
-	if fmt.Sprint(names) != "[a b a]" {
-		t.Fatalf("sequence = %v", names)
-	}
-	for _, r := range out.Results {
-		if fmt.Sprint(r.Tokens) != "[1 2]" || r.Pid == 0 || r.GgufFdsOpen != 0 {
-			t.Fatalf("result wrong: %+v", r)
-		}
-	}
-	if fmt.Sprint(out.TeardownVramMiB) != "[0 0]" {
-		t.Fatalf("teardown vram = %v", out.TeardownVramMiB)
-	}
-	if out.Ps == nil || !out.Ps.Clean {
-		t.Fatalf("ps not clean: %+v", out.Ps)
-	}
-}
-
-func TestQualifySingleShotCLIAndDaemonGuards(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprint(w, `{"completion_probabilities":[{"id":3,"logprob":-0.7}],"timings":{"prompt_per_second":1,"predicted_per_second":2,"prompt_ms":3,"predicted_ms":4}}`)
-	}))
-	defer srv.Close()
-	cfgJSON := fmt.Sprintf(`{"prompt":"p","n_predict":1,"pid":%d}`, os.Getpid())
-	var out, errb strings.Builder
-	code := runQualifyVM([]string{"--base-url", srv.URL}, strings.NewReader(cfgJSON), &out, &errb)
-	// NOTE: srv.URL is the httptest base; handler above ignores path.
-	if code != 0 {
-		t.Fatalf("single-shot CLI exit=%d stderr=%s", code, errb.String())
-	}
-	var res qualifyOutput
-	if err := json.Unmarshal([]byte(out.String()), &res); err != nil {
-		t.Fatalf("stdout JSON: %v", err)
-	}
-	if res.Mode != "single-shot" || fmt.Sprint(res.Tokens) != "[3]" || res.CpIDs[0] != 3 {
-		t.Fatalf("single-shot result wrong: %+v", res)
-	}
+func TestQualifyDaemonGuardsAndBadCLI(t *testing.T) {
 	// Daemon refuses CLI prompt flags (verify_e2e parity).
 	d := &backendDaemon{name: "x", binary: "bin", launchArgs: []string{"-p", "hi"}, host: "127.0.0.1", obsDir: t.TempDir()}
 	if err := d.start(); err == nil || !strings.Contains(err.Error(), "refusing to pass CLI -p") {
 		t.Fatalf("forbidden flag guard: %v", err)
 	}
 	// Bad config JSON -> exit 2.
-	out.Reset()
+	var out, errb strings.Builder
 	if code := runQualifyVM(nil, strings.NewReader("{nope"), &out, &errb); code != 2 {
 		t.Fatalf("bad config exit=%d want 2", code)
 	}

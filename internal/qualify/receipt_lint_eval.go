@@ -55,7 +55,7 @@ func ppTokS(thr map[string]any, keys ...string) any {
 }
 
 func intOrZero(v any) int64 {
-	if !pyTruthy(v) {
+	if !isNonEmpty(v) {
 		return 0
 	}
 	n, err := pythonInt(v)
@@ -67,7 +67,7 @@ func intOrZero(v any) int64 {
 
 func falsyMap(m map[string]any, key string) map[string]any {
 	v := m[key]
-	if !pyTruthy(v) {
+	if !isNonEmpty(v) {
 		return map[string]any{}
 	}
 	return asMap(v)
@@ -89,7 +89,7 @@ func NormalizeCommittedV1Receipt(data map[string]any, cell string) (string, map[
 	if cell == "" {
 		cell = "full_cell"
 	}
-	schema := pyStr(data["schema"])
+	schema, _ := data["schema"].(string)
 	profile := ""
 	hasProfile := true
 	switch {
@@ -150,7 +150,7 @@ func NormalizeCommittedV1Receipt(data map[string]any, cell string) (string, map[
 	rec := map[string]any{
 		"mode":                      mode,
 		"parity":                    map[string]any{"prompts": prompts, "pass": false, "failures": []any{}},
-		"gguf_fd_closed":            pyTruthy(fdClosedRaw),
+		"gguf_fd_closed":            asBool(fdClosedRaw),
 		"gguf_post_boot_read_bytes": postReadBytes,
 		"rchar_delta":               c["rchar_delta_post_workload"],
 		"cgroup": map[string]any{

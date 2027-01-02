@@ -5,6 +5,8 @@ import (
 	"math"
 	"sort"
 	"strings"
+
+	"github.com/fantastic25hippo/kaggle/internal/vmutil"
 )
 
 // ---- bench (case planning + interleaved A/B/A sweep) ----
@@ -31,22 +33,22 @@ func vmBuildCases(cfg qualifyConfig) []vmBenchCase {
 		})
 	}
 	for _, p := range cfg.Prompts {
-		pid := vmStr(p["id"])
+		pid := vmutil.Str(p["id"])
 		if pid == "" {
 			pid = "prompt"
 		}
 		var targetM any = float64(0)
-		if f, ok := finiteNumber(p["prompt_token_count"]); ok {
+		if f, ok := vmutil.FiniteFloat(p["prompt_token_count"]); ok {
 			targetM = f
 		}
 		cases = append(cases, vmBenchCase{
-			ID: "pp_" + pid, Kind: "pp", Prompt: vmStr(p["prompt_text"]),
+			ID: "pp_" + pid, Kind: "pp", Prompt: vmutil.Str(p["prompt_text"]),
 			NPredict: 1, TargetM: targetM,
 		})
 	}
 	tgPrompt := "The capital of France is"
-	if len(cfg.Prompts) > 0 && vmStr(cfg.Prompts[0]["prompt_text"]) != "" {
-		tgPrompt = vmStr(cfg.Prompts[0]["prompt_text"])
+	if len(cfg.Prompts) > 0 && vmutil.Str(cfg.Prompts[0]["prompt_text"]) != "" {
+		tgPrompt = vmutil.Str(cfg.Prompts[0]["prompt_text"])
 	}
 	for _, n := range cfg.TGTokens {
 		cases = append(cases, vmBenchCase{

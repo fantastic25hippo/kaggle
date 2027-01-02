@@ -1,17 +1,12 @@
 package tests
 
 import (
-	"bytes"
-	"compress/gzip"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"regexp"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -117,15 +112,6 @@ func TestKgrunPR4VerifyFakeE2E(t *testing.T) {
 			"tool_calls":    []map[string]any{{"name": tc.ExpectedTool, "arguments": string(argsJSON)}},
 		})
 	}
-	localBenchJSON, _ := json.Marshal(map[string]any{
-		"cold":          map[string]any{"ms": 120.0, "timings": map[string]any{"prompt_per_second": 1800.0, "predicted_per_second": 75.0, "cache_n": 0, "prompt_n": 16000}},
-		"warm":          map[string]any{"ms": 40.0, "timings": map[string]any{"prompt_per_second": 1200.0, "predicted_per_second": 80.0, "cache_n": 15900, "prompt_n": 100}},
-		"tools":         toolsResp,
-		"soak_ok":       len(fx.SoakTurns),
-		"soak_http_err": 0,
-		"soak_timeout":  0,
-	})
-
 	nsysTraceCSV := strings.Join([]string{
 		"Start (ns),Duration (ns),CorrId,GrdX,GrdY,GrdZ,BlkX,BlkY,BlkZ,Reg/Trd,StcSMem (MB),DymSMem (MB),Bytes (MB),Throughput (MBps),SrcMemKd,DstMemKd,Device,Ctx,Strm,Name",
 		"0,1000000,1,1,1,1,1,1,1,32,0,0,0,0,,,0,1,7,mul_mat_q",
@@ -139,28 +125,29 @@ func TestKgrunPR4VerifyFakeE2E(t *testing.T) {
 		"50.0,1000000,40,25000,25000,20000,30000,0,cudaEventSynchronize\n" +
 		"50.0,1000000,10,100000,100000,90000,110000,0,cudaGraphLaunch\n"
 	nsysMemCSV := "Operation,Total (KB)\n[CUDA memcpy HtoD],1024\n[CUDA memcpy DtoD],512\n"
-	gzipB64 := func(raw string) string {
-		var buf bytes.Buffer
-		zw := gzip.NewWriter(&buf)
-		_, _ = zw.Write([]byte(raw))
-		_ = zw.Close()
-		return base64.URLEncoding.EncodeToString(buf.Bytes())
+	nsysSummary, err := qualify.ParseNsysGPUTraceCSV(nsysTraceCSV+"\n", 32)
+	if err != nil {
+		t.Fatalf("ParseNsysGPUTraceCSV: %v", err)
 	}
-	nsysB64 := map[string]string{
-		"nsys_gpu_trace.csv": gzipB64(nsysTraceCSV + "\n"),
-		"nsys_api_sum.csv":   gzipB64(nsysAPICSV),
-		"nsys_mem_size.csv":  gzipB64(nsysMemCSV),
-	}
-	nsysChunkRe := regexp.MustCompile(`tail -c \+(\d+)`)
-	var nsysMu sync.Mutex
-	var currentNsysB64 string
-	nsysChunks := 0
+	_ = qualify.ParseNsysAPISumCSV(nsysAPICSV, nsysSummary, 32)
+	_ = qualify.ParseNsysMemSizeCSV(nsysMemCSV, nsysSummary)
 	dmonRaw := strings.Join([]string{
 		"# gpu   pwr gtemp mtemp    sm   mem   enc   dec   jpg   ofa  mclk  pclk rxpci txpci",
 		"# Idx     W     C     C     %     %     %     %     %     %   MHz   MHz  MB/s  MB/s",
 		"    0    62    60     -    90    55     0     0     0     0  5000  1470   120   140",
 		"    1    68    66     -    80    59     0     0     0     0  5000  1500   100   160",
 	}, "\n")
+	localBenchJSON, _ := json.Marshal(map[string]any{
+		"cold":                  map[string]any{"ms": 120.0, "timings": map[string]any{"prompt_per_second": 1800.0, "predicted_per_second": 75.0, "cache_n": 0, "prompt_n": 16000}},
+		"warm":                  map[string]any{"ms": 40.0, "timings": map[string]any{"prompt_per_second": 1200.0, "predicted_per_second": 80.0, "cache_n": 15900, "prompt_n": 100}},
+		"tools":                 toolsResp,
+		"soak_ok":               len(fx.SoakTurns),
+		"soak_http_err":         0,
+		"soak_timeout":          0,
+		"peak_vram_per_gpu_mib": []int{12500, 12600},
+		"dmon_log":              dmonRaw + "\n",
+		"nsys":                  nsysSummary,
+	})
 
 	fakeProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -175,59 +162,13 @@ func TestKgrunPR4VerifyFakeE2E(t *testing.T) {
 	defer fakeProxy.Close()
 
 	var mu sync.Mutex
-	samplerStarts, samplerStops := 0, 0
+	jwsCalls := 0
 	srv := newFakeJWSServer(t, func(code string) (string, string, time.Duration) {
 		script, marker := decodeExecShellScript(code)
+		mu.Lock()
+		jwsCalls++
+		mu.Unlock()
 		switch {
-		case strings.Contains(script, "gzip -c") && strings.Contains(script, ".nsys_chunk.b64"):
-			var b64 string
-			for name, data := range nsysB64 {
-				if strings.Contains(script, "/"+name) {
-					b64 = data
-					break
-				}
-			}
-			if b64 == "" {
-				return "NSYS_EMPTY\n" + marker + "0\n", "", 0
-			}
-			nsysMu.Lock()
-			currentNsysB64 = b64
-			nsysMu.Unlock()
-			return "NSYS_GZ_B64_SIZE:" + strconv.Itoa(len(b64)) + "\n" + marker + "0\n", "", 0
-		case strings.Contains(script, ".nsys_chunk.b64") && strings.Contains(script, "tail -c +"):
-			m := nsysChunkRe.FindStringSubmatch(script)
-			if len(m) != 2 {
-				return "bad nsys chunk script\n" + marker + "1\n", "", 0
-			}
-			off, _ := strconv.Atoi(m[1])
-			nsysMu.Lock()
-			b64 := currentNsysB64
-			nsysChunks++
-			nsysMu.Unlock()
-			start := off - 1
-			if start < 0 {
-				start = 0
-			}
-			if start > len(b64) {
-				start = len(b64)
-			}
-			end := start + (1 << 20)
-			if end > len(b64) {
-				end = len(b64)
-			}
-			return b64[start:end] + marker + "0\n", "", 0
-		case strings.Contains(script, "cat /tmp/kgrun/state/vram_peak.log"):
-			return "11000,11500\n12500,12400\n12300,12600\n" + marker + "0\n", "", 0
-		case strings.Contains(script, "vram_peak.pid") && strings.Contains(script, "kill"):
-			mu.Lock()
-			samplerStops++
-			mu.Unlock()
-			return marker + "0\n", "", 0
-		case strings.Contains(script, "nohup") && strings.Contains(script, "vram_peak.log"):
-			mu.Lock()
-			samplerStarts++
-			mu.Unlock()
-			return marker + "0\n", "", 0
 		case strings.Contains(script, "__KGRUN_GPU_"):
 			gi := strings.Index(script, "__KGRUN_GPU_")
 			pfx := script[gi : gi+strings.Index(script[gi:], "SMI")]
@@ -243,8 +184,6 @@ func TestKgrunPR4VerifyFakeE2E(t *testing.T) {
 			bootBody := `{"state":"READY","plan_sha256":"` + livePlanSHA + `","hardware_id":"hw-test","engine_id":"eng-test","engine_version":"v1","model_id":"model-alpha","engine_source":"kaggle_input","model_source":"kaggle_input","verify_mode":"fast_size_magic","stderr_sink":"file","vram_pre_mib":[0,0],"vram_post_mib":[12000,12000],"timings_ms":{"probe":100,"stage":200,"launch_to_ready":300,"total":600}}`
 			logBody := "llama_model_loader: flash_attn enabled\nCUDA graph enabled\nsplit_mode = layer\ntype_k = f16"
 			return pfx + "BOOT_BEGIN\n" + bootBody + "\n" + pfx + "BOOT_END\n" + pfx + "LOG_BEGIN\n" + logBody + "\n" + pfx + "LOG_END\n" + marker + "0\n", "", 0
-		case strings.Contains(script, "/tmp/kgrun/state/dmon.log"):
-			return dmonRaw + "\n" + marker + "0\n", "", 0
 		case strings.Contains(script, "bench-suite"):
 			return "__KGRUN_BENCH_SUITE_USED__\n" + string(localBenchJSON) + "\n" + marker + "0\n", "", 0
 		default:
@@ -303,11 +242,11 @@ func TestKgrunPR4VerifyFakeE2E(t *testing.T) {
 	if wl.Nsys.MemSizeBytes["[CUDA memcpy HtoD]"] != 1024*1024 || wl.Nsys.MemSizeBytes["[CUDA memcpy DtoD]"] != 512*1024 {
 		t.Fatalf("unexpected nsys mem_size_bytes: %+v", wl.Nsys.MemSizeBytes)
 	}
-	nsysMu.Lock()
-	chunks := nsysChunks
-	nsysMu.Unlock()
-	if chunks < 3 {
-		t.Fatalf("expected chunked nsys transfer for trace/api/mem (>=3 chunk calls), got %d", chunks)
+	mu.Lock()
+	calls := jwsCalls
+	mu.Unlock()
+	if calls != 3 {
+		t.Fatalf("expected 3 bundled JWS round-trips (boot, gpu, bench-suite), got %d", calls)
 	}
 	if wl.Metrics.Cold16KTGTokS != 75.0 {
 		t.Fatalf("cold_16k_tg_tok_s=%v, want 75", wl.Metrics.Cold16KTGTokS)
@@ -365,13 +304,6 @@ func TestKgrunPR4VerifyFakeE2E(t *testing.T) {
 	}
 	if gpu.DmonOverall.Samples != 2 || gpu.DmonActive.Samples != 2 || gpu.DmonActive.SM.Peak != 90 {
 		t.Fatalf("unexpected live dmon summary: active=%+v overall=%+v", gpu.DmonActive, gpu.DmonOverall)
-	}
-
-	mu.Lock()
-	starts, stops := samplerStarts, samplerStops
-	mu.Unlock()
-	if starts == 0 || stops == 0 {
-		t.Fatalf("expected VRAM sampler start/stop calls, got starts=%d stops=%d", starts, stops)
 	}
 }
 
@@ -435,7 +367,7 @@ func TestKgrunPR4VerifyLiveZeroVRAMSamplesFailsAndStopsSampler(t *testing.T) {
 	mu.Lock()
 	starts, stops := samplerStarts, samplerStops
 	mu.Unlock()
-	if starts == 0 || stops == 0 {
-		t.Fatalf("expected VRAM sampler cleanup on error, got starts=%d stops=%d", starts, stops)
+	if starts != 0 || stops != 0 {
+		t.Fatalf("expected zero shell VRAM sampler round-trips (on-VM bench-suite handles VRAM), got starts=%d stops=%d", starts, stops)
 	}
 }

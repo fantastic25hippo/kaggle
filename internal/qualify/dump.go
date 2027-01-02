@@ -45,7 +45,7 @@ func tensorStats(values []float64) (nanCount, infCount int, l2, maxAbs float64) 
 		if math.IsInf(x, 0) {
 			infCount++
 		}
-		if finiteVal(x) {
+		if isFinite(x) {
 			sq += x * x
 			if a := math.Abs(x); a > maxAbs {
 				maxAbs = a
@@ -83,7 +83,7 @@ func diffMetrics(actual, reference []float64) (map[string]any, bool) {
 	for i := range actual {
 		r := reference[i]
 		refSq += r * r
-		if finiteVal(actual[i]) && finiteVal(r) {
+		if isFinite(actual[i]) && isFinite(r) {
 			d := actual[i] - r
 			diffSq += d * d
 			if a := math.Abs(d); a > maxAbsDiff {
@@ -271,14 +271,14 @@ func EvaluateDumpRecord(obj map[string]any, defaultResidency string, refObj map[
 	}
 	var relOK, madOK *bool
 	if relP != nil {
-		ok2 := finiteVal(*relP) && *relP <= DumpRelL2Limit
+		ok2 := isFinite(*relP) && *relP <= DumpRelL2Limit
 		relOK = &ok2
 		if !ok2 {
 			failures = append(failures, fmt.Sprintf("layer %v: relative_L2 %v > %v", layer, *relP, DumpRelL2Limit))
 		}
 	}
 	if madP != nil {
-		ok2 := finiteVal(*madP) && *madP <= maxAbsLimit
+		ok2 := isFinite(*madP) && *madP <= maxAbsLimit
 		madOK = &ok2
 		if !ok2 {
 			failures = append(failures, fmt.Sprintf("layer %v: max_abs %v > %v (%s)", layer, *madP, maxAbsLimit, residency))

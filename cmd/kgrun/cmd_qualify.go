@@ -5,9 +5,14 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/signal"
+	"syscall"
+	"time"
 
 	"github.com/fantastic25hippo/kaggle/internal/config"
+	"github.com/fantastic25hippo/kaggle/internal/jws"
 	"github.com/fantastic25hippo/kaggle/internal/qualify"
+	"github.com/fantastic25hippo/kaggle/internal/secreturl"
 )
 
 // runQualifyProfile is the laptop E2E orchestrator entry (Go port of
@@ -123,16 +128,41 @@ func runQualifyWithFlags(f qualifyFlags) int {
 	opts.DumpLayer = *dumpLayer
 	opts.DumpLayerRef = *dumpLayerRef
 	ctx := context.Background()
+	var secret *secreturl.SecretURL
+	if !*dryRun {
+		var err error
+		secret, err = secreturl.Resolve(secreturl.ResolveOptions{})
+		if err != nil {
+			return die(1, err)
+		}
+		var stop context.CancelFunc
+		ctx, stop = signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
+		defer stop()
+		hc := secret.HTTPClient(nil, 2*time.Minute)
+		jc := jws.New(secret, hc)
+		kid, err := jc.EnsureKernel(ctx)
+		if err != nil {
+			return die(1, secret.ScrubError(err))
+		}
+		opts.JWS = jc
+		opts.KernelID = kid
+	}
 	receipt, code, err := qualify.RunE2E(ctx, opts, nil)
+	scrub := func(e error) error {
+		if secret != nil {
+			return secret.ScrubError(e)
+		}
+		return e
+	}
 	if receipt != nil {
 		fmt.Fprintf(os.Stderr, "verify_e2e: ok=%v phase_profile=%s receipt=%s\n",
 			receipt["ok"], receipt["phase_profile"], receipt["receipt_path"])
 		if werr := writeJSON(receipt); werr != nil {
-			return die(1, werr)
+			return die(1, scrub(werr))
 		}
 	}
 	if err != nil {
-		return die(code, err)
+		return die(code, scrub(err))
 	}
 	return code
 }

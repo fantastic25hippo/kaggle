@@ -15,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/fantastic25hippo/kaggle/internal/vmutil"
 )
 
 // bench-suite is the Go port of verify's localBenchPython: it runs the
@@ -41,10 +43,17 @@ type benchToolCaseIn struct {
 }
 
 type benchConfig struct {
-	ColdPrompt string            `json:"cold_prompt"`
-	ToolCases  []benchToolCaseIn `json:"tool_cases"`
-	SoakTurns  []string          `json:"soak_turns"`
-	BaseURL    string            `json:"base_url,omitempty"`
+	ColdPrompt      string            `json:"cold_prompt"`
+	ToolCases       []benchToolCaseIn `json:"tool_cases"`
+	SoakTurns       []string          `json:"soak_turns"`
+	BaseURL         string            `json:"base_url,omitempty"`
+	SampleVRAM      bool              `json:"sample_vram,omitempty"`
+	CollectNsys     bool              `json:"collect_nsys,omitempty"`
+	NsysTracePath   string            `json:"nsys_trace_path,omitempty"`
+	NsysAPIPath     string            `json:"nsys_api_path,omitempty"`
+	NsysMemPath     string            `json:"nsys_mem_path,omitempty"`
+	NsysDecodeSteps int               `json:"nsys_decode_steps,omitempty"`
+	DmonLogPath     string            `json:"dmon_log_path,omitempty"`
 }
 
 type benchPhase struct {
@@ -65,16 +74,19 @@ type benchToolResult struct {
 }
 
 type benchResult struct {
-	Cold        benchPhase        `json:"cold"`
-	Warm        benchPhase        `json:"warm"`
-	PrefillSMI  string            `json:"prefill_smi"`
-	DecodeSMI   string            `json:"decode_smi"`
-	Tools       []benchToolResult `json:"tools"`
-	SoakOK      int               `json:"soak_ok"`
-	SoakOOM     int               `json:"soak_oom"`
-	SoakHang    int               `json:"soak_hang"`
-	SoakHTTPErr int               `json:"soak_http_err"`
-	SoakTimeout int               `json:"soak_timeout"`
+	Cold              benchPhase          `json:"cold"`
+	Warm              benchPhase          `json:"warm"`
+	PrefillSMI        string              `json:"prefill_smi"`
+	DecodeSMI         string              `json:"decode_smi"`
+	Tools             []benchToolResult   `json:"tools"`
+	SoakOK            int                 `json:"soak_ok"`
+	SoakOOM           int                 `json:"soak_oom"`
+	SoakHang          int                 `json:"soak_hang"`
+	SoakHTTPErr       int                 `json:"soak_http_err"`
+	SoakTimeout       int                 `json:"soak_timeout"`
+	PeakVRAMPerGPUMiB []int               `json:"peak_vram_per_gpu_mib,omitempty"`
+	Nsys              *vmutil.NsysSummary `json:"nsys,omitempty"`
+	DmonLog           string              `json:"dmon_log,omitempty"`
 }
 
 // smiStarter starts continuous nvidia-smi sampling and returns a stop
@@ -115,10 +127,11 @@ func defaultSMIStarter() (func() string, error) {
 
 // benchRunner executes the suite against baseURL.
 type benchRunner struct {
-	baseURL  string
-	client   *http.Client
-	startSMI smiStarter
-	timeout  time.Duration // per-request; python urlopen used 120s
+	baseURL    string
+	client     *http.Client
+	startSMI   smiStarter
+	gpuQueryFn func() map[int]gpuRow // injectable for VRAM peak sampling in tests
+	timeout    time.Duration         // per-request; python urlopen used 120s
 }
 
 func newBenchRunner(baseURL string) *benchRunner {
@@ -352,11 +365,17 @@ func isTimeoutErr(err error) bool {
 	return errors.As(err, &nerr) && nerr.Timeout()
 }
 
-// runBenchSuiteWith executes the full suite (cold/warm/tools/soak).
-// Cold/warm/tool errors are fatal, mirroring the Python bench;
-// soak errors are counted per turn.
+// runBenchSuiteWith executes the full suite (cold/warm/tools/soak) plus
+// optional on-VM VRAM peak sampling, nsys CSV summarization, and dmon log
+// capture. Cold/warm/tool errors are fatal; soak errors are counted per turn.
 func (r *benchRunner) runBenchSuiteWith(ctx context.Context, cfg benchConfig) (*benchResult, error) {
 	out := &benchResult{Tools: []benchToolResult{}}
+	var vramMon *gpuMonitor
+	if cfg.SampleVRAM {
+		vramMon = newGPUMonitor(r.gpuQueryFn)
+		vramMon.start()
+		defer vramMon.stop()
+	}
 	runPhase := func(cachePrompt bool) (*streamResult, string, error) {
 		stop, _ := r.startSMI()
 		var smiOut string
@@ -423,6 +442,7 @@ func (r *benchRunner) runBenchSuiteWith(ctx context.Context, cfg benchConfig) (*
 		hist = append(hist, map[string]any{"role": "assistant", "content": res.content})
 		out.SoakOK++
 	}
+	collectBenchTelemetry(cfg, vramMon, out)
 	return out, nil
 }
 

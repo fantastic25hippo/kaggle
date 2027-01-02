@@ -73,7 +73,7 @@ func isV1Receipt(base string, data map[string]any, strictAll bool) bool {
 	if IsV1ReceiptName(base, strictAll) {
 		return true
 	}
-	schema := strings.ToLower(pyStr(data["schema"]))
+	schema := strings.ToLower(fmt.Sprintf("%v", data["schema"]))
 	if strings.HasPrefix(schema, "t4x2_run") || strings.Contains(schema, "run3") || strings.Contains(schema, "run4") {
 		return true
 	}
@@ -102,7 +102,98 @@ func teardownIs00(v any) bool {
 	if !ok || len(list) != 2 {
 		return false
 	}
-	return pyEqual(list[0], 0) && pyEqual(list[1], 0)
+	return fnumEq(list[0], 0) && fnumEq(list[1], 0)
+}
+
+func mpeEqual(committed, expected any) bool {
+	switch exp := expected.(type) {
+	case bool:
+		b, ok := committed.(bool)
+		return ok && b == exp
+	case string:
+		s, ok := committed.(string)
+		return ok && s == exp
+	case int:
+		return fnumEq(committed, float64(exp))
+	case map[string]bool:
+		cm, ok := committed.(map[string]any)
+		if !ok || len(cm) != len(exp) {
+			return false
+		}
+		for k, v := range exp {
+			cb, ok := cm[k].(bool)
+			if !ok || cb != v {
+				return false
+			}
+		}
+		return true
+	case []string:
+		cl, ok := committed.([]any)
+		if !ok || len(cl) != len(exp) {
+			return false
+		}
+		for i, v := range exp {
+			cs, ok := cl[i].(string)
+			if !ok || cs != v {
+				return false
+			}
+		}
+		return true
+	default:
+		return committed == expected
+	}
+}
+
+func formatLintVal(v any) string {
+	switch x := v.(type) {
+	case nil:
+		return "None"
+	case bool:
+		if x {
+			return "True"
+		}
+		return "False"
+	case string:
+		return "'" + x + "'"
+	case json.Number:
+		return x.String()
+	case []any:
+		parts := make([]string, len(x))
+		for i, e := range x {
+			parts[i] = formatLintVal(e)
+		}
+		return "[" + strings.Join(parts, ", ") + "]"
+	case []string:
+		parts := make([]string, len(x))
+		for i, e := range x {
+			parts[i] = "'" + e + "'"
+		}
+		return "[" + strings.Join(parts, ", ") + "]"
+	case map[string]any:
+		keys := make([]string, 0, len(x))
+		for k := range x {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		parts := make([]string, 0, len(keys))
+		for _, k := range keys {
+			parts = append(parts, "'"+k+"': "+formatLintVal(x[k]))
+		}
+		return "{" + strings.Join(parts, ", ") + "}"
+	case map[string]bool:
+		keys := make([]string, 0, len(x))
+		for k := range x {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		parts := make([]string, 0, len(keys))
+		for _, k := range keys {
+			parts = append(parts, "'"+k+"': "+formatLintVal(x[k]))
+		}
+		return "{" + strings.Join(parts, ", ") + "}"
+	default:
+		return fmt.Sprintf("%v", v)
+	}
 }
 
 // CheckReceiptBytes lints one receipt's bytes (name used in messages).
@@ -123,7 +214,7 @@ func CheckReceiptBytes(name string, raw []byte, strictAll bool, hw map[string]an
 	lowered := strings.ToLower(text)
 	for _, pat := range SecretPatterns {
 		if strings.Contains(lowered, pat) {
-			errors = append(errors, fmt.Sprintf("%s: forbidden secret/URL pattern %s", name, pyRepr(pat)))
+			errors = append(errors, fmt.Sprintf("%s: forbidden secret/URL pattern '%s'", name, pat))
 		}
 	}
 	if !isV1Receipt(name, data, strictAll) {
@@ -136,14 +227,14 @@ func CheckReceiptBytes(name string, raw []byte, strictAll bool, hw map[string]an
 			end = len(text)
 		}
 		snippet := strings.Split(text[idx:end], "\"")[0]
-		errors = append(errors, fmt.Sprintf("%s: forbidden /tmp/ path: %s", name, pyRepr(snippet)))
+		errors = append(errors, fmt.Sprintf("%s: forbidden /tmp/ path: '%s'", name, snippet))
 	}
 	if len(raw) > MaxV1Bytes {
 		errors = append(errors, fmt.Sprintf("%s: size %d > %d bytes", name, len(raw), MaxV1Bytes))
 	}
 	for _, key := range []string{"schema", "evidence_label"} {
-		if !pyTruthy(data[key]) {
-			errors = append(errors, fmt.Sprintf("%s: missing required v1 field %s", name, pyRepr(key)))
+		if !isNonEmpty(data[key]) {
+			errors = append(errors, fmt.Sprintf("%s: missing required v1 field '%s'", name, key))
 		}
 	}
 	if !teardownIs00(data["teardown_vram_mib"]) {
@@ -180,13 +271,13 @@ func CheckReceiptBytes(name string, raw []byte, strictAll bool, hw map[string]an
 				"failed_clauses": expected.FailedClauses,
 			}
 			for _, key := range []string{"ok", "profile", "clauses_passed", "clause_results", "failed_clauses"} {
-				if !pyEqual(committed[key], expMap[key]) {
-					errors = append(errors, fmt.Sprintf("%s: machine_predicate_evaluation.%s=%s != evaluate_receipt_ok %s", name, key, pyRepr(committed[key]), pyRepr(expMap[key])))
+				if !mpeEqual(committed[key], expMap[key]) {
+					errors = append(errors, fmt.Sprintf("%s: machine_predicate_evaluation.%s=%s != evaluate_receipt_ok %s", name, key, formatLintVal(committed[key]), formatLintVal(expMap[key])))
 				}
 			}
 		}
-		if rv, present := data["receipt_ok"]; present && !pyEqual(rv, expected.OK) {
-			errors = append(errors, fmt.Sprintf("%s: receipt_ok=%s != evaluate_receipt_ok %s", name, pyRepr(rv), pyRepr(expected.OK)))
+		if rv, present := data["receipt_ok"]; present && !mpeEqual(rv, expected.OK) {
+			errors = append(errors, fmt.Sprintf("%s: receipt_ok=%s != evaluate_receipt_ok %s", name, formatLintVal(rv), formatLintVal(expected.OK)))
 		}
 	}
 	return errors

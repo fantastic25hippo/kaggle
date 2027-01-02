@@ -150,21 +150,16 @@ func TestRunLiveRefreshesDmonAfterBench(t *testing.T) {
 		"    1    68    66     -    80    59     0     0     0     0  5000  1500   100   160",
 	}, "\n")
 	var mu sync.Mutex
-	dmonReads := 0
+	jwsCalls := 0
 	bootReads := 0
+	postDmon, _ := json.Marshal(idleDmon + "\n" + activeDmon + "\n")
 	client, kid := newVerifyTestJWS(t, func(code string) (string, string, time.Duration) {
 		script, marker := verifyDecodeShell(code)
+		mu.Lock()
+		jwsCalls++
+		mu.Unlock()
 		switch {
-		case strings.Contains(script, "cat /tmp/kgrun/state/vram_peak.log"):
-			return "11000,11500\n" + marker + "0\n", "", 0
-		case strings.Contains(script, "vram_peak.pid") && strings.Contains(script, "kill"):
-			return marker + "0\n", "", 0
-		case strings.Contains(script, "nohup") && strings.Contains(script, "vram_peak.log"):
-			return marker + "0\n", "", 0
 		case strings.Contains(script, "__KGRUN_GPU_"):
-			mu.Lock()
-			dmonReads++
-			mu.Unlock()
 			gi := strings.Index(script, "__KGRUN_GPU_")
 			pfx := script[gi : gi+strings.Index(script[gi:], "SMI")]
 			out := pfx + "SMI\n" +
@@ -184,28 +179,15 @@ func TestRunLiveRefreshesDmonAfterBench(t *testing.T) {
 				return pfx + "BOOT_BEGIN\n\n" + pfx + "BOOT_END\n" + pfx + "LOG_BEGIN\n\n" + pfx + "LOG_END\n" + marker + "0\n", "", 0
 			}
 			return pfx + "BOOT_BEGIN\n" + `{"state":"READY","engine_source":"kaggle_input","model_source":"kaggle_input","stderr_sink":"file"}` + "\n" + pfx + "BOOT_END\n" + pfx + "LOG_BEGIN\nengine log line\n" + pfx + "LOG_END\n" + marker + "0\n", "", 0
-		case strings.Contains(script, "/tmp/kgrun/state/dmon.log"):
-			mu.Lock()
-			dmonReads++
-			n := dmonReads
-			mu.Unlock()
-			if n == 1 {
-				return idleDmon + "\n" + marker + "0\n", "", 0
-			}
-			return idleDmon + "\n" + activeDmon + "\n" + marker + "0\n", "", 0
-		case strings.Contains(script, "nvidia-smi"):
-			return "0, Tesla T4, 580.178.04, 0000:00:04.0, 3, 16, Disabled, 70.00, 1590, 5001, 1590, 5001, 45, 0x0, Not Active, Not Active\n" + marker + "0\n", "", 0
-		case strings.Contains(code, "can_device_access_peer"):
-			return `{"p2p_matrix":[[true,true],[true,true]],"rlimit_memlock_bytes":67108864}` + "\n", "", 0
 		case strings.Contains(script, "bench-suite"):
-			return benchSuiteUsedMarker + "\n" + `{"cold":{"ms":1,"timings":{"prompt_per_second":1656.8,"predicted_per_second":65.69}},"warm":{"ms":1,"timings":{"predicted_per_second":65.69}},"prefill_smi":"1020, 5000, 69.5, Active\n990, 5000, 70.5, Not Active","decode_smi":"1450, 5000, 52.0, Not Active","tools":[],"soak_ok":0,"soak_http_err":0,"soak_timeout":0}` + "\n" + marker + "0\n", "", 0
+			return benchSuiteUsedMarker + "\n" + `{"cold":{"ms":1,"timings":{"prompt_per_second":1656.8,"predicted_per_second":65.69}},"warm":{"ms":1,"timings":{"predicted_per_second":65.69}},"prefill_smi":"1020, 5000, 69.5, Active\n990, 5000, 70.5, Not Active","decode_smi":"1450, 5000, 52.0, Not Active","tools":[],"soak_ok":0,"soak_http_err":0,"soak_timeout":0,"peak_vram_per_gpu_mib":[11000,11500],"dmon_log":` + string(postDmon) + `,"nsys":{"available":true,"mode":"cuda_gpu_trace","compute_overlap_pct":25,"idle_bubble_pct":20,"allreduce_pct":40}}` + "\n" + marker + "0\n", "", 0
 		default:
 			return marker + "0\n", "", 0
 		}
 	})
 	res, err := Run(context.Background(), RunDeps{JWS: client, KernelID: kid}, RunOptions{
 		ConfigsDir: filepath.Join("..", "..", "configs"),
-		NsysMode:   "off",
+		NsysMode:   "auto",
 	})
 	if err != nil {
 		t.Fatalf("Run live: %v", err)
@@ -229,12 +211,19 @@ func TestRunLiveRefreshesDmonAfterBench(t *testing.T) {
 	if res.GPU.DecodeSMI == nil || res.GPU.DecodeSMI.Samples != 1 || res.GPU.DecodeSMI.SMClockAvgMHz != 1450 {
 		t.Fatalf("unexpected decode_smi: %+v", res.GPU.DecodeSMI)
 	}
+	if !reflect.DeepEqual(res.Workload.Metrics.PeakVRAMPerGPUMiB, []int{11000, 11500}) {
+		t.Fatalf("unexpected peak_vram_per_gpu_mib: %v", res.Workload.Metrics.PeakVRAMPerGPUMiB)
+	}
+	if res.Workload.Nsys == nil || !res.Workload.Nsys.Available || res.Workload.Nsys.ComputeOverlapPct != 25 {
+		t.Fatalf("expected on-VM nsys summary: %+v", res.Workload.Nsys)
+	}
 	mu.Lock()
-	reads := dmonReads
+	calls := jwsCalls
 	breads := bootReads
 	mu.Unlock()
-	if reads < 2 {
-		t.Fatalf("expected dmon.log read before and after bench, got %d reads", reads)
+	// 1 CollectGPU + 2 BootLog (1 retry) + 1 bundled bench-suite = 4 total JWS calls (down from 7+ + chunked nsys).
+	if calls != 4 {
+		t.Fatalf("expected 4 total JWS calls (including 1 boot retry), got %d", calls)
 	}
 	if breads != 2 {
 		t.Fatalf("expected boot.json transient first-read failure to retry once, got %d reads", breads)

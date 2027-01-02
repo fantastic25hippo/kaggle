@@ -1,9 +1,9 @@
 package qualify
 
 import (
-	"encoding/json"
 	"math"
-	"strings"
+
+	"github.com/fantastic25hippo/kaggle/internal/vmutil"
 )
 
 // Host receipt telemetry helpers: constants, JSON object decoding,
@@ -16,39 +16,13 @@ const (
 	H2DBWBytesPerSec = 12.34e9
 )
 
-// DecodeObjectAt mirrors _decode_obj_at via a streaming JSON decoder.
+// DecodeObjectAt decodes a JSON object starting at index start via vmutil.
 func DecodeObjectAt(text string, start int) map[string]any {
-	if start < 0 || start >= len(text) {
-		return nil
-	}
-	dec := json.NewDecoder(strings.NewReader(text[start:]))
-	var obj map[string]any
-	if err := dec.Decode(&obj); err != nil || obj == nil {
-		return nil
-	}
-	return obj
+	return vmutil.DecodeObjectAt(text, start)
 }
 
 func firstIntVal(raw map[string]any, keys ...string) *int64 {
-	for _, key := range keys {
-		v, ok := raw[key]
-		if !ok {
-			continue
-		}
-		if _, isBool := v.(bool); isBool {
-			continue
-		}
-		if f := Fnum(v); f != nil {
-			n := int64(*f)
-			return &n
-		}
-		if n, ok := v.(json.Number); ok {
-			if iv, err := n.Int64(); err == nil {
-				return &iv
-			}
-		}
-	}
-	return nil
+	return vmutil.FirstInt(raw, keys...)
 }
 
 func firstIntOr0(raw map[string]any, keys ...string) int64 {

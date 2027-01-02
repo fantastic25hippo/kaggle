@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/fantastic25hippo/kaggle/internal/jws"
 )
 
 // Go port of the verify_e2e.py laptop orchestrator: parse_args
@@ -45,6 +47,8 @@ type E2EOptions struct {
 	VMBinPath                 string // staged kgrun-vm for qualify-vm
 	ConfigsDir                string // configs root (physics lookup)
 	OracleDirs                []string
+	JWS                       *jws.Client // live Kaggle JWS client (nil => local exec)
+	KernelID                  string      // live Kaggle kernel ID for JWS execution
 }
 
 // DefaultE2EOptions mirrors parse_args defaults without hardcoding a model ID.
@@ -297,7 +301,7 @@ func EnginePlanLaunch(o E2EOptions, oracle Oracle, obsDir string, capMiB *int) (
 	}
 	var launchArgs []string
 	for _, a := range asList(mem["launch_args"]) {
-		launchArgs = append(launchArgs, pyStr(a))
+		launchArgs = append(launchArgs, fmt.Sprintf("%v", a))
 	}
 	capacity := asMap(mem["capacity"])
 	if capacity == nil {
@@ -310,7 +314,7 @@ func EnginePlanLaunch(o E2EOptions, oracle Oracle, obsDir string, capMiB *int) (
 	return &Launch{
 		LaunchArgs: launchArgs, Env: env, SplitMode: splitMode,
 		MoeCacheMiB: int(FnumVal(mem["moe_cache_mib"])),
-		P2P:         pyTruthy(mem["p2p_matrix"]),
+		P2P:         asBool(mem["p2p_matrix"]),
 		HasSpill:    hasSpill, SpilledRoutedGiB: spilled,
 		PinCapMiB:    int(FnumVal(mem["pin_cap_mib"])),
 		T4X2TPCache:  int(FnumVal(mem["t4x2_tp_cache"])),
@@ -350,17 +354,17 @@ func ResolveLaunch(o E2EOptions, oracle Oracle, obsDir string, capMiB int) (*Lau
 			}
 		}
 		if !hasTensor || plan.SplitMode != "tensor" {
-			return nil, fmt.Errorf("--t4x2-tp-cache 1 requires -sm tensor (never -sm layer), got split_mode=%s launch_args=%v", pyRepr(plan.SplitMode), la)
+			return nil, fmt.Errorf("--t4x2-tp-cache 1 requires -sm tensor (never -sm layer), got split_mode=%q launch_args=%v", plan.SplitMode, la)
 		}
 		for _, kv := range [][2]string{{"T4X2_TP_CACHE", "1"}, {"T4X2_RING_MIB", "256"}, {"T4X2_OBS_MOE", "1"}} {
 			if plan.Env[kv[0]] != kv[1] {
-				return nil, fmt.Errorf("--t4x2-tp-cache 1 requires plan env %s=%s, got %s", kv[0], kv[1], pyRepr(plan.Env[kv[0]]))
+				return nil, fmt.Errorf("--t4x2-tp-cache 1 requires plan env %s=%s, got %q", kv[0], kv[1], plan.Env[kv[0]])
 			}
 		}
 		guard := plan.Env["T4X2_TP_CACHE_GUARD_MIB"]
 		_, guardErr := strconv.ParseUint(guard, 10, 64)
 		if guard == "" || guardErr != nil {
-			return nil, fmt.Errorf("--t4x2-tp-cache 1 requires plan env T4X2_TP_CACHE_GUARD_MIB=<9600|13887>, got %s", pyRepr(guard))
+			return nil, fmt.Errorf("--t4x2-tp-cache 1 requires plan env T4X2_TP_CACHE_GUARD_MIB=<9600|13887>, got %q", guard)
 		}
 		if _, present := plan.Env["GGML_CUDA_DISABLE_GRAPHS"]; present {
 			return nil, fmt.Errorf("--t4x2-tp-cache 1 requires GGML_CUDA_DISABLE_GRAPHS unset in plan env")

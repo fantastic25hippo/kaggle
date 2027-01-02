@@ -8,43 +8,23 @@ import (
 	"io"
 	"math"
 	"net/http"
-	"os"
-	"path/filepath"
-	"sort"
 	"strings"
 	"time"
+
+	"github.com/fantastic25hippo/kaggle/internal/vmutil"
 )
 
-// qualify-vm is the Go port of verify_e2e.py's VM-local execution
-// layer (BackendDaemon, GpuMonitor, /completion parity probe,
-// cgroup/proc/ps/teardown checks). Two modes:
-//   - single-shot: --base-url of an already-running server, one
-//     /completion probe (for clean live A/B diff vs verify_e2e.py);
-//   - lifecycle: config.backends launches each daemon in A/B/A order
-//     (first two entries, then repeat of the first), probes it under
-//     the 50ms GPU monitor, reads cgroup + /proc/<pid>/{io,fd},
-//     shuts it down, and verifies [0, 0] MiB teardown VRAM.
+// qualify-vm executes the QualifyVMRequest fragment protocol for
+// `kgrun qualify --profile phase2|phase3`: launches A/B backend daemons,
+// runs greedy parity and interleaved A/B/A benchmarks under the 50ms GPU
+// monitor, reads cgroup + /proc/<pid>/{io,fd}, shuts down cleanly, and
+// emits a JSON receipt fragment on stdout.
 type qualifyConfig struct {
 	qualifyFragmentConfig
-	BaseURL           string           `json:"base_url,omitempty"`
-	Prompt            string           `json:"prompt,omitempty"`
-	NPredict          int              `json:"n_predict,omitempty"`
-	Seed              int              `json:"seed,omitempty"`
-	TimeoutSec        float64          `json:"timeout_sec,omitempty"`
-	StartupTimeoutSec float64          `json:"startup_timeout_sec,omitempty"`
-	Pid               int              `json:"pid,omitempty"`
-	Host              string           `json:"host,omitempty"`
-	ObsDir            string           `json:"obs_dir,omitempty"`
-	Backends          []qualifyBackend `json:"backends,omitempty"`
-}
-
-type qualifyBackend struct {
-	Name       string            `json:"name"`
-	Binary     string            `json:"binary"`
-	LaunchArgs []string          `json:"launch_args,omitempty"`
-	Env        map[string]string `json:"env,omitempty"`
-	BackendArg []string          `json:"backend_arg,omitempty"`
-	Port       int               `json:"port,omitempty"`
+	TimeoutSec        float64 `json:"timeout_sec,omitempty"`
+	StartupTimeoutSec float64 `json:"startup_timeout_sec,omitempty"`
+	Host              string  `json:"host,omitempty"`
+	ObsDir            string  `json:"obs_dir,omitempty"`
 }
 
 type completionResult struct {
@@ -79,26 +59,11 @@ func chosenLogprob(item map[string]any, idx int) (float64, error) {
 		}
 	}
 	for _, c := range candidates {
-		if f, ok := finiteNumber(c.val); ok {
+		if f, ok := vmutil.FiniteFloat(c.val); ok {
 			return f, nil
 		}
 	}
 	return 0, fmt.Errorf("completion_probabilities[%d] logprob missing (checked logprob, top_logprobs[0].logprob, probs[0].logprob)", idx)
-}
-
-func finiteNumber(v any) (float64, bool) {
-	switch n := v.(type) {
-	case float64:
-		if !math.IsInf(n, 0) && !math.IsNaN(n) {
-			return n, true
-		}
-	case int:
-		return float64(n), true
-	case json.Number:
-		f, err := n.Float64()
-		return f, err == nil && !math.IsInf(f, 0) && !math.IsNaN(f)
-	}
-	return 0, false
 }
 
 func secondLogprob(item map[string]any) any {
@@ -115,7 +80,7 @@ func secondLogprob(item map[string]any) any {
 	return nil
 }
 
-// parseCompletionResponse ports parse_completion_response exactly.
+// parseCompletionResponse parses a llama-server /completion response.
 func parseCompletionResponse(body map[string]any) (*completionResult, error) {
 	if body == nil {
 		return nil, fmt.Errorf("completion response is not a JSON object")
@@ -126,7 +91,7 @@ func parseCompletionResponse(body map[string]any) (*completionResult, error) {
 	}
 	outTimings := map[string]float64{}
 	for _, key := range []string{"prompt_per_second", "predicted_per_second", "prompt_ms", "predicted_ms"} {
-		v, ok := finiteNumber(timingsRaw[key])
+		v, ok := vmutil.FiniteFloat(timingsRaw[key])
 		if !ok {
 			return nil, fmt.Errorf("missing/invalid timings.%s in /completion response", key)
 		}
@@ -146,14 +111,14 @@ func parseCompletionResponse(body map[string]any) (*completionResult, error) {
 		if err != nil {
 			return nil, err
 		}
-		tid, isNum := finiteNumber(item["id"])
+		tid, isNum := vmutil.FiniteFloat(item["id"])
 		if !isNum || tid != math.Trunc(tid) {
 			return nil, fmt.Errorf("completion_probabilities[%d].id missing", idx)
 		}
 		res.CpIDs = append(res.CpIDs, int(tid))
 		res.Logprobs = append(res.Logprobs, lp)
 		var margin *float64
-		if second, ok := finiteNumber(secondLogprob(item)); ok {
+		if second, ok := vmutil.FiniteFloat(secondLogprob(item)); ok {
 			m := lp - second
 			margin = &m
 		}
@@ -165,7 +130,7 @@ func parseCompletionResponse(body map[string]any) (*completionResult, error) {
 			return nil, fmt.Errorf("invalid tokens array in /completion response")
 		}
 		for _, t := range arr {
-			f, ok := finiteNumber(t)
+			f, ok := vmutil.FiniteFloat(t)
 			if !ok || f != math.Trunc(f) {
 				return nil, fmt.Errorf("invalid tokens array in /completion response")
 			}
@@ -184,14 +149,14 @@ func parseCompletionResponse(body map[string]any) (*completionResult, error) {
 	}
 	res.TokensLen = len(res.Tokens)
 	for _, opt := range []string{"prompt_n", "predicted_n"} {
-		if v, ok := finiteNumber(timingsRaw[opt]); ok {
+		if v, ok := vmutil.FiniteFloat(timingsRaw[opt]); ok {
 			outTimings[opt] = v
 		}
 	}
 	return res, nil
 }
 
-// httpCompletion posts the exact verify_e2e payload to /completion.
+// httpCompletion posts the deterministic greedy payload to /completion.
 func httpCompletion(ctx context.Context, baseURL, prompt string, nPredict, seed int, timeout time.Duration, client *http.Client) (*completionResult, error) {
 	if seed == 0 {
 		seed = 42
@@ -273,38 +238,6 @@ func defaultQualifyDeps() qualifyDeps {
 	}
 }
 
-type qualifyProbeResult struct {
-	Name        string             `json:"name,omitempty"`
-	Pid         int                `json:"pid,omitempty"`
-	Tokens      []int              `json:"tokens"`
-	CpIDs       []int              `json:"cp_ids"`
-	Logprobs    []float64          `json:"logprobs"`
-	Margins     []*float64         `json:"margins"`
-	Timings     map[string]float64 `json:"timings"`
-	GpuMonitor  gpuMonitorResult   `json:"gpu_monitor"`
-	Cgroup      cgroupResult       `json:"cgroup"`
-	ProcIO      procIOResult       `json:"proc_io"`
-	GgufFdsOpen int                `json:"gguf_fds_open"`
-	StderrTail  string             `json:"stderr_tail"`
-}
-
-type qualifyOutput struct {
-	Mode            string               `json:"mode"`
-	Results         []qualifyProbeResult `json:"results,omitempty"`
-	Tokens          []int                `json:"tokens,omitempty"`
-	CpIDs           []int                `json:"cp_ids,omitempty"`
-	Logprobs        []float64            `json:"logprobs,omitempty"`
-	Margins         []*float64           `json:"margins,omitempty"`
-	Timings         map[string]float64   `json:"timings,omitempty"`
-	GpuMonitor      gpuMonitorResult     `json:"gpu_monitor"`
-	Cgroup          cgroupResult         `json:"cgroup"`
-	ProcIO          procIOResult         `json:"proc_io"`
-	GgufFdsOpen     int                  `json:"gguf_fds_open"`
-	TeardownVramMiB []float64            `json:"teardown_vram_mib"`
-	Ps              *psCheckResult       `json:"ps,omitempty"`
-	StderrTail      string               `json:"stderr_tail"`
-}
-
 func secondsOr(v float64, def time.Duration) time.Duration {
 	if v > 0 {
 		return time.Duration(v * float64(time.Second))
@@ -312,142 +245,18 @@ func secondsOr(v float64, def time.Duration) time.Duration {
 	return def
 }
 
-func (cfg qualifyConfig) probeResult(name string, pid int, comp *completionResult, mon *gpuMonitor, deps qualifyDeps, stderrTail string) qualifyProbeResult {
-	ggufOpen, ggufErr := ggufFdsOpen(deps.procRoot, pid)
-	if ggufErr != nil {
-		ggufOpen = -1
-	}
-	return qualifyProbeResult{
-		Name:        name,
-		Pid:         pid,
-		Tokens:      comp.Tokens,
-		CpIDs:       comp.CpIDs,
-		Logprobs:    comp.Logprobs,
-		Margins:     comp.Margins,
-		Timings:     comp.Timings,
-		GpuMonitor:  mon.snapshot(),
-		Cgroup:      readCgroup(deps.cgroupRoot, deps.procSelf),
-		ProcIO:      readProcIO(deps.procRoot, pid),
-		GgufFdsOpen: ggufOpen,
-		StderrTail:  stderrTail,
-	}
-}
-
-func runQualifyVMWith(ctx context.Context, cfg qualifyConfig, deps qualifyDeps) (*qualifyOutput, error) {
-	timeout := secondsOr(cfg.TimeoutSec, 900*time.Second)
-	seed := cfg.Seed
-	if seed == 0 {
-		seed = 42
-	}
-	mon := newGPUMonitor(deps.gpuQueryFn)
-	out := &qualifyOutput{Cgroup: readCgroup(deps.cgroupRoot, deps.procSelf)}
-	if len(cfg.Backends) == 0 {
-		// Single-shot probe against an already-running server.
-		if cfg.BaseURL == "" {
-			return nil, fmt.Errorf("qualify-vm: base_url required for single-shot probe (or backends for lifecycle mode)")
-		}
-		out.Mode = "single-shot"
-		comp, err := httpCompletion(ctx, cfg.BaseURL, cfg.Prompt, cfg.NPredict, seed, timeout, deps.httpClient)
-		if err != nil {
-			return nil, err
-		}
-		pr := cfg.probeResult("", cfg.Pid, comp, mon, deps, "")
-		out.Tokens, out.CpIDs, out.Logprobs, out.Margins, out.Timings = pr.Tokens, pr.CpIDs, pr.Logprobs, pr.Margins, pr.Timings
-		out.GpuMonitor, out.ProcIO, out.GgufFdsOpen = pr.GpuMonitor, pr.ProcIO, pr.GgufFdsOpen
-		out.TeardownVramMiB = mon.teardownVRAMMiB()
-		ps := psCleanCheck("", os.Getpid(), deps.psRun)
-		out.Ps = &ps
-		return out, nil
-	}
-	// Lifecycle: A/B/A over the first two backend entries.
-	out.Mode = "lifecycle"
-	host := cfg.Host
-	if host == "" {
-		host = "127.0.0.1"
-	}
-	seq := cfg.Backends
-	if len(seq) >= 2 {
-		seq = []qualifyBackend{cfg.Backends[0], cfg.Backends[1], cfg.Backends[0]}
-	}
-	startupTimeout := secondsOr(cfg.StartupTimeoutSec, 900*time.Second)
-	mon.start()
-	defer mon.stop()
-	for _, b := range seq {
-		env := make([]string, 0, len(b.Env))
-		keys := make([]string, 0, len(b.Env))
-		for k := range b.Env {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		for _, k := range keys {
-			env = append(env, k+"="+b.Env[k])
-		}
-		obsDir := filepath.Join(cfg.ObsDir, b.Name)
-		d := &backendDaemon{
-			name: b.Name, binary: b.Binary, launchArgs: b.LaunchArgs, env: env,
-			host: host, port: b.Port, obsDir: obsDir, backendArg: b.BackendArg,
-			startBackend: deps.startBackend, startupTimeout: startupTimeout,
-			requestTimeout: timeout, httpClient: deps.httpClient,
-		}
-		if err := d.start(); err != nil {
-			return nil, err
-		}
-		comp, err := d.complete(ctx, cfg.Prompt, cfg.NPredict)
-		pid := 0
-		if d.proc != nil {
-			pid = d.proc.Pid()
-		}
-		if err != nil {
-			_ = d.shutdown()
-			return nil, fmt.Errorf("backend %s completion: %w", b.Name, err)
-		}
-		pr := cfg.probeResult(b.Name, pid, comp, mon, deps, "")
-		pr.StderrTail = d.logTail(600)
-		d.shutdown()
-		out.Results = append(out.Results, pr)
-	}
-	mon.stop()
-	out.GpuMonitor = mon.snapshot()
-	out.TeardownVramMiB = mon.teardownVRAMMiB()
-	backend := ""
-	if len(cfg.Backends) > 0 {
-		backend = cfg.Backends[0].Binary
-	}
-	ps := psCleanCheck(backend, os.Getpid(), deps.psRun)
-	out.Ps = &ps
-	if len(out.Results) > 0 {
-		last := out.Results[len(out.Results)-1]
-		out.StderrTail = last.StderrTail
-		out.ProcIO = last.ProcIO
-		out.GgufFdsOpen = last.GgufFdsOpen
-	}
-	return out, nil
-}
-
-const qualifyVMUsage = "usage: kgrun-vm qualify-vm [--config path] [--base-url url]  (config JSON on stdin when --config omitted; QualifyVMRequest JSON with launch_a/launch_b+prompts selects fragment mode, --base-url selects single-shot)\n"
+const qualifyVMUsage = "usage: kgrun-vm qualify-vm [--config path]  (QualifyVMRequest JSON on stdin when --config omitted)\n"
 
 func runQualifyVM(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
-	cfg, baseURL, code, ok := loadJSONConfigCLI[qualifyConfig]("qualify-vm", qualifyVMUsage, args, stdin, stdout, stderr)
+	cfg, _, code, ok := loadJSONConfigCLI[qualifyConfig]("qualify-vm", qualifyVMUsage, args, stdin, stdout, stderr)
 	if !ok {
 		return code
 	}
-	if baseURL != "" {
-		cfg.BaseURL = baseURL
-	}
-	if cfg.isFragmentMode() {
-		frag, ferr := runQualifyFragment(context.Background(), cfg, defaultQualifyDeps())
-		if ferr != nil {
-			fmt.Fprintf(stderr, "kgrun-vm qualify-vm: %v\n", ferr)
-			return 1
-		}
-		_ = json.NewEncoder(stdout).Encode(frag)
-		return 0
-	}
-	out, err := runQualifyVMWith(context.Background(), cfg, defaultQualifyDeps())
+	frag, err := runQualifyFragment(context.Background(), cfg, defaultQualifyDeps())
 	if err != nil {
 		fmt.Fprintf(stderr, "kgrun-vm qualify-vm: %v\n", err)
 		return 1
 	}
-	_ = json.NewEncoder(stdout).Encode(out)
+	_ = json.NewEncoder(stdout).Encode(frag)
 	return 0
 }
