@@ -233,15 +233,25 @@ func clause7GraphSync(receipt map[string]any) (bool, string) {
 
 func clause8Counters(receipt map[string]any) (bool, string) {
 	moe := asMap(receipt["moe_telemetry"])
-	syncC := pick(receipt, []string{"sync_counter"}, []string{"moe_telemetry", "sync_counter"})
-	recaptureC := pick(receipt, []string{"graph_recapture_count"}, []string{"moe_telemetry", "graph_recapture_count"})
-	spilledC := pick(receipt, []string{"spilled_expert_cpu_fallback_count"}, []string{"moe_telemetry", "spilled_expert_cpu_fallback_count"})
-	hotC := pick(receipt, []string{"hot_eviction_on_miss_count"}, []string{"moe_telemetry", "hot_eviction_on_miss_count"})
-	exposed := pick(receipt, []string{"exposed_h2d_ms"}, []string{"moe_telemetry", "exposed_h2d_ms"})
-	wired := pick(receipt, []string{"counters_wired"}, []string{"moe_telemetry", "counters_wired"})
+	syncC := pick(receipt, []string{"sync_counter"}, []string{"moe_telemetry", "sync_counter"}, []string{"obs_final", "sync_counter"})
+	recaptureC := pick(receipt, []string{"graph_recapture_count"}, []string{"moe_telemetry", "graph_recapture_count"}, []string{"obs_final", "graph_recapture_count"})
+	spilledC := pick(receipt, []string{"spilled_expert_cpu_fallback_count"}, []string{"moe_telemetry", "spilled_expert_cpu_fallback_count"}, []string{"obs_final", "spilled_expert_cpu_fallback_count"})
+	hotC := pick(receipt, []string{"hot_eviction_on_miss_count"}, []string{"moe_telemetry", "hot_eviction_on_miss_count"}, []string{"obs_final", "hot_eviction_on_miss_count"})
+	exposed := pick(receipt, []string{"exposed_h2d_ms"}, []string{"moe_telemetry", "exposed_h2d_ms"}, []string{"obs_final", "exposed_h2d_ms"})
+	wired := pick(receipt, []string{"counters_wired"}, []string{"moe_telemetry", "counters_wired"}, []string{"obs_final", "counters_wired"})
 	exposedPresent := moe["exposed_h2d_ms_present"]
-	ok := wired == true && Fnum(syncC) != nil && Fnum(recaptureC) != nil &&
+	nsysSyncs := Fnum(pick(receipt,
+		[]string{"nsys", "cudaStreamSynchronize_calls"},
+		[]string{"nsys", "meta_split1_cudaStreamSynchronize_calls"},
+		[]string{"nsys_full", "cudaStreamSynchronize_calls"},
+		[]string{"nsys_cap20", "cudaStreamSynchronize_calls"},
+	))
+	unwiredZeroSync := nsysSyncs != nil && *nsysSyncs > 0 && fnumEq(syncC, 0.0)
+	ok := wired == true && !unwiredZeroSync && Fnum(syncC) != nil && Fnum(recaptureC) != nil &&
 		fnumEq(spilledC, 0.0) && fnumEq(hotC, 0.0) && Fnum(exposed) != nil && exposedPresent != false
+	if unwiredZeroSync {
+		return false, fmt.Sprintf("clause8 counters: unwired constant-zero sync_counter=0 contradicts nsys cudaStreamSynchronize_calls=%s", pyRepr(*nsysSyncs))
+	}
 	return ok, fmt.Sprintf("clause8 counters: counters_wired=%s sync_counter=%s graph_recapture_count=%s spilled_expert_cpu_fallback_count=%s hot_eviction_on_miss_count=%s exposed_h2d_ms=%s (missing/unwired counter = FAIL, spilled/hot must == 0)",
 		pyRepr(wired), pyRepr(syncC), pyRepr(recaptureC), pyRepr(spilledC), pyRepr(hotC), pyRepr(exposed))
 }

@@ -152,3 +152,82 @@ func TestNormalizeMoeTPCacheFields(t *testing.T) {
 		t.Fatalf("post_boot=%v", out["gguf_post_boot_read_bytes"])
 	}
 }
+
+func TestNormalizeMoeFullAndCap20EmitObsJSON(t *testing.T) {
+	cases := []struct {
+		name      string
+		line      string
+		syncCount int64
+		recapture int64
+		exposedMs float64
+		ledger    [2]float64
+		hcUs      float64
+		hcPct     float64
+	}{
+		{
+			name: "full_cell",
+			line: `T4X2_OBS_MOE {"gguf_fd_closed":true,"gguf_post_boot_read_bytes":0,` +
+				`"pinned_mib":256.00,"cold_pool_mib":6407.00,"hot_bank_mib":11061.00,` +
+				`"guard_mib":13887,"ledger_mib":[13887.00,13887.00],` +
+				`"hot_slots_per_layer":276,"n_moe_layers":40,` +
+				`"sync_counter":12,"meta_split1_syncs":0,"graph_recapture_count":2,` +
+				`"spilled_expert_cpu_fallback_count":0,"hot_eviction_on_miss_count":0,` +
+				`"exposed_h2d_ms":4.750,"host_call_us_per_layer":1.924,"host_call_overhead_pct":1.250,` +
+				`"hits":150078,"misses":50262,"h2d_miss_bytes":51110608896,` +
+				`"tg_hits":150078,"tg_misses":50262,"tg_miss_bytes":51110608896,` +
+				`"counters_wired":true}`,
+			syncCount: 12, recapture: 2, exposedMs: 4.750,
+			ledger: [2]float64{13887.0, 13887.0}, hcUs: 1.924, hcPct: 1.250,
+		},
+		{
+			name: "cap20_cell_zero_miss",
+			line: `T4X2_OBS_MOE {"gguf_fd_closed":true,"gguf_post_boot_read_bytes":0,` +
+				`"pinned_mib":256.00,"cold_pool_mib":14981.00,"hot_bank_mib":6774.00,` +
+				`"guard_mib":9600,"ledger_mib":[9600.00,9600.00],` +
+				`"hot_slots_per_layer":146,"n_moe_layers":40,` +
+				`"sync_counter":5,"meta_split1_syncs":0,"graph_recapture_count":0,` +
+				`"spilled_expert_cpu_fallback_count":0,"hot_eviction_on_miss_count":0,` +
+				`"exposed_h2d_ms":0.000,"host_call_us_per_layer":0.000,"host_call_overhead_pct":0.000,` +
+				`"hits":4096,"misses":0,"h2d_miss_bytes":0,` +
+				`"tg_hits":4096,"tg_misses":0,"tg_miss_bytes":0,` +
+				`"counters_wired":true}`,
+			syncCount: 5, recapture: 0, exposedMs: 0.0,
+			ledger: [2]float64{9600.0, 9600.0}, hcUs: 0.0, hcPct: 0.0,
+		},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			raw := qualify.DecodeObjectAt(tc.line, strings.Index(tc.line, "{"))
+			if raw == nil {
+				t.Fatal("DecodeObjectAt returned nil")
+			}
+			out := qualify.NormalizeMoeRecord(raw)
+			if out["sync_counter"] != tc.syncCount {
+				t.Fatalf("sync_counter=%v want %d", out["sync_counter"], tc.syncCount)
+			}
+			if out["graph_recapture_count"] != tc.recapture {
+				t.Fatalf("graph_recapture_count=%v want %d", out["graph_recapture_count"], tc.recapture)
+			}
+			if out["meta_split1_syncs"] != int64(0) {
+				t.Fatalf("meta_split1_syncs=%v want 0", out["meta_split1_syncs"])
+			}
+			approxEq(t, "exposed_h2d_ms", out["exposed_h2d_ms"], tc.exposedMs)
+			if out["exposed_h2d_ms_present"] != true {
+				t.Fatalf("exposed_h2d_ms_present=%v want true", out["exposed_h2d_ms_present"])
+			}
+			approxEq(t, "host_call_us_per_layer", out["host_call_us_per_layer"], tc.hcUs)
+			approxEq(t, "host_call_overhead_pct", out["host_call_overhead_pct"], tc.hcPct)
+			if out["counters_wired"] != true {
+				t.Fatalf("counters_wired=%v want true", out["counters_wired"])
+			}
+			ledger, ok := out["ledger_mib"].([]any)
+			if !ok || len(ledger) != 2 {
+				t.Fatalf("ledger_mib=%v want 2-element slice", out["ledger_mib"])
+			}
+			approxEq(t, "ledger_mib[0]", ledger[0], tc.ledger[0])
+			approxEq(t, "ledger_mib[1]", ledger[1], tc.ledger[1])
+		})
+	}
+}

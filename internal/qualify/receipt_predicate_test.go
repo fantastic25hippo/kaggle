@@ -296,6 +296,12 @@ func TestClause4VRAMAndLedger(t *testing.T) {
 	r3 := passingReceipt("full", "phase3", true, 40)
 	r3["ledger_mib"] = []any{13887.0 - 300.0, 13887.0}
 	assertClauseFail(t, r3, "clause4_vram_ledger", "clause4", "")
+	r4 := passingReceipt("full", "phase3", true, 40)
+	delete(r4, "ledger_mib")
+	assertClauseFail(t, r4, "clause4_vram_ledger", "clause4 ledger closure", "")
+	r5 := passingReceipt("cap", "phase3", true, 40)
+	r5["ledger_mib"] = []any{9600.0, 9600.0 + 257.0}
+	assertClauseFail(t, r5, "clause4_vram_ledger", "256 MiB/GPU", "")
 }
 
 func TestClause5Pinned(t *testing.T) {
@@ -320,6 +326,12 @@ func TestClause7GraphSync(t *testing.T) {
 	r3 := passingReceipt("full", "phase3", true, 40)
 	r3["host_call_us_per_layer"] = 6.5
 	assertClauseFail(t, r3, "clause7_graph_sync", "clause7", "")
+	r4 := passingReceipt("full", "phase3", true, 40)
+	delete(r4, "host_call_us_per_layer")
+	assertClauseFail(t, r4, "clause7_graph_sync", "clause7", "")
+	r5 := passingReceipt("full", "phase3", true, 40)
+	delete(r5, "host_call_overhead_pct")
+	assertClauseFail(t, r5, "clause7_graph_sync", "clause7", "")
 }
 
 func TestClause8Counters(t *testing.T) {
@@ -336,6 +348,15 @@ func TestClause8Counters(t *testing.T) {
 	r4 := passingReceipt("full", "phase3", true, 40)
 	receiptMoe(r4)["hot_eviction_on_miss_count"] = 1
 	assertClauseFail(t, r4, "clause8_counters", "clause8", "")
+
+	// Adversarial cross-check: obs_final/moe_telemetry sync_counter == 0 while nsys
+	// reports cudaStreamSynchronize_calls > 0 inside META Split 1 must fail closed
+	// even when counters_wired claims true.
+	adv := passingReceipt("full", "phase3", true, 40)
+	receiptMoe(adv)["sync_counter"] = 0
+	adv["obs_final"] = map[string]any{"sync_counter": 0}
+	adv["nsys_full"] = map[string]any{"cudaStreamSynchronize_calls": 15456}
+	assertClauseFail(t, adv, "clause8_counters", "unwired constant-zero sync_counter=0", "")
 }
 
 func TestClause9ThroughputBars(t *testing.T) {
