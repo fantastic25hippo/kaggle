@@ -2,8 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -22,13 +20,7 @@ except Exception:
  d = {}
 s = lambda k: str(d.get(k, "") or "")
 b = lambda v: base64.b64encode(v.encode()).decode()
-print(f'{int(d.get("pid") or 0)}|{int(d.get("pgid") or 0)}|{b(s("pid_starttime"))}|{b(s("cmdline_match"))}|{int(d.get("dmon_pid") or 0)}|{b(s("dmon_starttime"))}')`
-
-func randScriptNonce() string {
-	var b [8]byte
-	_, _ = rand.Read(b[:])
-	return hex.EncodeToString(b[:])
-}
+print(f'{int(d.get("pid") or 0)}|{int(d.get("pgid") or 0)}|{b(s("pid_starttime"))}|{b(s("cmdline_match"))}|{int(d.get("dmon_pid") or 0)}|{b(s("dmon_starttime"))}|{b(s("dmon_cmdline_match"))}')`
 
 func stopSectionPrefix(nonce string) string {
 	return "__KGRUN_STOP_" + nonce + "_"
@@ -40,7 +32,11 @@ func statusSectionPrefix(nonce string) string {
 
 // stopAtomicScript collapses boot.json read, pid_starttime + cmdline_match
 // verification, engine + dmon kill, dmon.pid cleanup, and local VM-side
-// nvidia-smi VRAM polling into 1 atomic remote script.
+// nvidia-smi VRAM polling into 1 atomic remote script. Verification is
+// fail-closed (mirroring detachedKillScript): a live pid with empty or
+// mismatched pid_starttime/cmdline_match, or a process-group kill whose
+// recorded pgid does not match /proc/<pid>/stat pgrp, refuses (STOP_EC 3)
+// instead of killing blind.
 func stopAtomicScript(opts stopOptions, nonce string) string {
 	pfx := stopSectionPrefix(nonce)
 	pyEOF := "__KGRUN_BOOTPY_" + nonce + "__"
@@ -52,29 +48,37 @@ func stopAtomicScript(opts stopOptions, nonce string) string {
 	if opts.allowEmptyVRAM {
 		allowEmpty = 1
 	}
-	return fmt.Sprintf(`pid=0; pgid=0; want_st=""; want_cmd=""; dpid=0; dst=""
+	return fmt.Sprintf(`pid=0; pgid=0; want_st=""; want_cmd=""; dpid=0; dst=""; dcmd=""
 if [ -r /tmp/kgrun/state/boot.json ]; then
   boot_fields=$(python3 - <<'%[1]s' 2>/dev/null || true
 %[2]s
 %[1]s
 )
   if [ -n "$boot_fields" ]; then
-    IFS='|' read -r pid pgid st_b64 cmd_b64 dpid dst_b64 <<EOF
+    IFS='|' read -r pid pgid st_b64 cmd_b64 dpid dst_b64 dcmd_b64 <<EOF
 $boot_fields
 EOF
     want_st=$(printf '%%s' "$st_b64" | base64 -d 2>/dev/null || true)
     want_cmd=$(printf '%%s' "$cmd_b64" | base64 -d 2>/dev/null || true)
     dst=$(printf '%%s' "$dst_b64" | base64 -d 2>/dev/null || true)
+    dcmd=$(printf '%%s' "$dcmd_b64" | base64 -d 2>/dev/null || true)
   fi
 fi
 check_and_kill() {
   kpid="$1"; kpgid="$2"; kwant_st="$3"; kwant_cmd="$4"; kis_grp="$5"
   [ -n "$kpid" ] && [ "$kpid" -gt 0 ] 2>/dev/null || return 2
   [ -r "/proc/$kpid/stat" ] || return 2
+  [ -n "$kwant_st" ] || return 3
+  [ -n "$kwant_cmd" ] || return 3
   cur_st=$(sed 's/.*) //' "/proc/$kpid/stat" 2>/dev/null | awk '{print $20}')
+  cur_pgrp=$(sed 's/.*) //' "/proc/$kpid/stat" 2>/dev/null | awk '{print $3}')
   cur_cmd=$(tr '\0' ' ' < "/proc/$kpid/cmdline" 2>/dev/null || true)
-  if [ -n "$kwant_st" ] && [ "$cur_st" != "$kwant_st" ]; then return 3; fi
-  if [ -n "$kwant_cmd" ] && ! printf '%%s' "$cur_cmd" | grep -qF -- "$kwant_cmd"; then return 3; fi
+  [ "$cur_st" = "$kwant_st" ] || return 3
+  if [ "$kis_grp" = "1" ]; then
+    [ -n "$kpgid" ] && [ "$kpgid" -gt 0 ] 2>/dev/null || return 3
+    [ "$cur_pgrp" = "$kpgid" ] || return 3
+  fi
+  printf '%%s' "$cur_cmd" | grep -qF -- "$kwant_cmd" || return 3
   if [ "$kis_grp" = "1" ] && [ -n "$kpgid" ] && [ "$kpgid" -gt 0 ] 2>/dev/null; then
     kill -TERM -"$kpgid" 2>/dev/null || kill -TERM "$kpid" 2>/dev/null || true
     sleep 1
@@ -93,7 +97,7 @@ if [ "$pid" -le 0 ] 2>/dev/null && [ "$dpid" -le 0 ] 2>/dev/null; then
   ec_d=2
 else
   check_and_kill "$pid" "$pgid" "$want_st" "$want_cmd" 1; ec_e=$?
-  check_and_kill "$dpid" 0 "$dst" '' 0; ec_d=$?
+  check_and_kill "$dpid" 0 "$dst" "$dcmd" 0; ec_d=$?
   rm -f /tmp/kgrun/state/dmon.pid 2>/dev/null || true
   if [ "$ec_e" = "2" ] && [ "$ec_d" = "2" ]; then pid_absent=1; fi
 fi
@@ -130,21 +134,6 @@ printf '%[6]sVRAM_BEGIN\n%%s\n%[6]sVRAM_END\n' "$vram_out"
 `, pyEOF, stopBootReadPython, opts.baselineMiB, allowEmpty, steps, pfx)
 }
 
-func extractDelimitedBlock(raw, beginMarker, endMarker string) string {
-	start := strings.Index(raw, beginMarker)
-	if start < 0 {
-		return ""
-	}
-	rest := raw[start+len(beginMarker):]
-	if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
-		rest = rest[nl+1:]
-	}
-	if end := strings.Index(rest, endMarker); end >= 0 {
-		return rest[:end]
-	}
-	return rest
-}
-
 func parseStopAtomicOutput(stdout, nonce string, opts stopOptions) (killedEngine, killedDmon, refusedMismatch, pidAbsent bool, vram []int, vramOK bool) {
 	sawEC := false
 	for _, line := range strings.Split(stdout, "\n") {
@@ -168,7 +157,7 @@ func parseStopAtomicOutput(stdout, nonce string, opts stopOptions) (killedEngine
 		pidAbsent = true
 	}
 	pfx := stopSectionPrefix(nonce)
-	vramBlock := extractDelimitedBlock(stdout, pfx+"VRAM_BEGIN", pfx+"VRAM_END")
+	vramBlock := jws.ExtractDelimitedBlock(stdout, pfx+"VRAM_BEGIN", pfx+"VRAM_END")
 	vram = parseVRAMLines(vramBlock)
 	allLow := len(vram) > 0
 	for _, m := range vram {
@@ -193,17 +182,17 @@ printf '\n%[1]sGPU_END\n'
 
 func parseStatusAtomicOutput(stdout, nonce string) (boot, gpu json.RawMessage) {
 	pfx := statusSectionPrefix(nonce)
-	if raw := strings.TrimSpace(extractDelimitedBlock(stdout, pfx+"BOOT_BEGIN", pfx+"BOOT_END")); raw != "" && json.Valid([]byte(raw)) {
+	if raw := strings.TrimSpace(jws.ExtractDelimitedBlock(stdout, pfx+"BOOT_BEGIN", pfx+"BOOT_END")); raw != "" && json.Valid([]byte(raw)) {
 		boot = json.RawMessage(raw)
 	}
-	if raw := strings.TrimSpace(extractDelimitedBlock(stdout, pfx+"GPU_BEGIN", pfx+"GPU_END")); raw != "" && json.Valid([]byte(raw)) {
+	if raw := strings.TrimSpace(jws.ExtractDelimitedBlock(stdout, pfx+"GPU_BEGIN", pfx+"GPU_END")); raw != "" && json.Valid([]byte(raw)) {
 		gpu = json.RawMessage(raw)
 	}
 	return boot, gpu
 }
 
 func fetchRemoteStatus(ctx context.Context, jc *jws.Client, kid string, timeout time.Duration) (boot, gpu json.RawMessage) {
-	nonce := randScriptNonce()
+	nonce := jws.ScriptNonce()
 	res, err := jc.ExecShell(ctx, kid, statusAtomicScript(nonce), timeout)
 	if err != nil || res == nil {
 		return nil, nil

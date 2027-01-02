@@ -25,8 +25,10 @@ func runExecDetachedWithIO(ctx context.Context, jc *jws.Client, secret *secretur
 		RemoteTimeout:     remoteTimeout,
 		HeartbeatInterval: prog.heartbeatInterval,
 		OnChunk:           prog.writeChunk,
-		OnHeartbeat:       prog.heartbeat,
-		Exec:              execFn,
+		OnHeartbeat: func(elapsed time.Duration, bytes int64) {
+			prog.logf("status=running elapsed=%s bytes=%d", elapsed.Truncate(time.Millisecond), bytes)
+		},
+		Exec: execFn,
 	})
 	if err != nil {
 		stderrLog.Error("kgrun exec detach failed", "err", secret.ScrubError(err))

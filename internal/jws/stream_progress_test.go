@@ -43,6 +43,37 @@ func TestRunDetachedOnChunkScrubbedStreaming(t *testing.T) {
 	}
 }
 
+// Regression (a2#2): a secret straddling a ChunkBytes boundary must never
+// reach OnChunk. With ChunkBytes=16 the first chunk ends inside
+// "/k/12345678/..." and the next begins inside the JWE; per-chunk scrubbing
+// would leak both halves. Line buffering scrubs the whole line instead.
+func TestRunDetachedOnChunkSecretStraddlingChunkBoundary(t *testing.T) {
+	content := []byte("0123456789 " + testPath + "\ntail-no-newline " + strings.Repeat("x", 40))
+	f := &fakeDetachedExec{}
+	f.handler = detChunkHandler(f, content, 0, 111)
+	c := detTestClient(t)
+
+	var streamed []string
+	res, err := c.RunDetached(context.Background(), "k", "echo hi", jws.DetachedOptions{
+		RemoteTimeout: time.Minute, JobID: "straddle", ChunkBytes: 16,
+		PollInterval: time.Millisecond, Exec: f.exec,
+		OnChunk: func(chunk string) { streamed = append(streamed, chunk) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(streamed, "")
+	if strings.Contains(joined, testJWE) || strings.Contains(joined, "/k/12345678") {
+		t.Fatalf("secret straddling chunk boundary leaked to OnChunk: %q", joined)
+	}
+	if !strings.Contains(joined, "[REDACTED]") {
+		t.Fatalf("expected redaction marker in streamed chunk: %q", joined)
+	}
+	if joined != res.Output {
+		t.Fatalf("streamed=%q want res.Output=%q", joined, res.Output)
+	}
+}
+
 func TestRunDetachedOnHeartbeatDuringSilence(t *testing.T) {
 	f := &fakeDetachedExec{}
 	polls := 0

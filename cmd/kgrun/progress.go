@@ -109,10 +109,6 @@ func (p *progressReporter) phaseFail(phase string, started time.Time, err error)
 	p.logf("phase=%s status=failed duration_ms=%d", phase, ms)
 }
 
-func (p *progressReporter) heartbeat(elapsed time.Duration, bytes int64) {
-	p.logf("status=running elapsed=%s bytes=%d", elapsed.Truncate(time.Millisecond), bytes)
-}
-
 // startPhaseHeartbeat emits periodic elapsed-time heartbeats while a blocking
 // multi-phase operation (such as supervisor.StageAndStart) runs. The returned
 // setPhase callback logs phase transitions and updates the active phase label.

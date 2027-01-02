@@ -39,6 +39,62 @@ const (
 
 var errDetachedNoVerifiedKill = errors.New("refusing PGID kill: pid_starttime unverified")
 
+// detachedChunkHoldbackBytes bounds how much of a single over-long log line
+// the streaming scrubber holds back un-emitted. Complete lines are always
+// scrubbed and emitted whole; only a line longer than this is force-emitted
+// (through its last whitespace at or before the cut, so a secret token is
+// never split), keeping memory bounded for huge single-line outputs.
+const detachedChunkHoldbackBytes = 32 << 10
+
+// chunkLineScrubber buffers streamed log bytes by newline and scrubs only
+// complete lines (plus a bounded holdback tail for over-long lines, flushed
+// at EOF). Scrubbing per ChunkBytes chunk is unsafe: a secret straddling a
+// chunk boundary (e.g. "/k/9999" in one chunk, "/<JWE>/proxy" in the next)
+// matches neither the exact-secret replacer nor the /k/<id>/<jwe> regex in
+// either half and would leak to stderr via OnChunk. Per-line scrubbing is
+// equivalent to whole-output scrubbing because no secret pattern (URL path,
+// JWE segment, or /k/ regex segment) can contain a newline.
+type chunkLineScrubber struct {
+	scrub   func(string) string
+	emit    func(string)
+	pending string
+}
+
+func (s *chunkLineScrubber) Write(chunk []byte) {
+	if s == nil || len(chunk) == 0 {
+		return
+	}
+	s.pending += string(chunk)
+	for {
+		i := strings.IndexByte(s.pending, '\n')
+		if i < 0 {
+			break
+		}
+		s.emit(s.scrub(s.pending[:i+1]))
+		s.pending = s.pending[i+1:]
+	}
+	for len(s.pending) > detachedChunkHoldbackBytes {
+		cut := len(s.pending) - detachedChunkHoldbackBytes
+		if ws := strings.LastIndexAny(s.pending[:cut], " \t\r"); ws >= 0 {
+			cut = ws + 1
+		}
+		if cut <= 0 {
+			cut = len(s.pending) - detachedChunkHoldbackBytes
+		}
+		s.emit(s.scrub(s.pending[:cut]))
+		s.pending = s.pending[cut:]
+	}
+}
+
+// Flush emits the scrubbed holdback remainder (final line without newline).
+func (s *chunkLineScrubber) Flush() {
+	if s == nil || s.pending == "" {
+		return
+	}
+	s.emit(s.scrub(s.pending))
+	s.pending = ""
+}
+
 // ShellExecFunc runs one remote shell script in the kernel. The default is
 // Client.ExecShell, which dials a fresh WebSocket per call. Tests inject a
 // fake through DetachedOptions.Exec.
@@ -200,6 +256,10 @@ func (c *Client) RunDetached(ctx context.Context, kernelID, script string, opts 
 	}
 	res := &DetachedResult{JobID: job.id, RemoteDir: job.dir, KernelID: kernelID}
 	var output strings.Builder
+	var streamer *chunkLineScrubber
+	if opts.OnChunk != nil {
+		streamer = &chunkLineScrubber{scrub: c.Base.Scrub, emit: opts.OnChunk}
+	}
 
 	run := func(callCtx context.Context, remoteScript string, timeout time.Duration) (string, error) {
 		r, err := exec(callCtx, kernelID, remoteScript, timeout)
@@ -224,6 +284,7 @@ func (c *Client) RunDetached(ctx context.Context, kernelID, script string, opts 
 	job.pid, job.expectedStart, job.haveStart = pid, start, haveStart
 
 	fail := func(cause error) (*DetachedResult, error) {
+		streamer.Flush()
 		res.Output = c.Base.Scrub(output.String())
 		res.Bytes = int64(len(output.String()))
 		if ctx.Err() != nil {
@@ -269,11 +330,10 @@ func (c *Client) RunDetached(ctx context.Context, kernelID, script string, opts 
 			output.Write(chunk)
 			offset += int64(len(chunk))
 			lastActivity = time.Now()
-			if opts.OnChunk != nil {
-				opts.OnChunk(c.Base.Scrub(string(chunk)))
-			}
+			streamer.Write(chunk)
 		}
 		if rcFound {
+			streamer.Flush()
 			res.ExitCode = rc
 			res.TimedOut = rc == 124 || rc == 137
 			res.Output = c.Base.Scrub(output.String())

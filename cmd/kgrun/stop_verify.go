@@ -18,7 +18,6 @@ import (
 	"github.com/fantastic25hippo/kaggle/internal/jws"
 	"github.com/fantastic25hippo/kaggle/internal/qualify"
 	"github.com/fantastic25hippo/kaggle/internal/secreturl"
-	"github.com/fantastic25hippo/kaggle/internal/shellquote"
 )
 
 const (
@@ -34,18 +33,6 @@ func sleepForPoll(deadline time.Time, interval time.Duration) bool {
 	}
 	time.Sleep(min(remaining, interval))
 	return true
-}
-
-type remoteBootFile struct {
-	State        string `json:"state,omitempty"`
-	PlanSHA256   string `json:"plan_sha256,omitempty"`
-	PID          int    `json:"pid,omitempty"`
-	PGID         int    `json:"pgid,omitempty"`
-	PIDStartTime string `json:"pid_starttime,omitempty"`
-	CmdlineMatch string `json:"cmdline_match,omitempty"`
-	DmonPID      int    `json:"dmon_pid,omitempty"`
-	DmonStart    string `json:"dmon_starttime,omitempty"`
-	Error        string `json:"error,omitempty"`
 }
 
 type stopResult struct {
@@ -69,33 +56,6 @@ type stopOptions struct {
 	timeout, vramTimeout                  time.Duration
 	baselineMiB                           int
 	pidPath                               string
-}
-
-func stopRemoteScript(b remoteBootFile) string {
-	return fmt.Sprintf(`check_and_kill() {
-  pid="$1"; pgid="$2"; want_st="$3"; want_cmd="$4"; is_grp="$5"
-  [ -n "$pid" ] && [ "$pid" -gt 0 ] 2>/dev/null || return 2
-  [ -r "/proc/$pid/stat" ] || return 2
-  cur_st=$(sed 's/.*) //' "/proc/$pid/stat" 2>/dev/null | awk '{print $20}')
-  cur_cmd=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)
-  if [ -n "$want_st" ] && [ "$cur_st" != "$want_st" ]; then return 3; fi
-  if [ -n "$want_cmd" ] && ! printf '%%s' "$cur_cmd" | grep -qF "$want_cmd"; then return 3; fi
-  if [ "$is_grp" = "1" ] && [ -n "$pgid" ] && [ "$pgid" -gt 0 ] 2>/dev/null; then
-    kill -TERM -"$pgid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
-    sleep 1
-    kill -0 "$pid" 2>/dev/null && (kill -KILL -"$pgid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true)
-  else
-    kill -TERM "$pid" 2>/dev/null || true
-    sleep 1
-    kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null || true
-  fi
-  return 0
-}
-check_and_kill %d %d %s %s 1; ec_e=$?
-check_and_kill %d 0 %s '' 0; ec_d=$?
-rm -f /tmp/kgrun/state/dmon.pid 2>/dev/null || true
-printf 'STOP_EC:%%d:%%d\n' "$ec_e" "$ec_d"
-`, b.PID, b.PGID, shellquote.Quote(b.PIDStartTime), shellquote.Quote(b.CmdlineMatch), b.DmonPID, shellquote.Quote(b.DmonStart))
 }
 
 func parseVRAMLines(out string) []int {
@@ -174,7 +134,7 @@ func executeStop(parent context.Context, secret *secreturl.SecretURL, opts stopO
 	if err != nil {
 		return fail(err)
 	}
-	nonce := randScriptNonce()
+	nonce := jws.ScriptNonce()
 	stopRes, err := jc.ExecShell(ctx, kid, stopAtomicScript(opts, nonce), remTO(opts.timeout))
 	if err != nil {
 		return fail(err)

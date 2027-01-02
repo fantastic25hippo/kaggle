@@ -201,7 +201,7 @@ func CollectGPU(ctx context.Context, client *jws.Client, kernelID string, opts G
 		SchemaVersion: config.SchemaVersion, RunID: opts.RunID, TSUTC: time.Now().UTC().Format(time.RFC3339), PlanSHA256: opts.PlanSHA256,
 		Host: HostInfo{CgroupMemoryStat: &CgroupMemStat{}, CgroupMemoryEvents: map[string]int64{}},
 	}
-	nonce := collectNonce()
+	nonce := jws.ScriptNonce()
 	script := buildCollectGPUScript(opts, nonce)
 	if res, err := client.ExecShell(ctx, kernelID, script, timeout); err == nil && res != nil {
 		parseCollectGPUOutput(res.Stdout, nonce, opts, art)

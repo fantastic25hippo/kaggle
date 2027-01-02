@@ -1,11 +1,10 @@
 package collect
 
 import (
-	"crypto/rand"
-	"encoding/hex"
 	"fmt"
 	"strings"
 
+	"github.com/fantastic25hippo/kaggle/internal/jws"
 	"github.com/fantastic25hippo/kaggle/internal/shellquote"
 )
 
@@ -23,12 +22,6 @@ for mp in /dev/shm /tmp /kaggle/working; do
   avail=$(df -Pm "$mp" 2>/dev/null | awk 'NR==2{print $4}')
   [ -n "$avail" ] && echo "$mp $avail"
 done`
-
-func collectNonce() string {
-	var b [8]byte
-	_, _ = rand.Read(b[:])
-	return hex.EncodeToString(b[:])
-}
 
 func gpuSectionPrefix(nonce string) string {
 	return "__KGRUN_GPU_" + nonce + "_"
@@ -64,41 +57,8 @@ func buildCollectGPUScript(opts GPUCollectOptions, nonce string) string {
 	return sb.String()
 }
 
-func splitNonceSections(raw, prefix string) map[string]string {
-	sections := map[string]string{}
-	cur := ""
-	var buf strings.Builder
-	flush := func() {
-		if cur != "" {
-			sections[cur] = buf.String()
-			buf.Reset()
-		}
-	}
-	for _, line := range strings.Split(raw, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, prefix) {
-			flush()
-			name := strings.TrimPrefix(trimmed, prefix)
-			if name == "END" {
-				cur = ""
-			} else {
-				cur = name
-			}
-			continue
-		}
-		if cur != "" {
-			if buf.Len() > 0 {
-				buf.WriteByte('\n')
-			}
-			buf.WriteString(line)
-		}
-	}
-	flush()
-	return sections
-}
-
 func parseCollectGPUOutput(raw, nonce string, opts GPUCollectOptions, art *GPUArtifact) {
-	sec := splitNonceSections(raw, gpuSectionPrefix(nonce))
+	sec := jws.SplitNonceSections(raw, gpuSectionPrefix(nonce))
 	if smi := strings.TrimSpace(sec["SMI"]); smi != "" {
 		if gpus, err := ParseNvidiaSMIQuery(smi); err == nil {
 			art.GPUs = gpus

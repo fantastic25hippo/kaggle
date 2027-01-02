@@ -64,7 +64,9 @@ func (r *jwsDetachedRunner) RunDetached(ctx context.Context, script string, time
 		RemoteTimeout:     timeout,
 		HeartbeatInterval: r.progress.heartbeatInterval,
 		OnChunk:           r.progress.writeChunk,
-		OnHeartbeat:       r.progress.heartbeat,
+		OnHeartbeat: func(elapsed time.Duration, bytes int64) {
+			r.progress.logf("status=running elapsed=%s bytes=%d", elapsed.Truncate(time.Millisecond), bytes)
+		},
 	})
 	if err != nil {
 		r.progress.phaseFail("detached_build", tRun, err)

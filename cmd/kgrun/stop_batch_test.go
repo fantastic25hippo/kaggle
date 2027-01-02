@@ -86,6 +86,18 @@ func TestFetchRemoteStatusSingleDial(t *testing.T) {
 	}
 }
 
+// stopTestBoot mirrors the boot.json fields stopAtomicScript reads
+// (replacing the deleted production remoteBootFile type).
+type stopTestBoot struct {
+	PID              int    `json:"pid,omitempty"`
+	PGID             int    `json:"pgid,omitempty"`
+	PIDStartTime     string `json:"pid_starttime,omitempty"`
+	CmdlineMatch     string `json:"cmdline_match,omitempty"`
+	DmonPID          int    `json:"dmon_pid,omitempty"`
+	DmonStart        string `json:"dmon_starttime,omitempty"`
+	DmonCmdlineMatch string `json:"dmon_cmdline_match,omitempty"`
+}
+
 func TestStopAtomicScriptRealBash(t *testing.T) {
 	// Spawn a real process whose argv contains special shell characters.
 	special := `srv'$x"` + "`"
@@ -103,40 +115,66 @@ func TestStopAtomicScriptRealBash(t *testing.T) {
 	dir := t.TempDir()
 	bootPath := filepath.Join(dir, "boot.json")
 	dmonPath := filepath.Join(dir, "dmon.pid")
-
-	// 1. Mismatched starttime must refuse without killing the live process.
-	badBoot, _ := json.Marshal(remoteBootFile{PID: pid, PGID: pid, PIDStartTime: "999999999", CmdlineMatch: special})
-	if err := os.WriteFile(bootPath, badBoot, 0o600); err != nil {
-		t.Fatal(err)
-	}
 	opts := stopOptions{vramTimeout: 100 * time.Millisecond, baselineMiB: 256, allowEmptyVRAM: true}
 	nonce := "deadbeef01"
-	script := strings.ReplaceAll(stopAtomicScript(opts, nonce), "/tmp/kgrun/state/boot.json", bootPath)
-	script = strings.ReplaceAll(script, "/tmp/kgrun/state/dmon.pid", dmonPath)
-	out, err := exec.Command("bash", "-c", script).CombinedOutput()
-	if err != nil {
-		t.Fatalf("atomic stop mismatch script failed: %v\n%s", err, out)
+	runStop := func(boot stopTestBoot) string {
+		t.Helper()
+		bootJSON, _ := json.Marshal(boot)
+		if err := os.WriteFile(bootPath, bootJSON, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		script := strings.ReplaceAll(stopAtomicScript(opts, nonce), "/tmp/kgrun/state/boot.json", bootPath)
+		script = strings.ReplaceAll(script, "/tmp/kgrun/state/dmon.pid", dmonPath)
+		out, err := exec.Command("bash", "-c", script).CombinedOutput()
+		if err != nil {
+			t.Fatalf("atomic stop script failed: %v\n%s", err, out)
+		}
+		return string(out)
 	}
-	ke, _, refused, _, _, _ := parseStopAtomicOutput(string(out), nonce, opts)
-	if !refused || ke {
-		t.Fatalf("expected refused=true killedEngine=false on starttime mismatch, got refused=%v ke=%v\n%s", refused, ke, out)
+	assertAlive := func(what string) {
+		t.Helper()
+		if err := syscall.Kill(pid, 0); err != nil {
+			t.Fatalf("process %d was killed despite %s", pid, what)
+		}
 	}
-	if err := syscall.Kill(pid, 0); err != nil {
-		t.Fatalf("process %d was killed despite starttime mismatch", pid)
+	refusedCases := []struct {
+		name string
+		boot stopTestBoot
+	}{
+		{"starttime_mismatch", stopTestBoot{PID: pid, PGID: pid, PIDStartTime: "999999999", CmdlineMatch: special}},
+		{"empty_starttime", stopTestBoot{PID: pid, PGID: pid, PIDStartTime: "", CmdlineMatch: special}},
+		{"wrong_pgrp", stopTestBoot{PID: pid, PGID: pid + 1, PIDStartTime: st, CmdlineMatch: special}},
+		{"empty_cmdline_match", stopTestBoot{PID: pid, PGID: pid, PIDStartTime: st, CmdlineMatch: ""}},
 	}
-
-	// 2. Matching starttime + special-char cmdline_match must kill cleanly in 1 script.
-	goodBoot, _ := json.Marshal(remoteBootFile{PID: pid, PGID: pid, PIDStartTime: st, CmdlineMatch: special})
-	if err := os.WriteFile(bootPath, goodBoot, 0o600); err != nil {
+	for _, tc := range refusedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			out := runStop(tc.boot)
+			ke, _, refused, _, _, _ := parseStopAtomicOutput(out, nonce, opts)
+			if !refused || ke {
+				t.Fatalf("expected refused=true killedEngine=false, got refused=%v ke=%v\n%s", refused, ke, out)
+			}
+			assertAlive(tc.name)
+		})
+	}
+	// Dmon with empty dmon_starttime must also refuse (fail-closed), engine absent.
+	dcmd := exec.Command("sleep", "30")
+	if err := dcmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	script2 := strings.ReplaceAll(stopAtomicScript(opts, nonce), "/tmp/kgrun/state/boot.json", bootPath)
-	script2 = strings.ReplaceAll(script2, "/tmp/kgrun/state/dmon.pid", dmonPath)
-	out2, err := exec.Command("bash", "-c", script2).CombinedOutput()
-	if err != nil {
-		t.Fatalf("atomic stop valid script failed: %v\n%s", err, out2)
+	dpid := dcmd.Process.Pid
+	t.Cleanup(func() { _ = dcmd.Process.Kill() })
+	out := runStop(stopTestBoot{DmonPID: dpid, DmonStart: "", DmonCmdlineMatch: "sleep"})
+	_, kd, refusedD, _, _, _ := parseStopAtomicOutput(out, nonce, opts)
+	if !refusedD || kd {
+		t.Fatalf("expected refused=true killedDmon=false on empty dmon_starttime, got refused=%v kd=%v\n%s", refusedD, kd, out)
 	}
-	ke2, _, refused2, _, _, vramOK := parseStopAtomicOutput(string(out2), nonce, opts)
+	if err := syscall.Kill(dpid, 0); err != nil {
+		t.Fatalf("dmon process %d was killed despite empty starttime", dpid)
+	}
+
+	// Matching starttime + pgrp + special-char cmdline_match must kill cleanly in 1 script.
+	out2 := runStop(stopTestBoot{PID: pid, PGID: pid, PIDStartTime: st, CmdlineMatch: special})
+	ke2, _, refused2, _, _, vramOK := parseStopAtomicOutput(out2, nonce, opts)
 	if !ke2 || refused2 || !vramOK {
 		t.Fatalf("expected killedEngine=true refused=false vramOK=true, got ke=%v refused=%v vramOK=%v\n%s", ke2, refused2, vramOK, out2)
 	}

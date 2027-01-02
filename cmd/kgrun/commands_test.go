@@ -49,12 +49,29 @@ func waitProcessGone(t *testing.T, cmd *exec.Cmd, pid int) {
 	}
 }
 
-func TestStopRemoteScriptStarttimeHandlesCommWithSpaces(t *testing.T) {
-	script := stopRemoteScript(remoteBootFile{
-		PID: 111, PGID: 111, PIDStartTime: "99", CmdlineMatch: "srv",
-		DmonPID: 222, DmonStart: "100",
-	})
-	if !strings.Contains(script, `sed 's/.*) //' "/proc/$pid/stat" 2>/dev/null | awk '{print $20}'`) {
+func runStopAtomicRealBash(t *testing.T, boot stopTestBoot, dmonPath string) (string, string) {
+	t.Helper()
+	bootJSON, _ := json.Marshal(boot)
+	bootPath := filepath.Join(t.TempDir(), "boot.json")
+	if err := os.WriteFile(bootPath, bootJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	nonce := "deadbeef02"
+	opts := stopOptions{vramTimeout: 100 * time.Millisecond, baselineMiB: 256}
+	script := strings.ReplaceAll(stopAtomicScript(opts, nonce), "/tmp/kgrun/state/boot.json", bootPath)
+	script = strings.ReplaceAll(script, "/tmp/kgrun/state/dmon.pid", dmonPath)
+	out, err := exec.Command("bash", "-c", script).CombinedOutput()
+	if err != nil {
+		t.Fatalf("atomic stop script failed: %v\n%s", err, out)
+	}
+	return string(out), nonce
+}
+
+func TestStopAtomicScriptStarttimeHandlesCommWithSpaces(t *testing.T) {
+	opts := stopOptions{vramTimeout: 100 * time.Millisecond, baselineMiB: 256}
+	nonce := "deadbeef02"
+	script := stopAtomicScript(opts, nonce)
+	if !strings.Contains(script, `sed 's/.*) //' "/proc/$kpid/stat" 2>/dev/null | awk '{print $20}'`) {
 		t.Fatalf("stop script must parse starttime via sed/awk field 20:\n%s", script)
 	}
 	if strings.Contains(script, `awk '{print $22}'`) {
@@ -90,15 +107,12 @@ func TestStopRemoteScriptStarttimeHandlesCommWithSpaces(t *testing.T) {
 	if err := os.WriteFile(tmpPid, []byte("1\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	stop := strings.ReplaceAll(stopRemoteScript(remoteBootFile{
-		PID: pid, PGID: 0, PIDStartTime: st, CmdlineMatch: "",
-	}), "/tmp/kgrun/state/dmon.pid", tmpPid)
-	out, err := exec.Command("bash", "-c", stop).CombinedOutput()
-	if err != nil {
-		t.Fatalf("stop script failed: %v\n%s", err, out)
-	}
-	if !strings.Contains(string(out), "STOP_EC:0:2") {
-		t.Fatalf("expected STOP_EC:0:2, got:\n%s", out)
+	out, gotNonce := runStopAtomicRealBash(t, stopTestBoot{
+		PID: pid, PGID: pid, PIDStartTime: st, CmdlineMatch: "sleep",
+	}, tmpPid)
+	ke, kd, refused, _, _, _ := parseStopAtomicOutput(out, gotNonce, opts)
+	if !ke || kd || refused {
+		t.Fatalf("expected killedEngine only (STOP_EC:0:2), got ke=%v kd=%v refused=%v:\n%s", ke, kd, refused, out)
 	}
 	if _, err := os.Stat(tmpPid); !os.IsNotExist(err) {
 		t.Fatalf("dmon.pid was not removed on stop: %v", err)
@@ -106,7 +120,7 @@ func TestStopRemoteScriptStarttimeHandlesCommWithSpaces(t *testing.T) {
 	waitProcessGone(t, cmd, pid)
 }
 
-func TestStopRemoteScriptKillsDmonAndReportsKilledDmon(t *testing.T) {
+func TestStopAtomicScriptKillsDmonAndReportsKilledDmon(t *testing.T) {
 	cmd := exec.Command("sleep", "30")
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
@@ -114,17 +128,17 @@ func TestStopRemoteScriptKillsDmonAndReportsKilledDmon(t *testing.T) {
 	pid := cmd.Process.Pid
 	t.Cleanup(func() { _ = cmd.Process.Kill() })
 	st := testProcStarttime(t, pid)
-	stop := stopRemoteScript(remoteBootFile{DmonPID: pid, DmonStart: st})
-	if !strings.Contains(stop, fmt.Sprintf("check_and_kill %d 0 '%s' '' 0; ec_d=$?", pid, st)) {
-		t.Fatalf("stop script missing dmon starttime check:\n%s", stop)
+	opts := stopOptions{vramTimeout: 100 * time.Millisecond, baselineMiB: 256}
+	script := stopAtomicScript(opts, "deadbeef02")
+	if !strings.Contains(script, `check_and_kill "$dpid" 0 "$dst" "$dcmd" 0`) {
+		t.Fatalf("stop script missing dmon starttime/cmdline check:\n%s", script)
 	}
-	stop = strings.ReplaceAll(stop, "/tmp/kgrun/state/dmon.pid", filepath.Join(t.TempDir(), "dmon.pid"))
-	out, err := exec.Command("bash", "-c", stop).CombinedOutput()
-	if err != nil {
-		t.Fatalf("stop script failed: %v\n%s", err, out)
-	}
-	if !strings.Contains(string(out), "STOP_EC:2:0") {
-		t.Fatalf("expected STOP_EC:2:0, got:\n%s", out)
+	out, gotNonce := runStopAtomicRealBash(t, stopTestBoot{
+		DmonPID: pid, DmonStart: st, DmonCmdlineMatch: "sleep",
+	}, filepath.Join(t.TempDir(), "dmon.pid"))
+	ke, kd, refused, _, _, _ := parseStopAtomicOutput(out, gotNonce, opts)
+	if ke || !kd || refused {
+		t.Fatalf("expected killedDmon only (STOP_EC:2:0), got ke=%v kd=%v refused=%v:\n%s", ke, kd, refused, out)
 	}
 	waitProcessGone(t, cmd, pid)
 }

@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
-	"io"
 	"net/http"
 	"os"
 	"os/signal"
@@ -14,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/fantastic25hippo/kaggle/internal/httpbody"
 	"github.com/fantastic25hippo/kaggle/internal/jws"
 	"github.com/fantastic25hippo/kaggle/internal/secreturl"
 )
@@ -79,8 +79,7 @@ func probeLocalProxy(ctx context.Context, pidPath, listen string, timeout time.D
 		st.Error = err.Error()
 		return st
 	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-	_ = resp.Body.Close()
+	httpbody.DrainAndClose(resp.Body)
 	st.Reachable = true
 	st.HealthStatus = resp.StatusCode
 	if resp.StatusCode != http.StatusOK {
