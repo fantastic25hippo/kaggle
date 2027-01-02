@@ -30,44 +30,57 @@ func writeArchive(t *testing.T, root, rel, content string) string {
 func TestBuildScriptCacheMissDiagnostics(t *testing.T) {
 	cases := []struct {
 		name       string
-		setup      func(root string)
-		sha        string
+		setup      func(root string) (archiveSHA, binSHA string)
 		wantReason string
 	}{
 		{
-			name:       "missing_archive",
-			setup:      func(string) {},
-			sha:        strings.Repeat("a", 64),
+			name: "missing_archive",
+			setup: func(string) (string, string) {
+				return strings.Repeat("a", 64), ""
+			},
 			wantReason: build.CacheMissMissing,
 		},
 		{
 			name: "sha256_mismatch",
-			setup: func(root string) {
+			setup: func(root string) (string, string) {
 				writeArchive(t, root, "datasets/owner1/cache-slug/cache.tar.gz", "wrong-bytes")
+				return strings.Repeat("a", 64), ""
 			},
-			sha:        strings.Repeat("a", 64),
 			wantReason: build.CacheMissSHAMismatch,
 		},
 		{
 			name: "unset_sha256",
-			setup: func(root string) {
+			setup: func(root string) (string, string) {
 				writeArchive(t, root, "datasets/owner1/cache-slug/cache.tar.gz", "some-bytes")
+				return "", ""
 			},
-			sha:        "",
 			wantReason: build.CacheMissUnsetSHA256,
+		},
+		{
+			name: "binary_sha256_mismatch",
+			setup: func(root string) (string, string) {
+				archivePath := filepath.Join(root, "datasets/owner1/cache-slug/cache.tar.gz")
+				sha := writeTarGz(t, archivePath, []tarEntry{
+					{name: "bin/llama-server", body: []byte("#!/usr/bin/env bash\necho ok\n"), mode: 0o755},
+				})
+				return sha, strings.Repeat("b", 64)
+			},
+			wantReason: build.CacheMissBinarySHAMismatch,
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
-			tc.setup(root)
+			archiveSHA, binSHA := tc.setup(root)
 			opts := compileOpts()
 			opts.InputRoot = root
+			opts.BuildDir = filepath.Join(root, "build")
 			opts.PatchPath = ""
 			opts.AllowUnpatched = false
 			opts.RequireCache = false
-			opts.BuildCache.ArchiveSHA256 = tc.sha
+			opts.BuildCache.ArchiveSHA256 = archiveSHA
+			opts.BinarySHA256 = binSHA
 
 			script := build.BuildScript(opts)
 			cmd := exec.Command("bash", "-c", script)
