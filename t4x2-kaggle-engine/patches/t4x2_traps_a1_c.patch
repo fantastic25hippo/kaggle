@@ -191,7 +191,7 @@ index 71ca337..a3f41a8 100644
      as.fills.push_back(dst);
  
      // the result is the list, in place
-@@ -804,6 +867,165 @@ static void CUDART_CB host_call_gate(void * data) {
+@@ -804,6 +867,239 @@ static void CUDART_CB host_call_gate(void * data) {
      }
  }
  
@@ -232,7 +232,81 @@ index 71ca337..a3f41a8 100644
 +#endif
 +#endif // !HIP && !MUSA
 +
-+static void t4x2_set_active_mode(const char * m) { (void) setenv("T4X2_HOST_CALL_ACTIVE", m, 1); }
++static int t4x2_host_call_mode() {
++    static const int mode = []() {
++        const char * em = getenv("T4X2_HOST_CALL_MODE");
++        if (em != nullptr && strcmp(em, "memop") == 0) {
++            return 2;
++        }
++        if (em != nullptr && strcmp(em, "cond") == 0) {
++            return 1;
++        }
++        return 0;
++    }();
++    return mode;
++}
++
++static const char * t4x2_intern_mode(const char * m) {
++    if (strcmp(m, "memop_fused") == 0)  return "memop_fused";
++    if (strcmp(m, "memop") == 0)        return "memop";
++    if (strcmp(m, "cond") == 0)         return "cond";
++    if (strcmp(m, "cond_failed") == 0)  return "cond_failed";
++    if (strcmp(m, "memop_failed") == 0) return "memop_failed";
++    static std::vector<std::unique_ptr<char[]>> pool;
++    const size_t n = strlen(m) + 1;
++    auto buf = std::make_unique<char[]>(n);
++    memcpy(buf.get(), m, n);
++    const char * p = buf.get();
++    pool.push_back(std::move(buf));
++    return p;
++}
++
++static void t4x2_set_active_mode(const char * m) {
++    if (m == nullptr) {
++        return;
++    }
++    static std::atomic<const char *> active{nullptr};
++    const char * cur = active.load(std::memory_order_acquire);
++    if (cur == m) {
++        return;
++    }
++    if (cur != nullptr && strcmp(cur, m) == 0) {
++        return;
++    }
++    static std::mutex mtx;
++    std::lock_guard<std::mutex> lk(mtx);
++    cur = active.load(std::memory_order_relaxed);
++    if (cur != nullptr && (cur == m || strcmp(cur, m) == 0)) {
++        return;
++    }
++    (void) setenv("T4X2_HOST_CALL_ACTIVE", m, 1);
++    active.store(t4x2_intern_mode(m), std::memory_order_release);
++}
++
++static ggml_cuda_internal_async::host_request * t4x2_find_or_create_request(
++        ggml_cuda_internal_async & as, void (*fn)(void *), void * user, uint32_t * req_id_out) {
++    const ggml_cuda_internal_async::t4x2_req_key key{ (uintptr_t) fn, (uintptr_t) user };
++    auto it = as.t4x2_req_index.find(key);
++    if (it != as.t4x2_req_index.end()) {
++        const uint32_t id = it->second;
++        if (req_id_out != nullptr) {
++            *req_id_out = id;
++        }
++        return as.requests[id - 1].get();
++    }
++    std::lock_guard<std::mutex> lk(as.t4x2_mtx);
++    as.requests.push_back(std::make_unique<ggml_cuda_internal_async::host_request>());
++    ggml_cuda_internal_async::host_request * req = as.requests.back().get();
++    req->as   = &as;
++    req->fn   = fn;
++    req->user = user;
++    const uint32_t id = (uint32_t) as.requests.size();
++    as.t4x2_req_index.emplace(key, id);
++    if (req_id_out != nullptr) {
++        *req_id_out = id;
++    }
++    return req;
++}
 +
 +static void t4x2_memop_worker(ggml_cuda_internal_async * as) {
 +    volatile uint32_t * db = as->t4x2_db_host;
@@ -357,7 +431,7 @@ index 71ca337..a3f41a8 100644
  static void * ggml_cuda_internal_address(const ggml_tensor * op, const int i) {
      int64_t addr;
      memcpy(&addr, &op->op_params[GGML_INTERNAL_OP_PARAMS + 2*i], sizeof(addr));
-@@ -828,6 +1050,7 @@ static bool ggml_cuda_internal_host_call_supported(const ggml_tensor * op) {
+@@ -828,6 +1124,7 @@ static bool ggml_cuda_internal_host_call_supported(const ggml_tensor * op) {
  }
  
  static void ggml_cuda_internal_host_call(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -365,7 +439,7 @@ index 71ca337..a3f41a8 100644
      ggml_cuda_internal_async & as = *ctx.internal_async;
  
      host_call_args args = {};
-@@ -836,21 +1059,39 @@ static void ggml_cuda_internal_host_call(ggml_backend_cuda_context & ctx, ggml_t
+@@ -836,18 +1133,26 @@ static void ggml_cuda_internal_host_call(ggml_backend_cuda_context & ctx, ggml_t
          args.size[args.n] = ggml_nbytes(dst->src[args.n]);
          args.n++;
      }
@@ -374,8 +448,7 @@ index 71ca337..a3f41a8 100644
 +    const int32_t hraw = dst->op_params[GGML_INTERNAL_OP_PARAMS + 6];
 +    const int32_t ustride = dst->op_params[GGML_INTERNAL_OP_PARAMS + 7];
 +    const bool direct = (hraw & T4X2_HOST_ARGS_DIRECT) != 0;
-+    const char * t4x2_mode_env = getenv("T4X2_HOST_CALL_MODE");
-+    const bool t4x2_memop_mode = !(t4x2_mode_env != nullptr && strcmp(t4x2_mode_env, "cond") == 0);
++    const bool t4x2_memop_mode = t4x2_host_call_mode() != 1;
 +    if (direct && t4x2_memop_mode && dst->src[0] != nullptr &&
 +            as.t4x2_bound_assign.find(dst->src[0]) != as.t4x2_bound_assign.end()) {
 +        as.t4x2_wait_pending = true;
@@ -391,24 +464,16 @@ index 71ca337..a3f41a8 100644
 +    void * user        = (char *) ggml_cuda_internal_address(dst, 2) + (intptr_t) ctx.device * ustride;
      ggml_cuda_internal_async::host_request * req = nullptr;
 -    for (const auto & r : as.requests) {
+-        if (r->fn == fn && r->user == user) {
+-            req = r.get();
+-        }
+-    }
 +    uint32_t req_id = 0;
-+    for (size_t i = 0; i < as.requests.size(); i++) {
-+        const auto & r = as.requests[i];
-         if (r->fn == fn && r->user == user) {
-             req = r.get();
-+            req_id = (uint32_t) (i + 1); // T4X2: 1-based slot ID in as.requests
-+            break;
-         }
-     }
++    req = t4x2_find_or_create_request(as, fn, user, &req_id);
      if (req == nullptr) {
-+        std::lock_guard<std::mutex> lk(as.t4x2_mtx);
          as.requests.push_back(std::make_unique<ggml_cuda_internal_async::host_request>());
          req = as.requests.back().get();
-+        req_id = (uint32_t) as.requests.size();
-         req->as   = &as;
-         req->fn   = fn;
-         req->user = user;
-@@ -869,9 +1110,73 @@ static void ggml_cuda_internal_host_call(ggml_backend_cuda_context & ctx, ggml_t
+@@ -869,9 +1174,72 @@ static void ggml_cuda_internal_host_call(ggml_backend_cuda_context & ctx, ggml_t
              n_served += w.first == req && w.second >= 0;
          }
      }
@@ -436,8 +501,7 @@ index 71ca337..a3f41a8 100644
 +#endif
 +        if (gi != cudaSuccess) { (void) cudaGetLastError(); scs = cudaStreamCaptureStatusNone; }
 +        const bool capturing = (scs == cudaStreamCaptureStatusActive) && cg != nullptr;
-+        const char * em = getenv("T4X2_HOST_CALL_MODE");
-+        const int hmode = (em != nullptr && strcmp(em, "memop") == 0) ? 2 : ((em != nullptr && strcmp(em, "cond") == 0) ? 1 : 0);
++        const int hmode = t4x2_host_call_mode();
 +        const int32_t * meta = dst->src[0] != nullptr ? (const int32_t *) dst->src[0]->data : nullptr;
 +        const int n_ids = dst->src[0] != nullptr ? (int) dst->src[0]->ne[0] : 0;
 +        bool evt_recorded = false;
@@ -483,7 +547,7 @@ index 71ca337..a3f41a8 100644
      // a plain launch: the kernel must not start before the function of the call before it has returned
      host_call_store<<<1, CUDA_CACHE_BLOCK_SIZE, 0, side>>>(args, host, (int32_t *) dst->data);
      CUDA_CHECK(cudaGetLastError());
-@@ -887,10 +1192,15 @@ static void ggml_cuda_internal_host_call(ggml_backend_cuda_context & ctx, ggml_t
+@@ -887,10 +1255,15 @@ static void ggml_cuda_internal_host_call(ggml_backend_cuda_context & ctx, ggml_t
      if (ggml_cuda_info().driver_version >= 13010) {
          // the runtime spins while it waits for the copy, the function starts a few us earlier than with cudaLaunchHostFunc
          CUDA_CHECK(cudaLaunchHostFunc_v2(side, host_call_gate, req, cudaHostTaskSpinWait));
@@ -501,7 +565,7 @@ index 71ca337..a3f41a8 100644
  }
  
  // grid: [rows, chunks of a row]
-@@ -976,13 +1286,84 @@ static bool host_reads_call(const ggml_cuda_internal_async & as, const ggml_tens
+@@ -976,13 +1349,71 @@ static bool host_reads_call(const ggml_cuda_internal_async & as, const ggml_tens
  }
  #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
  
@@ -510,8 +574,7 @@ index 71ca337..a3f41a8 100644
 +    ggml_cuda_internal_async & as = *ctx.internal_async;
 +    as.t4x2_bound_assign.clear();
 +    as.t4x2_wait_pending = false;
-+    const char * em = getenv("T4X2_HOST_CALL_MODE");
-+    if (em != nullptr && strcmp(em, "cond") == 0) {
++    if (t4x2_host_call_mode() == 1) {
 +        return;
 +    }
 +    for (int i = 0; i < cgraph->n_nodes; i++) {
@@ -536,19 +599,7 @@ index 71ca337..a3f41a8 100644
 +        void (*fn)(void *) = (void (*)(void *)) ggml_cuda_internal_address(hc, 1);
 +        void * user = (char *) ggml_cuda_internal_address(hc, 2) + (intptr_t) ctx.device * ustride;
 +        uint32_t req_id = 0;
-+        for (size_t k = 0; k < as.requests.size(); k++) {
-+            if (as.requests[k]->fn == fn && as.requests[k]->user == user) {
-+                req_id = (uint32_t) (k + 1);
-+                break;
-+            }
-+        }
-+        if (req_id == 0) {
-+            std::lock_guard<std::mutex> lk(as.t4x2_mtx);
-+            as.requests.push_back(std::make_unique<ggml_cuda_internal_async::host_request>());
-+            ggml_cuda_internal_async::host_request * nr = as.requests.back().get();
-+            nr->as = &as; nr->fn = fn; nr->user = user;
-+            req_id = (uint32_t) as.requests.size();
-+        }
++        (void) t4x2_find_or_create_request(as, fn, user, &req_id);
 +        if (!t4x2_memop_alloc(as)) {
 +            continue;
 +        }
@@ -586,7 +637,7 @@ index 71ca337..a3f41a8 100644
      for (cudaStream_t stream : streams) {
          if (stream != nullptr) {
              CUDA_CHECK(cudaStreamDestroy(stream));
-@@ -1001,6 +1382,17 @@ void ggml_cuda_internal_async_join(ggml_backend_cuda_context & ctx, const ggml_t
+@@ -1001,6 +1432,17 @@ void ggml_cuda_internal_async_join(ggml_backend_cuda_context & ctx, const ggml_t
      // the thread that queues the graph calls the functions of its host calls
      host_call_serve(as);
  
@@ -604,7 +655,7 @@ index 71ca337..a3f41a8 100644
      // a node that takes or updates a tensor of the state of an open book kernel
      bool join = node == nullptr;
      for (size_t i = 0; i < as.books.size() && !join; ++i) {
-@@ -1062,7 +1454,7 @@ void ggml_cuda_internal_async_join(ggml_backend_cuda_context & ctx, const ggml_t
+@@ -1062,7 +1504,7 @@ void ggml_cuda_internal_async_join(ggml_backend_cuda_context & ctx, const ggml_t
  void ggml_cuda_internal_async_serve(ggml_backend_cuda_context & ctx) {
  #ifdef GGML_CUDA_INTERNAL_CACHE_OPS
      ggml_cuda_internal_async & as = *ctx.internal_async;
@@ -645,7 +696,7 @@ index 43f6bff..57f61b5 100644
  
      std::vector<const ggml_tensor *> fills; // copies that did not join yet, in turn on the first streams
      std::vector<const ggml_tensor *> books; // book ops that did not join yet, on the stream after them
-@@ -34,6 +42,20 @@ struct ggml_cuda_internal_async {
+@@ -34,6 +42,33 @@ struct ggml_cuda_internal_async {
      std::atomic<host_request *>                     pending{nullptr};
      std::vector<std::pair<host_request *, int64_t>> waits;    // of calls: n_served of the request after the call, -1 if the call is captured
  
@@ -656,6 +707,19 @@ index 43f6bff..57f61b5 100644
 +    std::atomic<bool> t4x2_stop{false};
 +    std::atomic<bool> t4x2_cond_failed{false};
 +    std::mutex t4x2_mtx; // guards requests while the worker indexes them by 1-based slot
++    struct t4x2_req_key {
++        uintptr_t fn;
++        uintptr_t user;
++        bool operator==(const t4x2_req_key & o) const noexcept { return fn == o.fn && user == o.user; }
++    };
++    struct t4x2_req_key_hash {
++        size_t operator()(const t4x2_req_key & k) const noexcept {
++            const uint64_t h1 = (uint64_t) k.fn * 0x9e3779b97f4a7c15ULL;
++            const uint64_t h2 = (uint64_t) k.user * 0xbf58476d1ce4e5b9ULL;
++            return (size_t) (h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2)));
++        }
++    };
++    std::unordered_map<t4x2_req_key, uint32_t, t4x2_req_key_hash> t4x2_req_index;
 +
 +    // T4X2 Phase 0.5b Run 1b: assign -> host_call fusion bound once per graph compute
 +    struct t4x2_host_bind { char * host; unsigned long long db_dev; uint32_t req_id; };
