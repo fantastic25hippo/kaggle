@@ -170,8 +170,8 @@ func TestCLIUpRejectsBadReconfigureFlags(t *testing.T) {
 		wantSub string
 	}{
 		{args: []string{"up", "--kv-type", "q8_0"}, wantSub: "invalid --kv-type: only f16 is supported"},
-		{args: []string{"up", "--ctx", "100"}, wantSub: "invalid --ctx: must be 0 or >= 512"},
-		{args: []string{"up", "--ctx", "256"}, wantSub: "invalid --ctx: must be 0 or >= 512"},
+		{args: []string{"up", "--ctx", "100"}, wantSub: "invalid --ctx 100: must be in [512, "},
+		{args: []string{"up", "--ctx", "256"}, wantSub: "invalid --ctx 256: must be in [512, "},
 		{args: []string{"up", "--ctx", "-1"}, wantSub: "invalid --ctx: must be 0 or >= 512"},
 		{args: []string{"up", "--model", "bad model"}, wantSub: "invalid --model: must contain only [A-Za-z0-9._-]"},
 		{args: []string{"up", "--model", "../evil"}, wantSub: "invalid --model: must contain only [A-Za-z0-9._-]"},

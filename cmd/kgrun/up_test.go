@@ -131,12 +131,12 @@ func TestRunUpFlagValidationErrors(t *testing.T) {
 		{
 			name:    "ctx_below_min",
 			args:    []string{"--ctx", "256"},
-			wantSub: "invalid --ctx: must be 0 or >= 512",
+			wantSub: "invalid --ctx 256: must be in [512, ",
 		},
 		{
 			name:    "context_length_alias_below_min",
 			args:    []string{"--context-length", "256"},
-			wantSub: "invalid --ctx: must be 0 or >= 512",
+			wantSub: "invalid --ctx 256: must be in [512, ",
 		},
 		{
 			name:    "empty_pi_dir",

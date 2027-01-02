@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -76,4 +77,11 @@ func findConfigsUpward(startDir string) string {
 func isConfigsRoot(dir string) bool {
 	fi, err := os.Stat(filepath.Join(dir, "defaults.json"))
 	return err == nil && fi.Mode().IsRegular()
+}
+
+// MissingConfigsError formats an actionable error when configs/defaults.json
+// cannot be found in configsDir, naming both --configs-dir and KGRUN_CONFIGS_DIR.
+func MissingConfigsError(configsDir string, err error) error {
+	defaultsPath := filepath.Join(configsDir, "defaults.json")
+	return fmt.Errorf("configs/defaults.json not found at %q: pass --configs-dir <dir> or set KGRUN_CONFIGS_DIR (%w)", defaultsPath, err)
 }

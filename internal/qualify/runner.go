@@ -63,19 +63,22 @@ func Run(ctx context.Context, deps RunDeps, opts RunOptions) (*VerifyResult, err
 		return nil, err
 	}
 	suiteID := cmp.Or(opts.SuiteID, bundle.Defaults.DefaultSuite)
-	suite, ok := bundle.Suites[suiteID]
-	if !ok {
-		return nil, fmt.Errorf("unknown suite %q", suiteID)
+	suite, err := bundle.LookupSuite(suiteID)
+	if err != nil {
+		return nil, err
 	}
 	if suite.FixtureSHA256 != nil && *suite.FixtureSHA256 != "" && *suite.FixtureSHA256 != fxSHA {
 		return nil, fmt.Errorf("fixture_sha256 mismatch: suite=%s embedded=%s", *suite.FixtureSHA256, fxSHA)
 	}
 	hwID := cmp.Or(opts.HardwareID, bundle.Defaults.DefaultHardware)
-	hw, ok := bundle.Hardware[hwID]
-	if !ok {
-		return nil, fmt.Errorf("unknown hardware %q", hwID)
+	hw, err := bundle.LookupHardware(hwID)
+	if err != nil {
+		return nil, err
 	}
 	engID := cmp.Or(opts.EngineID, bundle.Defaults.DefaultEngine)
+	if _, err := bundle.LookupEngine(engID); err != nil {
+		return nil, err
+	}
 	runID := fmt.Sprintf("verify-%d", time.Now().UTC().Unix())
 	ts := time.Now().UTC().Format(time.RFC3339)
 

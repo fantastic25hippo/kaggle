@@ -63,6 +63,11 @@ func runModelsListTo(w io.Writer, args []string) int {
 		defaultModel = *bundle.Defaults.DefaultModel
 	}
 	engine := strings.TrimSpace(*engineFilter)
+	if engine != "" {
+		if _, err := bundle.LookupEngine(engine); err != nil {
+			return die(2, err)
+		}
+	}
 	rows := make([]modelListRow, 0, len(bundle.Models))
 	for _, m := range bundle.Models {
 		if engine != "" && !slices.Contains(m.CompatibleEngines, engine) {

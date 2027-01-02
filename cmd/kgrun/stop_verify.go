@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"flag"
@@ -18,6 +19,7 @@ import (
 	"github.com/fantastic25hippo/kaggle/internal/config"
 	"github.com/fantastic25hippo/kaggle/internal/httpbody"
 	"github.com/fantastic25hippo/kaggle/internal/jws"
+	"github.com/fantastic25hippo/kaggle/internal/plan"
 	"github.com/fantastic25hippo/kaggle/internal/qualify"
 	"github.com/fantastic25hippo/kaggle/internal/secreturl"
 )
@@ -426,6 +428,13 @@ func runVerify(fullArgs, args []string) int {
 		}
 		return 0
 	}
+	bundle, err := config.Load(opts.ConfigsDir, config.LoadOptions{})
+	if err != nil {
+		return die(1, err)
+	}
+	if err := validateVerifyLocal(bundle, opts); err != nil {
+		return die(2, err)
+	}
 	secret, err := secreturl.Resolve(secreturl.ResolveOptions{})
 	if err != nil {
 		return die(1, err)
@@ -449,4 +458,28 @@ func runVerify(fullArgs, args []string) int {
 		return 1
 	}
 	return 0
+}
+
+func validateVerifyLocal(bundle *config.Bundle, opts qualify.RunOptions) error {
+	suiteID := cmp.Or(opts.SuiteID, bundle.Defaults.DefaultSuite)
+	if _, err := bundle.LookupSuite(suiteID); err != nil {
+		return err
+	}
+	hwID := cmp.Or(opts.HardwareID, bundle.Defaults.DefaultHardware)
+	if _, err := bundle.LookupHardware(hwID); err != nil {
+		return err
+	}
+	engID := cmp.Or(opts.EngineID, bundle.Defaults.DefaultEngine)
+	if _, err := bundle.LookupEngine(engID); err != nil {
+		return err
+	}
+	if opts.ModelID != "" || (bundle.Defaults.DefaultModel != nil && *bundle.Defaults.DefaultModel != "") {
+		return plan.ValidateLocal(bundle, plan.Request{
+			HardwareID: hwID,
+			EngineID:   engID,
+			ModelID:    opts.ModelID,
+			SuiteID:    suiteID,
+		})
+	}
+	return nil
 }
