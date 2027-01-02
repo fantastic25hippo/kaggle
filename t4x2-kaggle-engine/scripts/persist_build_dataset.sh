@@ -5,7 +5,7 @@
 # Usage: persist_build_dataset.sh [BUILD_DIR] [DATASET_SLUG] [STAGE_DIR]
 #   BUILD_DIR   build tree containing bin/ (default: $T4X2_BUILD_DIR or /tmp/build-7635c1fd)
 #   DATASET     owner/slug (default: $T4X2_DATASET or zainzulu/t4x2-llamacpp-7635c1fd-sm75)
-#   STAGE_DIR   staging dir for payload+metadata (default: $T4X2_STAGE_DIR or /tmp/t4x2-dataset-stage)
+#   STAGE_DIR   staging dir for payload+metadata (default: $T4X2_STAGE_DIR or a private mktemp -d dir cleaned up on exit)
 #
 # Packages bin/ (llama-server + runtime libs) AND the incremental cache
 # (build.ninja, CMakeCache.txt, CMakeFiles/, all *.o) into one archive
@@ -20,7 +20,8 @@ set -euo pipefail
 
 BUILD_DIR="${1:-${T4X2_BUILD_DIR:-/tmp/build-7635c1fd}}"
 DATASET="${2:-${T4X2_DATASET:-zainzulu/t4x2-llamacpp-7635c1fd-sm75}}"
-STAGE="${3:-${T4X2_STAGE_DIR:-/tmp/t4x2-dataset-stage}}"
+STAGE="${3:-${T4X2_STAGE_DIR:-}}"
+AUTO_STAGE=0
 SLUG="${DATASET##*/}"
 ARCHIVE_NAME="${T4X2_ARCHIVE_NAME:-${SLUG}.tar.gz}"
 VERIFY_MAX_ATTEMPTS="${T4X2_VERIFY_MAX_ATTEMPTS:-30}"
@@ -58,11 +59,45 @@ VERIFY_META_DIR=""
 cleanup() {
     [ -n "$FILE_LIST" ] && rm -f "$FILE_LIST"
     [ -n "$VERIFY_META_DIR" ] && rm -rf "$VERIFY_META_DIR"
+    if [ "$AUTO_STAGE" -eq 1 ] && [ -n "$STAGE" ]; then
+        rm -rf "$STAGE"
+    fi
 }
 trap cleanup EXIT
 
-rm -rf "$STAGE"
-mkdir -p "$STAGE"
+if [ -z "$STAGE" ]; then
+    STAGE="$(mktemp -d "${TMPDIR:-/tmp}/t4x2-dataset-stage.XXXXXX")"
+    AUTO_STAGE=1
+else
+    while [ "$STAGE" != "/" ] && [ "${STAGE%/}" != "$STAGE" ]; do
+        STAGE="${STAGE%/}"
+    done
+    if [ "$STAGE" = "/" ]; then
+        echo "error: refusing to use / as staging dir" >&2
+        exit 1
+    fi
+    if [ -L "$STAGE" ]; then
+        echo "error: staging dir must not be a symlink: $STAGE" >&2
+        exit 1
+    fi
+    if [ -e "$STAGE" ]; then
+        if [ ! -d "$STAGE" ]; then
+            echo "error: staging path exists and is not a directory: $STAGE" >&2
+            exit 1
+        fi
+        if [ ! -O "$STAGE" ]; then
+            echo "error: staging dir is not owned by current user: $STAGE" >&2
+            exit 1
+        fi
+    fi
+    rm -rf "$STAGE"
+    (umask 077 && mkdir -p "$STAGE")
+    if [ -L "$STAGE" ] || [ ! -d "$STAGE" ] || [ ! -O "$STAGE" ]; then
+        echo "error: staging dir is not a private directory owned by current user: $STAGE" >&2
+        exit 1
+    fi
+    chmod 0700 "$STAGE"
+fi
 
 # Archive payload: bin/ + ninja/cache files + every CMakeFiles dir and object.
 # File list is built with find so no shell glob limits apply on large trees.

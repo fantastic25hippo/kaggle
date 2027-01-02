@@ -55,6 +55,21 @@ case "$action" in
         exit "${KAGGLE_STUB_POLL_RC:-0}"
         ;;
     create)
+        if [ -n "${KAGGLE_STUB_STAGE_PERMS_OUT:-}" ]; then
+            stage_arg=""
+            shift 2
+            while [ "$#" -gt 0 ]; do
+                if [ "$1" = "-p" ]; then
+                    stage_arg="${2:-}"
+                    shift 2
+                else
+                    shift
+                fi
+            done
+            if [ -n "$stage_arg" ]; then
+                stat -c %a "$stage_arg" > "$KAGGLE_STUB_STAGE_PERMS_OUT"
+            fi
+        fi
         exit "${KAGGLE_STUB_CREATE_RC:-0}"
         ;;
     version)
@@ -269,4 +284,101 @@ SHA256SUMS.txt  99" \
 tar -tzf "$TMP_ROOT/stage-special_dir/${SLUG}.tar.gz" | grep -qx "bin/llama-server" || fail "special_dir: archive missing bin/llama-server"
 grep -Fq "\"id\": \"$DATASET\"" "$TMP_ROOT/stage-special_dir/dataset-metadata.json" || fail "special_dir: dataset-metadata.json missing id"
 
-echo "test_persist_build_dataset: PASS (9/9 cases)"
+# Case 10: Default staging dir (no $3 and T4X2_STAGE_DIR unset) uses private mktemp -d under TMPDIR,
+# does not create /tmp/t4x2-dataset-stage, and is cleaned up on exit.
+DEFAULT_TMP="$TMP_ROOT/default-tmp"
+mkdir -p "$DEFAULT_TMP"
+STAGE_PERMS_FILE="$TMP_ROOT/default-stage-perms"
+OUT=""
+RC=0
+OUT="$(
+    unset T4X2_STAGE_DIR
+    TMPDIR="$DEFAULT_TMP" \
+    PATH="$STUB_BIN:$PATH" \
+    KAGGLE_STUB_LOG="$TMP_ROOT/log-default_stage" \
+    KAGGLE_STUB_STATUS_COUNT="$TMP_ROOT/cnt-default_stage" \
+    KAGGLE_STUB_STAGE_PERMS_OUT="$STAGE_PERMS_FILE" \
+    KAGGLE_STUB_INITIAL_STATUS_OUT="404 - Not Found" \
+    KAGGLE_STUB_INITIAL_STATUS_RC=1 \
+    KAGGLE_STUB_POLL_OUT="ready" \
+    KAGGLE_STUB_FILES_OUT="${SLUG}.tar.gz  1234
+SHA256SUMS.txt  99" \
+    KAGGLE_STUB_META_JSON='{"id":"'"$DATASET"'","isPrivate":true}' \
+    T4X2_VERIFY_MAX_ATTEMPTS=3 \
+    T4X2_VERIFY_POLL_SECS=0 \
+        bash "$TARGET" "$BUILD_DIR" "$DATASET" 2>&1
+)" || RC=$?
+[ "$RC" -eq 0 ] || fail "default_stage: expected exit 0, got $RC (out=$OUT)"
+[ ! -e "/tmp/t4x2-dataset-stage" ] || fail "default_stage: /tmp/t4x2-dataset-stage must not be created"
+STAGE_USED="$(printf '%s\n' "$OUT" | sed -n 's/^dataset=.* stage=//p' | head -n 1)"
+[ -n "$STAGE_USED" ] || fail "default_stage: missing stage=... in output (out=$OUT)"
+case "$STAGE_USED" in
+    "$DEFAULT_TMP"/t4x2-dataset-stage.*) ;;
+    *) fail "default_stage: expected stage under $DEFAULT_TMP/t4x2-dataset-stage.*, got $STAGE_USED" ;;
+esac
+[ ! -e "$STAGE_USED" ] || fail "default_stage: auto-created stage dir was not cleaned up: $STAGE_USED"
+[ "$(cat "$STAGE_PERMS_FILE")" = "700" ] || fail "default_stage: expected stage dir mode 700, got $(cat "$STAGE_PERMS_FILE")"
+printf '%s\n' "$OUT" | grep -q "persist_build_dataset: done" || fail "default_stage: expected done marker"
+
+# Case 11: Symlinked explicit STAGE_DIR (via $3 and via T4X2_STAGE_DIR) must fail closed without touching target.
+SYMLINK_TARGET="$TMP_ROOT/symlink-target"
+mkdir -p "$SYMLINK_TARGET"
+printf 'UNTOUCHED_CANARY\n' > "$SYMLINK_TARGET/canary.txt"
+SYMLINK_STAGE="$TMP_ROOT/stage-symlink"
+ln -s "$SYMLINK_TARGET" "$SYMLINK_STAGE"
+OUT=""
+RC=0
+OUT="$(
+    unset T4X2_STAGE_DIR
+    PATH="$STUB_BIN:$PATH" \
+    KAGGLE_STUB_LOG="$TMP_ROOT/log-symlink_arg" \
+    KAGGLE_STUB_STATUS_COUNT="$TMP_ROOT/cnt-symlink_arg" \
+    T4X2_VERIFY_MAX_ATTEMPTS=3 \
+    T4X2_VERIFY_POLL_SECS=0 \
+        bash "$TARGET" "$BUILD_DIR" "$DATASET" "$SYMLINK_STAGE" 2>&1
+)" || RC=$?
+[ "$RC" -ne 0 ] || fail "symlink_arg: expected non-zero exit for symlinked STAGE_DIR"
+[ -L "$SYMLINK_STAGE" ] || fail "symlink_arg: symlink should not have been removed"
+[ "$(cat "$SYMLINK_TARGET/canary.txt")" = "UNTOUCHED_CANARY" ] || fail "symlink_arg: symlink target was modified"
+! printf '%s\n' "$OUT" | grep -q "persist_build_dataset: done" || fail "symlink_arg: must not print done"
+
+OUT=""
+RC=0
+OUT="$(
+    T4X2_STAGE_DIR="$SYMLINK_STAGE/" \
+    PATH="$STUB_BIN:$PATH" \
+    KAGGLE_STUB_LOG="$TMP_ROOT/log-symlink_env" \
+    KAGGLE_STUB_STATUS_COUNT="$TMP_ROOT/cnt-symlink_env" \
+    T4X2_VERIFY_MAX_ATTEMPTS=3 \
+    T4X2_VERIFY_POLL_SECS=0 \
+        bash "$TARGET" "$BUILD_DIR" "$DATASET" 2>&1
+)" || RC=$?
+[ "$RC" -ne 0 ] || fail "symlink_env: expected non-zero exit for symlinked T4X2_STAGE_DIR"
+[ "$(cat "$SYMLINK_TARGET/canary.txt")" = "UNTOUCHED_CANARY" ] || fail "symlink_env: symlink target was modified"
+! printf '%s\n' "$OUT" | grep -q "persist_build_dataset: done" || fail "symlink_env: must not print done"
+
+# Case 12: Explicit non-symlink STAGE_DIR is preserved on exit with 0700 permissions.
+EXPLICIT_STAGE="$TMP_ROOT/stage-explicit_ok"
+[ "$(stat -c %a "$TMP_ROOT/stage-http404_ok")" = "700" ] || fail "explicit_stage: expected mode 700 on explicit stage dir"
+OUT=""
+RC=0
+OUT="$(
+    T4X2_STAGE_DIR="$EXPLICIT_STAGE" \
+    PATH="$STUB_BIN:$PATH" \
+    KAGGLE_STUB_LOG="$TMP_ROOT/log-explicit_env" \
+    KAGGLE_STUB_STATUS_COUNT="$TMP_ROOT/cnt-explicit_env" \
+    KAGGLE_STUB_INITIAL_STATUS_OUT="404 - Not Found" \
+    KAGGLE_STUB_INITIAL_STATUS_RC=1 \
+    KAGGLE_STUB_POLL_OUT="ready" \
+    KAGGLE_STUB_FILES_OUT="${SLUG}.tar.gz  1234
+SHA256SUMS.txt  99" \
+    KAGGLE_STUB_META_JSON='{"id":"'"$DATASET"'","isPrivate":true}' \
+    T4X2_VERIFY_MAX_ATTEMPTS=3 \
+    T4X2_VERIFY_POLL_SECS=0 \
+        bash "$TARGET" "$BUILD_DIR" "$DATASET" 2>&1
+)" || RC=$?
+[ "$RC" -eq 0 ] || fail "explicit_env: expected exit 0, got $RC (out=$OUT)"
+[ -d "$EXPLICIT_STAGE" ] || fail "explicit_env: explicit stage dir should remain on exit"
+[ "$(stat -c %a "$EXPLICIT_STAGE")" = "700" ] || fail "explicit_env: expected mode 700, got $(stat -c %a "$EXPLICIT_STAGE")"
+
+echo "test_persist_build_dataset: PASS (12/12 cases)"
