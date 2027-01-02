@@ -1,6 +1,7 @@
 package collect
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
@@ -57,10 +58,25 @@ func buildCollectGPUScript(opts GPUCollectOptions, nonce string) string {
 	return sb.String()
 }
 
-func parseCollectGPUOutput(raw, nonce string, opts GPUCollectOptions, art *GPUArtifact) {
+func parseCollectGPUOutput(raw, nonce string, opts GPUCollectOptions, art *GPUArtifact) error {
 	sec := jws.SplitNonceSections(raw, gpuSectionPrefix(nonce))
+	hasKnown := false
+	for _, k := range []string{"SMI", "HOST", "TOPO", "PROBESYS", "CUDA", "DMON"} {
+		if _, ok := sec[k]; ok {
+			hasKnown = true
+			break
+		}
+	}
+	if !hasKnown {
+		return fmt.Errorf("missing expected GPU telemetry section markers")
+	}
+
+	var errs []error
 	if smi := strings.TrimSpace(sec["SMI"]); smi != "" {
-		if gpus, err := ParseNvidiaSMIQuery(smi); err == nil {
+		gpus, err := ParseNvidiaSMIQuery(smi)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("SMI section: %w", err))
+		} else {
 			art.GPUs = gpus
 			art.StartTempC = make([]int, len(gpus))
 			for i, g := range gpus {
@@ -76,12 +92,18 @@ func parseCollectGPUOutput(raw, nonce string, opts GPUCollectOptions, art *GPUAr
 		art.Topology.TopoLinks = parseTopoLinks(topo)
 	}
 	if sysOut := strings.TrimSpace(sec["PROBESYS"]); sysOut != "" {
-		if po, err := ParseProbeOutput(sysOut); err == nil && po != nil {
+		po, err := ParseProbeOutput(sysOut)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("PROBESYS section: %w", err))
+		} else if po != nil {
 			mergeProbeSysValues(&art.Host, po)
 		}
 	}
 	if cudaOut := strings.TrimSpace(sec["CUDA"]); cudaOut != "" {
-		if po, err := ParseProbeOutput(cudaOut); err == nil && po != nil {
+		po, err := ParseProbeOutput(cudaOut)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("CUDA section: %w", err))
+		} else if po != nil {
 			art.Topology.P2PMatrix = po.P2PMatrix
 			art.Host.CUDAPinnedMaxMiB = po.CUDAPinnedMaxMiB
 			mergeProbeSysValues(&art.Host, po)
@@ -89,9 +111,13 @@ func parseCollectGPUOutput(raw, nonce string, opts GPUCollectOptions, art *GPUAr
 	}
 	if opts.DmonLogPath != "" {
 		if dmon := strings.TrimSpace(sec["DMON"]); dmon != "" {
-			if act, ov, err := ParseDmon(dmon, opts.ActiveSMThreshold); err == nil {
+			act, ov, err := ParseDmon(dmon, opts.ActiveSMThreshold)
+			if err != nil {
+				errs = append(errs, fmt.Errorf("DMON section: %w", err))
+			} else {
 				art.DmonActive, art.DmonOverall = act, ov
 			}
 		}
 	}
+	return errors.Join(errs...)
 }

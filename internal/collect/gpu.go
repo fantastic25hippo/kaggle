@@ -203,8 +203,21 @@ func CollectGPU(ctx context.Context, client *jws.Client, kernelID string, opts G
 	}
 	nonce := jws.ScriptNonce()
 	script := buildCollectGPUScript(opts, nonce)
-	if res, err := client.ExecShell(ctx, kernelID, script, timeout); err == nil && res != nil {
-		parseCollectGPUOutput(res.Stdout, nonce, opts, art)
+	res, err := client.ExecShell(ctx, kernelID, script, timeout)
+	if err != nil {
+		return nil, fmt.Errorf("collect GPU exec shell: %w", err)
+	}
+	if res == nil {
+		return nil, fmt.Errorf("collect GPU exec shell: nil result")
+	}
+	if res.ExitCode != 0 {
+		if stderr := strings.TrimSpace(res.Stderr); stderr != "" {
+			return nil, fmt.Errorf("collect GPU exec shell: exit code %d: %s", res.ExitCode, stderr)
+		}
+		return nil, fmt.Errorf("collect GPU exec shell: exit code %d", res.ExitCode)
+	}
+	if err := parseCollectGPUOutput(res.Stdout, nonce, opts, art); err != nil {
+		return nil, fmt.Errorf("parse GPU telemetry: %w", err)
 	}
 	return art, nil
 }

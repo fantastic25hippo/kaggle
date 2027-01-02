@@ -2,7 +2,6 @@ package qualify
 
 import (
 	"context"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -10,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fantastic25hippo/kaggle/internal/collect"
 	"github.com/fantastic25hippo/kaggle/internal/jws"
+	"github.com/fantastic25hippo/kaggle/internal/secreturl"
 )
 
 func TestRunProxyE2EFailsClosedOnEmpty200(t *testing.T) {
@@ -64,22 +63,27 @@ func TestRunProxyE2EFailsClosedOnEmpty200(t *testing.T) {
 }
 
 func TestRunPropagatesCollectGPUError(t *testing.T) {
-	orig := collectGPUFn
-	t.Cleanup(func() { collectGPUFn = orig })
-	collectGPUFn = func(context.Context, *jws.Client, string, collect.GPUCollectOptions) (*collect.GPUArtifact, error) {
-		return nil, fmt.Errorf("nvidia-smi transport failed")
-	}
+	const (
+		jwe = "eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2R0NNIn0..TEST_IV_0001.TEST_CT_0002.TEST_TAG_0003"
+		kid = "kern-verify-fail"
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "jws channels unavailable", http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
 
-	client, kid := newVerifyTestJWS(t, func(code string) (string, string, time.Duration) {
-		_, marker := verifyDecodeShell(code)
-		return marker + "0\n", "", 0
-	})
-	_, err := Run(context.Background(), RunDeps{JWS: client, KernelID: kid}, RunOptions{
+	sec, err := secreturl.Parse(srv.URL + "/k/12345678/" + jwe + "/proxy")
+	if err != nil {
+		t.Fatalf("parse fake secret URL: %v", err)
+	}
+	client := jws.New(sec, sec.HTTPClient(nil, 2*time.Second))
+
+	_, err = Run(context.Background(), RunDeps{JWS: client, KernelID: kid}, RunOptions{
 		ConfigsDir: filepath.Join("..", "..", "configs"),
 		NsysMode:   "off",
 	})
-	if err == nil || !strings.Contains(err.Error(), "collect GPU telemetry") || !strings.Contains(err.Error(), "nvidia-smi transport failed") {
-		t.Fatalf("expected propagated CollectGPU error, got %v", err)
+	if err == nil || !strings.Contains(err.Error(), "collect GPU telemetry") {
+		t.Fatalf("expected propagated real CollectGPU error, got %v", err)
 	}
 }
 
@@ -98,10 +102,14 @@ func TestRunWiresSoakOOMAndHangCounts(t *testing.T) {
 			return pfx + "BOOT_BEGIN\n" + boot + "\n" + pfx + "BOOT_END\n" + pfx + "LOG_BEGIN\n" + pfx + "LOG_END\n" + marker + "0\n", "", 0
 		case strings.Contains(script, "/tmp/kgrun/state/boot.json"):
 			return `{"state":"READY","engine_source":"kaggle_input","model_source":"kaggle_input","stderr_sink":"file"}` + "\n" + marker + "0\n", "", 0
-		case strings.Contains(script, "nvidia-smi"):
-			return "0, Tesla T4, 580.178.04, 0000:00:04.0, 3, 16, Disabled, 70.00, 1590, 5001, 1590, 5001, 45, 0x0, Not Active, Not Active\n" + marker + "0\n", "", 0
-		case strings.Contains(code, "can_device_access_peer"):
-			return `{"p2p_matrix":[[true,true],[true,true]],"rlimit_memlock_bytes":67108864}` + "\n", "", 0
+		case strings.Contains(script, "__KGRUN_GPU_"):
+			gi := strings.Index(script, "__KGRUN_GPU_")
+			pfx := script[gi : gi+strings.Index(script[gi:], "SMI")]
+			out := pfx + "SMI\n" +
+				"0, Tesla T4, 580.178.04, 00000000:00:04.0, 3, 16, Disabled, 70.00, 1590, 5001, 1590, 5001, 45, 0x0, Not Active, Not Active\n" +
+				pfx + "CUDA\n" + `{"p2p_matrix":[[true,true],[true,true]],"rlimit_memlock_bytes":67108864}` + "\n" +
+				pfx + "END\n"
+			return out + marker + "0\n", "", 0
 		case strings.Contains(script, "bench-suite"):
 			return benchSuiteUsedMarker + "\n" + `{"cold":{"ms":1,"timings":{"prompt_per_second":1000,"predicted_per_second":60}},"warm":{"ms":1,"timings":{"predicted_per_second":60}},"tools":[],"soak_ok":105,"soak_oom":1,"soak_hang":2,"soak_http_err":0,"soak_timeout":0}` + "\n" + marker + "0\n", "", 0
 		default:
