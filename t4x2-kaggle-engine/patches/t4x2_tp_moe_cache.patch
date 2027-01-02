@@ -714,7 +714,7 @@ index 4b7c590..7019a1e 100644
          res += 32u*model.hparams.n_layer_all;
      }
 +    if (t4x2_cache) {
-+        res += 256u * model.hparams.n_layer_all;
++        res += 512u * model.hparams.n_layer_all;
 +    }
  
      // a quantized KV cache may rotate Q and K (K cache) and V and the attention output (V cache) of each layer,
@@ -1171,7 +1171,7 @@ new file mode 100644
 index 0000000..4816ee1
 --- /dev/null
 +++ b/src/t4x2-tp-moe-cache.cpp
-@@ -0,0 +1,1740 @@
+@@ -0,0 +1,1757 @@
 +#include "t4x2-tp-moe-cache.h"
 +
 +#include "llama-impl.h"
@@ -1868,7 +1868,16 @@ index 0000000..4816ee1
 +    ggml_backend_dev_memory(meta_dev, &free_b, &total_b);
 +    const size_t used_gpu = total_b > free_b ? (total_b - free_b) / 2 : 0;
 +    const size_t guard_bytes = guard_mib * 1024ull * 1024ull;
-+    const size_t compute_reserve = 1450ull * 1024 * 1024;
++    const char * e_reserve = getenv("T4X2_COMPUTE_RESERVE_MIB");
++    size_t compute_reserve_mib = 1150;
++    if (e_reserve && *e_reserve) {
++        char * endp = nullptr;
++        const long v = std::strtol(e_reserve, &endp, 10);
++        if (endp != e_reserve && *endp == '\0' && v >= 0) {
++            compute_reserve_mib = (size_t) v;
++        }
++    }
++    const size_t compute_reserve = compute_reserve_mib * 1024ull * 1024ull;
 +    const size_t avail = guard_bytes > used_gpu + compute_reserve ? guard_bytes - used_gpu - compute_reserve : 0;
 +    int n_slots_total = 0;
 +    if (per_slot_all_dev > 0 && n_expert_max > 0) {
@@ -1884,8 +1893,16 @@ index 0000000..4816ee1
 +        n_hot = n_expert_max;
 +    } else {
 +        const size_t role_cap_rows_est = ((ring_mib * 1024ull * 1024ull / 2) / (size_t) max_roles_per_layer) / max_shard;
-+        n_stage = std::min<int>({ 96, (int) std::min<size_t>(role_cap_rows_est, (size_t) INT32_MAX),
-+                                  std::max(n_used_max + 4, n_slots_total / 3) });
++        int n_stage_cap = std::max<int>(n_used_max + 6, 16);
++        const char * e_stage_cap = getenv("T4X2_N_STAGE_CAP");
++        if (e_stage_cap && *e_stage_cap) {
++            char * endp = nullptr;
++            const long v = std::strtol(e_stage_cap, &endp, 10);
++            if (endp != e_stage_cap && *endp == '\0' && v > 0) {
++                n_stage_cap = std::max<int>(n_used_max, (int) std::min<long>(v, (long) INT32_MAX));
++            }
++        }
++        n_stage = std::min<int>(n_stage_cap, (int) std::min<size_t>(role_cap_rows_est, (size_t) INT32_MAX));
 +        n_stage = std::min<int>(n_stage, std::max(0, n_slots_total - 1));
 +        n_hot = n_slots_total - n_stage;
 +    }
