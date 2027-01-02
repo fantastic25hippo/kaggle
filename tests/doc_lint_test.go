@@ -372,7 +372,7 @@ func TestDesignDocLint(t *testing.T) {
 	assertFails("ephemeral /tmp path citation", docLintOptions{docPath: ephemeral}, "ephemeral /tmp/ path citation")
 
 	// Negative: over-8192B doc (valid content plus harmless padding).
-	overCap := docLintWrite(t, dir, "over_cap.md", string(realDesign)+"\n"+strings.Repeat("x", 900)+"\n")
+	overCap := docLintWrite(t, dir, "over_cap.md", string(realDesign)+"\n"+strings.Repeat("x", 8193)+"\n")
 	assertFails("over-8192B doc", docLintOptions{docPath: overCap}, "byte cap exceeded")
 
 	// Negative: each forbidden stale phrase.

@@ -30,17 +30,8 @@ Spillable-set invariant: cold pool is routed experts only; trunk, shared/latent/
 
 **`E1` (`DERIVED`):** `TP=2` pure BW `4.33 GB / 554.93 GB/s = 128.1 tok/s`; realistic `sm_75` `IQ2_S` MMVQ+GDP+AR envelope **`82-97 tok/s`**. Phase-3 qualification bars (Regime A/B): **Full Decode `>= 80 tok/s`**, **Cap20 Decode `>= 60 tok/s`**, **`pp256 >= 350`**, **`pp1024 >= 750`** (`>=1,000` stretch); Regime C Full `bar(AR)` (`>=73`@40, `>=72`@48, `>=70`@68 ARs/tok); Phase 2 interim `pp1024 >= 650` (**DERIVED**). `v0` `-sm layer` example workload `33.89` Full / `128.74` `pp256` / `175.56` `pp1024` (**MEASURED**).
 
-`receipt["ok"] == true` **IFF ALL 9** clauses pass (fail-closed, `--phase-profile phase2|phase3`):
-1. **Parity:** CPU FP32-accum governs (`>=256` greedy tokens x 3 prompts); exact IDs required when `top1-top2 margin >= 0.05`; mismatches only at `margin < 0.05` with `--dump-layer` tie-only proof (`rel_L2 <= 1e-2`, `max_abs_lp <= 0.02` Full / `<= 0.10` Cap20). Parity fail voids all perf PASS.
-2. **Zero post-boot GGUF I/O:** `gguf_fd_closed == true` AND `gguf_post_boot_read_bytes == 0`.
-3. **Cgroup safety:** `oom_kill == 0` and `memory.stat` (`anon+file+peak`) `<= 30,720 MiB`.
-4. **VRAM/ledger closure:** peak `<= 13,887` (Full) / `<= 9,600` (Cap20) MiB/GPU; ledger delta `<= 256 MiB/GPU`.
-5. **Pinned ceiling:** `pinned_mib <= 512` (hard assert `<= 3,072 MiB`).
-6. **Teardown:** `teardown_vram_mib == [0, 0]`.
-7. **Graph/sync discipline:** `0` host syncs inside `META` GPU Split 1 (`nsys`-verified); 0-miss doorbell/host-pump overhead `<= 2%` (`<= 6 us/layer`).
-8. **Real counters:** `sync_counter`, `graph_recapture_count`, `spilled_expert_cpu_fallback_count == 0`, `hot_eviction_on_miss_count == 0`, CUDA-event `exposed_h2d_ms` all present and unwired/missing = FAIL.
-9. **Profile bars met:** else structured `IMPOSSIBLE.md` entry (`Status`, 3-way diagnosis, goal, failing check + receipt path, `nsys <= 5%` residual, next try); never pre-seeded.
+- Fail-closed `receipt["ok"]` (9 clauses): `internal/qualify/clauses.go`, `tests/receipt_lint_test.go`.
 
 ## 4. Gates & Guardrails
 
-`tests/doc_lint_test.go` (`TestDesignDocLint`/`TestDesignDocNoDeadRefs`) enforces byte cap `<= 8,192 B`, Rule-4 labels, zero ephemeral `/tmp/<path>` citations, zero stale phrases, zero dead deleted-script references, and exact `t4x2.json` / generated-header numeric parity. `tests/engine_hygiene_test.go` (`TestNoLegacyPagingHooks`) pre-lands the Phase 3 deletion guard for legacy `v0` hooks. Oracles live in `t4x2-kaggle-engine/oracles/*.json`; parity/teardown gates bind to `configs/hardware/t4x2.json`.
+- Lints: `tests/doc_lint_test.go`, `tests/design_parity_lint_test.go`, `tests/engine_hygiene_test.go`; oracles: `t4x2-kaggle-engine/oracles/*.json`.
