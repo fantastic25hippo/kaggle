@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -25,7 +26,7 @@ const (
 	EnvVar             = "KAGGLE_JUPYTER_URL"
 	UserAgent          = "Mozilla/5.0"
 	Redacted           = "[REDACTED]"
-	SessionExpiredJSON = `{"error":{"code":"kaggle_session_expired","message":"Kaggle Jupyter Server session expired or unreachable"}}`
+	SessionExpiredJSON = `{"error":{"code":"kaggle_session_expired","message":"Kaggle Jupyter Server session expired or unreachable. Refresh the Kaggle URL with 'kgrun save-url' or 'kgrun up --from-clipboard'."}}`
 )
 
 var (
@@ -38,6 +39,7 @@ type SecretURL struct {
 	base, jwe, path string
 	replacer        *strings.Replacer
 	baseHasJWE      bool
+	parsed          url.URL
 }
 type scrubbedErr struct {
 	msg   string
@@ -60,8 +62,8 @@ func Parse(raw string) (*SecretURL, error) {
 	if err != nil || u.Host == "" {
 		return nil, errors.New("invalid Kaggle Jupyter URL")
 	}
-	h, p := u.Hostname(), strings.Split(strings.TrimPrefix(u.Path, "/"), "/")
-	if (u.Scheme != "https" && !(u.Scheme == "http" && (h == "127.0.0.1" || h == "::1" || h == "localhost"))) || u.User != nil || u.RawQuery != "" || u.Fragment != "" || len(p) != 4 || p[0] != "k" || p[1] == "" || p[2] == "" || p[1] == ".." || p[2] == ".." || p[3] != "proxy" {
+	p := strings.Split(strings.TrimPrefix(u.Path, "/"), "/")
+	if (u.Scheme != "https" && !(u.Scheme == "http" && IsLoopbackHost(u.Hostname()))) || u.User != nil || u.RawQuery != "" || u.Fragment != "" || len(p) != 4 || p[0] != "k" || p[1] == "" || p[2] == "" || p[1] == ".." || p[2] == ".." || p[3] != "proxy" {
 		return nil, errors.New("URL must match /k/<id>/<jwe>/proxy")
 	}
 	return &SecretURL{
@@ -70,6 +72,7 @@ func Parse(raw string) (*SecretURL, error) {
 		path:       u.Path,
 		replacer:   strings.NewReplacer(cleaned, Redacted, p[2], Redacted, u.Path, Redacted),
 		baseHasJWE: strings.Contains(cleaned, p[2]),
+		parsed:     *u,
 	}, nil
 }
 func RejectArgs(args []string) error {
@@ -120,8 +123,27 @@ func isLoopbackURLArg(s string) bool {
 	if u.Scheme != "http" && u.Scheme != "https" {
 		return false
 	}
-	h := u.Hostname()
-	return h == "127.0.0.1" || h == "::1" || h == "localhost"
+	return IsLoopbackHost(u.Hostname())
+}
+
+// IsLoopbackHost reports whether host (bare host or host:port, optionally
+// bracketed IPv6) is exactly 127.0.0.1, ::1, or localhost (case-insensitive).
+// It is the shared loopback predicate for Host-header, URL, and listen checks.
+func IsLoopbackHost(host string) bool {
+	if host == "" {
+		return false
+	}
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	} else if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
+	}
+	switch strings.ToLower(host) {
+	case "127.0.0.1", "localhost", "::1":
+		return true
+	default:
+		return false
+	}
 }
 
 // ResolveOptions configures secreturl.Resolve.
@@ -242,7 +264,9 @@ func SaveFile(path string, u *SecretURL) error {
 	return u.ScrubError(err)
 }
 func ValidateLoopbackListen(addr string) error {
-	if ap, err := netip.ParseAddrPort(addr); err != nil || !ap.Addr().IsLoopback() {
+	// ParseAddrPort requires an IP literal (so "localhost:port" is rejected);
+	// Addr().String() canonicalizes it, then the shared exact-set predicate applies.
+	if ap, err := netip.ParseAddrPort(addr); err != nil || !IsLoopbackHost(ap.Addr().String()) {
 		return errors.New("listen address must be loopback IP:port")
 	}
 	return nil
@@ -268,8 +292,66 @@ func (u *SecretURL) WithTarget(sub string, fn func(scheme, host, reqURI string) 
 	rel, q, _ := strings.Cut(sub, "?")
 	return u.ScrubError(fn(p.Scheme, p.Host, strings.TrimRight(p.Path, "/")+"/"+strings.TrimPrefix(rel, "/")+map[bool]string{true: "?" + q}[q != ""]))
 }
+
+// HasControlChars reports whether s contains a byte below 0x20 or DEL (0x7f).
+func HasControlChars(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+// HasForbiddenSegment reports whether any "/"-separated segment of s equals
+// one of the forbidden segments (e.g. "." or "..").
+func HasForbiddenSegment(s string, forbidden ...string) bool {
+	for _, seg := range strings.Split(s, "/") {
+		for _, f := range forbidden {
+			if seg == f {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func validateRelPath(relPath string) error {
+	if strings.ContainsAny(relPath, "?#\\") || HasControlChars(relPath) || HasForbiddenSegment(relPath, "..") {
+		return errors.New("invalid request path")
+	}
+	return nil
+}
+func validateRawQuery(rawQuery string) error {
+	if strings.ContainsRune(rawQuery, '#') || HasControlChars(rawQuery) {
+		return errors.New("invalid request query")
+	}
+	return nil
+}
 func (u *SecretURL) NewRequest(ctx context.Context, method, relPath, rawQuery string, body io.Reader) (*http.Request, error) {
-	req, err := http.NewRequestWithContext(ctx, method, u.base+"/"+strings.TrimPrefix(relPath, "/")+map[bool]string{true: "?" + rawQuery}[rawQuery != ""], body)
+	if u == nil {
+		return nil, errors.New("nil SecretURL")
+	}
+	if err := validateRelPath(relPath); err != nil {
+		return nil, u.ScrubError(err)
+	}
+	if err := validateRawQuery(rawQuery); err != nil {
+		return nil, u.ScrubError(err)
+	}
+	baseURL := u.parsed
+	if baseURL.Scheme == "" {
+		parsed, err := url.Parse(u.base)
+		if err != nil {
+			return nil, u.ScrubError(err)
+		}
+		baseURL = *parsed
+	}
+	targetURL := baseURL
+	targetURL.Path = strings.TrimRight(baseURL.Path, "/") + "/" + strings.TrimPrefix(relPath, "/")
+	targetURL.RawPath = ""
+	targetURL.RawQuery = rawQuery
+	targetURL.Fragment = ""
+	req, err := http.NewRequestWithContext(ctx, method, targetURL.String(), body)
 	if err == nil {
 		req.Header.Set("User-Agent", UserAgent)
 	}
