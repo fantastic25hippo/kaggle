@@ -439,13 +439,6 @@ bool JsonValue::get_u64(const std::string& key, uint64_t* out) const {
   return true;
 }
 
-bool JsonValue::get_i64(const std::string& key, int64_t* out) const {
-  double d = 0.0;
-  if (!get_double(key, &d) || !std::isfinite(d)) return false;
-  *out = static_cast<int64_t>(std::llround(d));
-  return true;
-}
-
 bool JsonValue::get_bool(const std::string& key, bool* out) const {
   const JsonValue* v = find(key);
   if (!v || v->type != Type::Bool) return false;
@@ -500,20 +493,6 @@ bool parse_proc_io_text(const std::string& text, ProcIoSnapshot* out) {
   snap.ok = snap.rchar_found;
   *out = snap;
   return snap.ok;
-}
-
-bool read_proc_io_for_pid(int pid, ProcIoSnapshot* out, std::string* err) {
-  std::string text;
-  const std::string path = "/proc/" + std::to_string(pid) + "/io";
-  if (!read_small_text_file(path, &text)) {
-    if (err) *err = "cannot read " + path;
-    return false;
-  }
-  if (!parse_proc_io_text(text, out)) {
-    if (err) *err = "missing rchar in " + path;
-    return false;
-  }
-  return true;
 }
 
 bool read_proc_io_self(ProcIoSnapshot* out, std::string* err) {
@@ -614,11 +593,6 @@ bool TelemetryLogger::is_open() const {
 uint64_t TelemetryLogger::records() const {
   std::lock_guard<std::mutex> lk(mu_);
   return records_;
-}
-
-uint64_t TelemetryLogger::last_ts_ns() const {
-  std::lock_guard<std::mutex> lk(mu_);
-  return last_ts_ns_;
 }
 
 uint64_t TelemetryLogger::now_ns() {

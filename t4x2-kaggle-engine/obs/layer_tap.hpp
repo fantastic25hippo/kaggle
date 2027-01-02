@@ -65,7 +65,6 @@ class LayerTap {
   LayerTap() = default;
   explicit LayerTap(int layer, ResidencyClass residency = ResidencyClass::Spilled);
 
-  void configure(int layer, ResidencyClass residency = ResidencyClass::Spilled);
   int layer() const { return layer_; }
   ResidencyClass residency() const { return residency_; }
 

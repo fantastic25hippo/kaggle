@@ -75,13 +75,11 @@ class WaterfallTracker {
   double wall_ms() const { return wall_ms_; }
   double hidden_h2d_ms() const { return hidden_h2d_ms_; }
   double bucket_ms(WaterfallBucket bucket) const;
-  double float_bucket_ms(WaterfallBucket bucket) const;
   double sum_buckets_ms() const;
   double other_ms() const;
   const std::string& error() const { return error_; }
 
   void record_cache_access(StepPhase phase, int gpu, uint64_t bytes, bool hit);
-  void add_h2d_miss_bytes(StepPhase phase, uint64_t bytes);
   void set_moe_obs_snapshot(StepPhase phase, uint64_t hit_count, uint64_t hit_bytes,
                             double hit_pct_count, double hit_pct_bytes, double per_gpu0,
                             double per_gpu1, uint64_t h2d_miss_bytes);
@@ -103,7 +101,6 @@ class WaterfallTracker {
   static double hit_pct_bytes(const CachePhaseStats& stats);
   static double per_gpu_hit_pct(const CachePhaseStats& stats, int gpu);
 
-  JsonObject waterfall_json() const;
   JsonObject cache_json(StepPhase phase) const;
   JsonObject to_step_profile_json(StepPhase phase) const;
 

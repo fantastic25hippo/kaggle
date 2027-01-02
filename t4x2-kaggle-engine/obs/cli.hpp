@@ -51,6 +51,4 @@ CliResult cli_parse_args(const std::vector<std::string>& args,
 CliResult cli_parse(int argc, const char* const* argv);
 CliResult cli_parse(int argc, const char* const* argv, char* const* envp);
 
-const std::string& cli_usage();
-
 }  // namespace t4x2

@@ -22,11 +22,6 @@ std::string fmt_num(double v) {
 LayerTap::LayerTap(int layer, ResidencyClass residency)
     : layer_(layer), residency_(residency) {}
 
-void LayerTap::configure(int layer, ResidencyClass residency) {
-  layer_ = layer;
-  residency_ = residency;
-}
-
 TensorStats LayerTap::compute_stats(const float* data, size_t count) {
   TensorStats s;
   s.count = count;
