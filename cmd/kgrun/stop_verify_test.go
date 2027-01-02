@@ -6,6 +6,9 @@ import (
 	"crypto/sha1"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -13,9 +16,11 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/fantastic25hippo/kaggle/internal/jws"
 	"github.com/fantastic25hippo/kaggle/internal/secreturl"
 )
 
@@ -140,6 +145,12 @@ type mockTeardownCfg struct {
 	keepAfterDel  bool
 	stallDelete   bool
 	stallShutdown bool
+	// R4 dying-server simulation (zero values preserve legacy behavior).
+	firstListStatus   int  // if != 0, first GET /api/kernels returns this status
+	secondList404     bool // second GET /api/kernels returns 404
+	shutdownStatus    int  // if != 0, POST /api/shutdown returns this status
+	shutdownDrop      bool // POST /api/shutdown hijacks and closes (EOF/reset)
+	goneAfterShutdown bool // GET /api/kernels after shutdown POST returns 404
 }
 
 func mockTeardownServer(t *testing.T, cfg mockTeardownCfg) (*secreturl.SecretURL, string, string, *atomic.Int32, *atomic.Int32) {
@@ -148,12 +159,28 @@ func mockTeardownServer(t *testing.T, cfg mockTeardownCfg) (*secreturl.SecretURL
 	secPath := "/k/66666666/" + jwe + "/proxy"
 	var mu sync.Mutex
 	active := append([]string(nil), cfg.kernels...)
-	var delCalls, shutCalls atomic.Int32
+	var delCalls, shutCalls, listCalls atomic.Int32
+	var postDeleteListed atomic.Bool
 	release := make(chan struct{})
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == secPath+"/api/kernels":
+			n := listCalls.Add(1)
+			if cfg.firstListStatus != 0 && n == 1 {
+				w.WriteHeader(cfg.firstListStatus)
+				return
+			}
+			// First list after a successful delete (executeStop also lists
+			// once before teardown, so key off delCalls, not raw call n).
+			if cfg.secondList404 && delCalls.Load() > 0 && postDeleteListed.CompareAndSwap(false, true) {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			if cfg.goneAfterShutdown && shutCalls.Load() > 0 {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
 			mu.Lock()
 			items := make([]map[string]string, 0, len(active))
 			for _, id := range active {
@@ -185,6 +212,18 @@ func mockTeardownServer(t *testing.T, cfg mockTeardownCfg) (*secreturl.SecretURL
 			shutCalls.Add(1)
 			if cfg.stallShutdown {
 				<-release
+				return
+			}
+			if cfg.shutdownDrop {
+				if hj, ok := w.(http.Hijacker); ok {
+					if conn, _, herr := hj.Hijack(); herr == nil {
+						_ = conn.Close()
+					}
+				}
+				return
+			}
+			if cfg.shutdownStatus != 0 {
+				w.WriteHeader(cfg.shutdownStatus)
 				return
 			}
 			w.WriteHeader(http.StatusOK)
@@ -328,6 +367,87 @@ func TestExecuteStopStalledJupyterShutdownRespectsTimeout(t *testing.T) {
 			}
 			if strings.Contains(res.Error, jwe) || strings.Contains(res.Error, secPath) {
 				t.Fatalf("secret leaked in error: %q", res.Error)
+			}
+		})
+	}
+}
+
+func TestIsShutdownDrop(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"nil", nil, false},
+		{"session_expired", jws.ErrSessionExpired, true},
+		{"eof_wrapped", fmt.Errorf("post: %w", io.EOF), true},
+		{"unexpected_eof", fmt.Errorf("read: %w", io.ErrUnexpectedEOF), true},
+		{"econnreset", fmt.Errorf("read: %w", syscall.ECONNRESET), true},
+		{"econnrefused", fmt.Errorf("dial: %w", syscall.ECONNREFUSED), true},
+		{"scrubbed_eof_message", errors.New(`Post "[REDACTED]": EOF`), true},
+		{"scrubbed_reset_message", errors.New("read tcp: connection reset by peer"), true},
+		{"deadline", context.DeadlineExceeded, false},
+		{"canceled", context.Canceled, false},
+		{"status_500", errors.New("POST /api/shutdown returned 500"), false},
+		{"dial_timeout", errors.New("dial tcp 10.0.0.1:443: i/o timeout"), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isShutdownDrop(tc.err); got != tc.want {
+				t.Fatalf("isShutdownDrop(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
+// R4 dying-server regression (live T4x2 @ b4e095c): teardown succeeded
+// (VRAM [0,0], kernels_deleted=1, remaining=0) but POST /api/shutdown on
+// the dying server returned 404 -> ErrSessionExpired -> stop exit=1.
+// Shutdown only counts when a fail-closed ListKernels probe also drops.
+func TestExecuteStopDyingServerTeardown(t *testing.T) {
+	stopOpts := func() stopOptions {
+		return stopOptions{
+			timeout: 5 * time.Second, vramTimeout: 5 * time.Second,
+			baselineMiB: 256, pidPath: filepath.Join(t.TempDir(), "kgrun.pid"),
+		}
+	}
+	cases := []struct {
+		name        string
+		cfg         mockTeardownCfg
+		wantStopped bool
+		wantShut    bool
+		wantDeleted int
+		wantShutN   int32
+	}{
+		{"shutdown404_confirm404", mockTeardownCfg{kernels: []string{"k-1"}, shutdownStatus: 404, goneAfterShutdown: true}, true, true, 1, 1},
+		{"shutdown403_confirm404", mockTeardownCfg{kernels: []string{"k-1"}, shutdownStatus: 403, goneAfterShutdown: true}, true, true, 1, 1},
+		{"shutdown404_server_alive", mockTeardownCfg{kernels: []string{"k-1"}, shutdownStatus: 404}, false, false, 1, 1},
+		{"shutdown403_server_alive", mockTeardownCfg{kernels: []string{"k-1"}, shutdownStatus: 403}, false, false, 1, 1},
+		{"shutdown500_failclosed", mockTeardownCfg{kernels: []string{"k-1"}, shutdownStatus: 500, goneAfterShutdown: true}, false, false, 1, 1},
+		{"shutdown_drop_confirm404", mockTeardownCfg{kernels: []string{"k-1"}, shutdownDrop: true, goneAfterShutdown: true}, true, true, 1, 1},
+		{"shutdown_drop_server_alive", mockTeardownCfg{kernels: []string{"k-1"}, shutdownDrop: true}, false, false, 1, 1},
+		{"first_list404_failclosed", mockTeardownCfg{kernels: []string{"k-1"}, firstListStatus: 404, goneAfterShutdown: true}, false, false, 0, 0},
+		{"second_list404_after_delete", mockTeardownCfg{kernels: []string{"k-1"}, secondList404: true}, true, true, 1, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sec, _, _, _, shutCalls := mockTeardownServer(t, tc.cfg)
+			res := executeStop(context.Background(), sec, stopOpts())
+			if res.Stopped != tc.wantStopped || res.ServerShutdown != tc.wantShut || res.KernelsDeleted != tc.wantDeleted {
+				t.Fatalf("got Stopped=%v ServerShutdown=%v Deleted=%d Remaining=%d Error=%q, want Stopped=%v ServerShutdown=%v Deleted=%d",
+					res.Stopped, res.ServerShutdown, res.KernelsDeleted, res.KernelsRemaining, res.Error, tc.wantStopped, tc.wantShut, tc.wantDeleted)
+			}
+			if shutCalls.Load() != tc.wantShutN {
+				t.Fatalf("shutdown calls = %d, want %d", shutCalls.Load(), tc.wantShutN)
+			}
+			if tc.wantStopped && res.Error != "" {
+				t.Fatalf("expected empty Error on success, got %q", res.Error)
+			}
+			if !tc.wantStopped && res.Error == "" {
+				t.Fatalf("expected non-empty Error on fail-closed stop")
+			}
+			if tc.wantShut && res.KernelsRemaining != 0 {
+				t.Fatalf("expected KernelsRemaining=0 on shutdown, got %d", res.KernelsRemaining)
 			}
 		})
 	}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -190,6 +191,15 @@ func teardownJupyter(ctx context.Context, jc *jws.Client, secret *secreturl.Secr
 	}
 	remaining, err := jc.ListKernels(ctx)
 	if err != nil {
+		// The server may already be dying from kernel deletion: a
+		// session-expired response after at least one successful delete
+		// means no kernels remain reachable. Fail-closed when nothing
+		// was deleted (first ListKernels error path above stays strict).
+		if out.KernelsDeleted > 0 && errors.Is(err, jws.ErrSessionExpired) {
+			out.KernelsRemaining = 0
+			out.ServerShutdown = true
+			return true
+		}
 		out.Error = secret.ScrubError(err).Error()
 		return false
 	}
@@ -199,11 +209,48 @@ func teardownJupyter(ctx context.Context, jc *jws.Client, secret *secreturl.Secr
 		return false
 	}
 	if err := jc.ShutdownServer(ctx); err != nil {
+		if isShutdownDrop(err) {
+			// Kaggle's dying server answers POST /api/shutdown with
+			// 404/403 (mapped to ErrSessionExpired by jws.apiCall) or
+			// drops the connection mid-response. Confirm fail-closed
+			// with one ListKernels probe: only a second drop counts as
+			// shutdown; a 200 (server still alive) or any non-drop
+			// error (5xx, timeout, cancel) stays failed.
+			if _, probeErr := jc.ListKernels(ctx); probeErr != nil && isShutdownDrop(probeErr) {
+				out.ServerShutdown = true
+				return true
+			}
+		}
 		out.Error = secret.ScrubError(err).Error()
 		return false
 	}
 	out.ServerShutdown = true
 	return true
+}
+
+// isShutdownDrop reports whether err looks like the Jupyter server dying
+// mid-shutdown: jws.ErrSessionExpired (401/403/404/3xx/text-html from a
+// dying server) or a transport drop (EOF, reset, refused). It never
+// matches context cancellation/deadline or 5xx errors. Note jws.apiCall
+// scrubs transport errors via secreturl.ScrubError, which drops the wrap
+// chain except for context errors, so the scrubbed message text is the
+// only surviving signal for EOF/reset/refused and is matched as a
+// fallback after the errors.Is checks.
+func isShutdownDrop(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return false
+	}
+	if errors.Is(err, jws.ErrSessionExpired) || errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.ECONNREFUSED) {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "EOF") || strings.Contains(msg, "connection reset") ||
+		strings.Contains(msg, "connection refused") || strings.Contains(msg, "broken pipe")
 }
 
 func runStop(fullArgs, args []string) int {
