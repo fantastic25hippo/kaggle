@@ -213,7 +213,11 @@ func runModelsExportPi(args []string) int {
 	if err != nil || fs.NArg() > 0 {
 		return die(2, "usage: kgrun models export-pi [--configs-dir configs] [--include-archived]")
 	}
-	bundle, err := config.Load(config.ResolveConfigsDir(*f.configsDir), config.LoadOptions{IncludeArchived: *f.includeArchived})
+	cfgDir, err := config.ResolveConfigsDir(*f.configsDir)
+	if err != nil {
+		return die(1, err)
+	}
+	bundle, err := config.Load(cfgDir, config.LoadOptions{IncludeArchived: *f.includeArchived})
 	if err != nil {
 		return die(1, err)
 	}

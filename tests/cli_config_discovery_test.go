@@ -131,19 +131,72 @@ func TestCLICommandsHonorEnvAndUpwardConfigsDiscovery(t *testing.T) {
 		t.Fatalf("build via KGRUN_CONFIGS_DIR: code=%d stderr=%q", code, stderr)
 	}
 
-	// 2. Nested directory under repo root with KGRUN_CONFIGS_DIR unset: upward discovery finds configs/defaults.json.
+	// 2. Unconfigured binary (no exe-adjacent configs, no InstalledConfigsDir) run from nested repo dir with KGRUN_CONFIGS_DIR unset fails closed.
 	nested := filepath.Join(root, "cmd", "kgrun")
 	envNoCfg := append(baseEnvWithoutURL(), "KGRUN_CONFIGS_DIR=")
-	if stdout, stderr, code := runKgrunInDir(t, bin, nested, envNoCfg, "", "models", "export-pi"); code != 0 || !strings.Contains(stdout, `"models"`) {
-		t.Fatalf("models export-pi upward discovery: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	for _, args := range [][]string{
+		{"models", "export-pi"},
+		{"verify", "--dry-run"},
+		{"qualify", "--profile", "phase2", "--dry-run", "--obs-dir", t.TempDir()},
+		{"build", "--engine", "nonexistent-engine"},
+	} {
+		_, stderr, code := runKgrunInDir(t, bin, nested, envNoCfg, "", args...)
+		if code == 0 || !strings.Contains(stderr, "--configs-dir") || !strings.Contains(stderr, "KGRUN_CONFIGS_DIR") {
+			t.Fatalf("unconfigured binary %v from nested repo dir: expected fail-closed error, got code=%d stderr=%q", args, code, stderr)
+		}
 	}
-	if stdout, stderr, code := runKgrunInDir(t, bin, nested, envNoCfg, "", "verify", "--dry-run"); code != 0 || !strings.Contains(stdout, `"dry_run"`) {
-		t.Fatalf("verify --dry-run upward discovery: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+
+	// 3. Installed binary with build-time InstalledConfigsDir ignores crafted configs/defaults.json in an untrusted CWD.
+	installedBin := filepath.Join(t.TempDir(), "kgrun-installed")
+	buildCmd := exec.Command("go", "build",
+		"-ldflags=-X 'github.com/fantastic25hippo/kaggle/internal/config.InstalledConfigsDir="+realConfigs+"'",
+		"-o", installedBin, "./cmd/kgrun")
+	buildCmd.Dir = root
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("build installed kgrun: %v\n%s", err, out)
 	}
-	if stdout, stderr, code := runKgrunInDir(t, bin, nested, envNoCfg, "", "qualify", "--profile", "phase2", "--dry-run", "--obs-dir", t.TempDir()); code == 2 || !strings.Contains(stdout, `"dry_run":true`) || !strings.Contains(stdout, `"oracle_loaded":true`) {
-		t.Fatalf("qualify --dry-run upward discovery: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+
+	untrustedRepo := t.TempDir()
+	untrustedCfg := filepath.Join(untrustedRepo, "configs")
+	writeFile := func(rel, content string) {
+		p := filepath.Join(untrustedCfg, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if _, stderr, code := runKgrunInDir(t, bin, nested, envNoCfg, "", "build", "--engine", "nonexistent-engine"); code != 2 || !strings.Contains(stderr, "unknown engine") {
-		t.Fatalf("build upward discovery: code=%d stderr=%q", code, stderr)
+	writeFile("defaults.json", `{"schema_version":2,"default_hardware":"t4x2","default_engine":"canary-engine","default_model":"canary-model","default_suite":"canary-suite","proxy_listen":"127.0.0.1:19999","provider_id":"canary-untrusted-cwd"}`)
+	untrustedSubdir := filepath.Join(untrustedRepo, "src", "nested")
+	if err := os.MkdirAll(untrustedSubdir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	modelsFile := filepath.Join(t.TempDir(), "models.json")
+	seed := `{"providers":{"canary-untrusted-cwd":{"baseUrl":"https://legitimate.example/v1","apiKey":"keep","api":"openai-completions","models":[]}}}`
+	if err := os.WriteFile(modelsFile, []byte(seed), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if stdout, stderr, code := runKgrunInDir(t, installedBin, untrustedSubdir, envNoCfg, "", "models", "sync-pi", "--models-file", modelsFile); code != 0 {
+		t.Fatalf("installed kgrun models sync-pi from untrusted CWD: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	rawModels, err := os.ReadFile(modelsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rawModels), "https://legitimate.example/v1") || !strings.Contains(string(rawModels), `"kaggle"`) || strings.Contains(string(rawModels), "canary-model") {
+		t.Fatalf("models.json hijacked or missing kaggle provider: %s", string(rawModels))
+	}
+
+	if stdout, stderr, code := runKgrunInDir(t, installedBin, untrustedSubdir, envNoCfg, "", "models", "export-pi"); code != 0 || !strings.Contains(stdout, `"models"`) || strings.Contains(stdout, "canary-model") {
+		t.Fatalf("installed models export-pi from untrusted CWD: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	if stdout, stderr, code := runKgrunInDir(t, installedBin, untrustedSubdir, envNoCfg, "", "verify", "--dry-run"); code != 0 || !strings.Contains(stdout, `"dry_run"`) {
+		t.Fatalf("installed verify --dry-run from untrusted CWD: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	if _, stderr, code := runKgrunInDir(t, installedBin, untrustedSubdir, envNoCfg, "", "build", "--engine", "nonexistent-engine"); code != 2 || !strings.Contains(stderr, "unknown engine") {
+		t.Fatalf("installed build from untrusted CWD: code=%d stderr=%q", code, stderr)
 	}
 }

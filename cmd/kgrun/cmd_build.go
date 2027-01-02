@@ -128,7 +128,11 @@ func runBuildWithIO(args []string, runner build.DetachedRunner, stdout, stderr i
 	}
 	engineID, configsDir, compileOnly, requireCache := f.engineID, f.configsDir, f.compileOnly, f.requireCache
 	remoteTimeout, patchPath, allowUnpatched, jsonOut := f.remoteTimeout, f.patchPath, f.allowUnpatched, f.asJSON
-	bundle, err := config.Load(config.ResolveConfigsDir(*configsDir), config.LoadOptions{})
+	cfgDir, err := config.ResolveConfigsDir(*configsDir)
+	if err != nil {
+		return die(1, err)
+	}
+	bundle, err := config.Load(cfgDir, config.LoadOptions{})
 	if err != nil {
 		return die(1, err)
 	}

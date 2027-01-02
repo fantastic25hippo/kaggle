@@ -94,7 +94,10 @@ func runQualifyWithFlags(f qualifyFlags) int {
 	if *profile != "phase2" && *profile != "phase3" {
 		return die(2, "invalid --profile (expected phase2|phase3)")
 	}
-	resolvedConfigsDir := config.ResolveConfigsDir(*configsDir)
+	resolvedConfigsDir, err := config.ResolveConfigsDir(*configsDir)
+	if err != nil {
+		return die(1, err)
+	}
 	resolvedModel := *model
 	if resolvedModel == "" {
 		var err error

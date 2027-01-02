@@ -71,7 +71,7 @@ func makeBundleDir(t *testing.T) string {
 			"kaggle_dataset":     "owner/eng",
 			"kaggle_input_path":  "/kaggle/input/eng/eng.tar.gz",
 			"kaggle_binary_path": "bin/server",
-			"hf_url":             "https://example.invalid/eng.tar.gz",
+			"hf_url":             "https://huggingface.co/owner/repo/resolve/main/eng.tar.gz",
 			"archive_sha256":     shaE,
 			"binary_sha256":      "",
 		},

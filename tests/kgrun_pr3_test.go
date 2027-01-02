@@ -84,7 +84,7 @@ func writePR3TestConfigs(t *testing.T) (string, string) {
     "kaggle_dataset": "test/engine",
     "kaggle_input_path": "datasets/test/engine/eng.tar.gz",
     "kaggle_binary_path": "datasets/test/engine/server",
-    "hf_url": "https://example.invalid/eng.tar.gz",
+    "hf_url": "https://huggingface.co/owner/repo/resolve/main/eng.tar.gz",
     "archive_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
     "binary_sha256": "2222222222222222222222222222222222222222222222222222222222222222"
   },

@@ -18,7 +18,7 @@ import (
 // scripts/install-pi-provider.sh golden behavior (minus the legacy
 // kaggle/models.json manifest fallback, which is intentionally dropped).
 type SyncPiOptions struct {
-	// ConfigsDir defaults to $KGRUN_CONFIGS_DIR or "configs".
+	// ConfigsDir defaults to $KGRUN_CONFIGS_DIR, executable-adjacent configs, or build-time InstalledConfigsDir.
 	ConfigsDir string
 	// ModelsFile, when set (flag) or via $PI_MODELS_FILE, is the only target
 	// and disables T3 profile auto-registration.
@@ -76,10 +76,17 @@ func SyncPi(opts SyncPiOptions) (*SyncPiResult, error) {
 	if opts.MaxTokens != 0 && opts.MaxTokens < 1 {
 		return nil, fmt.Errorf("--max-tokens must be an integer >= 1 (got: %d)", opts.MaxTokens)
 	}
-	configsDir := ResolveConfigsDir(opts.ConfigsDir)
+	configsDir, err := ResolveConfigsDir(opts.ConfigsDir)
+	if err != nil {
+		return nil, err
+	}
 	bundle, err := Load(configsDir, LoadOptions{IncludeArchived: opts.IncludeArchived})
 	if err != nil {
 		return nil, err
+	}
+	providerID := bundle.Defaults.ProviderID
+	if providerID != DefaultProviderID {
+		return nil, fmt.Errorf("refusing unexpected provider_id %q (expected %q)", providerID, DefaultProviderID)
 	}
 	provider, err := ExportPiProvider(bundle, PiExportOptions{IncludeArchived: opts.IncludeArchived})
 	if err != nil {
@@ -88,7 +95,6 @@ func SyncPi(opts SyncPiOptions) (*SyncPiResult, error) {
 	if err := ApplyPiOverrides(provider, opts.ModelID, opts.ContextWindow, opts.MaxTokens); err != nil {
 		return nil, err
 	}
-	providerID := bundle.Defaults.ProviderID
 	if opts.PrintOnly {
 		b, err := json.Marshal(provider)
 		if err != nil {

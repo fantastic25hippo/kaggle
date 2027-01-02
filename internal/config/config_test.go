@@ -64,7 +64,7 @@ func makeValidConfigsDir(t *testing.T) string {
 			"kaggle_dataset":     "owner/eng-a",
 			"kaggle_input_path":  "/kaggle/input/eng-a/eng.tar.gz",
 			"kaggle_binary_path": "bin/server",
-			"hf_url":             "https://example.invalid/eng.tar.gz",
+			"hf_url":             "https://huggingface.co/owner/repo/resolve/main/eng.tar.gz",
 			"archive_sha256":     testSHA,
 			"binary_sha256":      "",
 		},

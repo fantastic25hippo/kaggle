@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,40 +16,39 @@ var InstalledConfigsDir string
 // precedence:
 //  1. Explicit --configs-dir value (when non-empty).
 //  2. KGRUN_CONFIGS_DIR environment variable (when non-empty).
-//  3. Upward search for configs/defaults.json starting from the current working directory.
-//  4. Upward search for configs/defaults.json starting from the executable directory
-//     (including its symlink target), followed by build-time InstalledConfigsDir metadata.
-//  5. Fallback to relative "configs".
-func ResolveConfigsDir(explicit string) string {
-	cwd, _ := os.Getwd()
+//  3. Upward search for configs/defaults.json starting from the executable directory
+//     (including its symlink target).
+//  4. Build-time InstalledConfigsDir metadata when it is a valid configs root.
+//
+// It never walks upward from the current working directory. When no trusted
+// configs root can be located, it returns an error directing the user to set
+// --configs-dir or KGRUN_CONFIGS_DIR.
+func ResolveConfigsDir(explicit string) (string, error) {
 	exe, _ := os.Executable()
-	return resolveConfigsDirWith(explicit, os.Getenv("KGRUN_CONFIGS_DIR"), cwd, exe, InstalledConfigsDir)
+	return resolveConfigsDirWith(explicit, os.Getenv("KGRUN_CONFIGS_DIR"), exe, InstalledConfigsDir)
 }
 
-func resolveConfigsDirWith(explicit, envDir, cwd, exePath, installedDir string) string {
+func resolveConfigsDirWith(explicit, envDir, exePath, installedDir string) (string, error) {
 	if d := strings.TrimSpace(explicit); d != "" {
-		return d
+		return d, nil
 	}
 	if d := strings.TrimSpace(envDir); d != "" {
-		return d
-	}
-	if found := findConfigsUpward(cwd); found != "" {
-		return found
+		return d, nil
 	}
 	if exe := strings.TrimSpace(exePath); exe != "" {
 		if found := findConfigsUpward(filepath.Dir(exe)); found != "" {
-			return found
+			return found, nil
 		}
 		if resolved, err := filepath.EvalSymlinks(exe); err == nil && resolved != exe {
 			if found := findConfigsUpward(filepath.Dir(resolved)); found != "" {
-				return found
+				return found, nil
 			}
 		}
 	}
 	if d := strings.TrimSpace(installedDir); d != "" && isConfigsRoot(d) {
-		return d
+		return d, nil
 	}
-	return "configs"
+	return "", fmt.Errorf("could not locate kgrun configs directory from executable path or build-time metadata; set --configs-dir or KGRUN_CONFIGS_DIR")
 }
 
 func findConfigsUpward(startDir string) string {
