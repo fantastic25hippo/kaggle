@@ -38,7 +38,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y cmake ninja-build
       - name: CMake build and CTest
         run: |
-          cmake -S t4x2-kaggle-engine -B t4x2-kaggle-engine/build -G Ninja -DT4X2_ENABLE_CUDA=OFF
+          cmake -S t4x2-kaggle-engine -B t4x2-kaggle-engine/build -G Ninja -DT4X2_ENABLE_CUDA=OFF -DT4X2_WERROR=ON
           cmake --build t4x2-kaggle-engine/build
           ctest --test-dir t4x2-kaggle-engine/build --output-on-failure
       - name: Go tests and repo hygiene

@@ -8,6 +8,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 find_package(Threads REQUIRED)
 
 option(T4X2_ENABLE_CUDA "Enable pinned cudaHostAlloc / stream_h2d H2D path" OFF)
+option(T4X2_WERROR "Treat C++ compiler warnings as errors" OFF)
 
 # Single-source hardware config: parse configs/hardware/t4x2.json at configure
 # time with built-in string(JSON ...) and generate t4x2_hardware_config.hpp.
@@ -52,6 +53,10 @@ target_include_directories(t4x2_runtime PUBLIC
     ${CMAKE_CURRENT_BINARY_DIR}
 )
 target_link_libraries(t4x2_runtime PUBLIC Threads::Threads)
+target_compile_options(t4x2_runtime PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra>
+    $<$<AND:$<BOOL:${T4X2_WERROR}>,$<COMPILE_LANGUAGE:CXX>>:-Werror>
+)
 
 if(T4X2_ENABLE_CUDA)
     target_compile_definitions(t4x2_runtime PUBLIC T4X2_ENABLE_CUDA)
@@ -67,6 +72,10 @@ target_include_directories(test_runtime PRIVATE
     ${CMAKE_CURRENT_BINARY_DIR}
 )
 target_compile_definitions(test_runtime PRIVATE T4X2_RUNTIME_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_options(test_runtime PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra>
+    $<$<AND:$<BOOL:${T4X2_WERROR}>,$<COMPILE_LANGUAGE:CXX>>:-Werror>
+)
 if(TARGET t4x2_models)
     target_link_libraries(test_runtime PRIVATE t4x2_runtime t4x2_models)
 else()
