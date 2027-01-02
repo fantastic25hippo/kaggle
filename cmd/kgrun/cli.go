@@ -141,6 +141,13 @@ func kgrunCommands() []cliCommand {
 			newFlagSet: func() *flag.FlagSet { fs, _ := buildVerifyFlagSet(); return fs },
 			run:        runVerify,
 		},
+		{
+			name:       "completion",
+			summary:    completionSummary,
+			usage:      "kgrun completion <bash|zsh|fish>",
+			newFlagSet: buildCompletionFlagSet,
+			run:        func(_, args []string) int { return runCompletion(args) },
+		},
 	}
 }
 
