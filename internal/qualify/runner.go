@@ -125,7 +125,7 @@ func Run(ctx context.Context, deps RunDeps, opts RunOptions) (*VerifyResult, err
 
 	// 1. Collect GPU/host telemetry via JWS.
 	gpuArt, gerr := collectGPUFn(ctx, deps.JWS, deps.KernelID, collect.GPUCollectOptions{
-		RunID: runID, PlanSHA256: planSHA, DmonLogPath: "/tmp/kgrun/state/dmon.log",
+		RunID: runID, PlanSHA256: planSHA,
 	})
 	if gerr != nil {
 		return nil, fmt.Errorf("collect GPU telemetry: %w", gerr)
@@ -439,7 +439,7 @@ func refreshDmonAfterBench(ctx context.Context, client *jws.Client, kernelID str
 	if client == nil || gpu == nil || logPath == "" {
 		return
 	}
-	res, err := client.ExecShell(ctx, kernelID, fmt.Sprintf("cat '%s' 2>/dev/null || true", strings.ReplaceAll(logPath, "'", "'\\''")), 15*time.Second)
+	res, err := client.ExecShell(ctx, kernelID, collect.BuildDmonReadCommand(logPath), 15*time.Second)
 	if err != nil || res == nil || strings.TrimSpace(res.Stdout) == "" {
 		return
 	}

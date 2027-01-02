@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/fantastic25hippo/kaggle/internal/collect"
 	"github.com/fantastic25hippo/kaggle/internal/jws"
 	"github.com/fantastic25hippo/kaggle/internal/secreturl"
 )
@@ -152,6 +153,10 @@ func TestRunLiveRefreshesDmonAfterBench(t *testing.T) {
 	var mu sync.Mutex
 	dmonReads := 0
 	bootReads := 0
+	benchRan := false
+	preBenchHasDmon := false
+	dmonReadAfterBench := false
+	dmonReadScript := ""
 	client, kid := newVerifyTestJWS(t, func(code string) (string, string, time.Duration) {
 		script, marker := verifyDecodeShell(code)
 		switch {
@@ -163,14 +168,15 @@ func TestRunLiveRefreshesDmonAfterBench(t *testing.T) {
 			return marker + "0\n", "", 0
 		case strings.Contains(script, "__KGRUN_GPU_"):
 			mu.Lock()
-			dmonReads++
+			if strings.Contains(script, "DMON") || strings.Contains(script, "dmon.log") {
+				preBenchHasDmon = true
+			}
 			mu.Unlock()
 			gi := strings.Index(script, "__KGRUN_GPU_")
 			pfx := script[gi : gi+strings.Index(script[gi:], "SMI")]
 			out := pfx + "SMI\n" +
 				"0, Tesla T4, 580.178.04, 00000000:00:04.0, 3, 16, Disabled, 70.00, 1590, 5001, 1590, 5001, 45, 0x0, Not Active, Not Active\n" +
 				pfx + "CUDA\n" + `{"p2p_matrix":[[true,true],[true,true]],"rlimit_memlock_bytes":67108864}` + "\n" +
-				pfx + "DMON\n" + idleDmon + "\n" +
 				pfx + "END\n"
 			return out + marker + "0\n", "", 0
 		case strings.Contains(script, "__KGRUN_BOOTLOG_"):
@@ -187,17 +193,18 @@ func TestRunLiveRefreshesDmonAfterBench(t *testing.T) {
 		case strings.Contains(script, "/tmp/kgrun/state/dmon.log"):
 			mu.Lock()
 			dmonReads++
-			n := dmonReads
+			dmonReadAfterBench = benchRan
+			dmonReadScript = script
 			mu.Unlock()
-			if n == 1 {
-				return idleDmon + "\n" + marker + "0\n", "", 0
-			}
 			return idleDmon + "\n" + activeDmon + "\n" + marker + "0\n", "", 0
 		case strings.Contains(script, "nvidia-smi"):
-			return "0, Tesla T4, 580.178.04, 0000:00:04.0, 3, 16, Disabled, 70.00, 1590, 5001, 1590, 5001, 45, 0x0, Not Active, Not Active\n" + marker + "0\n", "", 0
+			return "0, Tesla T4, 580.178.04, 00000000:00:04.0, 3, 16, Disabled, 70.00, 1590, 5001, 1590, 5001, 45, 0x0, Not Active, Not Active\n" + marker + "0\n", "", 0
 		case strings.Contains(code, "can_device_access_peer"):
 			return `{"p2p_matrix":[[true,true],[true,true]],"rlimit_memlock_bytes":67108864}` + "\n", "", 0
 		case strings.Contains(script, "bench-suite"):
+			mu.Lock()
+			benchRan = true
+			mu.Unlock()
 			return benchSuiteUsedMarker + "\n" + `{"cold":{"ms":1,"timings":{"prompt_per_second":1656.8,"predicted_per_second":65.69}},"warm":{"ms":1,"timings":{"predicted_per_second":65.69}},"prefill_smi":"1020, 5000, 69.5, Active\n990, 5000, 70.5, Not Active","decode_smi":"1450, 5000, 52.0, Not Active","tools":[],"soak_ok":0,"soak_http_err":0,"soak_timeout":0}` + "\n" + marker + "0\n", "", 0
 		default:
 			return marker + "0\n", "", 0
@@ -232,9 +239,21 @@ func TestRunLiveRefreshesDmonAfterBench(t *testing.T) {
 	mu.Lock()
 	reads := dmonReads
 	breads := bootReads
+	hasPreDmon := preBenchHasDmon
+	afterBench := dmonReadAfterBench
+	readScript := dmonReadScript
 	mu.Unlock()
-	if reads < 2 {
-		t.Fatalf("expected dmon.log read before and after bench, got %d reads", reads)
+	if hasPreDmon {
+		t.Fatalf("pre-bench __KGRUN_GPU_ probe must not contain DMON section or dmon.log")
+	}
+	if reads != 1 {
+		t.Fatalf("expected exactly 1 dmon.log read after bench, got %d reads", reads)
+	}
+	if !afterBench {
+		t.Fatalf("expected dmon.log read to occur after bench-suite")
+	}
+	if !strings.Contains(readScript, fmt.Sprintf("tail -n %d", collect.MaxDmonTailLines)) || !strings.Contains(readScript, "grep -m1") {
+		t.Fatalf("expected bounded dmon read command, got %q", readScript)
 	}
 	if breads != 2 {
 		t.Fatalf("expected boot.json transient first-read failure to retry once, got %d reads", breads)

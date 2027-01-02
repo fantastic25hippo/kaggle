@@ -23,6 +23,20 @@ for mp in /dev/shm /tmp /kaggle/working; do
   [ -n "$avail" ] && echo "$mp $avail"
 done`
 
+// MaxDmonTailLines caps remote dmon.log reads to the column header plus the
+// most recent lines (~350 KiB on T4 x2, ~34 min at 1 Hz), keeping transfers
+// well below the 4 MiB WebSocket frame limit.
+const MaxDmonTailLines = 4096
+
+// BuildDmonReadCommand returns a fail-open POSIX shell snippet that emits the
+// first dmon column header line followed by the last MaxDmonTailLines lines of path.
+func BuildDmonReadCommand(path string) string {
+	return fmt.Sprintf(
+		`f=%s; if [ -r "$f" ]; then grep -m1 -E '^#.*(gpu|sm|pwr)' "$f" 2>/dev/null || true; tail -n %d "$f" 2>/dev/null || true; fi`,
+		shellquote.Quote(path), MaxDmonTailLines,
+	)
+}
+
 func gpuSectionPrefix(nonce string) string {
 	return "__KGRUN_GPU_" + nonce + "_"
 }
@@ -51,7 +65,7 @@ func buildCollectGPUScript(opts GPUCollectOptions, nonce string) string {
 	sb.WriteString(pyEOF + "\n")
 	if opts.DmonLogPath != "" {
 		fmt.Fprintf(&sb, "printf '\\n%sDMON\\n'\n", pfx)
-		sb.WriteString("cat " + shellquote.Quote(opts.DmonLogPath) + " 2>/dev/null || true\n")
+		sb.WriteString(BuildDmonReadCommand(opts.DmonLogPath) + "\n")
 	}
 	fmt.Fprintf(&sb, "printf '\\n%sEND\\n'\n", pfx)
 	return sb.String()
