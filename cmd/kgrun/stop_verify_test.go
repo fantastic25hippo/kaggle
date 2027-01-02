@@ -279,18 +279,14 @@ func handleMockStopWS(conn net.Conn, rw *bufio.ReadWriter, key, bootJSON, vramOu
 
 	out := ""
 	switch {
-	case strings.Contains(script, "__KGRUN_STOP_"):
-		// Atomic #54 stop script: reply STOP_EC + nonce-delimited VRAM block.
-		ecLine := "STOP_EC:0:0\n"
+	case strings.Contains(script, "supervise stop"):
 		if strings.Contains(bootJSON, `"pid":0`) {
-			ecLine = "STOP_EC:2:2\n"
+			out = `{"killed_engine":false,"killed_dmon":false,"pid_absent":true,"vram_used_mib":[0,0],"vram_ok":true}`
+		} else {
+			out = `{"killed_engine":true,"killed_dmon":true,"pid_absent":false,"vram_used_mib":[0,0],"vram_ok":true}`
 		}
-		si := strings.Index(script, "__KGRUN_STOP_")
-		rest := script[si:]
-		pfx := rest[:strings.Index(rest, "VRAM_BEGIN")]
-		out = ecLine + pfx + "VRAM_BEGIN\n" + vramOut + "\n" + pfx + "VRAM_END\n"
-	case strings.Contains(script, "cat /tmp/kgrun/state/boot.json"):
-		out = bootJSON
+	case strings.Contains(script, "supervise status"):
+		out = `{"boot":` + bootJSON + `}`
 	case strings.Contains(script, "nvidia-smi"):
 		out = vramOut
 	}

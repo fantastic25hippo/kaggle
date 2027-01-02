@@ -73,35 +73,41 @@ func TestRepoHygiene(t *testing.T) {
 		t.Fatalf("kaggle/*.sh LOC %d exceeds budget %d", totalShLOC, maxKaggleShLOC)
 	}
 
-	// Embedded supervisor script invariants: <= 285 lines, combined <= 285, zero awk JSON parsers, file-backed stderr.
-	supPath := filepath.Join(root, "internal", "supervisor", "supervisor.sh")
-	supData, err := os.ReadFile(supPath)
-	if err != nil {
-		t.Fatalf("read %s: %v", supPath, err)
-	}
-	supSrc := string(supData)
-	supLines := strings.Count(strings.TrimRight(supSrc, "\n"), "\n") + 1
-	if supLines > 285 {
-		t.Fatalf("internal/supervisor/supervisor.sh has %d lines (max 285)", supLines)
-	}
-	if totalShLOC+supLines > 285 {
-		t.Fatalf("combined kaggle/*.sh + supervisor.sh LOC %d exceeds budget 285", totalShLOC+supLines)
-	}
-	if awkJSONRe.MatchString(supSrc) {
-		t.Fatalf("internal/supervisor/supervisor.sh must not parse JSON with awk")
-	}
-	if !strings.Contains(supSrc, `2>>"$ENGINE_ERR"`) && !strings.Contains(supSrc, `2>"$ENGINE_ERR"`) {
-		t.Fatalf("internal/supervisor/supervisor.sh must redirect engine stderr to a file")
+	// Zero supervisor.sh and zero cmd/kgrun/stop_scripts.go (kgrun-vm is the single on-VM control plane).
+	for _, deleted := range []string{
+		filepath.Join(root, "internal", "supervisor", "supervisor.sh"),
+		filepath.Join(root, "cmd", "kgrun", "stop_scripts.go"),
+	} {
+		if _, err := os.Stat(deleted); !os.IsNotExist(err) {
+			t.Fatalf("%s must not exist (replaced by kgrun-vm)", deleted)
+		}
 	}
 
-	// Driver 580.178.04 negative assertion: forbid deprecated nvidia-smi fields in non-test supervisor/collect files.
+	// File-backed stderr invariant in kgrun-vm supervise start (never attach engine stderr to a pipe).
+	vmStartPath := filepath.Join(root, "cmd", "kgrun-vm", "supervise_start.go")
+	vmStartBytes, err := os.ReadFile(vmStartPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", vmStartPath, err)
+	}
+	vmStartSrc := string(vmStartBytes)
+	if !strings.Contains(vmStartSrc, "engine.stderr.log") || !strings.Contains(vmStartSrc, "engCmd.Stderr = errFile") {
+		t.Fatalf("cmd/kgrun-vm/supervise_start.go must redirect engine stderr to file-backed engine.stderr.log")
+	}
+	if strings.Contains(vmStartSrc, "StderrPipe") || strings.Contains(vmStartSrc, "StdoutPipe") {
+		t.Fatalf("cmd/kgrun-vm/supervise_start.go must never attach engine stdout/stderr to a pipe")
+	}
+
+	// Driver 580.178.04 negative assertion: forbid deprecated nvidia-smi fields in non-test supervisor/collect/kgrun-vm files.
 	deprecatedSMI := []*regexp.Regexp{
 		regexp.MustCompile(`clocks\.current\.mem\b`),
 		regexp.MustCompile(`clocks\.max\.mem\b`),
 		regexp.MustCompile(`clocks_throttle_reasons\.`),
 	}
-	for _, sub := range []string{"supervisor", "collect"} {
-		subDir := filepath.Join(root, "internal", sub)
+	for _, subDir := range []string{
+		filepath.Join(root, "internal", "supervisor"),
+		filepath.Join(root, "internal", "collect"),
+		filepath.Join(root, "cmd", "kgrun-vm"),
+	} {
 		_ = filepath.WalkDir(subDir, func(path string, d fs.DirEntry, err error) error {
 			if err != nil || d.IsDir() || strings.HasSuffix(path, "_test.go") {
 				return nil

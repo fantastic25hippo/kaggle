@@ -33,8 +33,11 @@ func TestKgrunUpStderrProgressAndHeartbeats(t *testing.T) {
 		if out, ec, _, handled := handleFakeStageScript(script, b64Buf, stagedFiles, &mu); handled {
 			return out + marker + strconv.Itoa(ec) + "\n", "", 0
 		}
-		if strings.Contains(script, "supervisor.sh") && strings.Contains(script, "start") {
+		if strings.Contains(script, "supervise start") {
 			return readyBootJSON + "\n" + marker + "0\n", "", 120 * time.Millisecond
+		}
+		if strings.Contains(script, "supervise stop") {
+			return `{"killed_engine":true,"killed_dmon":true,"pid_absent":false,"vram_used_mib":[0,0],"vram_ok":true}` + "\n" + marker + "0\n", "", 0
 		}
 		return marker + "0\n", "", 0
 	})

@@ -241,7 +241,6 @@ func TestStaticToSLint(t *testing.T) {
 	}
 
 	for _, mustCover := range []string{
-		filepath.Join(root, "internal", "supervisor", "supervisor.sh"),
 		filepath.Join(root, "t4x2-kaggle-engine", "scripts", "persist_build_dataset.sh"),
 		filepath.Join(root, "Makefile"),
 	} {

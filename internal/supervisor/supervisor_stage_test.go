@@ -1,13 +1,10 @@
 package supervisor_test
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha1"
-	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
-	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -16,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -27,20 +25,66 @@ import (
 	"github.com/fantastic25hippo/kaggle/internal/supervisor"
 )
 
-func TestStageAndStartChunkedFakeJWS(t *testing.T) {
+func TestStageAndStartRESTVMBinAndPlanOnly(t *testing.T) {
 	const jwe = "eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2R0NNIn0..TEST_IV_0001.TEST_CT_0002.TEST_TAG_0003"
 	const basePath = "/k/12345678/" + jwe + "/proxy"
 	const kernelID = "kern-sup-1"
 
 	var (
 		mu       sync.Mutex
-		files    = map[string][]byte{}
 		commands []string
+		restPuts int
 	)
 	stagedRoot := t.TempDir()
+	kernelCWD := t.TempDir()
+
+	readyBS := supervisor.BootState{
+		State:         "READY",
+		PlanSHA256:    "abc123",
+		HardwareID:    "t4x2",
+		EngineID:      "eng-a",
+		EngineVersion: "v1",
+		ModelID:       "m-a",
+		EngineSource:  "kaggle_input",
+		ModelSource:   "kaggle_input",
+		VerifyMode:    "fast_size_magic",
+		StderrSink:    "file",
+		BootID:        "b1",
+		PID:           4242,
+		PGID:          4242,
+		PIDStarttime:  "9999",
+		VRAMPreMiB:    []int{0, 0},
+		VRAMPostMiB:   []int{12000, 11800},
+	}
+	readyJSON, _ := json.Marshal(readyBS)
+
+	// Fake local kgrun-vm binary that prints readyJSON when invoked with `supervise start`.
+	localVMBin := writeFakeVMBin(t, t.TempDir(), "#!/usr/bin/env bash\nprintf '%s\\n' '"+string(readyJSON)+"'\n", 0o755)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
+		case r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/api/contents/"):
+			name := strings.TrimPrefix(r.URL.Path, basePath+"/api/contents/")
+			var body struct {
+				Content string `json:"content"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				http.Error(w, err.Error(), 400)
+				return
+			}
+			raw, err := base64.StdEncoding.DecodeString(body.Content)
+			if err != nil {
+				http.Error(w, err.Error(), 400)
+				return
+			}
+			if err := os.WriteFile(filepath.Join(kernelCWD, name), raw, 0o644); err != nil {
+				http.Error(w, err.Error(), 500)
+				return
+			}
+			mu.Lock()
+			restPuts++
+			mu.Unlock()
+			w.WriteHeader(http.StatusCreated)
 		case strings.HasSuffix(r.URL.Path, "/channels"):
 			key := r.Header.Get("Sec-WebSocket-Key")
 			sum := sha1.Sum([]byte(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
@@ -97,15 +141,36 @@ func TestStageAndStartChunkedFakeJWS(t *testing.T) {
 				if json.Unmarshal(payload, &req) != nil {
 					return
 				}
-
-				// Run the requested shell command locally after rewriting /tmp/kgrun -> stagedRoot.
-				// For the final `supervisor.sh start`, emit a fake READY boot.json.
 				code := req.Content.Code
-				var stdout string
+				marker := ""
+				if m := regexp.MustCompile(`(__KGRUN_EXIT_[0-9a-f]+:)`).FindStringSubmatch(code); len(m) == 2 {
+					marker = m[1]
+				}
+				inner := code
+				if m := regexp.MustCompile(`b64decode\('([^']+)'\)`).FindStringSubmatch(code); len(m) == 2 {
+					if decoded, derr := base64.StdEncoding.DecodeString(m[1]); derr == nil {
+						inner = string(decoded)
+					}
+				}
 				mu.Lock()
-				commands = append(commands, code)
+				commands = append(commands, inner)
 				mu.Unlock()
 
+				cmd := exec.Command("bash", "-c", inner)
+				cmd.Dir = kernelCWD
+				out, cerr := cmd.CombinedOutput()
+				stdout := string(out)
+				rc := 0
+				if cerr != nil {
+					if ee, ok := cerr.(*exec.ExitError); ok {
+						rc = ee.ExitCode()
+					} else {
+						rc = 1
+					}
+				}
+				if marker != "" {
+					stdout += "\n" + marker + strconv.Itoa(rc) + "\n"
+				}
 				writeMsg := func(channel, msgType string, content map[string]any) {
 					b, _ := json.Marshal(map[string]any{
 						"header":        map[string]any{"msg_id": "r1", "msg_type": msgType, "session": req.Header.Session, "version": "5.3"},
@@ -127,71 +192,6 @@ func TestStageAndStartChunkedFakeJWS(t *testing.T) {
 						binary.BigEndian.PutUint64(h[2:10], uint64(len(b)))
 					}
 					_, _ = conn.Write(append(h[:hl], b...))
-				}
-
-				// Extract nonce and base64-encoded bash script emitted by jws.ExecShell.
-				nonceRe := regexp.MustCompile(`(__KGRUN_EXIT_[0-9a-f]+:)`)
-				marker := ""
-				if m := nonceRe.FindStringSubmatch(code); len(m) == 2 {
-					marker = m[1]
-				}
-				b64Re := regexp.MustCompile(`b64decode\('([^']+)'\)`)
-				inner := code
-				if m := b64Re.FindStringSubmatch(code); len(m) == 2 {
-					if decoded, derr := base64.StdEncoding.DecodeString(m[1]); derr == nil {
-						inner = string(decoded)
-					}
-				}
-				mu.Lock()
-				commands = append(commands, inner)
-				mu.Unlock()
-
-				rc := 0
-				if strings.Contains(inner, "supervisor.sh' start") {
-					bs := supervisor.BootState{
-						State:         "READY",
-						PlanSHA256:    "abc123",
-						HardwareID:    "t4x2",
-						EngineID:      "eng-a",
-						EngineVersion: "v1",
-						ModelID:       "m-a",
-						EngineSource:  "kaggle_input",
-						ModelSource:   "kaggle_input",
-						VerifyMode:    "fast_size_magic",
-						StderrSink:    "file",
-						BootID:        "b1",
-						PID:           4242,
-						PGID:          4242,
-						PIDStarttime:  "9999",
-						VRAMPreMiB:    []int{0, 0},
-						VRAMPostMiB:   []int{12000, 11800},
-					}
-					b, _ := json.Marshal(bs)
-					stdout = string(b) + "\n"
-				} else {
-					cmd := exec.Command("bash", "-c", inner)
-					out, cerr := cmd.CombinedOutput()
-					stdout = string(out)
-					if cerr != nil {
-						if ee, ok := cerr.(*exec.ExitError); ok {
-							rc = ee.ExitCode()
-						} else {
-							rc = 1
-						}
-					}
-					if strings.Contains(inner, "sha256sum") {
-						for _, name := range []string{"supervisor.sh", "plan.env", "argv", "plan.json"} {
-							p := filepath.Join(stagedRoot, name)
-							if b, rerr := os.ReadFile(p); rerr == nil {
-								mu.Lock()
-								files[name] = b
-								mu.Unlock()
-							}
-						}
-					}
-				}
-				if marker != "" {
-					stdout += "\n" + marker + string(rune('0'+rc)) + "\n"
 				}
 				writeMsg("iopub", "stream", map[string]any{"name": "stdout", "text": stdout})
 				writeMsg("shell", "execute_reply", map[string]any{"status": "ok"})
@@ -232,47 +232,41 @@ func TestStageAndStartChunkedFakeJWS(t *testing.T) {
 		Env:  map[string]string{"FOO": "bar"},
 	}
 
-	// Force small chunk size to exercise multi-chunk staging.
 	var phases []string
 	bs, err := supervisor.StageAndStart(context.Background(), client, kernelID, p, bundle, supervisor.StageConfig{
-		RemoteDir:  stagedRoot,
-		ChunkBytes: 512,
-		OnPhase:    func(phase string) { phases = append(phases, phase) },
+		RemoteDir: stagedRoot,
+		VMBinPath: localVMBin,
+		OnPhase:   func(phase string) { phases = append(phases, phase) },
 	})
 	if err != nil {
 		t.Fatalf("StageAndStart: %v", err)
 	}
-	if got := strings.Join(phases, ","); !strings.Contains(got, "stage_files,supervisor_start") {
-		t.Fatalf("expected stage_files,supervisor_start phases, got %v", phases)
+	if got := strings.Join(phases, ","); got != "stage_vm_bin,stage_files,supervisor_start" {
+		t.Fatalf("phases=%q want stage_vm_bin,stage_files,supervisor_start", got)
 	}
 	if bs.State != "READY" || bs.StderrSink != "file" || bs.PID != 4242 {
 		t.Fatalf("unexpected BootState: %+v", bs)
 	}
-	if bs.StageFilesMS < 0 || bs.SupervisorStartMS < 0 {
-		t.Fatalf("expected non-negative timing fields, got stage=%d start=%d", bs.StageFilesMS, bs.SupervisorStartMS)
-	}
 
 	mu.Lock()
-	gotSup := files["supervisor.sh"]
-	gotPlanEnv := files["plan.env"]
-	gotArgv := files["argv"]
-	numCmds := len(commands)
+	puts := restPuts
+	cmds := append([]string(nil), commands...)
 	mu.Unlock()
-
-	if !bytes.Equal(gotSup, []byte(supervisor.Script)) {
-		t.Fatalf("staged supervisor.sh bytes mismatch")
+	if puts != 1 {
+		t.Fatalf("expected 1 REST PUT for kgrun-vm, got %d", puts)
 	}
-	sum := sha256.Sum256(gotSup)
-	if hex.EncodeToString(sum[:]) != supervisor.ScriptSHA256() {
-		t.Fatalf("staged supervisor.sh sha256 mismatch")
+	// Only plan.json and bin/kgrun-vm-* must be staged; never supervisor.sh, plan.env, or argv.
+	if _, err := os.Stat(filepath.Join(stagedRoot, "plan.json")); err != nil {
+		t.Fatalf("missing staged plan.json: %v", err)
 	}
-	if !strings.Contains(string(gotPlanEnv), "PLAN_SHA256='abc123'") {
-		t.Fatalf("plan.env missing PLAN_SHA256: %s", string(gotPlanEnv))
+	for _, forbidden := range []string{"supervisor.sh", "plan.env", "argv"} {
+		if _, err := os.Stat(filepath.Join(stagedRoot, forbidden)); !os.IsNotExist(err) {
+			t.Fatalf("forbidden legacy file %s was staged", forbidden)
+		}
 	}
-	if !strings.Contains(string(gotArgv), "__MODEL_PATH__") {
-		t.Fatalf("argv missing __MODEL_PATH__ substitution: %s", string(gotArgv))
-	}
-	if numCmds < 10 {
-		t.Fatalf("expected multi-chunk staging commands (>=10), got %d", numCmds)
+	for _, c := range cmds {
+		if strings.Contains(c, "python3") {
+			t.Fatalf("StageAndStart must not embed python3: %s", c)
+		}
 	}
 }

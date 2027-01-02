@@ -7,12 +7,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"strings"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
@@ -59,10 +55,10 @@ func TestFetchRemoteStatusSingleDial(t *testing.T) {
 		scriptBytes, _ := base64.StdEncoding.DecodeString(req.Content.Code[bStart : bStart+bEnd])
 		script := string(scriptBytes)
 
-		si := strings.Index(script, "__KGRUN_STATUS_")
-		pfx := script[si : si+strings.Index(script[si:], "BOOT_BEGIN")]
-		out := pfx + "BOOT_BEGIN\n" + `{"state":"READY","plan_sha256":"abc123"}` + "\n" + pfx + "BOOT_END\n" +
-			pfx + "GPU_BEGIN\n" + `{"topology":{"p2p_0_to_1":true}}` + "\n" + pfx + "GPU_END\n"
+		out := ""
+		if strings.Contains(script, "supervise status") {
+			out = `{"boot":{"state":"READY","plan_sha256":"abc123"},"gpu":{"topology":{"p2p_0_to_1":true}}}` + "\n"
+		}
 		writeStopMockFrame(conn, map[string]any{"channel": "iopub", "header": map[string]any{"msg_type": "stream"}, "parent_header": map[string]any{"msg_id": req.Header.MsgID}, "content": map[string]any{"name": "stdout", "text": out + marker + "0\n"}})
 		writeStopMockFrame(conn, map[string]any{"channel": "shell", "header": map[string]any{"msg_type": "execute_reply"}, "parent_header": map[string]any{"msg_id": req.Header.MsgID}, "content": map[string]any{"status": "ok"}})
 		writeStopMockFrame(conn, map[string]any{"channel": "iopub", "header": map[string]any{"msg_type": "status"}, "parent_header": map[string]any{"msg_id": req.Header.MsgID}, "content": map[string]any{"execution_state": "idle"}})
@@ -86,97 +82,29 @@ func TestFetchRemoteStatusSingleDial(t *testing.T) {
 	}
 }
 
-// stopTestBoot mirrors the boot.json fields stopAtomicScript reads
-// (replacing the deleted production remoteBootFile type).
-type stopTestBoot struct {
-	PID              int    `json:"pid,omitempty"`
-	PGID             int    `json:"pgid,omitempty"`
-	PIDStartTime     string `json:"pid_starttime,omitempty"`
-	CmdlineMatch     string `json:"cmdline_match,omitempty"`
-	DmonPID          int    `json:"dmon_pid,omitempty"`
-	DmonStart        string `json:"dmon_starttime,omitempty"`
-	DmonCmdlineMatch string `json:"dmon_cmdline_match,omitempty"`
-}
-
-func TestStopAtomicScriptRealBash(t *testing.T) {
-	// Spawn a real process whose argv contains special shell characters.
-	special := `srv'$x"` + "`"
-	cmd := exec.Command("bash", "-c", "sleep 30; :", special)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
+func TestStopVMScriptAndParse(t *testing.T) {
+	opts := stopOptions{vramTimeout: 2 * time.Second, baselineMiB: 256, allowEmptyVRAM: true}
+	script := stopVMScript(opts)
+	if !strings.Contains(script, "supervise stop") || !strings.Contains(script, "--vram-baseline-mib 256") || !strings.Contains(script, "--allow-empty-vram") {
+		t.Fatalf("unexpected stopVMScript: %s", script)
 	}
-	pid := cmd.Process.Pid
-	t.Cleanup(func() {
-		_ = syscall.Kill(-pid, syscall.SIGKILL)
-		_ = cmd.Process.Kill()
-	})
-	st := testProcStarttime(t, pid)
-	dir := t.TempDir()
-	bootPath := filepath.Join(dir, "boot.json")
-	dmonPath := filepath.Join(dir, "dmon.pid")
-	opts := stopOptions{vramTimeout: 100 * time.Millisecond, baselineMiB: 256, allowEmptyVRAM: true}
-	nonce := "deadbeef01"
-	runStop := func(boot stopTestBoot) string {
-		t.Helper()
-		bootJSON, _ := json.Marshal(boot)
-		if err := os.WriteFile(bootPath, bootJSON, 0o600); err != nil {
-			t.Fatal(err)
-		}
-		script := strings.ReplaceAll(stopAtomicScript(opts, nonce), "/tmp/kgrun/state/boot.json", bootPath)
-		script = strings.ReplaceAll(script, "/tmp/kgrun/state/dmon.pid", dmonPath)
-		out, err := exec.Command("bash", "-c", script).CombinedOutput()
-		if err != nil {
-			t.Fatalf("atomic stop script failed: %v\n%s", err, out)
-		}
-		return string(out)
-	}
-	assertAlive := func(what string) {
-		t.Helper()
-		if err := syscall.Kill(pid, 0); err != nil {
-			t.Fatalf("process %d was killed despite %s", pid, what)
-		}
-	}
-	refusedCases := []struct {
-		name string
-		boot stopTestBoot
-	}{
-		{"starttime_mismatch", stopTestBoot{PID: pid, PGID: pid, PIDStartTime: "999999999", CmdlineMatch: special}},
-		{"empty_starttime", stopTestBoot{PID: pid, PGID: pid, PIDStartTime: "", CmdlineMatch: special}},
-		{"wrong_pgrp", stopTestBoot{PID: pid, PGID: pid + 1, PIDStartTime: st, CmdlineMatch: special}},
-		{"empty_cmdline_match", stopTestBoot{PID: pid, PGID: pid, PIDStartTime: st, CmdlineMatch: ""}},
-	}
-	for _, tc := range refusedCases {
-		t.Run(tc.name, func(t *testing.T) {
-			out := runStop(tc.boot)
-			ke, _, refused, _, _, _ := parseStopAtomicOutput(out, nonce, opts)
-			if !refused || ke {
-				t.Fatalf("expected refused=true killedEngine=false, got refused=%v ke=%v\n%s", refused, ke, out)
-			}
-			assertAlive(tc.name)
-		})
-	}
-	// Dmon with empty dmon_starttime must also refuse (fail-closed), engine absent.
-	dcmd := exec.Command("sleep", "30")
-	if err := dcmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	dpid := dcmd.Process.Pid
-	t.Cleanup(func() { _ = dcmd.Process.Kill() })
-	out := runStop(stopTestBoot{DmonPID: dpid, DmonStart: "", DmonCmdlineMatch: "sleep"})
-	_, kd, refusedD, _, _, _ := parseStopAtomicOutput(out, nonce, opts)
-	if !refusedD || kd {
-		t.Fatalf("expected refused=true killedDmon=false on empty dmon_starttime, got refused=%v kd=%v\n%s", refusedD, kd, out)
-	}
-	if err := syscall.Kill(dpid, 0); err != nil {
-		t.Fatalf("dmon process %d was killed despite empty starttime", dpid)
+	if strings.Contains(script, "python3") || strings.Contains(script, "base64") {
+		t.Fatalf("stopVMScript must not embed python3 or base64: %s", script)
 	}
 
-	// Matching starttime + pgrp + special-char cmdline_match must kill cleanly in 1 script.
-	out2 := runStop(stopTestBoot{PID: pid, PGID: pid, PIDStartTime: st, CmdlineMatch: special})
-	ke2, _, refused2, _, _, vramOK := parseStopAtomicOutput(out2, nonce, opts)
-	if !ke2 || refused2 || !vramOK {
-		t.Fatalf("expected killedEngine=true refused=false vramOK=true, got ke=%v refused=%v vramOK=%v\n%s", ke2, refused2, vramOK, out2)
+	ke, kd, refused, absent, vram, vramOK := parseStopVMOutput(
+		`{"killed_engine":true,"killed_dmon":true,"refused_mismatch":false,"pid_absent":false,"vram_used_mib":[0,0],"vram_ok":true}`,
+		opts,
+	)
+	if !ke || !kd || refused || absent || !vramOK || len(vram) != 2 {
+		t.Fatalf("unexpected parsed stop output: ke=%v kd=%v refused=%v absent=%v vram=%v ok=%v", ke, kd, refused, absent, vram, vramOK)
 	}
-	waitProcessGone(t, cmd, pid)
+
+	ke, kd, refused, absent, _, _ = parseStopVMOutput(
+		`{"killed_engine":false,"killed_dmon":false,"refused_mismatch":true,"pid_absent":false,"vram_used_mib":[12000],"vram_ok":false}`,
+		opts,
+	)
+	if ke || kd || !refused || absent {
+		t.Fatalf("expected refused mismatch, got ke=%v kd=%v refused=%v absent=%v", ke, kd, refused, absent)
+	}
 }

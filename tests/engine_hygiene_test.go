@@ -313,7 +313,7 @@ func TestEngineCudaTypoAndHealthProbeHygiene(t *testing.T) {
 	if err != nil || len(scriptGlob) == 0 {
 		t.Fatalf("expected t4x2-kaggle-engine/scripts/*.sh targets, got %v err=%v", scriptGlob, err)
 	}
-	shTargets := append([]string{filepath.Join(root, "internal", "supervisor", "supervisor.sh")}, scriptGlob...)
+	shTargets := scriptGlob
 	if matches, checked := checkCurlHealthFailFlag(shTargets); len(matches) > 0 || checked != len(shTargets) {
 		t.Fatalf("real shell scripts curl /health check: expected PASS, got matches=%v checked=%d", matches, checked)
 	}

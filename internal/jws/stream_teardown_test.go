@@ -182,3 +182,37 @@ func TestRunDetachedCancelRealBashKillScript(t *testing.T) {
 	_ = syscall.Kill(-launchedPID, syscall.SIGKILL)
 	t.Fatalf("setsid process group %d still alive after single-dial killDetachedJob", launchedPID)
 }
+
+func TestDetachedScriptsInvokeKgrunVMProcGuard(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var launchScript, killScript string
+	mockExec := func(_ context.Context, _ string, script string, _ time.Duration) (*jws.ExecResult, error) {
+		switch {
+		case strings.Contains(script, "setsid"):
+			launchScript = script
+			cancel()
+			return &jws.ExecResult{Stdout: "KGRUN_PID:4242\nKGRUN_START:999\n"}, nil
+		case strings.Contains(script, "proc-guard kill"):
+			killScript = script
+			return &jws.ExecResult{Stdout: "KGRUN_KILL:TERMED\n"}, nil
+		default:
+			return &jws.ExecResult{}, nil
+		}
+	}
+	_, _ = detTestClient(t).RunDetached(ctx, "k", "sleep 5", jws.DetachedOptions{
+		RemoteTimeout:  10 * time.Second,
+		RemoteDir:      t.TempDir(),
+		JobID:          "pgcheck",
+		PollInterval:   time.Hour,
+		TermGrace:      200 * time.Millisecond,
+		CleanupTimeout: 2 * time.Second,
+		Exec:           mockExec,
+	})
+	if !strings.Contains(launchScript, "proc-guard starttime") {
+		t.Fatalf("expected launch script to invoke kgrun-vm proc-guard starttime, got:\n%s", launchScript)
+	}
+	if !strings.Contains(killScript, "proc-guard kill") {
+		t.Fatalf("expected kill script to invoke kgrun-vm proc-guard kill, got:\n%s", killScript)
+	}
+}

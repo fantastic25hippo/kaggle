@@ -1,6 +1,7 @@
 package supervisor
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -8,51 +9,52 @@ import (
 	"github.com/fantastic25hippo/kaggle/internal/plan"
 )
 
-func TestPreambleScriptHardenedHealthAndVMReuse(t *testing.T) {
-	p := &plan.RunPlan{PlanSHA256: "abc123"}
-	eng := config.Engine{Runtime: config.EngineRuntime{HealthPath: "/health"}}
-	cfg := StageConfig{EnginePort: 8080}.withDefaults()
-
-	s := preambleScript(cfg, p, eng)
-	for _, want := range []string{
-		`[ "$hcode" = "200" ]`,
-		"json.load",
-		"isinstance(d,(dict,list))",
-		`[ "$hok" = "1" ]`,
-		reusedMarker,
-		"http://127.0.0.1:8080/health",
-	} {
-		if !strings.Contains(s, want) {
-			t.Fatalf("preamble missing %q:\n%s", want, s)
-		}
+func TestBuildStagedPlanJSON(t *testing.T) {
+	p := &plan.RunPlan{
+		SchemaVersion: 2,
+		PlanSHA256:    "abc123",
+		HardwareID:    "t4x2",
+		EngineID:      "eng-a",
+		EngineKind:    "llamacpp",
+		EngineVersion: "v1",
+		ModelID:       "m-a",
+		Argv:          []string{"--host", "127.0.0.1", "-m", "models/m.gguf"},
+		Env:           map[string]string{"FOO": "bar"},
 	}
-	if strings.Contains(s, "curl -fsS") {
-		t.Fatalf("preamble must not use bare curl -fsS reuse check:\n%s", s)
+	eng := config.Engine{
+		ID:        "eng-a",
+		Kind:      "llamacpp",
+		Artifacts: config.EngineArtifacts{KaggleBinaryPath: "eng/llama-server", BinarySHA256: "deadbeef"},
+		Runtime:   config.EngineRuntime{HealthPath: "/health"},
 	}
-
-	// With a staged vm binary, reuse additionally requires it executable.
-	cfg.vmBinRemote = "/tmp/kgrun/bin/kgrun-vm-deadbeef"
-	s = preambleScript(cfg, p, eng)
-	if !strings.Contains(s, `[ -x '/tmp/kgrun/bin/kgrun-vm-deadbeef' ]`) {
-		t.Fatalf("preamble missing vm-bin reuse condition:\n%s", s)
+	model := config.Model{
+		ID: "m-a",
+		Artifact: config.ModelArtifact{
+			KaggleInputPath: "models/m.gguf",
+			VerifyMode:      "fast_size_magic",
+			Files:           []config.ArtifactFile{{Path: "m.gguf", SizeBytes: 4096, MagicHex: "47475546"}},
+		},
 	}
-
-	// Force skips the reuse check entirely.
-	cfg.Force = true
-	if s = preambleScript(cfg, p, eng); strings.Contains(s, reusedMarker) {
-		t.Fatalf("Force preamble must not contain reuse marker:\n%s", s)
+	cfg := StageConfig{EnginePort: 8080, HealthTimeoutSec: 90}.withDefaults()
+	raw, err := buildStagedPlanJSON(p, eng, model, cfg)
+	if err != nil {
+		t.Fatalf("buildStagedPlanJSON: %v", err)
 	}
-}
-
-func TestBuildPlanEnvExportsKGRUNVMBin(t *testing.T) {
-	p := &plan.RunPlan{PlanSHA256: "abc123", HardwareID: "t4x2", EngineID: "eng-a", EngineVersion: "v1", ModelID: "m-a"}
-	eng := config.Engine{Runtime: config.EngineRuntime{HealthPath: "/health"}}
-	cfg := StageConfig{}.withDefaults()
-	if got := buildPlanEnv(p, eng, config.Model{}, cfg); strings.Contains(got, "KGRUN_VM_BIN") {
-		t.Fatalf("unset vm bin must not export KGRUN_VM_BIN:\n%s", got)
+	var got struct {
+		PlanSHA256 string         `json:"plan_sha256"`
+		Argv       []string       `json:"argv"`
+		Supervisor supervisorMeta `json:"supervisor"`
 	}
-	cfg.vmBinRemote = "/tmp/kgrun/bin/kgrun-vm-deadbeef"
-	if got := buildPlanEnv(p, eng, config.Model{}, cfg); !strings.Contains(got, "KGRUN_VM_BIN='/tmp/kgrun/bin/kgrun-vm-deadbeef'") {
-		t.Fatalf("plan env missing KGRUN_VM_BIN:\n%s", got)
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("unmarshal plan.json: %v", err)
+	}
+	if got.PlanSHA256 != "abc123" || got.Supervisor.EngineBinName != "llama-server" || got.Supervisor.ModelMagicHex != "47475546" {
+		t.Fatalf("unexpected staged plan: %+v", got)
+	}
+	if got.Supervisor.HealthTimeoutSec != 90 || got.Supervisor.EnginePort != 8080 {
+		t.Fatalf("unexpected runtime meta: %+v", got.Supervisor)
+	}
+	if strings.Contains(string(raw), "python3") {
+		t.Fatalf("plan.json must not contain python3")
 	}
 }

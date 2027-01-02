@@ -30,23 +30,16 @@ func TestKgrunPR2StopStatusProbeAndModels(t *testing.T) {
 	srv := newFakeJWSServer(t, func(code string) (string, string, time.Duration) {
 		script, marker := decodeExecShellScript(code)
 		switch {
-		case strings.Contains(script, "__KGRUN_STATUS_"):
-			si := strings.Index(script, "__KGRUN_STATUS_")
-			pfx := script[si : si+strings.Index(script[si:], "BOOT_BEGIN")]
-			out := pfx + "BOOT_BEGIN\n" + bootJSON + "\n" + pfx + "BOOT_END\n" +
-				pfx + "GPU_BEGIN\n" + gpuJSON + "\n" + pfx + "GPU_END\n"
-			return out + marker + "0\n", "", 0
-		case strings.Contains(script, "__KGRUN_STOP_"):
-			si := strings.Index(script, "__KGRUN_STOP_")
-			pfx := script[si : si+strings.Index(script[si:], "VRAM_BEGIN")]
+		case strings.Contains(script, "supervise status"):
+			return `{"boot":` + bootJSON + `,"gpu":` + gpuJSON + `}` + "\n" + marker + "0\n", "", 0
+		case strings.Contains(script, "supervise stop"):
 			stateMu.Lock()
 			m := mode
 			stateMu.Unlock()
-			ecLine := "STOP_EC:0:0\n"
 			if m == "mismatch" {
-				ecLine = "STOP_EC:3:3\n"
+				return `{"killed_engine":false,"killed_dmon":false,"refused_mismatch":true,"vram_used_mib":[128,64],"vram_ok":true}` + "\n" + marker + "1\n", "", 0
 			}
-			return ecLine + pfx + "VRAM_BEGIN\n128\n64\n" + pfx + "VRAM_END\n" + marker + "0\n", "", 0
+			return `{"killed_engine":true,"killed_dmon":true,"pid_absent":false,"vram_used_mib":[128,64],"vram_ok":true}` + "\n" + marker + "0\n", "", 0
 		case strings.Contains(script, "cat /tmp/kgrun/state/boot.json"):
 			return bootJSON + "\n" + marker + "0\n", "", 0
 		case strings.Contains(script, "cat /tmp/kgrun/state/gpu.json"):
