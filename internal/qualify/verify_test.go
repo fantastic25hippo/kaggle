@@ -46,6 +46,75 @@ func TestEvaluateToolCall(t *testing.T) {
 	}
 }
 
+func TestEvaluateToolCallFailClosed(t *testing.T) {
+	baseTC := qualify.ToolCase{
+		ID:                   "t-fail-closed",
+		ExpectedTool:         "read_file",
+		ArgSchema:            map[string]string{"path": "string", "line": "integer", "ratio": "number"},
+		RequiredArgs:         map[string]string{"path": "main.go"},
+		ExpectedFinishReason: "tool_calls",
+	}
+
+	// Valid single tool call with whole-number integer and fractional number passes.
+	for _, args := range []string{
+		`{"path":"main.go","line":10,"ratio":0.5}`,
+		`{"path":"main.go","line":0,"ratio":2}`,
+		`{"path":"main.go","line":-42,"ratio":3.14}`,
+		`{"path":"main.go","line":3.0,"ratio":1.25}`,
+	} {
+		if r := qualify.EvaluateToolCall(baseTC, qualify.ToolResponse{
+			FinishReason: "tool_calls",
+			ToolCalls:    []qualify.ToolCallPayload{{Name: "read_file", Arguments: args}},
+		}); !r.Pass {
+			t.Fatalf("expected pass for args=%s, got %+v", args, r)
+		}
+	}
+
+	// Zero tool calls fails schema.
+	if r := qualify.EvaluateToolCall(baseTC, qualify.ToolResponse{
+		FinishReason: "tool_calls",
+		ToolCalls:    nil,
+	}); r.Pass || !r.SchemaFailure {
+		t.Fatalf("expected schema failure for 0 tool calls, got %+v", r)
+	}
+
+	// Multiple tool calls fails schema even when the first call is valid.
+	if r := qualify.EvaluateToolCall(baseTC, qualify.ToolResponse{
+		FinishReason: "tool_calls",
+		ToolCalls: []qualify.ToolCallPayload{
+			{Name: "read_file", Arguments: `{"path":"main.go","line":10}`},
+			{Name: "read_file", Arguments: `{"path":"extra.go","line":20}`},
+		},
+	}); r.Pass || !r.SchemaFailure || !strings.Contains(r.Reason, "expected 1 tool call, got 2") {
+		t.Fatalf("expected schema failure for multi-call response, got %+v", r)
+	}
+
+	// Fractional float against "integer" schema fails schema.
+	if r := qualify.EvaluateToolCall(baseTC, qualify.ToolResponse{
+		FinishReason: "tool_calls",
+		ToolCalls:    []qualify.ToolCallPayload{{Name: "read_file", Arguments: `{"path":"main.go","line":3.14}`}},
+	}); r.Pass || !r.SchemaFailure {
+		t.Fatalf("expected schema failure for fractional integer arg, got %+v", r)
+	}
+
+	// Unknown or misspelled schema type names fail closed.
+	for _, unknownType := range []string{"int", "float", "unknown_type", ""} {
+		unknownTC := qualify.ToolCase{
+			ID:                   "t-unknown-" + unknownType,
+			ExpectedTool:         "read_file",
+			ArgSchema:            map[string]string{"path": "string", "line": unknownType},
+			RequiredArgs:         map[string]string{"path": "main.go"},
+			ExpectedFinishReason: "tool_calls",
+		}
+		if r := qualify.EvaluateToolCall(unknownTC, qualify.ToolResponse{
+			FinishReason: "tool_calls",
+			ToolCalls:    []qualify.ToolCallPayload{{Name: "read_file", Arguments: `{"path":"main.go","line":10}`}},
+		}); r.Pass || !r.SchemaFailure {
+			t.Fatalf("expected schema failure for unknown schema type %q, got %+v", unknownType, r)
+		}
+	}
+}
+
 func TestEvaluateToolCallFailureDetails(t *testing.T) {
 	tc := qualify.ToolCase{
 		ID:                   "tc-arg",
