@@ -919,7 +919,7 @@ index 43d001b..0ade7ab 100644
      // if duplicated, check if the original tensor was allocated in the same buffer type context and avoid creating a new one
      if (flags & TENSOR_DUPLICATED) {
          ggml_tensor * t = ggml_get_tensor(ctx, tn.str().c_str());
-@@ -1737,6 +1760,32 @@ const void * llama_model_loader::load_data_range(const llama_tensor_weight & w,
+@@ -1737,6 +1760,36 @@ const void * llama_model_loader::load_data_range(const llama_tensor_weight & w,
      return data;
  }
  
@@ -933,9 +933,9 @@ index 43d001b..0ade7ab 100644
 +    return true;
 +}
 +
-+void llama_model_loader::t4x2_close_files() {
++void llama_model_loader::t4x2_evict_page_cache() {
 +#if defined(__linux__)
-+    // Release non-routed pre-read page cache right before closing (cgroup file -> ~0).
++    // Release non-routed pre-read page cache without closing descriptors (cgroup file -> ~0).
 +    for (const auto & f : files) {
 +        if (f) {
 +            const int fd = f->file_id();
@@ -945,6 +945,10 @@ index 43d001b..0ade7ab 100644
 +        }
 +    }
 +#endif
++}
++
++void llama_model_loader::t4x2_close_files() {
++    t4x2_evict_page_cache();
 +    files.clear();
 +    mappings.clear();
 +}
@@ -952,7 +956,7 @@ index 43d001b..0ade7ab 100644
  bool llama_model_loader::load_all_data(
          struct ggml_context * ctx,
          std::vector<ggml_backend_buffer_t> & bufs,
-@@ -1751,6 +1800,112 @@ bool llama_model_loader::load_all_data(
+@@ -1751,6 +1804,112 @@ bool llama_model_loader::load_all_data(
      }
      GGML_ASSERT(size_data != 0 && "call init_mappings() first");
  
@@ -1077,7 +1081,7 @@ index 4fce1ea..1836288 100644
  
  // lists of buffer types used for each layer
  using buft_list_t = std::vector<std::pair<ggml_backend_dev_t, ggml_backend_buffer_type_t>>;
-@@ -83,6 +84,15 @@ struct llama_model_loader {
+@@ -83,6 +84,16 @@ struct llama_model_loader {
      bool no_alloc;
      bool load_mtp;
  
@@ -1088,6 +1092,7 @@ index 4fce1ea..1836288 100644
 +    bool t4x2_weight_info(const char * name, std::string & path, size_t & offs) const;
 +    void t4x2_add_skip(const ggml_tensor * t) { t4x2_skip.insert(t); }
 +    bool t4x2_is_skip(const ggml_tensor * t) const { return t4x2_skip.count(t) != 0; }
++    void t4x2_evict_page_cache();
 +    void t4x2_close_files();
 +
      // handle TENSOR_READ_LAZY
@@ -1145,7 +1150,7 @@ index c10666a..62676e9 100644
      load_prec_policy(ml);
  
      // simple heuristic to disable prefetch when it is (probably) not helpful
-@@ -2333,6 +2353,20 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2333,6 +2353,21 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
  
      load_tensors_hadamard();
  
@@ -1153,6 +1158,7 @@ index c10666a..62676e9 100644
 +    // ggml_backend_dev_memory(meta) reports exact remaining VRAM for hot banks.
 +    // (tensors_by_name incl. ml.t4x2_ctx was populated earlier in load_tensors.)
 +    if (ml.t4x2_mode) {
++        ml.t4x2_evict_page_cache();
 +        if (!t4x2_tp_moe_cache::boot_load(*this, ml)) {
 +            throw std::runtime_error("T4X2 TP MoE cache boot load failed");
 +        }
@@ -1171,7 +1177,7 @@ new file mode 100644
 index 0000000..4816ee1
 --- /dev/null
 +++ b/src/t4x2-tp-moe-cache.cpp
-@@ -0,0 +1,1740 @@
+@@ -0,0 +1,1747 @@
 +#include "t4x2-tp-moe-cache.h"
 +
 +#include "llama-impl.h"
@@ -1463,18 +1469,20 @@ index 0000000..4816ee1
 +}
 +
 +// Persistent boot worker (32 for the whole boot_load): private fds opened once,
-+// reusable ~16 MiB buf, hot experts uploaded under mutex straight from buf,
-+// cold experts scattered lock-free, one DONTNEED per job, quarter progress logs.
++// reusable ~8 MiB buf, hot experts uploaded under mutex straight from buf,
++// cold experts scattered lock-free, per-job + 64 MiB DONTNEED, quarter progress logs.
 +static void t4x2_load_worker_global(t4x2_model_state * st, const std::vector<split_job> & jobs,
 +                                    std::atomic<size_t> * next, std::mutex * upload_mu,
 +                                    std::atomic<uint64_t> * done_bytes, const uint64_t total_bytes,
 +                                    const std::chrono::steady_clock::time_point * t0,
 +                                    std::atomic<int> * next_pct, std::exception_ptr * eptr,
 +                                    std::mutex * eptr_mu, std::atomic<bool> * stop) {
-+    constexpr size_t PRE_BUF = 16ull * 1024 * 1024;
-+    constexpr size_t SLICE   = 8ull * 1024 * 1024;
++    constexpr size_t PRE_BUF        = 8ull * 1024 * 1024;
++    constexpr size_t SLICE          = 8ull * 1024 * 1024;
++    constexpr size_t EVICT_INTERVAL = 64ull * 1024 * 1024;
++    struct worker_fd { int fd; size_t since_evict; };
 +    std::vector<uint8_t> buf;
-+    std::unordered_map<std::string, int> fds;
++    std::unordered_map<std::string, worker_fd> fds;
 +    const int32_t n_hot = st->n_hot;
 +    try {
 +        for (;;) {
@@ -1488,16 +1496,16 @@ index 0000000..4816ee1
 +            const split_job & j = jobs[ji];
 +            const t4x2_tensor_info & ti = st->tensors[j.ti];
 +            auto it = fds.find(ti.path);
-+            int fd = -1;
 +            if (it == fds.end()) {
-+                fd = ::open(ti.path.c_str(), O_RDONLY);
++                const int fd = ::open(ti.path.c_str(), O_RDONLY);
 +                if (fd < 0) {
 +                    throw std::runtime_error(format("T4X2 TP cache: open(%s) failed", ti.path.c_str()));
 +                }
-+                fds.emplace(ti.path, fd);
-+            } else {
-+                fd = it->second;
++                (void) ::posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
++                it = fds.emplace(ti.path, worker_fd{ fd, 0 }).first;
 +            }
++            worker_fd & wfd = it->second;
++            const int fd = wfd.fd;
 +            const size_t len = (size_t) (j.e_hi - j.e_lo) * ti.full_expert_bytes;
 +            if (buf.size() < std::max(PRE_BUF, len)) {
 +                buf.resize(std::max(PRE_BUF, len));
@@ -1537,6 +1545,11 @@ index 0000000..4816ee1
 +                                    (size_t) (j.e_hi - cold_lo) * ti.full_expert_bytes, nullptr, n_hot);
 +            }
 +            (void) ::posix_fadvise(fd, (off_t) base_off, (off_t) len, POSIX_FADV_DONTNEED);
++            wfd.since_evict += len;
++            if (wfd.since_evict >= EVICT_INTERVAL) {
++                (void) ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
++                wfd.since_evict = 0;
++            }
 +            st->reads.fetch_add(len, std::memory_order_relaxed);
 +            const uint64_t done_b = done_bytes->fetch_add(len, std::memory_order_relaxed) + len;
 +            if (total_bytes > 0) {
@@ -1562,7 +1575,7 @@ index 0000000..4816ee1
 +        stop->store(true, std::memory_order_relaxed);
 +    }
 +    for (auto & kv : fds) {
-+        ::close(kv.second);
++        ::close(kv.second.fd);
 +    }
 +}
 +
@@ -1979,7 +1992,7 @@ index 0000000..4816ee1
 +            for (int r = 0; r < 4; ++r) {
 +                if (L.ti_role[r] < 0) continue;
 +                const auto & ti = st->tensors[L.ti_role[r]];
-+                const int step = std::max(1, (int) ((16ull * 1024 * 1024) / std::max<size_t>(1, ti.full_expert_bytes)));
++                const int step = std::max(1, (int) ((8ull * 1024 * 1024) / std::max<size_t>(1, ti.full_expert_bytes)));
 +                for (int32_t e_lo = 0; e_lo < ti.n_expert; e_lo += step) {
 +                    const int32_t e_hi = std::min<int32_t>(e_lo + step, (int32_t) ti.n_expert);
 +                    jobs.push_back({ L.ti_role[r], e_lo, e_hi });
