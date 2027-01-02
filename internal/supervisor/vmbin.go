@@ -32,6 +32,8 @@ const (
 	// primary path when available).
 	DefaultVMBinChunkBytes = 262144
 	vmCachedMarker         = "__KGRUN_VM_CACHED__"
+	vmMissingMarker        = "__KGRUN_VM_MISSING__"
+	vmRESTFailMarker       = "__KGRUN_VM_REST_FAILED__"
 )
 
 // contentsPutter is implemented by *jws.Client: Jupyter REST contents
@@ -234,6 +236,55 @@ func uploadVMBinChunked(ctx context.Context, exec ShellExecutor, kernelID, local
 	return nil
 }
 
+func gzipFile(localPath string) ([]byte, error) {
+	data, err := os.ReadFile(localPath)
+	if err != nil {
+		return nil, err
+	}
+	var gz bytes.Buffer
+	gw := gzip.NewWriter(&gz)
+	if _, err := gw.Write(data); err != nil {
+		return nil, err
+	}
+	if err := gw.Close(); err != nil {
+		return nil, err
+	}
+	return gz.Bytes(), nil
+}
+
+func putVMBinREST(ctx context.Context, putter contentsPutter, localPath, remotePath string) error {
+	gzBytes, err := gzipFile(localPath)
+	if err != nil {
+		return err
+	}
+	return putter.PutContents(ctx, path.Base(remotePath)+".gz", gzBytes)
+}
+
+func vmBinRESTFinalizeSnippet(remotePath, sha string) string {
+	binDir := path.Dir(remotePath)
+	name := path.Base(remotePath) + ".gz"
+	tmpPath := remotePath + ".tmp"
+	return fmt.Sprintf(
+		"mkdir -p %s && gz=\"$PWD\"/%s && if gunzip -c \"$gz\" > %s && mv %s %s && chmod +x %s && rm -f \"$gz\" && [ -x %s ] && [ \"$(sha256sum %s 2>/dev/null | cut -d' ' -f1)\" = %s ]; then :; else rm -f %s; printf '%%s\\n' %s; exit 0; fi\n",
+		shellquote.Quote(binDir), shellquote.Quote(name), shellquote.Quote(tmpPath),
+		shellquote.Quote(tmpPath), shellquote.Quote(remotePath), shellquote.Quote(remotePath),
+		shellquote.Quote(remotePath), shellquote.Quote(remotePath), shellquote.Quote(sha),
+		shellquote.Quote(tmpPath), shellquote.Quote(vmRESTFailMarker),
+	)
+}
+
+func verifyStagedVMBin(ctx context.Context, exec ShellExecutor, kernelID, remotePath, sha string, timeout time.Duration) error {
+	verify := fmt.Sprintf("test -x %s && sha256sum %s | cut -d' ' -f1", shellquote.Quote(remotePath), shellquote.Quote(remotePath))
+	res, err := execShellOK(ctx, exec, kernelID, verify, timeout, "verify staged kgrun-vm")
+	if err != nil {
+		return err
+	}
+	if got := strings.ToLower(strings.TrimSpace(res.Stdout)); got != sha {
+		return fmt.Errorf("stage kgrun-vm: remote sha256 mismatch: got %s want %s", got, sha)
+	}
+	return nil
+}
+
 // uploadVMBinREST uploads the gzipped binary with a single Jupyter
 // REST PUT /api/contents request, then finalizes and SHA-verifies it
 // (gunzip + atomic mv + chmod + rm + sha256sum) with one ExecShell call
@@ -241,22 +292,10 @@ func uploadVMBinChunked(ctx context.Context, exec ShellExecutor, kernelID, local
 // directory, live-verified on T4x2). Any failure returns an error and
 // the caller falls back to chunked.
 func uploadVMBinREST(ctx context.Context, exec ShellExecutor, kernelID string, putter contentsPutter, localPath, remotePath string, opts VMBinStageOptions) (string, error) {
-	data, err := os.ReadFile(localPath)
-	if err != nil {
-		return "", err
-	}
-	var gz bytes.Buffer
-	gw := gzip.NewWriter(&gz)
-	if _, err := gw.Write(data); err != nil {
-		return "", err
-	}
-	if err := gw.Close(); err != nil {
+	if err := putVMBinREST(ctx, putter, localPath, remotePath); err != nil {
 		return "", err
 	}
 	name := path.Base(remotePath) + ".gz"
-	if err := putter.PutContents(ctx, name, gz.Bytes()); err != nil {
-		return "", err
-	}
 	tmpPath := remotePath + ".tmp"
 	finalize := fmt.Sprintf("gz=\"$PWD\"/%s && gunzip -c \"$gz\" > %s && mv %s %s && chmod +x %s && rm -f \"$gz\" && test -x %s && sha256sum %s | cut -d' ' -f1",
 		shellquote.Quote(name), shellquote.Quote(tmpPath), shellquote.Quote(tmpPath), shellquote.Quote(remotePath), shellquote.Quote(remotePath), shellquote.Quote(remotePath), shellquote.Quote(remotePath))

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -176,14 +177,19 @@ func (f rtFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r)
 
 func TestRunDrainsResponseBodies(t *testing.T) {
 	t.Parallel()
-	var bodies []*trackingBody
+	var (
+		mu     sync.Mutex
+		bodies []*trackingBody
+	)
 	sec, err := secreturl.Parse("https://example.invalid" + testProbePath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	hc := sec.HTTPClient(rtFunc(func(r *http.Request) (*http.Response, error) {
 		tb := &trackingBody{r: strings.NewReader("payload-to-drain")}
+		mu.Lock()
 		bodies = append(bodies, tb)
+		mu.Unlock()
 		return &http.Response{
 			StatusCode: http.StatusOK,
 			Header:     http.Header{"Content-Type": []string{"application/json"}},
@@ -195,10 +201,13 @@ func TestRunDrainsResponseBodies(t *testing.T) {
 	if !rep.OK {
 		t.Fatalf("expected OK report, got %+v", rep)
 	}
-	if len(bodies) != 2 {
-		t.Fatalf("expected 2 responses, got %d", len(bodies))
+	mu.Lock()
+	gotBodies := append([]*trackingBody(nil), bodies...)
+	mu.Unlock()
+	if len(gotBodies) != 2 {
+		t.Fatalf("expected 2 responses, got %d", len(gotBodies))
 	}
-	for i, tb := range bodies {
+	for i, tb := range gotBodies {
 		if !tb.eof || !tb.closed {
 			t.Fatalf("body %d not drained and closed: eof=%v closed=%v", i, tb.eof, tb.closed)
 		}
@@ -238,14 +247,83 @@ func TestProbeReusesConnectionAcrossChecks(t *testing.T) {
 	client := sec.HTTPClient(nil, 2*time.Second)
 	defer client.CloseIdleConnections()
 
-	rep := probe.Run(context.Background(), sec, client)
-	if !rep.OK || rep.Class != probe.ClassOK {
-		t.Fatalf("expected probe OK, got %+v", rep)
+	// Two consecutive concurrent probe.Run calls (4 HTTP requests total) must
+	// reuse pooled keep-alive connections (<= 2 TCP connections total).
+	for i := 0; i < 2; i++ {
+		rep := probe.Run(context.Background(), sec, client)
+		if !rep.OK || rep.Class != probe.ClassOK {
+			t.Fatalf("run %d: expected probe OK, got %+v", i, rep)
+		}
 	}
-	if kernelsHits.Load() != 1 || healthHits.Load() != 1 {
-		t.Fatalf("expected 1 hit each, got kernels=%d health=%d", kernelsHits.Load(), healthHits.Load())
+	if kernelsHits.Load() != 2 || healthHits.Load() != 2 {
+		t.Fatalf("expected 2 hits each, got kernels=%d health=%d", kernelsHits.Load(), healthHits.Load())
 	}
-	if got := newConns.Load(); got != 1 {
-		t.Fatalf("probe.Run opened %d HTTP connections across /api/kernels and /proxy/8080/health, want 1", got)
+	if got := newConns.Load(); got > 2 {
+		t.Fatalf("2x concurrent probe.Run opened %d HTTP connections across 4 requests, want <= 2", got)
+	}
+}
+
+func TestRunWithBootSingleGetKernelsAndConcurrentChecks(t *testing.T) {
+	t.Parallel()
+	var kernelsGets atomic.Int32
+	var inFlight atomic.Int32
+	var maxInFlight atomic.Int32
+	bothArrived := make(chan struct{})
+	var arrivedOnce sync.Once
+	var arrived atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/api/kernels") && r.Method == http.MethodGet {
+			kernelsGets.Add(1)
+		}
+		if strings.HasSuffix(r.URL.Path, "/api/kernels") || strings.HasSuffix(r.URL.Path, "/proxy/8080/health") {
+			cur := inFlight.Add(1)
+			for {
+				prev := maxInFlight.Load()
+				if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			if arrived.Add(1) >= 2 {
+				arrivedOnce.Do(func() { close(bothArrived) })
+			}
+			select {
+			case <-bothArrived:
+			case <-time.After(500 * time.Millisecond):
+			}
+			inFlight.Add(-1)
+		}
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/api/kernels"):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[{"id":"kid-concurrent"}]`))
+		case strings.HasSuffix(r.URL.Path, "/proxy/8080/health"):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		default:
+			// Reject WS upgrade so RunWithBoot exercises the kernel ID path without needing a full WS mock.
+			w.WriteHeader(http.StatusBadGateway)
+		}
+	}))
+	defer srv.Close()
+
+	sec, err := secreturl.Parse(srv.URL + testProbePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hc := sec.HTTPClient(nil, 2*time.Second)
+	jc := jws.New(sec, hc)
+	rep := probe.RunWithBoot(context.Background(), sec, hc, jc)
+	if !rep.OK {
+		t.Fatalf("expected OK probe, got %+v", rep)
+	}
+	if rep.Boot == nil || rep.Boot.Error == "" {
+		t.Fatalf("expected RunWithBoot to attempt WS boot query using parsed kernel ID, got %+v", rep.Boot)
+	}
+	if got := kernelsGets.Load(); got != 1 {
+		t.Fatalf("RunWithBoot issued %d GET /api/kernels requests, want exactly 1", got)
+	}
+	if maxInFlight.Load() < 2 {
+		t.Fatalf("expected /api/kernels and /proxy/8080/health to run concurrently (maxInFlight=%d)", maxInFlight.Load())
 	}
 }

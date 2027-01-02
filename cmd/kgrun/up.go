@@ -8,14 +8,12 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
-	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -256,11 +254,32 @@ func runUp(args []string) int {
 	}
 	resp := upResponse{Listen: *listen}
 	flog.Info("up_start", "event", "up_start", "listen", *listen, "model", modelVal, "ctx", *ctxSize, "kv_type", kvVal, "reconfigure", *force || *reconf, "force", *force || *reconf, "skip_bootstrap", *skipBoot)
+
+	lockFile, le := openNoFollow(*pidPath+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+	if le != nil {
+		return fail("up_lock_failed", "", fmt.Sprintf("cannot open lockfile: %v", le), le)
+	}
+	defer lockFile.Close()
+	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		return fail("up_lock_busy", "", "another kgrun up holds the lock", err)
+	}
+	defer func() { _ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN) }()
+
+	var proxyRes localProxyResult
+	var bs *supervisor.BootState
+	var jc *jws.Client
+	var kid string
+	var bootCtx context.Context
+	var bootCancel context.CancelFunc
+	var bundle *config.Bundle
+	var rp *plan.RunPlan
+
 	if !*skipBoot {
-		ctx, cancel := context.WithTimeout(context.Background(), *bootTO)
-		defer cancel()
+		bootCtx, bootCancel = context.WithTimeout(context.Background(), *bootTO)
+		defer bootCancel()
 		tPhase := prog.phaseStart("config_load")
-		bundle, err := config.Load(resolvedConfigsDir, config.LoadOptions{})
+		var err error
+		bundle, err = config.Load(resolvedConfigsDir, config.LoadOptions{})
 		resp.UpTimingsMS.ConfigLoadMS = time.Since(tPhase).Milliseconds()
 		if err != nil {
 			prog.phaseFail("config_load", tPhase, err)
@@ -268,11 +287,15 @@ func runUp(args []string) int {
 		}
 		prog.phaseDone("config_load", tPhase, "")
 		defaultIdleTimeout = bundle.Defaults.IdleTimeout
+		effIdleTimeout, ie := resolveUpIdleTimeout(*idleTimeout, visited["idle-timeout"], defaultIdleTimeout)
+		if ie != nil {
+			return die(2, ie)
+		}
 		eng, engOK := bundle.Engines[cmp.Or(*engine, bundle.Defaults.DefaultEngine)]
 		hc := sec.HTTPClient(nil, 30*time.Second)
-		jc := jws.New(sec, hc)
+		jc = jws.New(sec, hc)
 		tPhase = prog.phaseStart("ensure_kernel")
-		kid, err := jc.EnsureKernel(ctx)
+		kid, err = jc.EnsureKernel(bootCtx)
 		resp.UpTimingsMS.EnsureKernelMS = time.Since(tPhase).Milliseconds()
 		if err != nil {
 			prog.phaseFail("ensure_kernel", tPhase, err)
@@ -281,7 +304,7 @@ func runUp(args []string) int {
 		prog.phaseDone("ensure_kernel", tPhase, "")
 		if *collectGPU || (engOK && engineNeedsP2P(eng)) {
 			tPhase = prog.phaseStart("collect_gpu")
-			gpuArt, gpuErr := collect.CollectGPU(ctx, jc, kid, collect.GPUCollectOptions{RunID: runID, Timeout: 30 * time.Second})
+			gpuArt, gpuErr := collect.CollectGPU(bootCtx, jc, kid, collect.GPUCollectOptions{RunID: runID, Timeout: 30 * time.Second})
 			resp.UpTimingsMS.CollectGPUMS = time.Since(tPhase).Milliseconds()
 			if gpuErr == nil {
 				resp.GPU, resp.LiveP2P = gpuArt, gpuArt.LiveP2P()
@@ -295,7 +318,7 @@ func runUp(args []string) int {
 			req.ParamOverrides = map[string]any{"kv_type": *kvType}
 		}
 		tPhase = prog.phaseStart("plan_compile")
-		rp, err := plan.Compile(bundle, req)
+		rp, err = plan.Compile(bundle, req)
 		resp.UpTimingsMS.PlanCompileMS = time.Since(tPhase).Milliseconds()
 		if err != nil {
 			prog.phaseFail("plan_compile", tPhase, err)
@@ -308,7 +331,7 @@ func runUp(args []string) int {
 			resp.GPU.PlanSHA256 = rp.PlanSHA256
 		}
 		checkUpstreamHealth := func() bool {
-			if hreq, he := sec.NewRequest(ctx, http.MethodGet, "/proxy/8080/health", "", nil); he == nil {
+			if hreq, he := sec.NewRequest(bootCtx, http.MethodGet, "/proxy/8080/health", "", nil); he == nil {
 				if hresp, he := hc.Do(hreq); he == nil {
 					httpbody.DrainAndClose(hresp.Body)
 					return hresp.StatusCode == http.StatusOK
@@ -316,163 +339,151 @@ func runUp(args []string) int {
 			}
 			return false
 		}
-		setPhase, stopHeartbeat := prog.startPhaseHeartbeat(ctx, "")
-		bs, be := supervisor.StageAndStart(ctx, jc, kid, rp, bundle, supervisor.StageConfig{
+		// Overlap local proxy startup with supervisor.StageAndStart now that
+		// expectedModelID and modelAliases are known.
+		proxyCh := make(chan localProxyResult, 1)
+		go func() {
+			proxyCh <- startLocalProxy(localProxyLaunchOpts{
+				exe:             exe,
+				listen:          *listen,
+				pidPath:         *pidPath,
+				expectedModelID: expectedModelID,
+				modelAliases:    modelAliases,
+				effIdleTimeout:  effIdleTimeout,
+				sec:             sec,
+				logFile:         lf,
+				prog:            prog,
+			})
+		}()
+
+		setPhase, stopHeartbeat := prog.startPhaseHeartbeat(bootCtx, "")
+		var be error
+		bs, be = supervisor.StageAndStart(bootCtx, jc, kid, rp, bundle, supervisor.StageConfig{
 			Force:   *force || *reconf,
 			OnPhase: setPhase,
 		})
 		stopHeartbeat()
-		if bs != nil && (*saveStderr || bs.State == "FAILED") {
-			if rawLog, le := supervisor.FetchEngineStderrSnippet(ctx, jc, kid, supervisor.DefaultRemoteDir, supervisor.MaxEngineStderrBytes); le == nil {
-				engineLog = sec.Scrub(rawLog)
-			} else {
-				flog.Warn("engine_stderr_fetch_failed", "event", "engine_stderr_fetch_failed", "err", sec.ScrubError(le))
-			}
-		}
 		if be != nil {
+			if bs != nil && (*saveStderr || bs.State == "FAILED") {
+				if rawLog, le := supervisor.FetchEngineStderrSnippet(bootCtx, jc, kid, supervisor.DefaultRemoteDir, supervisor.MaxEngineStderrBytes); le == nil {
+					engineLog = sec.Scrub(rawLog)
+				} else {
+					flog.Warn("engine_stderr_fetch_failed", "event", "engine_stderr_fetch_failed", "err", sec.ScrubError(le))
+				}
+			}
+			// Wait for overlapped local proxy launch and clean it up on boot failure.
+			pr := <-proxyCh
+			if pr.err == nil || pr.pid > 0 {
+				_, _ = stopLocalProxy(*pidPath)
+			}
 			if engineLog != "" {
 				flog.Error("engine_stderr_tail", "event", "engine_stderr_tail", "stderr_tail", engineLog)
 			}
 			return fail("up_bootstrap_failed", "", sec.ScrubError(be).Error(), be)
 		}
+		proxyRes = <-proxyCh
+		if proxyRes.err != nil {
+			return fail(proxyRes.errEvent, proxyRes.launcher, proxyRes.errMsg, proxyRes.err)
+		}
 		resp.UpTimingsMS.StageFilesMS, resp.UpTimingsMS.SupervisorStartMS = bs.StageFilesMS, bs.SupervisorStartMS
+		resp.Noop, resp.Bootstrapped = bs.Reused, !bs.Reused
+		resp.UpstreamReady = (bs != nil && bs.State == "READY") || checkUpstreamHealth()
+	} else {
+		effIdleTimeout, ie := resolveUpIdleTimeout(*idleTimeout, visited["idle-timeout"], defaultIdleTimeout)
+		if ie != nil {
+			return die(2, ie)
+		}
+		resp.UpstreamReady = true
+		proxyRes = startLocalProxy(localProxyLaunchOpts{
+			exe:             exe,
+			listen:          *listen,
+			pidPath:         *pidPath,
+			expectedModelID: expectedModelID,
+			modelAliases:    modelAliases,
+			effIdleTimeout:  effIdleTimeout,
+			sec:             sec,
+			logFile:         lf,
+			prog:            prog,
+		})
+		if proxyRes.err != nil {
+			return fail(proxyRes.errEvent, proxyRes.launcher, proxyRes.errMsg, proxyRes.err)
+		}
+	}
+
+	launcher := proxyRes.launcher
+	resp.UpTimingsMS.LocalProxyMS, resp.LocalBound = proxyRes.ms, true
+
+	// Validate /v1/models readiness using loopback data captured during remote
+	// readiness when available; otherwise fall back to querying the local proxy
+	// (overlapped with optional --save-stderr fetch).
+	tV1 := time.Now()
+	v1Resolved := false
+	if bs != nil && bs.V1ModelsJSON != "" {
+		if matched, valid := matchV1ModelsJSON([]byte(bs.V1ModelsJSON), expectedModelID); valid {
+			resp.V1ModelsReady = matched
+			resp.UpTimingsMS.V1ModelsReadyMS = time.Since(tV1).Milliseconds()
+			v1Resolved = true
+		}
+	}
+	needStderr := !*skipBoot && bs != nil && (*saveStderr || bs.State == "FAILED")
+	if !v1Resolved && needStderr {
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			resp.V1ModelsReady = checkV1ModelsReady(*listen, expectedModelID)
+			resp.UpTimingsMS.V1ModelsReadyMS = time.Since(tV1).Milliseconds()
+		}()
+		go func() {
+			defer wg.Done()
+			if rawLog, le := supervisor.FetchEngineStderrSnippet(bootCtx, jc, kid, supervisor.DefaultRemoteDir, supervisor.MaxEngineStderrBytes); le == nil {
+				engineLog = sec.Scrub(rawLog)
+			} else {
+				flog.Warn("engine_stderr_fetch_failed", "event", "engine_stderr_fetch_failed", "err", sec.ScrubError(le))
+			}
+		}()
+		wg.Wait()
+	} else {
+		if !v1Resolved {
+			resp.V1ModelsReady = checkV1ModelsReady(*listen, expectedModelID)
+			resp.UpTimingsMS.V1ModelsReadyMS = time.Since(tV1).Milliseconds()
+		}
+		if needStderr {
+			if rawLog, le := supervisor.FetchEngineStderrSnippet(bootCtx, jc, kid, supervisor.DefaultRemoteDir, supervisor.MaxEngineStderrBytes); le == nil {
+				engineLog = sec.Scrub(rawLog)
+			} else {
+				flog.Warn("engine_stderr_fetch_failed", "event", "engine_stderr_fetch_failed", "err", sec.ScrubError(le))
+			}
+		}
+	}
+	if !*skipBoot && bs != nil {
 		bsBytes, _ := json.Marshal(bs)
 		if ba, ae := collect.AssembleBoot(rp, bsBytes, engineLog, runID); ae == nil {
 			populateModelLoadStats(ba, bundle, rp.ModelID)
 			resp.Boot = ba
 		}
-		resp.Noop, resp.Bootstrapped = bs.Reused, !bs.Reused
-		resp.UpstreamReady = (bs != nil && bs.State == "READY") || checkUpstreamHealth()
-	} else {
-		resp.UpstreamReady = true
 	}
-	tProxy := prog.phaseStart("local_proxy")
-	lockFile, le := openNoFollow(*pidPath+".lock", os.O_CREATE|os.O_RDWR, 0o600)
-	if le != nil {
-		return fail("up_lock_failed", "", fmt.Sprintf("cannot open lockfile: %v", le), le)
+	resp.Ready, resp.UpTimingsMS.TotalMS = resp.LocalBound && resp.UpstreamReady && resp.V1ModelsReady, time.Since(started).Milliseconds()
+	if *installPi && resp.Ready {
+		if _, serr := syncPiOnUp(resolvedConfigsDir, *piDir, syncPiModelID(*model, resp.ModelID), *ctxSize, *kvType, flog, prog); serr != nil {
+			return fail("up_sync_pi_failed", launcher, sec.ScrubError(serr).Error(), serr)
+		}
+		resp.PiSynced = true
 	}
-	defer lockFile.Close()
-	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		return fail("up_lock_busy", "", "another kgrun up holds the lock", err)
+	prog.logf("phase=ready status=done ready=%t duration_ms=%d", resp.Ready, resp.UpTimingsMS.TotalMS)
+	timingsJSON, _ := json.Marshal(resp.UpTimingsMS)
+	flog.Info("up_ready", "event", "up_ready", "ready", resp.Ready, "listen", *listen, "model", cmp.Or(resp.ModelID, modelVal), "ctx", *ctxSize, "kv_type", kvVal, "plan_sha256", resp.PlanSHA256, "bootstrapped", resp.Bootstrapped, "noop", resp.Noop, "launcher", launcher, "v1_models_ready", resp.V1ModelsReady, "pi_synced", resp.PiSynced, "up_timings_ms", string(timingsJSON), "duration_ms", resp.UpTimingsMS.TotalMS)
+	if runsDir, rerr := resolveRunsDir(); rerr != nil {
+		flog.Warn("runlog_dir_failed", "event", "runlog_dir_failed", "err", sec.ScrubError(rerr))
+	} else if _, serr := saveRunArtifacts(runsDir, runID, sec, resp, engineLog); serr != nil {
+		flog.Warn("runlog_save_failed", "event", "runlog_save_failed", "err", sec.ScrubError(serr))
 	}
-	defer func() { _ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN) }()
-	_, _ = stopLocalProxy(*pidPath)
-	env := slices.DeleteFunc(os.Environ(), func(kv string) bool { return strings.HasPrefix(kv, secreturl.EnvVar+"=") })
-	useSD := os.Getenv("KGRUN_NO_SYSTEMD") != "1" && func() bool { _, e := exec.LookPath("systemd-run"); return e == nil }() && (os.Getenv("DBUS_SESSION_BUS_ADDRESS") != "" || (os.Getenv("XDG_RUNTIME_DIR") != "" && func() bool { _, e := os.Stat(filepath.Join(os.Getenv("XDG_RUNTIME_DIR"), "bus")); return e == nil }()))
-	effIdleTimeout, ie := resolveUpIdleTimeout(*idleTimeout, visited["idle-timeout"], defaultIdleTimeout)
-	if ie != nil {
-		return die(2, ie)
+	_ = writeJSON(resp)
+	if !resp.Ready {
+		return 1
 	}
-	serveArgs := appendIdleServeArgs(buildServeArgs(*listen, expectedModelID, modelAliases), effIdleTimeout, *pidPath)
-	for _, sd := range map[bool][]bool{true: {true, false}, false: {false}}[useSD] {
-		launcher := map[bool]string{true: "systemd", false: "setsid"}[sd]
-		sdArgs := append([]string{"--user", "--scope", "--unit=kgrun-serve-" + strconv.Itoa(os.Getpid()), "--collect", "--", exe}, serveArgs...)
-		cmd := map[bool]*exec.Cmd{true: exec.Command("systemd-run", sdArgs...), false: exec.Command(exe, serveArgs...)}[sd]
-		if !sd {
-			cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-		}
-		cmd.Stdout, cmd.Stderr, cmd.Env = lf, lf, env
-		pw, e := cmd.StdinPipe()
-		if e == nil {
-			e = cmd.Start()
-		}
-		if e != nil {
-			if sd {
-				continue
-			}
-			return fail("up_failed", launcher, "failed to start kgrun serve", e)
-		}
-		_ = sec.WriteLine(pw)
-		_ = pw.Close()
-		exited, localBound, early := make(chan error, 1), false, false
-		go func() { exited <- cmd.Wait() }()
-		for dl := time.Now().Add(10 * time.Second); time.Now().Before(dl); time.Sleep(tightPollInterval) {
-			select {
-			case e = <-exited:
-				early = true
-			default:
-			}
-			if early {
-				break
-			}
-			if conn, de := net.DialTimeout("tcp", *listen, 200*time.Millisecond); de == nil {
-				_ = conn.Close()
-				localBound = true
-				break
-			}
-		}
-		if localBound {
-			if err := writeFileNoFollow(*pidPath, []byte(strconv.Itoa(cmd.Process.Pid)+"\n"), 0o600); err != nil {
-				_ = cmd.Process.Kill()
-				return fail("up_pidfile_failed", launcher, fmt.Sprintf("cannot write pidfile: %v", err), err)
-			}
-			resp.UpTimingsMS.LocalProxyMS, resp.LocalBound = time.Since(tProxy).Milliseconds(), true
-			prog.phaseDone("local_proxy", tProxy, fmt.Sprintf("listen=%s launcher=%s", *listen, launcher))
-			tV1 := time.Now()
-			resp.V1ModelsReady = checkV1ModelsReady(*listen, expectedModelID)
-			resp.UpTimingsMS.V1ModelsReadyMS = time.Since(tV1).Milliseconds()
-			resp.Ready, resp.UpTimingsMS.TotalMS = resp.LocalBound && resp.UpstreamReady && resp.V1ModelsReady, time.Since(started).Milliseconds()
-			if *installPi && resp.Ready {
-				if _, serr := syncPiOnUp(resolvedConfigsDir, *piDir, syncPiModelID(*model, resp.ModelID), *ctxSize, *kvType, flog, prog); serr != nil {
-					return fail("up_sync_pi_failed", launcher, sec.ScrubError(serr).Error(), serr)
-				}
-				resp.PiSynced = true
-			}
-			prog.logf("phase=ready status=done ready=%t duration_ms=%d", resp.Ready, resp.UpTimingsMS.TotalMS)
-			timingsJSON, _ := json.Marshal(resp.UpTimingsMS)
-			flog.Info("up_ready", "event", "up_ready", "ready", resp.Ready, "listen", *listen, "model", cmp.Or(resp.ModelID, modelVal), "ctx", *ctxSize, "kv_type", kvVal, "plan_sha256", resp.PlanSHA256, "bootstrapped", resp.Bootstrapped, "noop", resp.Noop, "launcher", launcher, "v1_models_ready", resp.V1ModelsReady, "pi_synced", resp.PiSynced, "up_timings_ms", string(timingsJSON), "duration_ms", resp.UpTimingsMS.TotalMS)
-			if runsDir, rerr := resolveRunsDir(); rerr != nil {
-				flog.Warn("runlog_dir_failed", "event", "runlog_dir_failed", "err", sec.ScrubError(rerr))
-			} else if _, serr := saveRunArtifacts(runsDir, runID, sec, resp, engineLog); serr != nil {
-				flog.Warn("runlog_save_failed", "event", "runlog_save_failed", "err", sec.ScrubError(serr))
-			}
-			_ = writeJSON(resp)
-			if !resp.Ready {
-				return 1
-			}
-			return 0
-		}
-		_ = cmd.Process.Kill()
-		if !sd {
-			fe := map[bool]error{true: fmt.Errorf("kgrun serve exited early: %v", e), false: fmt.Errorf("timed out waiting for local bind")}[early]
-			return fail("up_failed", launcher, sec.ScrubError(fe).Error(), fe)
-		}
-	}
-	return die(1, "failed to start kgrun serve")
+	return 0
 }
 
-func deriveModelAliases(bundle *config.Bundle, rp *plan.RunPlan) (string, map[string]string) {
-	if rp == nil {
-		return "", nil
-	}
-	served := cmp.Or(rp.ServedModelID, rp.ModelID)
-	if served == "" {
-		return "", nil
-	}
-	aliases := map[string]string{}
-	add := func(alias string) {
-		if alias != "" && alias != served {
-			aliases[alias] = served
-		}
-	}
-	add(rp.ModelID)
-	providerID := ""
-	if bundle != nil {
-		providerID = bundle.Defaults.ProviderID
-		if m, ok := bundle.Models[rp.ModelID]; ok {
-			add(m.DisplayName)
-		}
-	}
-	if providerID != "" {
-		if rp.ModelID != "" {
-			add(providerID + "/" + rp.ModelID)
-		}
-		add(providerID + "/" + served)
-	}
-	if len(aliases) == 0 {
-		return served, nil
-	}
-	return served, aliases
-}
-
+// startLocalProxy and deriveModelAliases live in up_proxy.go.
 // buildServeArgs and the idle-autostop helpers live in idle.go.

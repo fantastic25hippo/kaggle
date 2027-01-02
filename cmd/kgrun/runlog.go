@@ -33,6 +33,33 @@ type upTimingsMS struct {
 	TotalMS           int64 `json:"total_ms"`
 }
 
+func matchV1ModelsJSON(body []byte, expectedModelID string) (matched, valid bool) {
+	var payload struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return false, false
+	}
+	if expectedModelID == "" {
+		return len(payload.Data) > 0, true
+	}
+	for _, entry := range payload.Data {
+		if entry.ID == expectedModelID {
+			return true, true
+		}
+	}
+	expectedBase := filepath.Base(expectedModelID)
+	for _, entry := range payload.Data {
+		if strings.EqualFold(entry.ID, expectedModelID) ||
+			strings.EqualFold(filepath.Base(entry.ID), expectedBase) {
+			return true, true
+		}
+	}
+	return false, true
+}
+
 func checkV1ModelsReady(listen, expectedModelID string) bool {
 	if listen == "" {
 		return false
@@ -57,30 +84,8 @@ func checkV1ModelsReady(listen, expectedModelID string) bool {
 	if err != nil {
 		return false
 	}
-	var payload struct {
-		Data []struct {
-			ID string `json:"id"`
-		} `json:"data"`
-	}
-	if err := json.Unmarshal(body, &payload); err != nil {
-		return false
-	}
-	if expectedModelID == "" {
-		return len(payload.Data) > 0
-	}
-	for _, entry := range payload.Data {
-		if entry.ID == expectedModelID {
-			return true
-		}
-	}
-	expectedBase := filepath.Base(expectedModelID)
-	for _, entry := range payload.Data {
-		if strings.EqualFold(entry.ID, expectedModelID) ||
-			strings.EqualFold(filepath.Base(entry.ID), expectedBase) {
-			return true
-		}
-	}
-	return false
+	matched, _ := matchV1ModelsJSON(body, expectedModelID)
+	return matched
 }
 
 func resolveRunsDir() (string, error) {
