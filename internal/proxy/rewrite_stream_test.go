@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -241,11 +240,11 @@ func (t noopUpstreamTransport) RoundTrip(req *http.Request) (*http.Response, err
 	}, nil
 }
 
-func TestMetricProxyRequestOverhead(t *testing.T) {
+func BenchmarkProxyRequestOverhead(b *testing.B) {
 	const payloadSize = 504075
 	payload := buildStreamingChatPayload(payloadSize)
 	if len(payload) != payloadSize {
-		t.Fatalf("expected payload size %d, got %d", payloadSize, len(payload))
+		b.Fatalf("expected payload size %d, got %d", payloadSize, len(payload))
 	}
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -264,35 +263,20 @@ func TestMetricProxyRequestOverhead(t *testing.T) {
 		ModelAliasMap:            map[string]string{"alias-a": "mapped-a"},
 	})
 	if err != nil {
-		t.Fatal(err)
+		b.Fatal(err)
 	}
 
-	// Warmup
-	for range 3 {
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, jsonPostReq("/v1/chat/completions", bytes.NewReader(payload)))
-		if rec.Code != http.StatusOK {
-			t.Fatalf("warmup failed: %d", rec.Code)
-		}
-	}
-
-	const samples = 25
-	durs := make([]time.Duration, samples)
-	for i := range samples {
+	b.ReportAllocs()
+	b.SetBytes(int64(len(payload)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
 		req := jsonPostReq("/v1/chat/completions", bytes.NewReader(payload))
 		rec := httptest.NewRecorder()
-		start := time.Now()
 		h.ServeHTTP(rec, req)
-		durs[i] = time.Since(start)
 		if rec.Code != http.StatusOK {
-			t.Fatalf("sample %d failed: %d", i, rec.Code)
+			b.Fatalf("sample %d failed: %d", i, rec.Code)
 		}
 	}
-	slices.Sort(durs)
-	median := durs[len(durs)/2]
-	p95 := durs[(len(durs)*95)/100]
-	t.Logf("proxy request overhead (%d bytes, n=%d): median=%.2fms p95=%.2fms",
-		len(payload), samples, float64(median)/float64(time.Millisecond), float64(p95)/float64(time.Millisecond))
 }
 
 func BenchmarkServeHTTP(b *testing.B) {

@@ -19,6 +19,11 @@ kgrun-vm:
 	mkdir -p "$(BIN_DIR)"
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o "$(KGRUN_VM_BIN)" ./cmd/kgrun-vm
 	chmod 0755 "$(KGRUN_VM_BIN)"
+	@gz_bytes=$$(gzip -c "$(KGRUN_VM_BIN)" | wc -c | tr -d ' '); \
+	if [ "$$gz_bytes" -gt 4194304 ]; then \
+		echo "error: gzipped kgrun-vm = $$gz_bytes bytes, want <= 4194304 (4 MiB)" >&2; \
+		exit 1; \
+	fi
 
 install-pi-provider: install
 	"$(KGRUN_BIN)" models sync-pi

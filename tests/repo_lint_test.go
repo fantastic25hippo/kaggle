@@ -14,44 +14,38 @@ import (
 	"testing"
 )
 
-var secretOrPIIPatterns = []*regexp.Regexp{
-	regexp.MustCompile(`-----BEGIN[^-]*PRIVATE KEY-----`),
-	regexp.MustCompile(`\bghp_[A-Za-z0-9]{20,}\b`),
-	regexp.MustCompile(`\bgithub_pat_[A-Za-z0-9_]{20,}\b`),
-	regexp.MustCompile(`\bAKIA[0-9A-Z]{16}\b`),
-	regexp.MustCompile(`\b(KAGGLE_API_KEY|API_KEY|ACCESS_TOKEN|CLIENT_SECRET)\s*[:=]\s*["'][^"'\n]{8,}["']`),
-	regexp.MustCompile(`(?i)"(kaggle_api_key|api[_-]?key|access[_-]?token|client[_-]?secret)"\s*[:=]\s*["'][^"'\n]{8,}["']`),
-	regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+`),
-	regexp.MustCompile(`jupyter-proxy\.kaggle\.net/k/[^"'\s]+`),
-	regexp.MustCompile(`/home/[A-Za-z0-9._-]+`),
+var secretOrPIIPatterns = []lintPattern{
+	{re: regexp.MustCompile(`-----BEGIN[^-]*PRIVATE KEY-----`), needles: [][]byte{[]byte("-----BEGIN")}},
+	{re: regexp.MustCompile(`\bghp_[A-Za-z0-9]{20,}\b`), needles: [][]byte{[]byte("ghp_")}},
+	{re: regexp.MustCompile(`\bgithub_pat_[A-Za-z0-9_]{20,}\b`), needles: [][]byte{[]byte("github_pat_")}},
+	{re: regexp.MustCompile(`\bAKIA[0-9A-Z]{16}\b`), needles: [][]byte{[]byte("AKIA")}},
+	{re: regexp.MustCompile(`\b(KAGGLE_API_KEY|API_KEY|ACCESS_TOKEN|CLIENT_SECRET)\s*[:=]\s*["'][^"'\n]{8,}["']`), needles: [][]byte{[]byte("API_KEY"), []byte("ACCESS_TOKEN"), []byte("CLIENT_SECRET")}},
+	{re: regexp.MustCompile(`(?i)"(kaggle_api_key|api[_-]?key|access[_-]?token|client[_-]?secret)"\s*[:=]\s*["'][^"'\n]{8,}["']`), ci: true, needles: [][]byte{[]byte(`api_key"`), []byte(`api-key"`), []byte(`apikey"`), []byte(`access_token"`), []byte(`access-token"`), []byte(`accesstoken"`), []byte(`client_secret"`), []byte(`client-secret"`), []byte(`clientsecret"`)}},
+	{re: regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+`), needles: [][]byte{[]byte("eyJ")}},
+	{re: regexp.MustCompile(`jupyter-proxy\.kaggle\.net/k/[^"'\s]+`), needles: [][]byte{[]byte("jupyter-proxy.kaggle.net/k/")}},
+	{re: regexp.MustCompile(`/home/[A-Za-z0-9._-]+`), needles: [][]byte{[]byte("/home/")}},
 }
 
 var (
 	emailPattern          = regexp.MustCompile(`[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}`)
 	placeholderEmailHosts = map[string]bool{
-		"example.com":        true,
-		"example.org":        true,
-		"example.net":        true,
-		"example.invalid":    true,
-		"noreply.github.com": true,
+		"example.com": true, "example.org": true, "example.net": true,
+		"example.invalid": true, "noreply.github.com": true,
 	}
 )
 
 func firstSecretOrPIIViolation(data []byte) (string, string) {
-	for _, re := range secretOrPIIPatterns {
-		if loc := re.Find(data); loc != nil {
-			return string(loc), re.String()
-		}
+	if match, rule := firstLintPatternMatch(data, secretOrPIIPatterns); match != "" {
+		return match, rule
 	}
-	for _, m := range emailPattern.FindAll(data, -1) {
-		addr := string(m)
-		if idx := strings.LastIndexByte(addr, '@'); idx >= 0 {
-			host := strings.ToLower(addr[idx+1:])
-			if placeholderEmailHosts[host] {
+	if bytes.IndexByte(data, '@') >= 0 {
+		for _, m := range emailPattern.FindAll(data, -1) {
+			addr := string(m)
+			if idx := strings.LastIndexByte(addr, '@'); idx >= 0 && placeholderEmailHosts[strings.ToLower(addr[idx+1:])] {
 				continue
 			}
+			return addr, "non-placeholder email"
 		}
-		return addr, "non-placeholder email"
 	}
 	return "", ""
 }
@@ -73,49 +67,6 @@ func isTrackedTextLintTarget(rel string) bool {
 	default:
 		return false
 	}
-}
-
-func trackedFiles(t *testing.T, root string) []string {
-	t.Helper()
-	cmd := exec.Command("git", "-C", root, "ls-files", "-z")
-	out, err := cmd.Output()
-	if err == nil {
-		var files []string
-		for _, entry := range bytes.Split(out, []byte{0}) {
-			if len(entry) == 0 {
-				continue
-			}
-			rel := filepath.ToSlash(string(entry))
-			if _, statErr := os.Stat(filepath.Join(root, filepath.FromSlash(rel))); statErr == nil {
-				files = append(files, rel)
-			}
-		}
-		sort.Strings(files)
-		return files
-	}
-	var files []string
-	walkErr := filepath.WalkDir(root, func(path string, d fs.DirEntry, werr error) error {
-		if werr != nil {
-			return werr
-		}
-		if d.IsDir() {
-			if d.Name() == ".git" || d.Name() == "build" {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		rel, rerr := filepath.Rel(root, path)
-		if rerr != nil {
-			return rerr
-		}
-		files = append(files, filepath.ToSlash(rel))
-		return nil
-	})
-	if walkErr != nil {
-		t.Fatalf("walk tracked files: %v", walkErr)
-	}
-	sort.Strings(files)
-	return files
 }
 
 func TestTrackedFilesNoSecretsOrPII(t *testing.T) {
@@ -233,9 +184,9 @@ func TestModelAgnosticCode(t *testing.T) {
 	t.Parallel()
 	root := repoRoot(t)
 	tokens := loadModelTokens(t, root)
-	patterns := make([]*regexp.Regexp, 0, len(tokens))
-	for _, tok := range tokens {
-		patterns = append(patterns, regexp.MustCompile(`(?i)`+regexp.QuoteMeta(tok)))
+	tokBytes := make([][]byte, len(tokens))
+	for i, tok := range tokens {
+		tokBytes[i] = []byte(tok)
 	}
 
 	scanned := 0
@@ -248,11 +199,21 @@ func TestModelAgnosticCode(t *testing.T) {
 			t.Fatalf("read %s: %v", rel, err)
 		}
 		scanned++
-		lines := strings.Split(string(data), "\n")
-		for idx, line := range lines {
-			for _, re := range patterns {
-				if loc := re.FindString(line); loc != "" {
-					t.Errorf("hardcoded model token in %s:%d: matched %q", rel, idx+1, loc)
+		lower := bytes.ToLower(data)
+		var matched []string
+		for i, tb := range tokBytes {
+			if bytes.Contains(lower, tb) {
+				matched = append(matched, tokens[i])
+			}
+		}
+		if len(matched) == 0 {
+			continue
+		}
+		for idx, line := range strings.Split(string(data), "\n") {
+			lowLine := strings.ToLower(line)
+			for _, tok := range matched {
+				if pos := strings.Index(lowLine, tok); pos >= 0 {
+					t.Errorf("hardcoded model token in %s:%d: matched %q", rel, idx+1, line[pos:pos+len(tok)])
 				}
 			}
 		}

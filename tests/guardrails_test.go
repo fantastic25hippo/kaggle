@@ -148,31 +148,26 @@ func TestSentinelZeroLeak(t *testing.T) {
 	}()
 }
 
-var tosBannedPatterns = append([]*regexp.Regexp{
-	regexp.MustCompile(`(?i)\bngrok\b`),
-	regexp.MustCompile(`(?i)\bcloudflared\b`),
-	regexp.MustCompile(`(?i)\bcolrun\b`),
-	regexp.MustCompile(`(?i)\bbore\b`),
-	regexp.MustCompile(`(?i)\bfrp\b`),
-	regexp.MustCompile(`(?i)\btmate\b`),
-	regexp.MustCompile(`(?i)\blocaltunnel\b`),
-	regexp.MustCompile(`ssh\s+-R`),
-	regexp.MustCompile(`0\.0\.0\.0`),
-	regexp.MustCompile(`":[0-9]{2,5}"`),
-	regexp.MustCompile(`(?i)\b(puppeteer|playwright|selenium|chromedriver|xdotool)\b`),
+var tosBannedPatterns = append([]lintPattern{
+	{re: regexp.MustCompile(`(?i)\bngrok\b`), ci: true, needles: [][]byte{[]byte("ngrok")}},
+	{re: regexp.MustCompile(`(?i)\bcloudflared\b`), ci: true, needles: [][]byte{[]byte("cloudflared")}},
+	{re: regexp.MustCompile(`(?i)\bcolrun\b`), ci: true, needles: [][]byte{[]byte("colrun")}},
+	{re: regexp.MustCompile(`(?i)\bbore\b`), ci: true, needles: [][]byte{[]byte("bore")}},
+	{re: regexp.MustCompile(`(?i)\bfrp\b`), ci: true, needles: [][]byte{[]byte("frp")}},
+	{re: regexp.MustCompile(`(?i)\btmate\b`), ci: true, needles: [][]byte{[]byte("tmate")}},
+	{re: regexp.MustCompile(`(?i)\blocaltunnel\b`), ci: true, needles: [][]byte{[]byte("localtunnel")}},
+	{re: regexp.MustCompile(`ssh\s+-R`), needles: [][]byte{[]byte("ssh")}},
+	{re: regexp.MustCompile(`0\.0\.0\.0`), needles: [][]byte{[]byte("0.0.0.0")}},
+	{re: regexp.MustCompile(`":[0-9]{2,5}"`), needles: [][]byte{[]byte(`":`)}},
+	{re: regexp.MustCompile(`(?i)\b(puppeteer|playwright|selenium|chromedriver|xdotool)\b`), ci: true, needles: [][]byte{[]byte("puppeteer"), []byte("playwright"), []byte("selenium"), []byte("chromedriver"), []byte("xdotool")}},
 	// Literal tensor invocation only: a JSON `"split_mode": "tensor"`
 	// param, a separate `"--split-mode"` flag_map entry, or the
 	// boot-log detection string "split-mode tensor" are not matches.
-	regexp.MustCompile(`--split-mode[=\s]+tensor\b`),
+	{re: regexp.MustCompile(`--split-mode[=\s]+tensor\b`), needles: [][]byte{[]byte("--split-mode")}},
 }, secretOrPIIPatterns...)
 
 func firstToSViolation(data []byte) (string, string) {
-	for _, re := range tosBannedPatterns {
-		if loc := re.Find(data); loc != nil {
-			return string(loc), re.String()
-		}
-	}
-	return "", ""
+	return firstLintPatternMatch(data, tosBannedPatterns)
 }
 
 func isStaticToSTarget(path string) bool {

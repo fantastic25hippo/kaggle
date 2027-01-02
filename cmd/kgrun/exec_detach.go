@@ -16,13 +16,14 @@ import (
 // verification (see internal/jws.RunDetached). JSON goes to stdout; all
 // diagnostics go to scrubbed slog on stderr.
 func runExecDetached(ctx context.Context, jc *jws.Client, secret *secreturl.SecretURL, kernelID, script string, remoteTimeout time.Duration, asJSON bool) int {
-	return runExecDetachedWithIO(ctx, jc, secret, kernelID, script, remoteTimeout, asJSON, os.Stdout, os.Stderr, nil)
+	return runExecDetachedWithIO(ctx, jc, secret, kernelID, script, remoteTimeout, 0, asJSON, os.Stdout, os.Stderr, nil)
 }
 
-func runExecDetachedWithIO(ctx context.Context, jc *jws.Client, secret *secreturl.SecretURL, kernelID, script string, remoteTimeout time.Duration, asJSON bool, stdout, stderr io.Writer, execFn jws.ShellExecFunc) int {
+func runExecDetachedWithIO(ctx context.Context, jc *jws.Client, secret *secreturl.SecretURL, kernelID, script string, remoteTimeout, pollInterval time.Duration, asJSON bool, stdout, stderr io.Writer, execFn jws.ShellExecFunc) int {
 	prog := newProgressReporter(stderr, secret, "kgrun exec")
 	res, err := jc.RunDetached(ctx, kernelID, script, jws.DetachedOptions{
 		RemoteTimeout:     remoteTimeout,
+		PollInterval:      pollInterval,
 		HeartbeatInterval: prog.heartbeatInterval,
 		OnChunk:           prog.writeChunk,
 		OnHeartbeat: func(elapsed time.Duration, bytes int64) {

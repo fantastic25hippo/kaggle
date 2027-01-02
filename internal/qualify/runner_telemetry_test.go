@@ -197,7 +197,7 @@ func TestFetchRemoteNsysCSVMultiChunkGzipBase64(t *testing.T) {
 		files:      map[string]string{testNsysTracePath: traceCSV},
 		chunkLimit: chunkBytes,
 	}
-	got, err := fetchRemoteNsysCSVWith(context.Background(), f.exec, "kern-test", testNsysTracePath, chunkBytes)
+	got, err := fetchRemoteNsysCSVWith(context.Background(), f.exec, "kern-test", testNsysTracePath, chunkBytes, 0, 0)
 	if err != nil {
 		t.Fatalf("fetchRemoteNsysCSVWith: %v", err)
 	}
@@ -221,13 +221,13 @@ func TestFetchRemoteNsysCSVMultiChunkGzipBase64(t *testing.T) {
 		}
 		return "", nil
 	}
-	got, err = fetchRemoteNsysCSVWith(context.Background(), plainExec, "kern-test", testNsysTracePath, chunkBytes)
+	got, err = fetchRemoteNsysCSVWith(context.Background(), plainExec, "kern-test", testNsysTracePath, chunkBytes, 0, 0)
 	if err != nil || got != traceCSV {
 		t.Fatalf("plain CSV compatibility failed: err=%v got=%q", err, got)
 	}
 
 	empty := &fakeNsysExec{files: map[string]string{testNsysTracePath: ""}}
-	got, err = fetchRemoteNsysCSVWith(context.Background(), empty.exec, "kern-test", testNsysTracePath, chunkBytes)
+	got, err = fetchRemoteNsysCSVWith(context.Background(), empty.exec, "kern-test", testNsysTracePath, chunkBytes, 0, 0)
 	if err != nil || got != "" {
 		t.Fatalf("missing/empty file: err=%v got=%q", err, got)
 	}
@@ -328,7 +328,7 @@ func TestFetchRemoteNsysCSVURLSafeBase64SurvivesScrub(t *testing.T) {
 			return "", fmt.Errorf("unexpected script: %q", script)
 		}
 	}
-	got, err := fetchRemoteNsysCSVWith(context.Background(), exec, "kern-test", testNsysTracePath, chunkBytes)
+	got, err := fetchRemoteNsysCSVWith(context.Background(), exec, "kern-test", testNsysTracePath, chunkBytes, 0, 0)
 	if err != nil {
 		t.Fatalf("fetchRemoteNsysCSVWith: %v", err)
 	}
@@ -353,7 +353,7 @@ func TestFetchRemoteNsysCSVZeroSizeCleansRemoteTemp(t *testing.T) {
 			return "", fmt.Errorf("unexpected script: %q", script)
 		}
 	}
-	got, err := fetchRemoteNsysCSVWith(context.Background(), exec, "kern-test", testNsysTracePath, 64)
+	got, err := fetchRemoteNsysCSVWith(context.Background(), exec, "kern-test", testNsysTracePath, 64, 0, 0)
 	if err != nil || got != "" {
 		t.Fatalf("zero-size fetch: err=%v got=%q", err, got)
 	}
@@ -408,7 +408,7 @@ func gzipBytesRepeated(t *testing.T, ch byte, n int) []byte {
 	if err != nil {
 		t.Fatalf("gzip.NewWriterLevel: %v", err)
 	}
-	chunk := bytes.Repeat([]byte{ch}, 1<<20)
+	chunk := bytes.Repeat([]byte{ch}, min(n, 64<<10))
 	for rem := n; rem > 0; {
 		w := min(rem, len(chunk))
 		if _, err := zw.Write(chunk[:w]); err != nil {
@@ -423,6 +423,11 @@ func gzipBytesRepeated(t *testing.T, ch byte, n int) []byte {
 }
 
 func TestFetchRemoteNsysCSVSizeCaps(t *testing.T) {
+	t.Parallel()
+	if maxNsysB64Bytes != 32<<20 || maxNsysCSVBytes != 64<<20 {
+		t.Fatalf("production caps drifted: b64=%d csv=%d", maxNsysB64Bytes, maxNsysCSVBytes)
+	}
+	const testChunk, testMaxB64, testMaxCSV = 16 << 10, 64 << 10, 128 << 10
 	runMock := func(declared int64, urlB64, fixedChunk string, chunkBytes int) (string, error, int, int) {
 		chunkCalls, cleanupCalls := 0, 0
 		exec := func(_ context.Context, _ string, script string, _ time.Duration) (string, error) {
@@ -448,44 +453,44 @@ func TestFetchRemoteNsysCSVSizeCaps(t *testing.T) {
 				return "", fmt.Errorf("unexpected script: %q", script)
 			}
 		}
-		got, err := fetchRemoteNsysCSVWith(context.Background(), exec, "kern-test", testNsysTracePath, chunkBytes)
+		got, err := fetchRemoteNsysCSVWith(context.Background(), exec, "kern-test", testNsysTracePath, chunkBytes, testMaxB64, testMaxCSV)
 		return got, err, chunkCalls, cleanupCalls
 	}
 
 	// 1. Oversized NSYS_GZ_B64_SIZE header fails before fetching chunks and still cleans up.
-	for _, declared := range []int64{maxNsysB64Bytes + 1, 1 << 30} {
-		if _, err, chunks, cleanups := runMock(declared, "", "", nsysChunkBytes); err == nil || chunks != 0 || cleanups != 1 {
+	for _, declared := range []int64{testMaxB64 + 1, 1 << 30} {
+		if _, err, chunks, cleanups := runMock(declared, "", "", testChunk); err == nil || chunks != 0 || cleanups != 1 {
 			t.Fatalf("declared=%d: err=%v chunks=%d cleanups=%d, want err!=nil chunks=0 cleanups=1", declared, err, chunks, cleanups)
 		}
 	}
 
-	// 2. Chunk stream exceeding maxNsysB64Bytes fails before unbounded accumulation.
-	oversizedChunk := strings.Repeat("A", maxNsysB64Bytes/2+1)
+	// 2. Chunk stream exceeding maxB64 fails before unbounded accumulation.
+	oversizedChunk := strings.Repeat("A", testMaxB64/2+1)
 	if _, err, chunks, cleanups := runMock(1024, "", oversizedChunk, 512); err == nil || chunks != 2 || cleanups != 1 {
 		t.Fatalf("oversized chunks: err=%v chunks=%d cleanups=%d, want err!=nil chunks=2 cleanups=1", err, chunks, cleanups)
 	}
 
-	// 3. Gzip decompression cap: exact maxNsysCSVBytes succeeds; +1 byte and 128 MiB bomb fail.
-	gz16, gz1 := gzipBytesRepeated(t, 'A', 16<<20), gzipBytesRepeated(t, 'A', 1)
-	gz64 := bytes.Repeat(gz16, 4)
-	exactB64 := base64.URLEncoding.EncodeToString(gz64)
-	if got, err, _, cleanups := runMock(int64(len(exactB64)), exactB64, "", nsysChunkBytes); err != nil || len(got) != maxNsysCSVBytes || cleanups != 1 {
-		t.Fatalf("exact boundary: err=%v len=%d cleanups=%d, want err=nil len=%d cleanups=1", err, len(got), cleanups, maxNsysCSVBytes)
+	// 3. Gzip decompression cap: exact testMaxCSV succeeds; +1 byte and 2x bomb fail.
+	gz32, gz1 := gzipBytesRepeated(t, 'A', 32<<10), gzipBytesRepeated(t, 'A', 1)
+	gz128 := bytes.Repeat(gz32, 4)
+	exactB64 := base64.URLEncoding.EncodeToString(gz128)
+	if got, err, _, cleanups := runMock(int64(len(exactB64)), exactB64, "", testChunk); err != nil || len(got) != testMaxCSV || cleanups != 1 {
+		t.Fatalf("exact boundary: err=%v len=%d cleanups=%d, want err=nil len=%d cleanups=1", err, len(got), cleanups, testMaxCSV)
 	}
-	for _, gz := range [][]byte{append(append([]byte(nil), gz64...), gz1...), bytes.Repeat(gz16, 8)} {
+	for _, gz := range [][]byte{append(append([]byte(nil), gz128...), gz1...), bytes.Repeat(gz32, 8)} {
 		b64 := base64.URLEncoding.EncodeToString(gz)
-		if _, err, _, cleanups := runMock(int64(len(b64)), b64, "", nsysChunkBytes); err == nil || cleanups != 1 {
+		if _, err, _, cleanups := runMock(int64(len(b64)), b64, "", testChunk); err == nil || cleanups != 1 {
 			t.Fatalf("oversized gzip: err=%v cleanups=%d, want err!=nil cleanups=1", err, cleanups)
 		}
 	}
 
-	// 4. Plain-CSV fallback exceeding maxNsysCSVBytes is rejected.
+	// 4. Plain-CSV fallback exceeding maxCSV is rejected.
 	header := "Start (ns),Duration (ns),Name\n"
-	oversizedPlain := header + strings.Repeat("a", maxNsysCSVBytes-len(header)+1)
+	oversizedPlain := header + strings.Repeat("a", testMaxCSV-len(header)+1)
 	plainExec := func(_ context.Context, _ string, _ string, _ time.Duration) (string, error) {
 		return oversizedPlain, nil
 	}
-	if _, err := fetchRemoteNsysCSVWith(context.Background(), plainExec, "kern-test", testNsysTracePath, nsysChunkBytes); err == nil {
+	if _, err := fetchRemoteNsysCSVWith(context.Background(), plainExec, "kern-test", testNsysTracePath, testChunk, testMaxB64, testMaxCSV); err == nil {
 		t.Fatalf("expected error for oversized plain CSV fallback")
 	}
 }

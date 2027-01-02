@@ -19,6 +19,7 @@ const testProgressJWE = "eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2R0NNIn0..IV_TEST_1.CT_T
 const testProgressURL = "https://kkb-production.jupyter-proxy.kaggle.net/k/12345678/" + testProgressJWE + "/proxy"
 
 func TestProgressReporterScrubbingAndHeartbeats(t *testing.T) {
+	t.Parallel()
 	sec, err := secreturl.Parse(testProgressURL)
 	if err != nil {
 		t.Fatal(err)
@@ -101,7 +102,7 @@ func TestRunExecDetachedStreamsScrubbedChunksAndHeartbeats(t *testing.T) {
 	}
 
 	var stdout, stderr bytes.Buffer
-	code := runExecDetachedWithIO(context.Background(), jc, sec, "k-1", "echo hi", time.Minute, true, &stdout, &stderr, execFn)
+	code := runExecDetachedWithIO(context.Background(), jc, sec, "k-1", "echo hi", time.Minute, 5*time.Millisecond, true, &stdout, &stderr, execFn)
 	if code != 0 {
 		t.Fatalf("code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 	}
@@ -122,6 +123,7 @@ func TestRunExecDetachedStreamsScrubbedChunksAndHeartbeats(t *testing.T) {
 }
 
 func TestRunBuildWithIOStderrProgressAndCleanStdout(t *testing.T) {
+	t.Parallel()
 	dir := writeBuildTestConfigs(t, true)
 	fr := &fakeBuildRunner{out: "KGRUN_BUILD_CACHE_HIT path=/kaggle/input/datasets/owner1/cache-slug/cache.tar.gz sha256=" + testSHA256 +
 		"\nKGRUN_BUILD_OK bin=/tmp/llama.cpp/build/bin/llama-server\n"}

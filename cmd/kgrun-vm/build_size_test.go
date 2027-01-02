@@ -13,7 +13,12 @@ import (
 // TestStaticBinarySizeGate builds cmd/kgrun-vm exactly as the
 // Makefile does (CGO_ENABLED=0 linux/amd64, -ldflags="-s -w") and
 // asserts the gzipped binary is <= 4 MiB.
+// Enforced on every `make kgrun-vm` build; set KGRUN_TEST_BINARY_SIZE=1
+// to run this cross-compile gate during `go test`.
 func TestStaticBinarySizeGate(t *testing.T) {
+	if os.Getenv("KGRUN_TEST_BINARY_SIZE") != "1" {
+		t.Skip("skipping cross-compile binary size gate (enforced by 'make kgrun-vm'; set KGRUN_TEST_BINARY_SIZE=1 to run in go test)")
+	}
 	root, err := filepath.Abs("../..")
 	if err != nil {
 		t.Fatal(err)
