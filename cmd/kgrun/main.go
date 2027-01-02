@@ -131,7 +131,10 @@ func runServe(fullArgs, args []string) int {
 	if err != nil || fs.NArg() > 0 || *f.idleTimeout < 0 || secreturl.ValidateLoopbackListen(*f.listen) != nil {
 		return die(2, "invalid flags or arguments")
 	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
 	secret, err := secreturl.Resolve(secreturl.ResolveOptions{
+		Context:   ctx,
 		Args:      fullArgs,
 		ReadStdin: *f.readStdin,
 		Stdin:     os.Stdin,
@@ -139,8 +142,6 @@ func runServe(fullArgs, args []string) int {
 	if err != nil {
 		return die(1, err)
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
 	ln, err := net.Listen("tcp", *f.listen)
 	if err != nil {
 		stderrLog.Error("bind failed", "event", "bind_failed", "listen", *f.listen, "err", secret.ScrubError(err))

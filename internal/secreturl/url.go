@@ -16,6 +16,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/fantastic25hippo/kaggle/internal/stdinread"
 )
 
 // ErrMissingEnvVar is returned by Load when neither the environment nor
@@ -23,10 +25,11 @@ import (
 var ErrMissingEnvVar = errors.New("missing " + EnvVar)
 
 const (
-	EnvVar             = "KAGGLE_JUPYTER_URL"
-	UserAgent          = "Mozilla/5.0"
-	Redacted           = "[REDACTED]"
-	SessionExpiredJSON = `{"error":{"code":"kaggle_session_expired","message":"Kaggle Jupyter Server session expired or unreachable. Refresh the Kaggle URL with 'kgrun save-url' or 'kgrun up --from-clipboard'."}}`
+	EnvVar              = "KAGGLE_JUPYTER_URL"
+	UserAgent           = "Mozilla/5.0"
+	Redacted            = "[REDACTED]"
+	DefaultStdinTimeout = 500 * time.Millisecond
+	SessionExpiredJSON  = `{"error":{"code":"kaggle_session_expired","message":"Kaggle Jupyter Server session expired or unreachable. Refresh the Kaggle URL with 'kgrun save-url' or 'kgrun up --from-clipboard'."}}`
 )
 
 var (
@@ -148,12 +151,14 @@ func IsLoopbackHost(host string) bool {
 
 // ResolveOptions configures secreturl.Resolve.
 type ResolveOptions struct {
-	Args      []string
-	FilePath  string
-	Clipboard func() (*SecretURL, error)
-	ReadStdin bool
-	Stdin     io.Reader
-	SkipFile  bool
+	Args         []string
+	FilePath     string
+	Clipboard    func() (*SecretURL, error)
+	ReadStdin    bool
+	Stdin        io.Reader
+	SkipFile     bool
+	Context      context.Context
+	StdinTimeout time.Duration
 }
 
 // Resolve loads a Kaggle Jupyter URL in strict order:
@@ -163,7 +168,9 @@ type ResolveOptions struct {
 //  4. Saved runtime URL file safety check (0600 regular non-symlink; unsafe
 //     files fail closed, a missing file falls through).
 //  5. Optional Stdin (only when ReadStdin is true, Stdin is non-nil, and Stdin
-//     is not a TTY/character device; a TTY or unclosed pipe never blocks).
+//     is not a TTY/character device; reads are bounded by StdinTimeout—or
+//     DefaultStdinTimeout when <= 0—and Context cancellation so an unclosed
+//     idle pipe falls through cleanly instead of blocking).
 //  6. Saved runtime URL file via LoadFile (when the step-4 check passed).
 //
 // Returns ErrMissingEnvVar when no source yields a URL.
@@ -200,30 +207,40 @@ func Resolve(opts ResolveOptions) (*SecretURL, error) {
 			fileExists = true
 		}
 	}
-	if opts.ReadStdin && opts.Stdin != nil && !isTTYReader(opts.Stdin) {
-		for sc := bufio.NewScanner(io.LimitReader(opts.Stdin, 16<<10)); sc.Scan(); {
+	if opts.ReadStdin && opts.Stdin != nil && !stdinread.IsTTY(opts.Stdin) {
+		baseCtx := opts.Context
+		if baseCtx == nil {
+			baseCtx = context.Background()
+		}
+		if err := baseCtx.Err(); err != nil {
+			var zero SecretURL
+			return nil, zero.ScrubError(err)
+		}
+		timeout := opts.StdinTimeout
+		if timeout <= 0 {
+			timeout = DefaultStdinTimeout
+		}
+		readCtx, cancel := context.WithTimeout(baseCtx, timeout)
+		dr := stdinread.NewReader(readCtx, opts.Stdin, 0)
+		sc := bufio.NewScanner(io.LimitReader(dr, 16<<10))
+		for sc.Scan() {
 			if s := strings.TrimSpace(sc.Text()); s != "" {
+				_ = dr.Close()
+				cancel()
 				return Parse(s)
 			}
+		}
+		_ = dr.Close()
+		cancel()
+		if err := baseCtx.Err(); err != nil {
+			var zero SecretURL
+			return nil, zero.ScrubError(err)
 		}
 	}
 	if fileExists {
 		return LoadFile(path)
 	}
 	return nil, ErrMissingEnvVar
-}
-
-// isTTYReader reports whether r is a terminal/character-device file (e.g.
-// an interactive TTY or PTY). Reading such a reader can block indefinitely,
-// so Resolve skips it. Non-file readers and stat errors are treated as
-// readable: a closed pipe fails its read immediately instead of hanging.
-func isTTYReader(r io.Reader) bool {
-	f, ok := r.(*os.File)
-	if !ok {
-		return false
-	}
-	fi, err := f.Stat()
-	return err == nil && fi.Mode()&os.ModeCharDevice != 0
 }
 
 func RuntimeURLPath() string {

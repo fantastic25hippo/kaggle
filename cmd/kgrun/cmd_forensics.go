@@ -1,16 +1,24 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
+	"syscall"
+	"time"
 
 	"github.com/fantastic25hippo/kaggle/internal/qualify"
+	"github.com/fantastic25hippo/kaggle/internal/secreturl"
+	"github.com/fantastic25hippo/kaggle/internal/stdinread"
 )
+
+var forensicsStdinTimeout = 1 * time.Second
 
 const forensicsUsage = "usage: kgrun forensics [--cap20-n-hot N] [--min-gain-pct F] [--json] [--remote LOG] [path]\n" +
 	"\nAnalyze T4X2_OBS_FORENSICS JSONL dumps.\n" +
@@ -147,7 +155,14 @@ func runForensicsIO(args []string, stdin io.Reader, stdout, stderr io.Writer) in
 	}
 	var input io.Reader
 	if path == "-" {
-		input = stdin
+		if stdinread.IsTTY(stdin) {
+			return fail(errors.New("refusing to read forensics log from interactive TTY; pass a file path or pipe JSONL to stdin"))
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		defer stop()
+		dr := stdinread.NewReader(ctx, stdin, forensicsStdinTimeout)
+		defer dr.Close()
+		input = dr
 	} else {
 		f, err := os.Open(path)
 		if err != nil {
@@ -158,7 +173,14 @@ func runForensicsIO(args []string, stdin io.Reader, stdout, stderr io.Writer) in
 	}
 	rec, err := qualify.LoadRecord(input)
 	if err != nil {
-		return fail(err)
+		if errors.Is(err, context.DeadlineExceeded) {
+			return fail(errors.New("timed out waiting for forensics JSONL on stdin"))
+		}
+		if errors.Is(err, context.Canceled) {
+			return fail(errors.New("interrupted while reading forensics JSONL from stdin"))
+		}
+		var zero secreturl.SecretURL
+		return fail(zero.ScrubError(err))
 	}
 	result, err := qualify.Analyze(rec, opts.cap20NHot, opts.minGainPct)
 	if err != nil {

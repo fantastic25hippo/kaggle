@@ -225,6 +225,31 @@ func TestResolve(t *testing.T) {
 			t.Fatal("Resolve blocked on unclosed pipe when ReadStdin=false")
 		}
 	})
+
+	t.Run("unclosed_pipe_with_ReadStdin_times_out_to_ErrMissingEnvVar", func(t *testing.T) {
+		t.Setenv(secreturl.EnvVar, "")
+		t.Setenv("KGRUN_URL_FILE", "")
+		t.Setenv("XDG_RUNTIME_DIR", "")
+		pr, pw, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pr.Close()
+		defer pw.Close()
+
+		start := time.Now()
+		_, rerr := secreturl.Resolve(secreturl.ResolveOptions{
+			ReadStdin:    true,
+			Stdin:        pr,
+			StdinTimeout: 60 * time.Millisecond,
+		})
+		if !errors.Is(rerr, secreturl.ErrMissingEnvVar) {
+			t.Fatalf("err=%v want ErrMissingEnvVar", rerr)
+		}
+		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+			t.Fatalf("elapsed=%v want <= 500ms", elapsed)
+		}
+	})
 }
 func TestSecretURLScrub(t *testing.T) {
 	const (

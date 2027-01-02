@@ -116,7 +116,7 @@ func runLogsWithContext(ctx context.Context, fullArgs, args []string, out io.Wri
 		}
 		return 0
 	}
-	sec, err := secreturl.Resolve(secreturl.ResolveOptions{Args: fullArgs, ReadStdin: *readStdin, Stdin: os.Stdin})
+	sec, err := secreturl.Resolve(secreturl.ResolveOptions{Context: ctx, Args: fullArgs, ReadStdin: *readStdin, Stdin: os.Stdin})
 	if err != nil {
 		return die(1, fmt.Sprintf("no active Kaggle session URL (%v); set %s or run kgrun save-url", err, secreturl.EnvVar))
 	}
