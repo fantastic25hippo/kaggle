@@ -325,43 +325,54 @@ index a3f41a8..a671b69 100644
          const char * s = host + src_row*row_size;
          char       * d = dst  + fills[k]*row_size;
  
-@@ -650,10 +695,12 @@ static cudaStream_t cache_side_stream(ggml_cuda_internal_async & as, const int i
+@@ -650,10 +695,19 @@ static cudaStream_t cache_side_stream(ggml_cuda_internal_async & as, const int i
  
  static void cache_join_fills(ggml_backend_cuda_context & ctx) {
      ggml_cuda_internal_async & as = *ctx.internal_async;
 -    for (int i = 0; i < std::min<int>(as.fills.size(), CUDA_CACHE_FILL_STREAMS); ++i) {
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++    if (as.t4x2_fused_fills_active && as.t4x2_db_dev != 0) {
++        CUresult cr = cuStreamWaitValue32((CUstream) as.streams[0], (CUdeviceptr) (as.t4x2_db_dev + sizeof(uint32_t)), T4X2_DB_DONE, CU_STREAM_WAIT_VALUE_GEQ);
++        if (cr != CUDA_SUCCESS) fprintf(stderr, "[T4X2] join_fills cuStreamWaitValue32 failed (%d)\n", (int) cr);
++    }
++#endif
 +    const int n_streams = as.fills.empty() ? 0 : (as.t4x2_fused_fills_active ? 1 : std::min<int>(as.fills.size(), CUDA_CACHE_FILL_STREAMS));
 +    for (int i = 0; i < n_streams; ++i) {
          cache_stream_wait(as, ctx.stream(), as.streams[i]);
      }
      as.fills.clear();
 +    as.t4x2_fused_fills_active = false;
++    as.t4x2_fused_fill_idx = 0;
  }
  
  // the copies run on side streams next to the nodes after them, until a node takes the result of one of them:
-@@ -674,7 +721,12 @@ static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_
+@@ -674,14 +728,22 @@ static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_
          }
      }
  
 -    cudaStream_t side = cache_side_stream(as, as.fills.size() % CUDA_CACHE_FILL_STREAMS);
-+    // T4X2 fused multi-fill serialization: once the single doorbell wait fires on
-+    // side0, every subsequent fill of this fused group also runs on side0 behind it
-+    // (half-duplex PCIe H2D saturates on one stream; zero cross-stream race).
++    // T4X2 fused multi-fill pipelining: route every role fill of this fused group
++    // onto side0 (half-duplex PCIe H2D saturates on one stream; zero cross-stream
++    // race) and wait on db[1] >= k+1 before each role k so H2D overlaps host copies.
 +    cudaStream_t side = (as.t4x2_wait_pending || as.t4x2_fused_fills_active)
 +        ? cache_side_stream(as, 0)
 +        : cache_side_stream(as, as.fills.size() % CUDA_CACHE_FILL_STREAMS);
      cache_stream_wait(as, side, ctx.stream());
      bool t4x2_waited = false;
  #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-@@ -682,6 +734,7 @@ static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_
-         CUresult cr = cuStreamWaitValue32((CUstream) side, (CUdeviceptr) (as.t4x2_db_dev + sizeof(uint32_t)), 1u, CU_STREAM_WAIT_VALUE_EQ);
+-    if (as.t4x2_wait_pending) {
+-        CUresult cr = cuStreamWaitValue32((CUstream) side, (CUdeviceptr) (as.t4x2_db_dev + sizeof(uint32_t)), 4u, CU_STREAM_WAIT_VALUE_GEQ);
++    if (as.t4x2_wait_pending || as.t4x2_fused_fills_active) {
++        const uint32_t role_target = as.t4x2_fused_fill_idx < T4X2_DB_DONE ? (as.t4x2_fused_fill_idx + 1u) : T4X2_DB_DONE;
++        CUresult cr = cuStreamWaitValue32((CUstream) side, (CUdeviceptr) (as.t4x2_db_dev + sizeof(uint32_t)), role_target, CU_STREAM_WAIT_VALUE_GEQ);
          if (cr != CUDA_SUCCESS) fprintf(stderr, "[T4X2] fused cuStreamWaitValue32 failed (%d)\n", (int) cr);
          as.t4x2_wait_pending = false;
 +        as.t4x2_fused_fills_active = true;
++        as.t4x2_fused_fill_idx = role_target;
          t4x2_waited = true;
      }
  #endif
-@@ -692,9 +745,16 @@ static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_
+@@ -692,9 +754,16 @@ static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_
      as.fills.push_back(dst);
  
      // the result is the list, in place
@@ -379,7 +390,7 @@ index a3f41a8..a671b69 100644
  }
  
  // ggml_internal_cache_book: the part of ggml_internal_cache_assign that its result does not need, in place on lru:
-@@ -1306,7 +1366,8 @@ void ggml_cuda_internal_t4x2_bind(ggml_backend_cuda_context & ctx, const ggml_cg
+@@ -1330,7 +1399,8 @@ void ggml_cuda_internal_t4x2_bind(ggml_backend_cuda_context & ctx, const ggml_cg
              continue;
          }
          const char * aid = ggml_internal_op_id(hc->src[0]);
@@ -389,7 +400,7 @@ index a3f41a8..a671b69 100644
              continue;
          }
          const int32_t ustride = hc->op_params[GGML_INTERNAL_OP_PARAMS + 7];
-@@ -1708,6 +1769,229 @@ static bool ggml_cuda_internal_top_k_rows_supported(const ggml_tensor * op) {
+@@ -1742,6 +1812,229 @@ static bool ggml_cuda_internal_top_k_rows_supported(const ggml_tensor * op) {
          (op->type == GGML_TYPE_I32 || op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32);
  }
  
@@ -619,7 +630,7 @@ index a3f41a8..a671b69 100644
  struct ggml_cuda_internal_op {
      const char * id;
      bool (*supported)(const ggml_tensor * op);
-@@ -1721,6 +2005,9 @@ static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
+@@ -1755,6 +2048,9 @@ static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
      { "ggml_internal_cache_assign", ggml_cuda_internal_cache_assign_supported, ggml_cuda_internal_cache_assign },
      { "ggml_internal_cache_book",   ggml_cuda_internal_cache_book_supported,   ggml_cuda_internal_cache_book   },
      { "ggml_internal_cache_fill",   ggml_cuda_internal_cache_fill_supported,   ggml_cuda_internal_cache_fill   },
@@ -633,14 +644,13 @@ diff --git a/ggml/src/ggml-cuda/internal-ops.cuh b/ggml/src/ggml-cuda/internal-o
 index 57f61b5..fc18557 100644
 --- a/ggml/src/ggml-cuda/internal-ops.cuh
 +++ b/ggml/src/ggml-cuda/internal-ops.cuh
-@@ -54,6 +54,7 @@ struct ggml_cuda_internal_async {
+@@ -56,5 +56,6 @@ struct ggml_cuda_internal_async {
      struct t4x2_host_bind { char * host; unsigned long long db_dev; uint32_t req_id; };
      std::unordered_map<const ggml_tensor *, t4x2_host_bind> t4x2_bound_assign;
      bool t4x2_wait_pending = false;
-+    bool t4x2_fused_fills_active = false; // multi-fill side0 serialization until join
++    bool t4x2_fused_fills_active = false; // multi-fill side0 pipelining until join
+     uint32_t t4x2_fused_fill_idx = 0;
      bool t4x2_has_non_direct = false;
- 
-     ~ggml_cuda_internal_async();
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
 index 1638cd8..274de71 100644
 --- a/src/CMakeLists.txt
@@ -1171,7 +1181,7 @@ new file mode 100644
 index 0000000..4816ee1
 --- /dev/null
 +++ b/src/t4x2-tp-moe-cache.cpp
-@@ -0,0 +1,1740 @@
+@@ -0,0 +1,1918 @@
 +#include "t4x2-tp-moe-cache.h"
 +
 +#include "llama-impl.h"
@@ -1210,12 +1220,28 @@ index 0000000..4816ee1
 +#include <sys/types.h>
 +#endif
 +
++#if defined(__x86_64__) || defined(_M_X64)
++#include <emmintrin.h>
++#endif
++
 +namespace {
 +
 +constexpr int      T4X2_N_LRU_CLASS   = 8;
 +constexpr int      T4X2_N_LRU_DECAY   = 8192;
 +constexpr float    T4X2_CRF_HALF_LIFE = 128.0f;
 +constexpr uint32_t T4X2_DIRECT_FLAG   = 0x40000000u;
++constexpr uint32_t T4X2_DB_DONE       = 4u;
++constexpr uint64_t T4X2_DB_ACK_MAGIC  = 0x5434583244423100ULL;
++
++inline void t4x2_cpu_relax() {
++#if defined(__x86_64__) || defined(_M_X64)
++    _mm_pause();
++#elif defined(__aarch64__)
++    asm volatile("yield" ::: "memory");
++#else
++    std::this_thread::yield();
++#endif
++}
 +
 +bool ends_with(const std::string & s, const char * suffix) {
 +    const size_t n = std::strlen(suffix);
@@ -1671,6 +1697,126 @@ index 0000000..4816ee1
 +    size_t guard_mib = 13887;
 +    int32_t n_layers = 0;
 +    std::vector<built_layer> layers;
++    struct copy_pool {
++        struct job_desc {
++            const uint8_t * cold_src = nullptr;
++            uint8_t * ring_dst = nullptr;
++            int32_t * rowmap = nullptr;
++            size_t count = 0;
++            size_t shard_bytes = 0;
++            int32_t n_hot = 0;
++            int active_threads = 1;
++        };
++        int n_threads = 1;
++        long spin_ms = 15;
++        std::vector<std::thread> helpers;
++        std::vector<int32_t> uniq_buf;
++        std::vector<int32_t> copy_experts;
++        std::vector<int32_t> copy_rows;
++        job_desc job{};
++        alignas(64) std::atomic<uint64_t> job_gen{0};
++        alignas(64) std::atomic<uint32_t> helpers_done{0};
++        std::atomic<bool> stop{false};
++
++        static void copy_slice(const job_desc & j, const int32_t * experts, const int32_t * rows, int tid) {
++            const size_t start = (j.count * (size_t) tid) / (size_t) j.active_threads;
++            const size_t end   = (j.count * (size_t) (tid + 1)) / (size_t) j.active_threads;
++            for (size_t idx = start; idx < end; ++idx) {
++                const int32_t e = experts[idx];
++                const int32_t row = rows[idx];
++                j.rowmap[e] = row;
++                std::memcpy(j.ring_dst + (size_t) row * j.shard_bytes,
++                            j.cold_src + (size_t) (e - j.n_hot) * j.shard_bytes,
++                            j.shard_bytes);
++            }
++        }
++
++        void worker_loop(int tid) {
++            using clk = std::chrono::steady_clock;
++            const auto spin_window  = std::chrono::milliseconds(spin_ms);
++            const auto yield_window = spin_window + std::chrono::milliseconds(1);
++            uint64_t seen_gen = 0;
++            clk::time_point last = clk::now();
++            while (!stop.load(std::memory_order_acquire)) {
++                const uint64_t gen = job_gen.load(std::memory_order_acquire);
++                if (gen != seen_gen) {
++                    seen_gen = gen;
++                    if (tid < job.active_threads) {
++                        copy_slice(job, copy_experts.data(), copy_rows.data(), tid);
++                        helpers_done.fetch_add(1u, std::memory_order_acq_rel);
++                    }
++                    last = clk::now();
++                    continue;
++                }
++                const auto idle = clk::now() - last;
++                if (idle < spin_window) { t4x2_cpu_relax(); continue; }
++                if (idle < yield_window) { std::this_thread::yield(); continue; }
++                std::this_thread::sleep_for(std::chrono::microseconds(50));
++            }
++        }
++
++        void init(size_t max_experts) {
++            const size_t cap = std::max<size_t>(1024, max_experts);
++            uniq_buf.resize(cap);
++            copy_experts.resize(cap);
++            copy_rows.resize(cap);
++            int nt = 2;
++            if (const char * env_t = getenv("T4X2_HOST_COPY_THREADS")) {
++                if (*env_t != '\0') {
++                    nt = std::atoi(env_t);
++                }
++            }
++            n_threads = std::max(1, std::min(8, nt));
++            spin_ms = 15;
++            if (const char * env_s = getenv("T4X2_MEMOP_SPIN_MS")) {
++                if (*env_s != '\0') {
++                    long v = std::atol(env_s);
++                    if (v >= 0) spin_ms = v;
++                }
++            }
++            stop.store(false, std::memory_order_release);
++            helpers.reserve((size_t) (n_threads - 1));
++            for (int tid = 1; tid < n_threads; ++tid) {
++                helpers.emplace_back(&copy_pool::worker_loop, this, tid);
++            }
++        }
++
++        void run(const uint8_t * cold_src, uint8_t * ring_dst, int32_t * rowmap,
++                 size_t count, size_t shard_bytes, int32_t n_hot) {
++            if (count == 0) return;
++            const int active = std::min<int>(n_threads, (int) count);
++            job.cold_src = cold_src;
++            job.ring_dst = ring_dst;
++            job.rowmap = rowmap;
++            job.count = count;
++            job.shard_bytes = shard_bytes;
++            job.n_hot = n_hot;
++            job.active_threads = active;
++            if (active <= 1) {
++                copy_slice(job, copy_experts.data(), copy_rows.data(), 0);
++                return;
++            }
++            const uint32_t need_helpers = (uint32_t) (active - 1);
++            helpers_done.store(0u, std::memory_order_relaxed);
++            job_gen.fetch_add(1u, std::memory_order_release);
++            copy_slice(job, copy_experts.data(), copy_rows.data(), 0);
++            while (helpers_done.load(std::memory_order_acquire) < need_helpers) {
++                t4x2_cpu_relax();
++            }
++        }
++
++        void shutdown() {
++            if (!helpers.empty()) {
++                stop.store(true, std::memory_order_release);
++                for (auto & t : helpers) {
++                    if (t.joinable()) t.join();
++                }
++                helpers.clear();
++            }
++        }
++    };
++    copy_pool copy_pools[2];
++
 +    mutable std::vector<host_cb_ctx> cb_ctxs; // [dev * n_layers + il] (assign mode)
 +    mutable std::vector<host_cb_ctx> cb_ctxs_stage; // [dev * n_layers + il] (stage_cold mode)
 +    uint64_t pinned_bytes = 0;
@@ -2359,12 +2505,16 @@ index 0000000..4816ee1
 +        }
 +        GGML_ASSERT(slot_r <= (size_t) max_roles_per_layer);
 +    }
-+    LLAMA_LOG_INFO("%s: T4X2 TP cache hot banks %d slots/layer (%d hot + %d stage), guard %zu MiB, ring %zu MiB, pinned %.2f MiB\n",
-+        "t4x2_tp_moe_cache_init", n_slots_total, n_hot, n_stage, guard_mib, ring_mib, pinned_bytes / (1024.0 * 1024.0));
++    copy_pools[0].init((size_t) std::max(1, n_expert_max));
++    copy_pools[1].init((size_t) std::max(1, n_expert_max));
++    LLAMA_LOG_INFO("%s: T4X2 TP cache hot banks %d slots/layer (%d hot + %d stage), guard %zu MiB, ring %zu MiB, pinned %.2f MiB, copy_threads=%d/dev\n",
++        "t4x2_tp_moe_cache_init", n_slots_total, n_hot, n_stage, guard_mib, ring_mib, pinned_bytes / (1024.0 * 1024.0), copy_pools[0].n_threads);
 +    hot_bank_bytes = (uint64_t) per_slot_all_dev * (uint64_t) n_slots_total;
 +}
 +
 +t4x2_tp_moe_cache::impl::~impl() {
++    copy_pools[0].shutdown();
++    copy_pools[1].shutdown();
 +    if (forensics_enabled && !fx_dumped) fx_dump();
 +    if (fx_dev_ptr) {
 +#if defined(GGML_USE_CUDA)
@@ -2547,37 +2697,64 @@ index 0000000..4816ee1
 +    const int32_t * raw = meta;
 +    const int n_expert = bl.n_expert;
 +    const size_t n_exp = (size_t) std::max(1, (int) model.hparams.n_expert);
++    copy_pool & pool = copy_pools[c->dev & 1];
++    uint32_t * db_ack = nullptr;
++    {
++        uint64_t magic = 0;
++        std::memcpy(&magic, c->args + 16, sizeof(magic));
++        if (magic == T4X2_DB_ACK_MAGIC) {
++            uintptr_t ptr_val = 0;
++            std::memcpy(&ptr_val, c->args + 8, sizeof(ptr_val));
++            db_ack = (uint32_t *) ptr_val;
++        }
++    }
++    auto signal_role_done = [&](uint32_t role_count) {
++        if (db_ack != nullptr) {
++            __atomic_thread_fence(__ATOMIC_RELEASE);
++            if (role_count >= T4X2_DB_DONE) {
++                __atomic_store_n(&db_ack[1], 1u, __ATOMIC_RELAXED);
++                __atomic_store_n(&db_ack[0], T4X2_DB_DONE, __ATOMIC_RELEASE);
++            } else {
++                __atomic_store_n(&db_ack[0], role_count, __ATOMIC_RELEASE);
++            }
++        }
++    };
 +    if (c->stage_mode == 1) {
 +        // Meta is a t4x2_stage_cold fills tensor [cnt, 4]: header[1] = cnt (doorbell),
 +        // plane 1 (raw[cnt + k]) = expert to stage into ring row k, -1 = skip.
 +        const int cnt = std::max(0, (int) nid);
-+        uint64_t n_copied = 0;
++        const size_t max_items = pool.copy_experts.size();
++        size_t n_items = 0;
++        for (int k = 0; k < cnt; ++k) {
++            const int32_t e = raw[cnt + k];
++            if (e < 0 || e >= n_expert) continue;
++            if (e < bl.n_hot) {
++                // A staging copy must never target a pinned hot slot.
++                hot_eviction_on_miss_count.fetch_add(1, std::memory_order_relaxed);
++                GGML_ASSERT(e >= bl.n_hot);
++                continue;
++            }
++            if (n_items < max_items) {
++                pool.copy_experts[n_items] = e;
++                pool.copy_rows[n_items] = (int32_t) k;
++                n_items++;
++            }
++        }
++        const uint64_t n_copied = (uint64_t) n_items;
 +        uint64_t n_bytes = 0;
-+        bool counted_role = false; // count copied experts once, on the first present role (r may not be 0)
 +        const bool fx = forensics_enabled && c->dev == 0;
 +        const auto fx_mem_t0 = fx ? std::chrono::steady_clock::now() : t4x2_pump_t0;
 +        uint64_t fx_mem_ns = 0;
++        uint32_t role_done = 0;
 +        for (int r = 0; r < 4; ++r) {
 +            if (L.ti_role[r] < 0) continue;
 +            const auto & ti = state->tensors[L.ti_role[r]];
 +            uint8_t * ring_dev_role = c->ring_half + ti.role_off;
 +            const size_t shard = ti.shard_bytes[0];
 +            int32_t * rm_this = (int32_t *) (rowmap_base + t4x2_rowmap_offset(il, r, c->dev, n_exp));
-+            for (int k = 0; k < cnt; ++k) {
-+                const int32_t e = raw[cnt + k];
-+                if (e < bl.n_hot) {
-+                    // A staging copy must never target a pinned hot slot.
-+                    hot_eviction_on_miss_count.fetch_add(1, std::memory_order_relaxed);
-+                    GGML_ASSERT(e >= bl.n_hot);
-+                    continue;
-+                }
-+                if (e >= n_expert) continue;
-+                rm_this[e] = (int32_t) k;
-+                std::memcpy(ring_dev_role + (size_t) k * shard, ti.cold_shard[c->dev] + (size_t) (e - bl.n_hot) * shard, shard);
-+                n_bytes += shard;
-+                if (!counted_role) n_copied++;
-+            }
-+            counted_role = true;
++            pool.run(ti.cold_shard[c->dev], ring_dev_role, rm_this, n_items, shard, bl.n_hot);
++            n_bytes += n_copied * (uint64_t) shard;
++            signal_role_done(++role_done);
 +        }
 +        if (fx) {
 +            fx_mem_ns = (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -2604,39 +2781,50 @@ index 0000000..4816ee1
 +        return;
 +    }
 +    const int32_t n_ids = nid;
-+    std::vector<int32_t> uniq;
++    const size_t max_uniq = pool.uniq_buf.size();
++    size_t n_uniq = 0;
++    size_t n_items = 0;
 +    for (int i = 0; i < n_ids; ++i) {
 +        const int32_t e = raw[n_ids + i];
-+        if (e >= 0 && e < n_expert && std::find(uniq.begin(), uniq.end(), e) == uniq.end()) {
-+            uniq.push_back(e);
++        if (e < 0 || e >= n_expert) continue;
++        bool dup = false;
++        for (size_t u = 0; u < n_uniq; ++u) {
++            if (pool.uniq_buf[u] == e) { dup = true; break; }
++        }
++        if (!dup && n_uniq < max_uniq) {
++            const size_t k = n_uniq++;
++            pool.uniq_buf[k] = e;
++            if (e >= bl.n_hot) {
++                pool.copy_experts[n_items] = e;
++                pool.copy_rows[n_items] = (int32_t) k;
++                n_items++;
++            }
 +        }
 +    }
 +    int n_hit = 0;
 +    for (int i = 0; i < n_ids; ++i) {
 +        if (raw[2 * n_ids + i] >= 0) n_hit++;
 +    }
-+    c->miss_count.fetch_add(uniq.size(), std::memory_order_relaxed);
++    c->miss_count.fetch_add(n_uniq, std::memory_order_relaxed);
 +    c->hit_count.fetch_add((uint64_t) std::max(0, n_hit), std::memory_order_relaxed);
 +    const bool fx = forensics_enabled && c->dev == 0;
 +    const auto fx_mem_t0 = fx ? std::chrono::steady_clock::now() : t4x2_pump_t0;
 +    uint64_t fx_mem_ns = 0;
++    uint32_t role_done = 0;
 +    for (int r = 0; r < 4; ++r) {
 +        if (L.ti_role[r] < 0) continue;
 +        const auto & ti = state->tensors[L.ti_role[r]];
 +        uint8_t * ring_dev_role = c->ring_half + ti.role_off;
 +        const size_t shard = ti.shard_bytes[0];
-+        if (uniq.size() > (size_t) ti.ring_rows) {
-+            spilled_expert_cpu_fallback_count.fetch_add(uniq.size(), std::memory_order_relaxed);
++        if (n_uniq > (size_t) ti.ring_rows) {
++            spilled_expert_cpu_fallback_count.fetch_add(n_uniq, std::memory_order_relaxed);
++            signal_role_done(++role_done);
 +            continue;
 +        }
 +        int32_t * rm_this = (int32_t *) (rowmap_base + t4x2_rowmap_offset(il, r, c->dev, n_exp));
-+        for (size_t k = 0; k < uniq.size(); ++k) {
-+            const int32_t e = uniq[k];
-+            if (e < bl.n_hot) continue; // pinned hot expert: resident in VRAM bank, no ring copy
-+            rm_this[e] = (int32_t) k;
-+            std::memcpy(ring_dev_role + k * shard, ti.cold_shard[c->dev] + (size_t) (e - bl.n_hot) * shard, shard);
-+            c->miss_bytes.fetch_add(shard, std::memory_order_relaxed);
-+        }
++        pool.run(ti.cold_shard[c->dev], ring_dev_role, rm_this, n_items, shard, bl.n_hot);
++        c->miss_bytes.fetch_add((uint64_t) n_items * (uint64_t) shard, std::memory_order_relaxed);
++        signal_role_done(++role_done);
 +    }
 +    if (fx) {
 +        fx_mem_ns = (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
