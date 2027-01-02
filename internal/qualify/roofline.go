@@ -49,9 +49,9 @@ func ComputeRooflineMetrics(phase string, tokS, activeBytesGBPerToken, flopsPerT
 			"dual_fp16_tflops": RoofDualFP16TFLOPs,
 			"pcie_gen3_gb_s":   RoofPCIeGen3GBs,
 		},
-		"tok_s":                     nullableFloatPtr(tokS),
-		"active_bytes_gb_per_token": nullableFloatPtr(activeBytesGBPerToken),
-		"flops_per_token":           nullableFloatPtr(flopsPerToken),
+		"tok_s":                     ptrOrNil(tokS),
+		"active_bytes_gb_per_token": ptrOrNil(activeBytesGBPerToken),
+		"flops_per_token":           ptrOrNil(flopsPerToken),
 		"achieved_bw_gb_s":          nil, "gddr6_dual_utilization_pct": nil,
 		"achieved_tflops": nil, "fp16_dual_utilization_pct": nil,
 		"pcie_effective_gb_s": nil, "pcie_gen3_utilization_pct": nil,
@@ -100,13 +100,6 @@ func ComputeRooflineMetrics(phase string, tokS, activeBytesGBPerToken, flopsPerT
 		}
 	}
 	return out
-}
-
-func nullableFloatPtr(p *float64) any {
-	if p == nil {
-		return nil
-	}
-	return *p
 }
 
 func posNum(v any) *float64 {
@@ -225,7 +218,7 @@ func BuildStepProfile(phase string, moeLine map[string]any, tokS, elapsedS *floa
 	rec := map[string]any{
 		"event": "step_profile", "schema": "t4x2_step_profile_v1",
 		"phase": phase, "source": source,
-		"tok_s":                 nullableFloatPtr(tokS),
+		"tok_s":                 ptrOrNil(tokS),
 		"moe_telemetry_present": moeLine != nil,
 		"global_hit_pct_count":  nil, "global_hit_pct_count_method": "unavailable",
 		"global_hit_pct_bytes": nil, "per_gpu_hit_pct": nil,

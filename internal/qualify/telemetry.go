@@ -58,13 +58,6 @@ func firstIntOr0(raw map[string]any, keys ...string) int64 {
 	return 0
 }
 
-func nullableInt(p *int64) any {
-	if p == nil {
-		return nil
-	}
-	return *p
-}
-
 func nullableFloatVal(v any) any {
 	if f := Fnum(v); f != nil {
 		return *f
@@ -199,27 +192,27 @@ func NormalizeMoeRecord(raw map[string]any) map[string]any {
 	return map[string]any{
 		"global_hit_pct_count": hitPctCount, "global_hit_pct_count_method": countMethod,
 		"global_hit_pct_bytes": hitPctBytes, "global_hit_pct_bytes_method": hitPctBytesMethod,
-		"global_hits": *hitCount, "global_misses": nullableInt(globalMisses),
+		"global_hits": *hitCount, "global_misses": ptrOrNil(globalMisses),
 		"global_hit_count": *hitCount, "global_hit_bytes": hitBytes,
-		"miss_count_est": nullableInt(globalMisses),
+		"miss_count_est": ptrOrNil(globalMisses),
 		"tg_hits":        firstIntOr0(raw, "tg_hits", "hits"), "hits": firstIntOr0(raw, "hits", "tg_hits"),
 		"tg_misses": firstIntOr0(raw, "tg_misses", "misses"), "misses": firstIntOr0(raw, "misses", "tg_misses"),
 		"tg_miss_bytes": firstIntOr0(raw, "tg_miss_bytes"),
 		"pp_hits":       firstIntOr0(raw, "pp_hits"), "pp_misses": firstIntOr0(raw, "pp_misses"),
 		"pp_miss_bytes":                     firstIntOr0(raw, "pp_miss_bytes"),
 		"cpu_experts":                       firstIntOr0(raw, "cpu_experts"),
-		"sched_copy_misses":                 nullableInt(firstIntVal(raw, "sched_copy_misses")),
-		"sched_copy_miss_bytes":             nullableInt(firstIntVal(raw, "sched_copy_miss_bytes")),
-		"sync_counter":                      nullableInt(firstIntVal(raw, "sync_counter")),
-		"graph_recapture_count":             nullableInt(firstIntVal(raw, "graph_recapture_count")),
-		"spilled_expert_cpu_fallback_count": nullableInt(firstIntVal(raw, "spilled_expert_cpu_fallback_count", "cpu_experts")),
-		"hot_eviction_on_miss_count":        nullableInt(firstIntVal(raw, "hot_eviction_on_miss_count")),
+		"sched_copy_misses":                 ptrOrNil(firstIntVal(raw, "sched_copy_misses")),
+		"sched_copy_miss_bytes":             ptrOrNil(firstIntVal(raw, "sched_copy_miss_bytes")),
+		"sync_counter":                      ptrOrNil(firstIntVal(raw, "sync_counter")),
+		"graph_recapture_count":             ptrOrNil(firstIntVal(raw, "graph_recapture_count")),
+		"spilled_expert_cpu_fallback_count": ptrOrNil(firstIntVal(raw, "spilled_expert_cpu_fallback_count", "cpu_experts")),
+		"hot_eviction_on_miss_count":        ptrOrNil(firstIntVal(raw, "hot_eviction_on_miss_count")),
 		"gguf_fd_closed":                    ggufFdClosed,
-		"gguf_post_boot_read_bytes":         nullableInt(firstIntVal(raw, "gguf_post_boot_read_bytes")),
+		"gguf_post_boot_read_bytes":         ptrOrNil(firstIntVal(raw, "gguf_post_boot_read_bytes")),
 		"pinned_mib":                        nullableFloatVal(raw["pinned_mib"]),
 		"cold_pool_mib":                     nullableFloatVal(raw["cold_pool_mib"]),
 		"hot_bank_mib":                      nullableFloatVal(raw["hot_bank_mib"]),
-		"meta_split1_syncs":                 nullableInt(firstIntVal(raw, "meta_split1_syncs")),
+		"meta_split1_syncs":                 ptrOrNil(firstIntVal(raw, "meta_split1_syncs")),
 		"host_call_overhead_pct":            nullableFloatVal(raw["host_call_overhead_pct"]),
 		"host_call_us_per_layer":            nullableFloatVal(raw["host_call_us_per_layer"]),
 		"per_gpu_hit_pct":                   perGPUAny, "local_per_gpu_hit_pct": perGPUAny,

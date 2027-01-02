@@ -374,7 +374,7 @@ func mergeReceiptFragment(receipt, frag map[string]any, o E2EOptions, obsDir str
 func ptrMapAny(m map[string]*float64) map[string]any {
 	out := map[string]any{}
 	for k, v := range m {
-		out[k] = nullableFloatPtr(v)
+		out[k] = ptrOrNil(v)
 	}
 	return out
 }
