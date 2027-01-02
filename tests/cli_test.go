@@ -163,7 +163,14 @@ func TestProbeRunHealthyAndUnreachable(t *testing.T) {
 			http.Error(w, "missing UA", http.StatusForbidden)
 			return
 		}
-		if strings.HasSuffix(r.URL.Path, "/api/kernels") || strings.HasSuffix(r.URL.Path, "/proxy/8080/health") {
+		if strings.HasSuffix(r.URL.Path, "/api/kernels") {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`[]`))
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/proxy/8080/health") {
+			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`{"ok":true}`))
 			return
@@ -204,7 +211,11 @@ func TestCLIProbeEnvAndStdin(t *testing.T) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{}`))
+		if strings.HasSuffix(r.URL.Path, "/api/kernels") {
+			_, _ = w.Write([]byte(`[]`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
 	})
 
 	env := append(baseEnvWithoutURL(), secreturl.EnvVar+"="+rawURL)

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/fantastic25hippo/kaggle/internal/healthcheck"
 	"github.com/fantastic25hippo/kaggle/internal/httpbody"
 	"github.com/fantastic25hippo/kaggle/internal/jws"
 	"github.com/fantastic25hippo/kaggle/internal/secreturl"
@@ -71,10 +72,23 @@ func Run(ctx context.Context, s *secreturl.SecretURL, c *http.Client) Report {
 			}
 		}
 		if resp.StatusCode == http.StatusOK {
+			var verr error
+			if isHealth {
+				verr = healthcheck.ValidateHealthResponse(resp)
+			} else {
+				verr = healthcheck.ValidateKernelsResponse(resp)
+			}
+			if verr == nil {
+				return CheckResult{
+					OK:     true,
+					Status: resp.StatusCode,
+					Class:  ClassOK,
+				}
+			}
 			return CheckResult{
-				OK:     true,
 				Status: resp.StatusCode,
-				Class:  ClassOK,
+				Class:  ClassUpstreamUnavailable,
+				Error:  verr.Error(),
 			}
 		}
 		cls := ClassUpstreamUnavailable
@@ -102,8 +116,10 @@ func Run(ctx context.Context, s *secreturl.SecretURL, c *http.Client) Report {
 		rep.Class = ClassSessionExpired
 	case k.Class == ClassTransport:
 		rep.Class = ClassTransport
-	default:
+	case !h.OK:
 		rep.Class = h.Class
+	default:
+		rep.Class = k.Class
 	}
 	return rep
 }

@@ -132,3 +132,49 @@ func TestBackendDaemonCompleteHonorsRequestTimeoutAfterHealth(t *testing.T) {
 		t.Fatalf("expected context.DeadlineExceeded, got %v", err)
 	}
 }
+
+func TestBackendDaemonHTTPHealthValidation(t *testing.T) {
+	cases := []struct {
+		name        string
+		status      int
+		contentType string
+		body        string
+		want        bool
+	}{
+		{"ready status ok", http.StatusOK, "application/json", `{"status":"ok"}`, true},
+		{"ready ok true", http.StatusOK, "application/json; charset=utf-8", `{"ok":true}`, true},
+		{"204 no content rejected", http.StatusNoContent, "application/json", ``, false},
+		{"503 loading rejected", http.StatusServiceUnavailable, "application/json", `{"error":{"code":503,"message":"loading model"}}`, false},
+		{"plain text rejected", http.StatusOK, "text/plain", `{"status":"ok"}`, false},
+		{"html rejected", http.StatusOK, "text/html", `<html>ok</html>`, false},
+		{"loading model 200 rejected", http.StatusOK, "application/json", `{"status":"loading model"}`, false},
+		{"error 200 rejected", http.StatusOK, "application/json", `{"status":"error"}`, false},
+		{"empty object rejected", http.StatusOK, "application/json", `{}`, false},
+		{"ok false rejected", http.StatusOK, "application/json", `{"ok":false}`, false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.contentType != "" {
+					w.Header().Set("Content-Type", tc.contentType)
+				}
+				w.WriteHeader(tc.status)
+				_, _ = fmt.Fprint(w, tc.body)
+			}))
+			defer srv.Close()
+
+			addr := srv.Listener.Addr().(*net.TCPAddr)
+			d := &backendDaemon{host: addr.IP.String(), port: addr.Port}
+			defer func() {
+				if d.httpClient != nil {
+					d.httpClient.CloseIdleConnections()
+				}
+			}()
+
+			if got := d.httpHealth(1 * time.Second); got != tc.want {
+				t.Fatalf("httpHealth() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

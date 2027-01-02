@@ -37,7 +37,19 @@ func TestProbeErrorClassification(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if strings.HasSuffix(r.URL.Path, "/api/kernels") {
+					if tc.kStatus == http.StatusOK {
+						w.Header().Set("Content-Type", "application/json")
+						w.WriteHeader(tc.kStatus)
+						_, _ = w.Write([]byte(`[]`))
+						return
+					}
 					w.WriteHeader(tc.kStatus)
+					return
+				}
+				if tc.hStatus == http.StatusOK {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(tc.hStatus)
+					_, _ = w.Write([]byte(`{"status":"ok"}`))
 					return
 				}
 				w.WriteHeader(tc.hStatus)
@@ -84,6 +96,7 @@ func TestRunWithBootEmptyKernelsNoPost(t *testing.T) {
 			return
 		}
 		if strings.HasSuffix(r.URL.Path, "/proxy/8080/health") {
+			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`{"status":"ok"}`))
 			return
@@ -176,32 +189,210 @@ func (f rtFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r)
 
 func TestRunDrainsResponseBodies(t *testing.T) {
 	t.Parallel()
-	var bodies []*trackingBody
 	sec, err := secreturl.Parse("https://example.invalid" + testProbePath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	hc := sec.HTTPClient(rtFunc(func(r *http.Request) (*http.Response, error) {
-		tb := &trackingBody{r: strings.NewReader("payload-to-drain")}
-		bodies = append(bodies, tb)
-		return &http.Response{
-			StatusCode: http.StatusOK,
-			Header:     http.Header{"Content-Type": []string{"application/json"}},
-			Body:       tb,
-		}, nil
-	}), time.Second)
 
-	rep := probe.Run(context.Background(), sec, hc)
-	if !rep.OK {
-		t.Fatalf("expected OK report, got %+v", rep)
-	}
-	if len(bodies) != 2 {
-		t.Fatalf("expected 2 responses, got %d", len(bodies))
-	}
-	for i, tb := range bodies {
-		if !tb.eof || !tb.closed {
-			t.Fatalf("body %d not drained and closed: eof=%v closed=%v", i, tb.eof, tb.closed)
+	t.Run("valid ready payloads", func(t *testing.T) {
+		var bodies []*trackingBody
+		hc := sec.HTTPClient(rtFunc(func(r *http.Request) (*http.Response, error) {
+			payload := `{"status":"ok"}`
+			if strings.HasSuffix(r.URL.Path, "/api/kernels") {
+				payload = `[]`
+			}
+			tb := &trackingBody{r: strings.NewReader(payload)}
+			bodies = append(bodies, tb)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       tb,
+			}, nil
+		}), time.Second)
+
+		rep := probe.Run(context.Background(), sec, hc)
+		if !rep.OK || rep.Class != probe.ClassOK {
+			t.Fatalf("expected OK report, got %+v", rep)
 		}
+		if len(bodies) != 2 {
+			t.Fatalf("expected 2 responses, got %d", len(bodies))
+		}
+		for i, tb := range bodies {
+			if !tb.eof || !tb.closed {
+				t.Fatalf("body %d not drained and closed: eof=%v closed=%v", i, tb.eof, tb.closed)
+			}
+		}
+	})
+
+	t.Run("invalid plain-text payloads rejected and drained", func(t *testing.T) {
+		var bodies []*trackingBody
+		hc := sec.HTTPClient(rtFunc(func(r *http.Request) (*http.Response, error) {
+			tb := &trackingBody{r: strings.NewReader("payload-to-drain")}
+			bodies = append(bodies, tb)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/plain"}},
+				Body:       tb,
+			}, nil
+		}), time.Second)
+
+		rep := probe.Run(context.Background(), sec, hc)
+		if rep.OK || rep.Kernels.OK || rep.Health.OK {
+			t.Fatalf("expected invalid plain-text responses to fail probe, got %+v", rep)
+		}
+		if rep.Class != probe.ClassUpstreamUnavailable {
+			t.Fatalf("expected Class=%q, got %q (rep=%+v)", probe.ClassUpstreamUnavailable, rep.Class, rep)
+		}
+		if rep.Kernels.Error == "" || rep.Health.Error == "" {
+			t.Fatalf("expected descriptive errors for rejected responses, got %+v", rep)
+		}
+		if len(bodies) != 2 {
+			t.Fatalf("expected 2 responses, got %d", len(bodies))
+		}
+		for i, tb := range bodies {
+			if !tb.eof || !tb.closed {
+				t.Fatalf("body %d not drained and closed: eof=%v closed=%v", i, tb.eof, tb.closed)
+			}
+		}
+	})
+}
+
+func TestProbeSemanticValidation(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name      string
+		kCT       string
+		kBody     string
+		hCT       string
+		hBody     string
+		wantOK    bool
+		wantKOK   bool
+		wantHOK   bool
+		wantClass string
+	}{
+		{
+			name:      "valid kernels array and status ok",
+			kCT:       "application/json",
+			kBody:     `[{"id":"k1"}]`,
+			hCT:       "application/json",
+			hBody:     `{"status":"ok"}`,
+			wantOK:    true,
+			wantKOK:   true,
+			wantHOK:   true,
+			wantClass: probe.ClassOK,
+		},
+		{
+			name:      "valid empty kernels array and ok true",
+			kCT:       "application/json; charset=utf-8",
+			kBody:     `[]`,
+			hCT:       "application/json; charset=utf-8",
+			hBody:     `{"ok":true}`,
+			wantOK:    true,
+			wantKOK:   true,
+			wantHOK:   true,
+			wantClass: probe.ClassOK,
+		},
+		{
+			name:      "health loading model rejected",
+			kCT:       "application/json",
+			kBody:     `[]`,
+			hCT:       "application/json",
+			hBody:     `{"status":"loading model"}`,
+			wantOK:    false,
+			wantKOK:   true,
+			wantHOK:   false,
+			wantClass: probe.ClassUpstreamUnavailable,
+		},
+		{
+			name:      "health error json rejected",
+			kCT:       "application/json",
+			kBody:     `[]`,
+			hCT:       "application/json",
+			hBody:     `{"status":"error"}`,
+			wantOK:    false,
+			wantKOK:   true,
+			wantHOK:   false,
+			wantClass: probe.ClassUpstreamUnavailable,
+		},
+		{
+			name:      "health empty object rejected",
+			kCT:       "application/json",
+			kBody:     `[]`,
+			hCT:       "application/json",
+			hBody:     `{}`,
+			wantOK:    false,
+			wantKOK:   true,
+			wantHOK:   false,
+			wantClass: probe.ClassUpstreamUnavailable,
+		},
+		{
+			name:      "health html interstitial triggers session expired",
+			kCT:       "application/json",
+			kBody:     `[]`,
+			hCT:       "text/html; charset=utf-8",
+			hBody:     `<html>interstitial</html>`,
+			wantOK:    false,
+			wantKOK:   true,
+			wantHOK:   false,
+			wantClass: probe.ClassSessionExpired,
+		},
+		{
+			name:      "kernels object instead of array rejected",
+			kCT:       "application/json",
+			kBody:     `{}`,
+			hCT:       "application/json",
+			hBody:     `{"status":"ok"}`,
+			wantOK:    false,
+			wantKOK:   false,
+			wantHOK:   true,
+			wantClass: probe.ClassUpstreamUnavailable,
+		},
+		{
+			name:      "kernels plain text rejected",
+			kCT:       "text/plain",
+			kBody:     `[]`,
+			hCT:       "application/json",
+			hBody:     `{"status":"ok"}`,
+			wantOK:    false,
+			wantKOK:   false,
+			wantHOK:   true,
+			wantClass: probe.ClassUpstreamUnavailable,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasSuffix(r.URL.Path, "/api/kernels") {
+					if tc.kCT != "" {
+						w.Header().Set("Content-Type", tc.kCT)
+					}
+					w.WriteHeader(http.StatusOK)
+					_, _ = fmt.Fprint(w, tc.kBody)
+					return
+				}
+				if tc.hCT != "" {
+					w.Header().Set("Content-Type", tc.hCT)
+				}
+				w.WriteHeader(http.StatusOK)
+				_, _ = fmt.Fprint(w, tc.hBody)
+			}))
+			defer srv.Close()
+
+			sec, err := secreturl.Parse(srv.URL + testProbePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rep := probe.Run(context.Background(), sec, sec.HTTPClient(nil, 2*time.Second))
+			if rep.OK != tc.wantOK || rep.Kernels.OK != tc.wantKOK || rep.Health.OK != tc.wantHOK {
+				t.Fatalf("got OK=%v Kernels.OK=%v Health.OK=%v, want %v/%v/%v (rep=%+v)",
+					rep.OK, rep.Kernels.OK, rep.Health.OK, tc.wantOK, tc.wantKOK, tc.wantHOK, rep)
+			}
+			if rep.Class != tc.wantClass {
+				t.Fatalf("Class=%q, want %q (rep=%+v)", rep.Class, tc.wantClass, rep)
+			}
+		})
 	}
 }
 

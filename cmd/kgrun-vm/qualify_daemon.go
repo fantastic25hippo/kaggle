@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/fantastic25hippo/kaggle/internal/healthcheck"
 	"github.com/fantastic25hippo/kaggle/internal/httpbody"
 )
 
@@ -148,7 +149,7 @@ func (d *backendDaemon) httpHealth(timeout time.Duration) bool {
 		return false
 	}
 	defer httpbody.DrainAndClose(resp.Body)
-	return resp.StatusCode >= 200 && resp.StatusCode < 300
+	return healthcheck.ValidateHealthResponse(resp) == nil
 }
 
 func (d *backendDaemon) start() error {
