@@ -171,3 +171,49 @@ func TestExportPiProviderNilBundle(t *testing.T) {
 		t.Fatalf("expected error for nil bundle")
 	}
 }
+
+func TestExportPiProviderProxyListenAndBearerAuth(t *testing.T) {
+	dir := t.TempDir()
+	writeSyncPiConfigs(t, dir)
+	b, err := config.Load(dir, config.LoadOptions{})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	// Custom IPv4 loopback listen + BearerAuth.
+	got, err := config.ExportPiProvider(b, config.PiExportOptions{
+		ProxyListen: "127.0.0.1:19090",
+		BearerAuth:  true,
+	})
+	if err != nil {
+		t.Fatalf("ExportPiProvider custom ipv4: %v", err)
+	}
+	if got.BaseURL != "http://127.0.0.1:19090/v1" {
+		t.Fatalf("BaseURL = %q, want http://127.0.0.1:19090/v1", got.BaseURL)
+	}
+	if got.APIKey != "KGRUN_BEARER_TOKEN" || !got.AuthHeader {
+		t.Fatalf("BearerAuth header mismatch: APIKey=%q AuthHeader=%v", got.APIKey, got.AuthHeader)
+	}
+
+	// Custom IPv6 loopback listen without BearerAuth.
+	got6, err := config.ExportPiProvider(b, config.PiExportOptions{
+		ProxyListen: "[::1]:19091",
+		BearerAuth:  false,
+	})
+	if err != nil {
+		t.Fatalf("ExportPiProvider custom ipv6: %v", err)
+	}
+	if got6.BaseURL != "http://[::1]:19091/v1" {
+		t.Fatalf("BaseURL = %q, want http://[::1]:19091/v1", got6.BaseURL)
+	}
+	if got6.APIKey != "kgrun-local" || got6.AuthHeader {
+		t.Fatalf("default auth mismatch: APIKey=%q AuthHeader=%v", got6.APIKey, got6.AuthHeader)
+	}
+
+	// Non-loopback and malformed listen addresses must be rejected.
+	for _, bad := range []string{"0.0.0.0:18080", "192.168.1.5:18080", "localhost:18080", "not-an-addr"} {
+		if _, err := config.ExportPiProvider(b, config.PiExportOptions{ProxyListen: bad}); err == nil {
+			t.Fatalf("expected error for non-loopback ProxyListen %q", bad)
+		}
+	}
+}

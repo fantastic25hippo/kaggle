@@ -11,7 +11,7 @@ import (
 	"github.com/fantastic25hippo/kaggle/internal/config"
 )
 
-func syncPiOnUp(configsDir, piDir, modelID string, ctxSize int, kvType string, flog *slog.Logger, prog *progressReporter) (*config.SyncPiResult, error) {
+func syncPiOnUp(configsDir, piDir, modelID string, ctxSize int, kvType, proxyListen string, bearerAuth bool, flog *slog.Logger, prog *progressReporter) (*config.SyncPiResult, error) {
 	tPhase := prog.phaseStart("sync_pi")
 	targetFile := ""
 	if d := strings.TrimSpace(piDir); d != "" {
@@ -23,6 +23,8 @@ func syncPiOnUp(configsDir, piDir, modelID string, ctxSize int, kvType string, f
 		ModelID:       modelID,
 		ContextWindow: ctxSize,
 		KVType:        kvType,
+		ProxyListen:   proxyListen,
+		BearerAuth:    bearerAuth,
 	})
 	if err != nil {
 		prog.phaseFail("sync_pi", tPhase, err)
