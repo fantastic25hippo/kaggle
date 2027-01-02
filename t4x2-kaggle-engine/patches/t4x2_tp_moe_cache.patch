@@ -653,11 +653,12 @@ index 1638cd8..274de71 100644
      llama-memory-hybrid.cpp
      llama-memory-hybrid-iswa.cpp
      llama-memory-hybrid-idx.cpp
-@@ -72,6 +73,9 @@ target_compile_features   (llama PRIVATE cxx_std_17) # don't bump
+@@ -72,6 +73,10 @@ target_compile_features   (llama PRIVATE cxx_std_17) # don't bump
  
  find_package(Threads REQUIRED)
  target_link_libraries(llama PUBLIC ggml PRIVATE Threads::Threads)
 +if (GGML_CUDA)
++    find_package(CUDAToolkit REQUIRED)
 +    target_include_directories(llama PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
 +endif()
  
@@ -940,7 +941,7 @@ index 43d001b..0ade7ab 100644
 +        if (f) {
 +            const int fd = f->file_id();
 +            if (fd >= 0) {
-+                (void) ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
++                (void) ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED); // t4x2-hygiene-allow: boot-cold-pool-fadvise
 +            }
 +        }
 +    }
@@ -1452,7 +1453,7 @@ index 0000000..4816ee1
 +                got += (size_t) r;
 +            }
 +            scatter_file_chunk(ti, j.off + done, buf.data(), take);
-+            (void) ::posix_fadvise(fd, (off_t) foff, (off_t) take, POSIX_FADV_DONTNEED);
++            (void) ::posix_fadvise(fd, (off_t) foff, (off_t) take, POSIX_FADV_DONTNEED); // t4x2-hygiene-allow: boot-cold-pool-fadvise
 +            st->reads.fetch_add(take, std::memory_order_relaxed);
 +            done += take;
 +        }
@@ -1536,7 +1537,7 @@ index 0000000..4816ee1
 +                                    buf.data() + (size_t) (cold_lo - j.e_lo) * ti.full_expert_bytes,
 +                                    (size_t) (j.e_hi - cold_lo) * ti.full_expert_bytes, nullptr, n_hot);
 +            }
-+            (void) ::posix_fadvise(fd, (off_t) base_off, (off_t) len, POSIX_FADV_DONTNEED);
++            (void) ::posix_fadvise(fd, (off_t) base_off, (off_t) len, POSIX_FADV_DONTNEED); // t4x2-hygiene-allow: boot-cold-pool-fadvise
 +            st->reads.fetch_add(len, std::memory_order_relaxed);
 +            const uint64_t done_b = done_bytes->fetch_add(len, std::memory_order_relaxed) + len;
 +            if (total_bytes > 0) {

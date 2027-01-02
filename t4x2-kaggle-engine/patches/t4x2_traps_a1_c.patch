@@ -466,7 +466,7 @@ index 71ca337..a3f41a8 100644
 +            CUDA_CHECK(cudaGetLastError());
 +            if (as.event_call == nullptr) CUDA_CHECK(cudaEventCreateWithFlags(&as.event_call, cudaEventDisableTiming));
 +            CUDA_CHECK(cudaEventRecord(as.event_call, side));
-+            CUDA_CHECK(cudaLaunchHostFunc(side, host_call_direct, req));
++            CUDA_CHECK(cudaLaunchHostFunc(side, host_call_direct, req)); // t4x2-hygiene-allow: hmode-1-fallback-hostfunc
 +            t4x2_set_active_mode("cond");
 +        } else if (t4x2_memop_schedule(as, side, meta, n_ids, host, req_id, &evt_recorded)) {
 +            t4x2_set_active_mode("memop");

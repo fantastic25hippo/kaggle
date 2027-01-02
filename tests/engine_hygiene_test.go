@@ -14,12 +14,29 @@ import (
 // Port of the former check_no_legacy_paging_hooks.sh (+ its shell fixtures).
 
 var (
-	legacyPagingHookRe = regexp.MustCompile(`T4X2_DONTNEED|T4X2_POST_WARMUP_DONTNEED|T4X2_PINNED_STAGE|LLAMA_MOE_CACHE_DIRECT_IO|DIRECT_IO|-lm\s+mmap|"mmap"|'mmap'|posix_fadvise|POSIX_FADV_DONTNEED|-lm\s+none`)
-	curlCmdRe          = regexp.MustCompile(`\bcurl\b`)
-	curlHealthTargetRe = regexp.MustCompile(`(/health\b|\$\{?HEALTH_PATH\}?)`)
-	curlFailFlagRe     = regexp.MustCompile(`(?:^|\s)(?:-[A-Za-z]*f|--fail(?:-with-body)?\b)`)
-	shellCmdSplitRe    = regexp.MustCompile(`&&|\|\||[;|]`)
+	legacyPagingHookRe       = regexp.MustCompile(`T4X2_DONTNEED|T4X2_POST_WARMUP_DONTNEED|T4X2_PINNED_STAGE|LLAMA_MOE_CACHE_DIRECT_IO|DIRECT_IO|-lm\s+mmap|"mmap"|'mmap'|posix_fadvise|POSIX_FADV_DONTNEED|-lm\s+none`)
+	neverAllowedPagingHookRe = regexp.MustCompile(`T4X2_DONTNEED|T4X2_POST_WARMUP_DONTNEED|T4X2_PINNED_STAGE|LLAMA_MOE_CACHE_DIRECT_IO|DIRECT_IO|-lm\s+mmap|"mmap"|'mmap'|-lm\s+none`)
+	curlCmdRe                = regexp.MustCompile(`\bcurl\b`)
+	curlHealthTargetRe       = regexp.MustCompile(`(/health\b|\$\{?HEALTH_PATH\}?)`)
+	curlFailFlagRe           = regexp.MustCompile(`(?:^|\s)(?:-[A-Za-z]*f|--fail(?:-with-body)?\b)`)
+	shellCmdSplitRe          = regexp.MustCompile(`&&|\|\||[;|]`)
 )
+
+const (
+	hygieneAllowBootColdPoolFadvise = "// t4x2-hygiene-allow: boot-cold-pool-fadvise"
+	hygieneAllowHmode1HostFunc      = "// t4x2-hygiene-allow: hmode-1-fallback-hostfunc"
+)
+
+func isPatchAddedLine(text string) (string, bool) {
+	if !strings.HasPrefix(text, "+") || strings.HasPrefix(text, "+++ ") || text == "+++" {
+		return "", false
+	}
+	return text[1:], true
+}
+
+func hasExactAllowComment(line, allowToken string) bool {
+	return strings.HasSuffix(strings.TrimRight(line, " \t"), allowToken)
+}
 
 func walkScanTargets(targets []string, label string, scanFile func(path string)) (errs []string) {
 	for _, target := range targets {
@@ -75,14 +92,30 @@ func scanLinesFailClosed(path string, onLine func(lineNo int, text string)) erro
 }
 
 // checkNoLegacyPagingHooks scans files/dirs (recursively) for legacy v0
-// paging/staging hooks. Matches are grep-style "path:line:content".
+// paging/staging hooks. For *.patch files, only added "+" lines (excluding
+// "+++ ") are scanned, and only lines tagged with the exact narrow allowlist
+// comment for boot-time cold-pool fadvise (never DIRECT_IO, T4X2_DONTNEED, or
+// mmap) are permitted. Matches are grep-style "path:line:content".
 func checkNoLegacyPagingHooks(targets []string) (matches []string, checked int) {
 	scanFile := func(path string) {
 		checked++
+		isPatch := strings.HasSuffix(path, ".patch")
 		if err := scanLinesFailClosed(path, func(lineNo int, text string) {
-			if legacyPagingHookRe.MatchString(text) {
-				matches = append(matches, fmt.Sprintf("%s:%d:%s", path, lineNo, text))
+			src := text
+			if isPatch {
+				added, ok := isPatchAddedLine(text)
+				if !ok {
+					return
+				}
+				src = added
 			}
+			if !legacyPagingHookRe.MatchString(src) {
+				return
+			}
+			if isPatch && hasExactAllowComment(src, hygieneAllowBootColdPoolFadvise) && !neverAllowedPagingHookRe.MatchString(src) {
+				return
+			}
+			matches = append(matches, fmt.Sprintf("%s:%d:%s", path, lineNo, text))
 		}); err != nil {
 			matches = append(matches, fmt.Sprintf("%s: unreadable: %v", path, err))
 		}
@@ -117,6 +150,9 @@ func stripCComments(line string, inBlock bool) (string, bool) {
 }
 
 // checkNoCudaLaunchHostFunc rejects non-comment cudaLaunchHostFunc calls.
+// For *.patch files, only added "+" lines (excluding "+++ ") are scanned, and
+// only lines tagged with the exact narrow allowlist comment for the hmode == 1
+// fallback are permitted.
 func checkNoCudaLaunchHostFunc(targets []string) (matches []string, checked int) {
 	scanFile := func(path string) {
 		checked++
@@ -125,16 +161,22 @@ func checkNoCudaLaunchHostFunc(targets []string) (matches []string, checked int)
 		if err := scanLinesFailClosed(path, func(lineNo int, text string) {
 			src := text
 			if isPatch {
-				if strings.HasPrefix(src, "---") || strings.HasPrefix(src, "+++") || strings.HasPrefix(src, "-") {
+				if strings.HasPrefix(text, "diff --git") || strings.HasPrefix(text, "@@") {
+					inBlock = false
 					return
 				}
-				if strings.HasPrefix(src, "+") || strings.HasPrefix(src, " ") {
-					src = src[1:]
+				added, ok := isPatchAddedLine(text)
+				if !ok {
+					return
 				}
+				src = added
 			}
 			var code string
 			code, inBlock = stripCComments(src, inBlock)
 			if strings.Contains(code, "cudaLaunchHostFunc") {
+				if isPatch && hasExactAllowComment(src, hygieneAllowHmode1HostFunc) {
+					return
+				}
 				matches = append(matches, fmt.Sprintf("%s:%d:%s", path, lineNo, text))
 			}
 		}); err != nil {
@@ -243,21 +285,114 @@ func TestNoLegacyPagingHooks(t *testing.T) {
 		t.Fatalf("expected non-comment cudaLaunchHostFunc to fail, got matches=%v", matches)
 	}
 
-	// Real targets: walk src/ recursively (not one hardcoded file) plus
-	// the hooks patch. Other patches legitimately contain these tokens in
-	// added v1 lines (posix_fadvise cold-pool in tp_moe_cache,
-	// cudaLaunchHostFunc in traps), so they are covered by the qualifier
-	// walk below, not the legacy/hostfunc scans.
+	// Real targets: walk src/ and the entire patches/ directory with zero
+	// whole-file exclusions. Only added "+" lines carrying exact narrow
+	// allowlist comments are permitted in patches.
 	defaults := []string{
 		filepath.Join(eng, "src"),
-		filepath.Join(eng, "patches", "ggml_t4x2_hooks.patch"),
+		filepath.Join(eng, "patches"),
 	}
-	if matches, checked := checkNoLegacyPagingHooks(defaults); len(matches) > 0 || checked < 2 {
+	if matches, checked := checkNoLegacyPagingHooks(defaults); len(matches) > 0 || checked < 4 {
 		t.Fatalf("real targets: expected PASS, got matches=%v checked=%d", matches, checked)
 	}
-	if matches, checked := checkNoCudaLaunchHostFunc(defaults); len(matches) > 0 || checked < 2 {
+	if matches, checked := checkNoCudaLaunchHostFunc(defaults); len(matches) > 0 || checked < 4 {
 		t.Fatalf("real targets cudaLaunchHostFunc: expected PASS, got matches=%v checked=%d", matches, checked)
 	}
+
+	// Narrow allowlist guardrails: context/"-" lines in patches are ignored,
+	// allowlisted posix_fadvise passes, but DIRECT_IO / T4X2_DONTNEED / mmap
+	// must NEVER pass even when tagged with the allowlist comment.
+	narrowPatch := docLintWrite(t, cleanDir, "narrow.patch", strings.Join([]string{
+		"diff --git a/src/foo.cpp b/src/foo.cpp",
+		"--- a/src/foo.cpp",
+		"+++ b/src/foo.cpp",
+		"@@ -1,3 +1,4 @@",
+		" // context line with DIRECT_IO and cudaLaunchHostFunc(s, f, a);",
+		"-    int old = LLAMA_MOE_CACHE_DIRECT_IO;",
+		"+    (void) ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED); " + hygieneAllowBootColdPoolFadvise,
+		"+    CUDA_CHECK(cudaLaunchHostFunc(side, host_call_direct, req)); " + hygieneAllowHmode1HostFunc,
+		"",
+	}, "\n"))
+	if matches, checked := checkNoLegacyPagingHooks([]string{narrowPatch}); len(matches) > 0 || checked != 1 {
+		t.Fatalf("narrow allowlist patch (paging): expected PASS, got matches=%v checked=%d", matches, checked)
+	}
+	if matches, checked := checkNoCudaLaunchHostFunc([]string{narrowPatch}); len(matches) > 0 || checked != 1 {
+		t.Fatalf("narrow allowlist patch (hostfunc): expected PASS, got matches=%v checked=%d", matches, checked)
+	}
+	for _, forbidden := range []string{
+		`+    int flags = LLAMA_MOE_CACHE_DIRECT_IO; ` + hygieneAllowBootColdPoolFadvise,
+		`+    const char * mode = "DIRECT_IO"; ` + hygieneAllowBootColdPoolFadvise,
+		`+    int x = T4X2_DONTNEED; ` + hygieneAllowBootColdPoolFadvise,
+		`+    const char * lm = "mmap"; ` + hygieneAllowBootColdPoolFadvise,
+		`+    (void) ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED); // t4x2-hygiene-allow: wrong-token`,
+	} {
+		bad := docLintWrite(t, dirtyDir, "bad_allow.patch", forbidden+"\n")
+		if matches, _ := checkNoLegacyPagingHooks([]string{bad}); len(matches) == 0 || !strings.Contains(strings.Join(matches, "\n"), "bad_allow.patch:1:") {
+			t.Fatalf("expected forbidden allowlisted line to fail: %q (matches=%v)", forbidden, matches)
+		}
+	}
+}
+
+func TestPatchHygieneSeededMutations(t *testing.T) {
+	t.Parallel()
+	root := repoRoot(t)
+	patchesDir := filepath.Join(root, "t4x2-kaggle-engine", "patches")
+
+	// Mutation B (banned paging hook): inject LLAMA_MOE_CACHE_DIRECT_IO and
+	// DIRECT_IO into temporary copies of t4x2_tp_moe_cache.patch and
+	// t4x2_traps_a1_c.patch and assert checkNoLegacyPagingHooks fails with
+	// exact file:line diagnostics.
+	t.Run("mutation_b_banned_paging_hook", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		for _, tc := range []struct {
+			name     string
+			injected string
+			offset   int
+		}{
+			{
+				name:     "t4x2_tp_moe_cache.patch",
+				injected: "+    // test\n+    int flags = LLAMA_MOE_CACHE_DIRECT_IO;\n",
+				offset:   2,
+			},
+			{
+				name:     "t4x2_traps_a1_c.patch",
+				injected: "+    const char * mode = \"DIRECT_IO\";\n",
+				offset:   1,
+			},
+		} {
+			raw, err := os.ReadFile(filepath.Join(patchesDir, tc.name))
+			if err != nil {
+				t.Fatalf("read %s: %v", tc.name, err)
+			}
+			baseLines := strings.Count(string(raw), "\n")
+			mutPath := docLintWrite(t, dir, tc.name, string(raw)+tc.injected)
+			matches, checked := checkNoLegacyPagingHooks([]string{mutPath})
+			wantLoc := fmt.Sprintf("%s:%d:", mutPath, baseLines+tc.offset)
+			if checked != 1 || len(matches) == 0 || !strings.Contains(strings.Join(matches, "\n"), wantLoc) {
+				t.Fatalf("Mutation B on %s: expected failure at %s, got checked=%d matches=%v", tc.name, wantLoc, checked, matches)
+			}
+		}
+	})
+
+	// Mutation C (unapproved cudaLaunchHostFunc): inject an untagged
+	// cudaLaunchHostFunc line into a temporary copy of t4x2_traps_a1_c.patch
+	// and assert checkNoCudaLaunchHostFunc fails closed with exact file:line.
+	t.Run("mutation_c_unapproved_cuda_launch_host_func", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		raw, err := os.ReadFile(filepath.Join(patchesDir, "t4x2_traps_a1_c.patch"))
+		if err != nil {
+			t.Fatalf("read t4x2_traps_a1_c.patch: %v", err)
+		}
+		baseLines := strings.Count(string(raw), "\n")
+		mutPath := docLintWrite(t, dir, "t4x2_traps_a1_c.patch", string(raw)+"+    cudaLaunchHostFunc(side, cb, req);\n")
+		matches, checked := checkNoCudaLaunchHostFunc([]string{mutPath})
+		wantLoc := fmt.Sprintf("%s:%d:", mutPath, baseLines+1)
+		if checked != 1 || len(matches) == 0 || !strings.Contains(strings.Join(matches, "\n"), wantLoc) {
+			t.Fatalf("Mutation C: expected failure at %s, got checked=%d matches=%v", wantLoc, checked, matches)
+		}
+	})
 }
 
 func TestEngineCudaTypoAndHealthProbeHygiene(t *testing.T) {
