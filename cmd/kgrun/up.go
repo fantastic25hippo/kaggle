@@ -8,12 +8,14 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -156,6 +158,7 @@ func populateModelLoadStats(ba *collect.BootArtifact, bundle *config.Bundle, mod
 
 func runUp(args []string) int {
 	fs := flag.NewFlagSet("up", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
 	listen, configsDir := fs.String("listen", "127.0.0.1:18080", "loopback listen address"), fs.String("configs-dir", "configs", "path to configs directory")
 	logPath, pidPath := fs.String("log", defaultRuntimeFile("kgrun.log", "/tmp/kgrun.log"), "local proxy log path"), fs.String("pidfile", defaultRuntimeFile("kgrun.pid", "/tmp/kgrun.pid"), "local proxy pidfile path")
 	fromClip, skipBoot := fs.Bool("from-clipboard", false, "read Kaggle URL from clipboard"), fs.Bool("skip-bootstrap", false, "skip remote probe/bootstrap")
@@ -167,8 +170,22 @@ func runUp(args []string) int {
 	force, reconf := fs.Bool("force", false, "force restart even if plan_sha256 matches"), fs.Bool("reconfigure", false, "legacy alias for --force")
 	collectGPU, saveStderr := fs.Bool("collect-gpu", false, "collect remote GPU/host telemetry during up"), fs.Bool("save-stderr", false, "fetch engine stderr snippet even on clean READY")
 	_ = fs.Bool("json", true, "output JSON")
-	if fs.Parse(args) != nil || fs.NArg() > 0 || secreturl.ValidateLoopbackListen(*listen) != nil || !validUp(*model, *ctxSize, *kvType, *skipBoot, *reconf || *force) {
-		return die(2, "invalid flags or arguments")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			fs.SetOutput(os.Stderr)
+			fs.Usage()
+			return 0
+		}
+		return die(2, err)
+	}
+	if fs.NArg() > 0 {
+		return die(2, "unexpected positional arguments")
+	}
+	if err := secreturl.ValidateLoopbackListen(*listen); err != nil {
+		return die(2, err)
+	}
+	if err := validateUpFlags(*model, *ctxSize, *kvType, *skipBoot, *reconf || *force); err != nil {
+		return die(2, err)
 	}
 	var clipTool string
 	var clipFn func() (*secreturl.SecretURL, error)
@@ -204,6 +221,7 @@ func runUp(args []string) int {
 	}
 	started, runID := time.Now(), time.Now().UTC().Format("20060102T150405.000000Z")
 	var engineLog, expectedModelID string
+	var modelAliases map[string]string
 	for _, p := range []string{*logPath, *pidPath} {
 		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
 			return die(1, "cannot create runtime dir")
@@ -264,7 +282,7 @@ func runUp(args []string) int {
 		if err != nil {
 			return fail("up_plan_failed", "", sec.ScrubError(err).Error(), err)
 		}
-		expectedModelID = cmp.Or(rp.ServedModelID, rp.ModelID)
+		expectedModelID, modelAliases = deriveModelAliases(bundle, rp)
 		resp.PlanSHA256, resp.HardwareID, resp.EngineID, resp.ModelID = rp.PlanSHA256, rp.HardwareID, rp.EngineID, rp.ModelID
 		if resp.GPU != nil {
 			resp.GPU.PlanSHA256 = rp.PlanSHA256
@@ -316,9 +334,11 @@ func runUp(args []string) int {
 	_, _ = stopLocalProxy(*pidPath)
 	env := slices.DeleteFunc(os.Environ(), func(kv string) bool { return strings.HasPrefix(kv, secreturl.EnvVar+"=") })
 	useSD := os.Getenv("KGRUN_NO_SYSTEMD") != "1" && func() bool { _, e := exec.LookPath("systemd-run"); return e == nil }() && (os.Getenv("DBUS_SESSION_BUS_ADDRESS") != "" || (os.Getenv("XDG_RUNTIME_DIR") != "" && func() bool { _, e := os.Stat(filepath.Join(os.Getenv("XDG_RUNTIME_DIR"), "bus")); return e == nil }()))
+	serveArgs := buildServeArgs(*listen, expectedModelID, modelAliases)
 	for _, sd := range map[bool][]bool{true: {true, false}, false: {false}}[useSD] {
 		launcher := map[bool]string{true: "systemd", false: "setsid"}[sd]
-		cmd := map[bool]*exec.Cmd{true: exec.Command("systemd-run", "--user", "--scope", "--unit=kgrun-serve-"+strconv.Itoa(os.Getpid()), "--collect", "--", exe, "serve", "--read-stdin", "--listen", *listen), false: exec.Command(exe, "serve", "--read-stdin", "--listen", *listen)}[sd]
+		sdArgs := append([]string{"--user", "--scope", "--unit=kgrun-serve-" + strconv.Itoa(os.Getpid()), "--collect", "--", exe}, serveArgs...)
+		cmd := map[bool]*exec.Cmd{true: exec.Command("systemd-run", sdArgs...), false: exec.Command(exe, serveArgs...)}[sd]
 		if !sd {
 			cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 		}
@@ -361,9 +381,9 @@ func runUp(args []string) int {
 			tV1 := time.Now()
 			resp.V1ModelsReady = checkV1ModelsReady(*listen, expectedModelID)
 			resp.UpTimingsMS.V1ModelsReadyMS = time.Since(tV1).Milliseconds()
-			resp.Ready, resp.UpTimingsMS.TotalMS = resp.LocalBound && resp.UpstreamReady, time.Since(started).Milliseconds()
+			resp.Ready, resp.UpTimingsMS.TotalMS = resp.LocalBound && resp.UpstreamReady && resp.V1ModelsReady, time.Since(started).Milliseconds()
 			timingsJSON, _ := json.Marshal(resp.UpTimingsMS)
-			flog.Info("up_ready", "event", "up_ready", "listen", *listen, "model", cmp.Or(resp.ModelID, modelVal), "ctx", *ctxSize, "kv_type", kvVal, "plan_sha256", resp.PlanSHA256, "bootstrapped", resp.Bootstrapped, "noop", resp.Noop, "launcher", launcher, "v1_models_ready", resp.V1ModelsReady, "up_timings_ms", string(timingsJSON), "duration_ms", resp.UpTimingsMS.TotalMS)
+			flog.Info("up_ready", "event", "up_ready", "ready", resp.Ready, "listen", *listen, "model", cmp.Or(resp.ModelID, modelVal), "ctx", *ctxSize, "kv_type", kvVal, "plan_sha256", resp.PlanSHA256, "bootstrapped", resp.Bootstrapped, "noop", resp.Noop, "launcher", launcher, "v1_models_ready", resp.V1ModelsReady, "up_timings_ms", string(timingsJSON), "duration_ms", resp.UpTimingsMS.TotalMS)
 			if runsDir, rerr := resolveRunsDir(); rerr != nil {
 				flog.Warn("runlog_dir_failed", "event", "runlog_dir_failed", "err", sec.ScrubError(rerr))
 			} else if _, serr := saveRunArtifacts(runsDir, runID, sec, resp, engineLog); serr != nil {
@@ -384,8 +404,72 @@ func runUp(args []string) int {
 	return die(1, "failed to start kgrun serve")
 }
 
-func validUp(model string, ctxSize int, kvType string, skipBoot, reconf bool) bool {
-	return (model == "" || strings.IndexFunc(model, func(r rune) bool {
+func deriveModelAliases(bundle *config.Bundle, rp *plan.RunPlan) (string, map[string]string) {
+	if rp == nil {
+		return "", nil
+	}
+	served := cmp.Or(rp.ServedModelID, rp.ModelID)
+	if served == "" {
+		return "", nil
+	}
+	aliases := map[string]string{}
+	add := func(alias string) {
+		if alias != "" && alias != served {
+			aliases[alias] = served
+		}
+	}
+	add(rp.ModelID)
+	providerID := ""
+	if bundle != nil {
+		providerID = bundle.Defaults.ProviderID
+		if m, ok := bundle.Models[rp.ModelID]; ok {
+			add(m.DisplayName)
+		}
+	}
+	if providerID != "" {
+		if rp.ModelID != "" {
+			add(providerID + "/" + rp.ModelID)
+		}
+		add(providerID + "/" + served)
+	}
+	if len(aliases) == 0 {
+		return served, nil
+	}
+	return served, aliases
+}
+
+func buildServeArgs(listen, servedModelID string, aliases map[string]string) []string {
+	args := []string{"serve", "--read-stdin", "--listen", listen}
+	if servedModelID != "" {
+		args = append(args, "--served-model", servedModelID)
+	}
+	if len(aliases) > 0 {
+		keys := make([]string, 0, len(aliases))
+		for k := range aliases {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			args = append(args, "--model-alias", k+"="+aliases[k])
+		}
+	}
+	return args
+}
+
+func validateUpFlags(model string, ctxSize int, kvType string, skipBoot, reconf bool) error {
+	if model != "" && strings.IndexFunc(model, func(r rune) bool {
 		return !strings.ContainsRune("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-", r)
-	}) < 0) && !(ctxSize < 0 || ctxSize > 0 && ctxSize < 512) && !(kvType != "" && kvType != "f16") && !(skipBoot && (reconf || model != "" || ctxSize > 0 || kvType != ""))
+	}) >= 0 {
+		return errors.New("invalid --model: must contain only [A-Za-z0-9._-]")
+	}
+	if ctxSize < 0 || (ctxSize > 0 && ctxSize < 512) {
+		return errors.New("invalid --ctx: must be 0 or >= 512")
+	}
+	if kvType != "" && kvType != "f16" {
+		return errors.New("invalid --kv-type: only f16 is supported")
+	}
+	if skipBoot && (reconf || model != "" || ctxSize > 0 || kvType != "") {
+		return errors.New("--skip-bootstrap cannot be combined with --model, --ctx, --kv-type, --force, or --reconfigure")
+	}
+	return nil
 }

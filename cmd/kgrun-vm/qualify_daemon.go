@@ -31,15 +31,28 @@ func (p *osBackendProc) Pid() int {
 	}
 	return p.cmd.Process.Pid
 }
+func (p *osBackendProc) usePgid() bool {
+	return p.cmd != nil && p.cmd.SysProcAttr != nil && p.cmd.SysProcAttr.Setpgid
+}
 func (p *osBackendProc) Terminate() error {
 	if p.cmd == nil || p.cmd.Process == nil {
 		return nil
+	}
+	if p.usePgid() {
+		if err := syscall.Kill(-p.cmd.Process.Pid, syscall.SIGTERM); err == nil || err == syscall.ESRCH {
+			return nil
+		}
 	}
 	return p.cmd.Process.Signal(syscall.SIGTERM)
 }
 func (p *osBackendProc) Kill() error {
 	if p.cmd == nil || p.cmd.Process == nil {
 		return nil
+	}
+	if p.usePgid() {
+		if err := syscall.Kill(-p.cmd.Process.Pid, syscall.SIGKILL); err == nil || err == syscall.ESRCH {
+			return nil
+		}
 	}
 	return p.cmd.Process.Kill()
 }
@@ -71,10 +84,12 @@ func defaultBackendStarter(_, binary string, argv, env []string, logPath string)
 	cmd.Stderr = f
 	cmd.Stdin = nil
 	cmd.Env = env
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
 		_ = f.Close()
 		return nil, err
 	}
+	_ = f.Close()
 	return &osBackendProc{cmd: cmd}, nil
 }
 
@@ -222,8 +237,18 @@ func (d *backendDaemon) logTail(n int) string {
 }
 
 func (d *backendDaemon) terminateNow() {
+	if d.done {
+		return
+	}
+	d.done = true
 	if d.proc != nil {
 		_ = d.proc.Kill()
+		if d.waitCh != nil {
+			select {
+			case <-d.waitCh:
+			case <-time.After(5 * time.Second):
+			}
+		}
 	}
 }
 

@@ -1,6 +1,7 @@
 package secreturl_test
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"os"
@@ -433,5 +434,25 @@ func BenchmarkSecretURLScrub(b *testing.B) {
 			}
 			benchScrubSink = out
 		})
+	}
+}
+
+func TestSessionExpiredJSONRecoveryHints(t *testing.T) {
+	var payload struct {
+		Error struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(secreturl.SessionExpiredJSON), &payload); err != nil {
+		t.Fatalf("invalid SessionExpiredJSON: %v", err)
+	}
+	if payload.Error.Code != "kaggle_session_expired" {
+		t.Fatalf("code=%q want kaggle_session_expired", payload.Error.Code)
+	}
+	for _, hint := range []string{"kgrun save-url", "kgrun up --from-clipboard"} {
+		if !strings.Contains(payload.Error.Message, hint) {
+			t.Fatalf("message=%q missing %q", payload.Error.Message, hint)
+		}
 	}
 }

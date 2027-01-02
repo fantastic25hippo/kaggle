@@ -34,6 +34,7 @@ func TestCLIOperationalCommandsDoNotBlockOnOpenStdinPipe(t *testing.T) {
 		{"up", []string{"up", "--skip-bootstrap", "--listen", "127.0.0.1:0", "--pidfile", filepath.Join(tmp, "up.pid"), "--log", filepath.Join(tmp, "up.log")}, 1, false},
 		{"verify", []string{"verify", "--configs-dir", cfgDir}, 1, false},
 		{"build", []string{"build", "--configs-dir", cfgDir}, 1, false},
+		{"logs", []string{"logs"}, 1, false},
 	}
 
 	for _, tc := range cases {

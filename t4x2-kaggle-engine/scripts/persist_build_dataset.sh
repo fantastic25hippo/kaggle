@@ -9,10 +9,12 @@
 #
 # Packages bin/ (llama-server + runtime libs) AND the incremental cache
 # (build.ninja, CMakeCache.txt, CMakeFiles/, all *.o) into one archive
-# (zstd if available, else gzip), writes dataset-metadata.json with
-# "isPrivate": true, prints SHA-256 + byte size, then creates the dataset
-# (kaggle datasets create -p <stage>) or bumps a new version
-# (kaggle datasets version -p <stage> -m "<msg>").
+# (.tar.gz by default to match engine config archive_name), writes
+# dataset-metadata.json with "isPrivate": true, prints SHA-256 + byte size,
+# then creates the dataset (kaggle datasets create -p <stage>) on HTTP 404
+# or bumps a new version (kaggle datasets version -p <stage> -m "<msg>")
+# when the dataset exists. Fails closed on HTTP 403/unknown status errors
+# and verifies post-upload readiness, remote files, and isPrivate metadata.
 # Never prints credentials; the kaggle CLI uses its own configured auth.
 set -euo pipefail
 
@@ -20,6 +22,9 @@ BUILD_DIR="${1:-${T4X2_BUILD_DIR:-/tmp/build-7635c1fd}}"
 DATASET="${2:-${T4X2_DATASET:-zainzulu/t4x2-llamacpp-7635c1fd-sm75}}"
 STAGE="${3:-${T4X2_STAGE_DIR:-/tmp/t4x2-dataset-stage}}"
 SLUG="${DATASET##*/}"
+ARCHIVE_NAME="${T4X2_ARCHIVE_NAME:-${SLUG}.tar.gz}"
+VERIFY_MAX_ATTEMPTS="${T4X2_VERIFY_MAX_ATTEMPTS:-30}"
+VERIFY_POLL_SECS="${T4X2_VERIFY_POLL_SECS:-5}"
 
 if [ ! -d "$BUILD_DIR" ]; then
     echo "error: build dir not found: $BUILD_DIR" >&2
@@ -33,6 +38,28 @@ if ! command -v kaggle >/dev/null 2>&1; then
     echo "error: kaggle CLI not found in PATH" >&2
     exit 1
 fi
+case "$ARCHIVE_NAME" in
+    ""|*/*|*..*)
+        echo "error: invalid archive name: $ARCHIVE_NAME" >&2
+        exit 1
+        ;;
+esac
+if ! [[ "$VERIFY_MAX_ATTEMPTS" =~ ^[1-9][0-9]*$ ]]; then
+    echo "error: T4X2_VERIFY_MAX_ATTEMPTS must be a positive integer, got: $VERIFY_MAX_ATTEMPTS" >&2
+    exit 1
+fi
+if ! [[ "$VERIFY_POLL_SECS" =~ ^[0-9]+$ ]]; then
+    echo "error: T4X2_VERIFY_POLL_SECS must be a non-negative integer, got: $VERIFY_POLL_SECS" >&2
+    exit 1
+fi
+
+FILE_LIST=""
+VERIFY_META_DIR=""
+cleanup() {
+    [ -n "$FILE_LIST" ] && rm -f "$FILE_LIST"
+    [ -n "$VERIFY_META_DIR" ] && rm -rf "$VERIFY_META_DIR"
+}
+trap cleanup EXIT
 
 rm -rf "$STAGE"
 mkdir -p "$STAGE"
@@ -42,14 +69,29 @@ mkdir -p "$STAGE"
 FILE_LIST="$(mktemp)"
 find "$BUILD_DIR" \( -name CMakeFiles -type d \) -o -name '*.o' -o -path "$BUILD_DIR/bin/*" \
     -o -name build.ninja -o -name CMakeCache.txt | sed "s|^$BUILD_DIR/||" | sort -u > "$FILE_LIST"
-if command -v zstd >/dev/null 2>&1; then
-    PAYLOAD="$STAGE/${SLUG}.tar.zst"
-    (cd "$BUILD_DIR" && tar -cf - -T "$FILE_LIST") | zstd -q -19 > "$PAYLOAD"
-else
-    PAYLOAD="$STAGE/${SLUG}.tar.gz"
-    (cd "$BUILD_DIR" && tar -cf - -T "$FILE_LIST") | gzip -9 > "$PAYLOAD"
-fi
+
+PAYLOAD="$STAGE/$ARCHIVE_NAME"
+case "$ARCHIVE_NAME" in
+    *.tar.gz|*.tgz)
+        (cd "$BUILD_DIR" && tar -cf - -T "$FILE_LIST") | gzip -9 > "$PAYLOAD"
+        ;;
+    *.tar.zst)
+        if ! command -v zstd >/dev/null 2>&1; then
+            echo "error: zstd required for archive $ARCHIVE_NAME" >&2
+            exit 1
+        fi
+        (cd "$BUILD_DIR" && tar -cf - -T "$FILE_LIST") | zstd -q -19 > "$PAYLOAD"
+        ;;
+    *.tar)
+        (cd "$BUILD_DIR" && tar -cf "$PAYLOAD" -T "$FILE_LIST")
+        ;;
+    *)
+        echo "error: unsupported archive format: $ARCHIVE_NAME (expected .tar.gz, .tgz, .tar.zst, or .tar)" >&2
+        exit 1
+        ;;
+esac
 rm -f "$FILE_LIST"
+FILE_LIST=""
 
 cat > "$STAGE/dataset-metadata.json" <<EOF
 {
@@ -62,18 +104,103 @@ EOF
 
 BYTES="$(stat -c %s "$PAYLOAD")"
 SHA256="$(sha256sum "$PAYLOAD" | awk '{print $1}')"
-printf '%s  %s\n' "$SHA256" "$(basename "$PAYLOAD")" > "$STAGE/SHA256SUMS.txt"
+printf '%s  %s\n' "$SHA256" "$ARCHIVE_NAME" > "$STAGE/SHA256SUMS.txt"
 echo "payload=$PAYLOAD"
 echo "bytes=$BYTES"
 echo "sha256=$SHA256"
 echo "dataset=$DATASET stage=$STAGE"
 
+is_auth_error() {
+    printf '%s' "$1" | grep -Eiq '(^|[^0-9])403([^0-9]|$)|forbidden|unauthorized|permission denied'
+}
+
+is_not_found_error() {
+    printf '%s' "$1" | grep -Eiq '(^|[^0-9])404([^0-9]|$)|not[[:space:]]+found'
+}
+
 MSG="sm_75 build cache 7635c1fd payload_sha256=$SHA256 bytes=$BYTES"
-if kaggle datasets status "$DATASET" >/dev/null 2>&1; then
+STATUS_OUT=""
+STATUS_RC=0
+STATUS_OUT="$(kaggle datasets status "$DATASET" 2>&1)" || STATUS_RC=$?
+if is_auth_error "$STATUS_OUT"; then
+    echo "error: kaggle datasets status authorization failure (rc=$STATUS_RC) for $DATASET: $STATUS_OUT" >&2
+    exit 1
+elif [ "$STATUS_RC" -eq 0 ]; then
     echo "dataset exists: creating new version"
     kaggle datasets version -p "$STAGE" -m "$MSG"
-else
+elif is_not_found_error "$STATUS_OUT"; then
     echo "dataset not found: creating private dataset"
     kaggle datasets create -p "$STAGE"
+else
+    echo "error: kaggle datasets status failed (rc=$STATUS_RC) for $DATASET: $STATUS_OUT" >&2
+    exit 1
 fi
+
+# Bounded post-upload readback verification:
+# 1. Poll kaggle datasets status until ready.
+READY=0
+LAST_POLL_OUT=""
+for ((attempt = 1; attempt <= VERIFY_MAX_ATTEMPTS; attempt++)); do
+    POLL_OUT=""
+    POLL_RC=0
+    POLL_OUT="$(kaggle datasets status "$DATASET" 2>&1)" || POLL_RC=$?
+    LAST_POLL_OUT="$POLL_OUT"
+    if is_auth_error "$POLL_OUT"; then
+        echo "error: post-upload kaggle datasets status authorization failure (rc=$POLL_RC) for $DATASET: $POLL_OUT" >&2
+        exit 1
+    fi
+    if [ "$POLL_RC" -eq 0 ]; then
+        NORM_STATUS="$(printf '%s' "$POLL_OUT" | tr '[:upper:]' '[:lower:]' | tr -d '\r' | xargs)"
+        case "$NORM_STATUS" in
+            ready|*.ready)
+                READY=1
+                break
+                ;;
+            *error*|*fail*)
+                echo "error: post-upload dataset status reported failure for $DATASET: $POLL_OUT" >&2
+                exit 1
+                ;;
+        esac
+    fi
+    if [ "$attempt" -lt "$VERIFY_MAX_ATTEMPTS" ] && [ "$VERIFY_POLL_SECS" -gt 0 ]; then
+        sleep "$VERIFY_POLL_SECS"
+    fi
+done
+if [ "$READY" -ne 1 ]; then
+    echo "error: post-upload dataset $DATASET did not reach ready status after $VERIFY_MAX_ATTEMPTS attempts (last: $LAST_POLL_OUT)" >&2
+    exit 1
+fi
+
+# 2. List remote files and confirm both the archive and SHA256SUMS.txt exist.
+FILES_OUT=""
+if ! FILES_OUT="$(kaggle datasets files "$DATASET" 2>&1)"; then
+    echo "error: post-upload kaggle datasets files failed for $DATASET: $FILES_OUT" >&2
+    exit 1
+fi
+if ! printf '%s\n' "$FILES_OUT" | grep -Fq "$ARCHIVE_NAME"; then
+    echo "error: post-upload remote file list missing archive $ARCHIVE_NAME for $DATASET" >&2
+    exit 1
+fi
+if ! printf '%s\n' "$FILES_OUT" | grep -Fq "SHA256SUMS.txt"; then
+    echo "error: post-upload remote file list missing SHA256SUMS.txt for $DATASET" >&2
+    exit 1
+fi
+
+# 3. Fetch remote metadata and confirm isPrivate is true.
+VERIFY_META_DIR="$(mktemp -d)"
+META_OUT=""
+if ! META_OUT="$(kaggle datasets metadata "$DATASET" -p "$VERIFY_META_DIR" 2>&1)"; then
+    echo "error: post-upload kaggle datasets metadata failed for $DATASET: $META_OUT" >&2
+    exit 1
+fi
+REMOTE_META="$VERIFY_META_DIR/dataset-metadata.json"
+if [ ! -f "$REMOTE_META" ]; then
+    echo "error: post-upload dataset-metadata.json not found for $DATASET" >&2
+    exit 1
+fi
+if ! grep -Eq '"isPrivate"[[:space:]]*:[[:space:]]*true([[:space:]]*[,}])' "$REMOTE_META"; then
+    echo "error: post-upload dataset $DATASET metadata does not confirm isPrivate=true" >&2
+    exit 1
+fi
+
 echo "persist_build_dataset: done dataset=$DATASET sha256=$SHA256 bytes=$BYTES"
