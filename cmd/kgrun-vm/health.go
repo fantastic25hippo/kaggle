@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/fantastic25hippo/kaggle/internal/httpbody"
 )
 
 // procRoot is injectable for unit tests.
@@ -34,7 +36,7 @@ func healthCheckOnce(url string, pid int) bool {
 	if err != nil {
 		return false
 	}
-	defer resp.Body.Close() //nolint:errcheck
+	defer httpbody.DrainAndClose(resp.Body)
 	if resp.StatusCode != http.StatusOK {
 		return false
 	}

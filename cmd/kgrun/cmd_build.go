@@ -24,14 +24,18 @@ const buildUsage = "usage: kgrun build [--engine id] [--compile-only] [--require
 // integration time; build.Run only depends on the small interface.
 type jwsDetachedRunner struct {
 	client   *jws.Client
+	progress *progressReporter
 	mu       sync.Mutex
 	kernelID string
 }
 
-func newJWSDetachedRunner(sec *secreturl.SecretURL) *jwsDetachedRunner {
+func newJWSDetachedRunner(sec *secreturl.SecretURL, stderr io.Writer) *jwsDetachedRunner {
 	// Per-poll ExecShell calls carry their own <=30s timeouts; the transport
 	// timeout only bounds each individual HTTP/WS request.
-	return &jwsDetachedRunner{client: jws.New(sec, sec.HTTPClient(nil, 90*time.Second))}
+	return &jwsDetachedRunner{
+		client:   jws.New(sec, sec.HTTPClient(nil, 90*time.Second)),
+		progress: newProgressReporter(stderr, sec, "kgrun build"),
+	}
 }
 
 func (r *jwsDetachedRunner) RunDetached(ctx context.Context, script string, timeout time.Duration) (string, error) {
@@ -39,11 +43,14 @@ func (r *jwsDetachedRunner) RunDetached(ctx context.Context, script string, time
 	defer r.mu.Unlock()
 	kid := r.kernelID
 	if kid == "" {
+		t0 := r.progress.phaseStart("ensure_kernel")
 		var err error
 		kid, err = r.client.EnsureKernel(ctx)
 		if err != nil {
+			r.progress.phaseFail("ensure_kernel", t0, err)
 			return "", err
 		}
+		r.progress.phaseDone("ensure_kernel", t0, "")
 		r.kernelID = kid
 	}
 	// Detached path: jws.RunDetached runs the script under setsid behind
@@ -52,7 +59,20 @@ func (r *jwsDetachedRunner) RunDetached(ctx context.Context, script string, time
 	if timeout <= 0 {
 		timeout = build.DefaultRemoteTimeout
 	}
-	res, err := r.client.RunDetached(ctx, kid, script, jws.DetachedOptions{RemoteTimeout: timeout})
+	tRun := r.progress.phaseStart("detached_build")
+	res, err := r.client.RunDetached(ctx, kid, script, jws.DetachedOptions{
+		RemoteTimeout:     timeout,
+		HeartbeatInterval: r.progress.heartbeatInterval,
+		OnChunk:           r.progress.writeChunk,
+		OnHeartbeat: func(elapsed time.Duration, bytes int64) {
+			r.progress.logf("status=running elapsed=%s bytes=%d", elapsed.Truncate(time.Millisecond), bytes)
+		},
+	})
+	if err != nil {
+		r.progress.phaseFail("detached_build", tRun, err)
+	} else if res != nil {
+		r.progress.phaseDone("detached_build", tRun, fmt.Sprintf("exit_code=%d bytes=%d", res.ExitCode, res.Bytes))
+	}
 	if res == nil {
 		return "", err
 	}
@@ -70,10 +90,14 @@ type buildJSONOut struct {
 }
 
 func runBuild(args []string) int {
-	return runBuildWith(args, nil, os.Stdout)
+	return runBuildWithIO(args, nil, os.Stdout, os.Stderr)
 }
 
 func runBuildWith(args []string, runner build.DetachedRunner, stdout io.Writer) int {
+	return runBuildWithIO(args, runner, stdout, os.Stderr)
+}
+
+func runBuildWithIO(args []string, runner build.DetachedRunner, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("build", flag.ContinueOnError)
 	engineID := fs.String("engine", "", "engine config id (default: configs default_engine)")
 	configsDir := fs.String("configs-dir", "configs", "path to configs directory")
@@ -109,13 +133,16 @@ func runBuildWith(args []string, runner build.DetachedRunner, stdout io.Writer) 
 		PatchPath:      *patchPath,
 		RemoteTimeout:  *remoteTimeout,
 	}
+	var sec *secreturl.SecretURL
 	if runner == nil {
-		sec, err := secreturl.Resolve(secreturl.ResolveOptions{})
+		sec, err = secreturl.Resolve(secreturl.ResolveOptions{})
 		if err != nil {
 			return die(1, err)
 		}
-		runner = newJWSDetachedRunner(sec)
+		runner = newJWSDetachedRunner(sec, stderr)
 	}
+	prog := newProgressReporter(stderr, sec, "kgrun build")
+	prog.logf("phase=build status=start engine=%s require_cache=%t", id, *requireCache)
 	// Signal context (matching runExec) so Ctrl-C triggers RunDetached's
 	// verified pid_starttime PGID kill instead of orphaning the remote job.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

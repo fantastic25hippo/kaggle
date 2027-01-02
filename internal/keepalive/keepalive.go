@@ -4,10 +4,12 @@ import (
 	"cmp"
 	"context"
 	"errors"
-	"github.com/fantastic25hippo/kaggle/internal/secreturl"
-	"io"
+	"fmt"
 	"net/http"
 	"time"
+
+	"github.com/fantastic25hippo/kaggle/internal/httpbody"
+	"github.com/fantastic25hippo/kaggle/internal/secreturl"
 )
 
 const DefaultInterval = 5 * time.Minute
@@ -23,7 +25,16 @@ type Keeper struct {
 }
 
 func New(s *secreturl.SecretURL, c *http.Client, iv time.Duration, cb func(int, error)) *Keeper {
-	return &Keeper{s, cmp.Or(c, s.HTTPClient(nil, 15*time.Second)), cmp.Or(max(0, iv), DefaultInterval), cb, make(chan struct{}, 1)}
+	if c == nil && s != nil {
+		c = s.HTTPClient(nil, 15*time.Second)
+	}
+	return &Keeper{
+		s:  s,
+		c:  c,
+		iv: cmp.Or(max(0, iv), DefaultInterval),
+		cb: cb,
+		ch: make(chan struct{}, 1),
+	}
 }
 func (k *Keeper) Touch() {
 	select {
@@ -43,20 +54,12 @@ func (k *Keeper) Run(ctx context.Context) {
 				<-t.C
 			}
 		case <-t.C:
-			st, req, err := 0, (*http.Request)(nil), error(nil)
-			if req, err = k.s.NewRequest(ctx, "GET", "/api/kernels", "", nil); err == nil {
-				if resp, re := k.c.Do(req); resp != nil {
-					st = resp.StatusCode
-					_, _ = io.Copy(io.Discard, resp.Body)
-					_ = resp.Body.Close()
-					if re != nil {
-						err = k.s.ScrubError(re)
-					} else if secreturl.IsSessionExpired(resp) {
-						err = ErrSessionExpired
-					}
-				} else {
-					err = k.s.ScrubError(re)
-				}
+			if ctx.Err() != nil {
+				return
+			}
+			st, err := k.ping(ctx)
+			if ctx.Err() != nil {
+				return
 			}
 			if k.cb != nil {
 				k.cb(st, err)
@@ -64,4 +67,34 @@ func (k *Keeper) Run(ctx context.Context) {
 		}
 		t.Reset(k.iv)
 	}
+}
+
+func (k *Keeper) ping(ctx context.Context) (int, error) {
+	if k.s == nil {
+		return 0, errors.New("nil SecretURL")
+	}
+	req, err := k.s.NewRequest(ctx, http.MethodGet, "/api/kernels", "", nil)
+	if err != nil {
+		return 0, err
+	}
+	c := k.c
+	if c == nil {
+		c = k.s.HTTPClient(nil, 15*time.Second)
+	}
+	resp, re := c.Do(req)
+	if resp == nil {
+		return 0, k.s.ScrubError(re)
+	}
+	st := resp.StatusCode
+	httpbody.DrainAndClose(resp.Body)
+	if re != nil {
+		return st, k.s.ScrubError(re)
+	}
+	if secreturl.IsSessionExpired(resp) {
+		return st, ErrSessionExpired
+	}
+	if st != http.StatusOK {
+		return st, fmt.Errorf("keepalive GET /api/kernels returned %d", st)
+	}
+	return st, nil
 }

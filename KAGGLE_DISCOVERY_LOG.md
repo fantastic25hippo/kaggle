@@ -309,3 +309,10 @@ ts_ist,window,accel,mode,assign_sec,censored,alive_30m,notes
 - **Probe parity (`MEASURED`):** `probe-sys` returned non-zero `rlimit_memlock_bytes` (8 MiB) and input seq/rand rates; the lean 20-line inline CUDA-only `ctypes` probe returned the full 2x2 P2P matrix and 4096 MiB pinned max on the live VM.
 - **Check B decision (`GAP`):** `gcc` and `libcudart` are present on the VM, but the 20-line inline CUDA-only `ctypes` probe is already verified live with 0 `.py` files on disk and zero CMake/gcc coupling, so the C99 `cuda_probe.c` helper is skipped (`GAP` / skipped C99 helper in favor of 20-line inline CUDA-only `ctypes`). `maxInlinePyLines` enforcement tightened to <= 25 in `tests/guardrails_hygiene_test.go`.
 - **Build-cache dataset (`GAP`):** `zainzulu/t4x2-llamacpp-7635c1fd-sm75` still not mounted on the fresh VM; archive name/SHA-256 unconfirmed live, config unchanged, `persist_build_dataset.sh` kept.
+
+---
+
+## 2027-01-02 — S5 Live T4x2 Verification on PR #78 (`b4e095c`, impl-7)
+
+- **Cold start (`MEASURED`):** `kgrun up` total_ms=51041 (ensure_kernel 797ms; stage_vm_bin 5008ms; supervisor_start 44392ms incl. prewarm 26915ms; stage 2289ms; launch_to_ready 13528ms; v1_models_ready 820ms); VRAM [0,0]->[11095,11095] MiB; model `qwen3.6-35b-a3b-ud-q4km` on engine `llamacpp-t4-7635c1fd`; anonymous smoke 0.70s (12 prompt tok / 1 completion tok); open-pipe `kgrun logs` returned exit 0 in 1.6s (no hang).
+- **Stop teardown (`MEASURED`):** VRAM back to [0,0] MiB; `kernels_deleted=1`, `kernels_remaining=0`; follow-up REST probes on the dying server: GET /api/kernels -> 404 and POST /api/shutdown -> 404 (both classified `jws.ErrSessionExpired` by `jws.apiCall` via `secreturl.IsSessionExpired`), GET -> timeout. `teardownJupyter` in `cmd/kgrun/stop_verify.go` initially reported exit=1 stopped=false server_shutdown=false error="kaggle session expired" despite successful teardown — the R4 fix (fail-closed `isShutdownDrop` + one `ListKernels` confirmation probe; `jws.ShutdownServer` left truthful) closes this (`GAP` until R4 lands).

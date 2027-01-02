@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,10 +19,11 @@ import (
 // residency sample (>=90% resident => skip), then N=32 separate-fd
 // 8 MiB pread streaming. Fail-open: errors never abort boot.
 const (
-	defaultHeadroomBytes = 5 << 30
-	prewarmChunkBytes    = 8 << 20
-	prewarmWorkers       = 32
-	prewarmSamplePages   = 16
+	defaultHeadroomBytes    = 5 << 30
+	prewarmChunkBytes       = 8 << 20
+	prewarmWorkers          = 32
+	prewarmSamplePages      = 16
+	defaultPrewarmStatePath = "/tmp/kgrun/state/prewarm.json"
 )
 
 type prewarmConfig struct {
@@ -53,6 +55,8 @@ func defaultPrewarmConfig() prewarmConfig {
 type prewarmSummary struct {
 	Path              string `json:"path"`
 	Size              int64  `json:"size"`
+	TargetBytes       int64  `json:"target_bytes"`
+	Partial           bool   `json:"partial,omitempty"`
 	Skipped           string `json:"skipped,omitempty"`
 	Error             string `json:"error,omitempty"`
 	HeadroomBytes     int64  `json:"headroom_bytes"`
@@ -199,15 +203,21 @@ func prewarmFile(path string, cfg prewarmConfig) prewarmSummary {
 	if has {
 		gate = avail
 	}
-	if gate < size+cfg.headroom {
+	if gate <= cfg.headroom {
 		sum.Skipped = "headroom"
 		return sum
 	}
+	targetBytes := size
+	if budget := gate - cfg.headroom; budget < targetBytes {
+		targetBytes = budget
+	}
+	sum.TargetBytes = targetBytes
+	sum.Partial = targetBytes < size
 	residentFn := cfg.residentFn
 	if residentFn == nil {
 		residentFn = realResidency
 	}
-	res, sampled, err := residentFn(path, size)
+	res, sampled, err := residentFn(path, targetBytes)
 	if err != nil {
 		sum.Error = err.Error()
 		return sum
@@ -218,7 +228,7 @@ func prewarmFile(path string, cfg prewarmConfig) prewarmSummary {
 		return sum
 	}
 	chunk := int64(prewarmChunkBytes)
-	nChunks := int((size + chunk - 1) / chunk)
+	nChunks := int((targetBytes + chunk - 1) / chunk)
 	workers := nChunks
 	if workers > prewarmWorkers {
 		workers = prewarmWorkers
@@ -246,7 +256,7 @@ func prewarmFile(path string, cfg prewarmConfig) prewarmSummary {
 			buf := make([]byte, 1<<20)
 			for c := w; c < nChunks; c += workers {
 				off := int64(c) * chunk
-				rem := size - off
+				rem := targetBytes - off
 				if rem > chunk {
 					rem = chunk
 				}
@@ -281,6 +291,37 @@ func prewarmFile(path string, cfg prewarmConfig) prewarmSummary {
 	return sum
 }
 
+func prewarmStatePath() string {
+	if v := os.Getenv("KGRUN_PREWARM_STATE_PATH"); v != "" {
+		return v
+	}
+	return defaultPrewarmStatePath
+}
+
+func writePrewarmState(path string, data []byte) {
+	if path == "" {
+		return
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return
+	}
+	tmp, err := os.CreateTemp(dir, ".prewarm-*.tmp")
+	if err != nil {
+		return
+	}
+	tmpPath := tmp.Name()
+	_, wErr := tmp.Write(data)
+	cErr := tmp.Close()
+	if wErr != nil || cErr != nil {
+		_ = os.Remove(tmpPath)
+		return
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath)
+	}
+}
+
 func runPrewarm(args []string, stdout, stderr io.Writer) int {
 	var path string
 	for _, a := range args {
@@ -303,7 +344,10 @@ func runPrewarm(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	sum := prewarmFile(path, defaultPrewarmConfig())
-	enc := json.NewEncoder(stdout)
-	_ = enc.Encode(sum)
+	if data, err := json.Marshal(sum); err == nil {
+		data = append(data, '\n')
+		_, _ = stdout.Write(data)
+		writePrewarmState(prewarmStatePath(), data)
+	}
 	return 0 // fail-open: prewarm never aborts boot
 }

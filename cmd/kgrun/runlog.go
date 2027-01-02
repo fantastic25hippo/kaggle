@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/fantastic25hippo/kaggle/internal/httpbody"
 	"github.com/fantastic25hippo/kaggle/internal/secreturl"
 	"github.com/fantastic25hippo/kaggle/internal/supervisor"
 )
@@ -48,7 +49,7 @@ func checkV1ModelsReady(listen, expectedModelID string) bool {
 	if err != nil {
 		return false
 	}
-	defer resp.Body.Close()
+	defer httpbody.DrainAndClose(resp.Body)
 	if resp.StatusCode != http.StatusOK {
 		return false
 	}

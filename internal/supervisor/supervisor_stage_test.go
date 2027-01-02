@@ -233,12 +233,17 @@ func TestStageAndStartChunkedFakeJWS(t *testing.T) {
 	}
 
 	// Force small chunk size to exercise multi-chunk staging.
+	var phases []string
 	bs, err := supervisor.StageAndStart(context.Background(), client, kernelID, p, bundle, supervisor.StageConfig{
 		RemoteDir:  stagedRoot,
 		ChunkBytes: 512,
+		OnPhase:    func(phase string) { phases = append(phases, phase) },
 	})
 	if err != nil {
 		t.Fatalf("StageAndStart: %v", err)
+	}
+	if got := strings.Join(phases, ","); !strings.Contains(got, "stage_files,supervisor_start") {
+		t.Fatalf("expected stage_files,supervisor_start phases, got %v", phases)
 	}
 	if bs.State != "READY" || bs.StderrSink != "file" || bs.PID != 4242 {
 		t.Fatalf("unexpected BootState: %+v", bs)

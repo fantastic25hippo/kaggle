@@ -62,14 +62,15 @@ func (o Options) normalized() Options {
 
 // Result summarizes a build run parsed from the remote script markers.
 type Result struct {
-	EngineID    string `json:"engine_id"`
-	Action      string `json:"action"` // "cache-hit", "cold-compile", or "unknown"
-	CachePath   string `json:"cache_path,omitempty"`
-	CacheSHA256 string `json:"cache_sha256,omitempty"`
-	Verified    bool   `json:"verified"`
-	BinaryPath  string `json:"binary_path,omitempty"`
-	CompileOnly bool   `json:"compile_only"`
-	Stdout      string `json:"-"`
+	EngineID        string `json:"engine_id"`
+	Action          string `json:"action"` // "cache-hit", "cold-compile", or "unknown"
+	CachePath       string `json:"cache_path,omitempty"`
+	CacheSHA256     string `json:"cache_sha256,omitempty"`
+	CacheMissReason string `json:"cache_miss_reason,omitempty"`
+	Verified        bool   `json:"verified"`
+	BinaryPath      string `json:"binary_path,omitempty"`
+	CompileOnly     bool   `json:"compile_only"`
+	Stdout          string `json:"-"`
 }
 
 func bool01(b bool) string {
@@ -99,31 +100,40 @@ func BuildScript(opts Options) string {
 		shellquote.Quote(o.PatchPath), shellquote.Quote(o.InputRoot), bool01(o.RequireCache), bool01(o.AllowUnpatched))
 	if o.BuildCache != nil {
 		owner, slug, _ := strings.Cut(o.BuildCache.KaggleDataset, "/")
-		fmt.Fprintf(&b, "BC_OWNER=%s\nBC_SLUG=%s\nBC_ARCHIVE=%s\nBC_EXPECTED_SHA=%s\nBC_EXPECTED_BIN_SHA=%s\n",
-			shellquote.Quote(owner), shellquote.Quote(slug), shellquote.Quote(o.BuildCache.ArchiveName),
+		fmt.Fprintf(&b, "BC_DATASET=%s\nBC_OWNER=%s\nBC_SLUG=%s\nBC_ARCHIVE=%s\nBC_EXPECTED_SHA=%s\nBC_EXPECTED_BIN_SHA=%s\n",
+			shellquote.Quote(o.BuildCache.KaggleDataset), shellquote.Quote(owner), shellquote.Quote(slug), shellquote.Quote(o.BuildCache.ArchiveName),
 			shellquote.Quote(strings.ToLower(strings.TrimSpace(o.BuildCache.ArchiveSHA256))),
 			shellquote.Quote(strings.ToLower(strings.TrimSpace(o.BinarySHA256))))
 		b.WriteString(`
+CAND_PRIMARY="$INPUT_ROOT/datasets/$BC_OWNER/$BC_SLUG/$BC_ARCHIVE"
+CAND_FALLBACK="$INPUT_ROOT/$BC_SLUG/$BC_ARCHIVE"
 CACHE_PATH=""
-for cand in "$INPUT_ROOT/datasets/$BC_OWNER/$BC_SLUG/$BC_ARCHIVE" "$INPUT_ROOT/$BC_SLUG/$BC_ARCHIVE"; do
+for cand in "$CAND_PRIMARY" "$CAND_FALLBACK"; do
   if [ -f "$cand" ]; then CACHE_PATH="$cand"; break; fi
 done
 CACHE_OK=0
+CACHE_MISS_REASON=""
 ACTUAL_SHA=""
 if [ -n "$CACHE_PATH" ]; then
   ACTUAL_SHA="$(sha256sum "$CACHE_PATH" | awk '{print $1}')"
   if [ -z "$BC_EXPECTED_SHA" ]; then
-    if [ "$REQUIRE_CACHE" = "1" ]; then echo "kgrun build: --require-cache but no archive_sha256 configured for $CACHE_PATH" >&2; exit 3; fi
-    echo "kgrun build: cache present but unverified (no archive_sha256): $CACHE_PATH sha256=$ACTUAL_SHA; falling back to cold compile"
+    CACHE_MISS_REASON="unset_sha256"
+    echo "KGRUN_BUILD_CACHE_MISS reason=unset_sha256 dataset=$BC_DATASET path=$CACHE_PATH sha256=$ACTUAL_SHA"
+    if [ "$REQUIRE_CACHE" = "1" ]; then echo "kgrun build: --require-cache but no archive_sha256 configured for dataset $BC_DATASET ($CACHE_PATH)" >&2; exit 3; fi
+    echo "kgrun build: cache present for dataset $BC_DATASET but unverified (no archive_sha256): $CACHE_PATH sha256=$ACTUAL_SHA; falling back to cold compile"
   elif [ "$ACTUAL_SHA" != "$BC_EXPECTED_SHA" ]; then
-    if [ "$REQUIRE_CACHE" = "1" ]; then echo "kgrun build: --require-cache cache SHA-256 mismatch for $CACHE_PATH: got $ACTUAL_SHA want $BC_EXPECTED_SHA" >&2; exit 3; fi
-    echo "kgrun build: cache SHA-256 mismatch for $CACHE_PATH: got $ACTUAL_SHA want $BC_EXPECTED_SHA; falling back to cold compile"
+    CACHE_MISS_REASON="sha256_mismatch"
+    echo "KGRUN_BUILD_CACHE_MISS reason=sha256_mismatch dataset=$BC_DATASET path=$CACHE_PATH actual=$ACTUAL_SHA expected=$BC_EXPECTED_SHA"
+    if [ "$REQUIRE_CACHE" = "1" ]; then echo "kgrun build: --require-cache cache SHA-256 mismatch for dataset $BC_DATASET ($CACHE_PATH): got $ACTUAL_SHA want $BC_EXPECTED_SHA" >&2; exit 3; fi
+    echo "kgrun build: cache SHA-256 mismatch for dataset $BC_DATASET ($CACHE_PATH): got $ACTUAL_SHA want $BC_EXPECTED_SHA; falling back to cold compile"
   else
     CACHE_OK=1
   fi
 else
-  if [ "$REQUIRE_CACHE" = "1" ]; then echo "kgrun build: --require-cache but build cache archive not found under $INPUT_ROOT/datasets/$BC_OWNER/$BC_SLUG/ or $INPUT_ROOT/$BC_SLUG/" >&2; exit 3; fi
-  echo "kgrun build: build cache archive not found; falling back to cold compile"
+  CACHE_MISS_REASON="missing"
+  echo "KGRUN_BUILD_CACHE_MISS reason=missing dataset=$BC_DATASET tried=$CAND_PRIMARY,$CAND_FALLBACK"
+  if [ "$REQUIRE_CACHE" = "1" ]; then echo "kgrun build: --require-cache but build cache archive not found for dataset $BC_DATASET (checked $CAND_PRIMARY and $CAND_FALLBACK)" >&2; exit 3; fi
+  echo "kgrun build: build cache archive not found for dataset $BC_DATASET (checked $CAND_PRIMARY and $CAND_FALLBACK); falling back to cold compile"
 fi
 if [ "$CACHE_OK" = "1" ]; then
   echo "KGRUN_BUILD_CACHE_HIT path=$CACHE_PATH sha256=$ACTUAL_SHA"
@@ -174,14 +184,24 @@ if [ "$CACHE_OK" = "1" ]; then
   exit 0
 fi
 `)
-	} else if o.RequireCache {
-		// Run() rejects this case before invoking the runner; keep the
-		// script fail-closed too so a hand-rendered script is safe.
-		b.WriteString(`echo "kgrun build: --require-cache but engine has no build_cache configured" >&2; exit 3` + "\n")
+	} else {
+		b.WriteString("CACHE_MISS_REASON=\"\"\nBC_DATASET=\"\"\nCAND_PRIMARY=\"\"\nCAND_FALLBACK=\"\"\nCACHE_PATH=\"\"\n")
+		if o.RequireCache {
+			// Run() rejects this case before invoking the runner; keep the
+			// script fail-closed too so a hand-rendered script is safe.
+			b.WriteString(`echo "kgrun build: --require-cache but engine has no build_cache configured" >&2; exit 3` + "\n")
+		}
 	}
 	b.WriteString(`
 echo "KGRUN_BUILD_COLD_COMPILE src=$SRC_DIR commit=$COMMIT"
-if [ -z "$PATCH_PATH" ] && [ "$ALLOW_UNPATCHED" != "1" ]; then echo "kgrun build: cold compile without a patch is refused (pass --patch-path or --allow-unpatched)" >&2; exit 5; fi
+if [ -z "$PATCH_PATH" ] && [ "$ALLOW_UNPATCHED" != "1" ]; then
+  if [ -n "$CACHE_MISS_REASON" ]; then
+    echo "kgrun build: cache miss ($CACHE_MISS_REASON) for dataset $BC_DATASET (checked $CAND_PRIMARY and $CAND_FALLBACK); cold compile without a patch is refused. Recovery: attach/verify dataset $BC_DATASET and re-run with --require-cache, or cold-compile with --patch-path <path> or --allow-unpatched" >&2
+  else
+    echo "kgrun build: cold compile without a patch is refused (pass --patch-path or --allow-unpatched)" >&2
+  fi
+  exit 5
+fi
 if [ -z "$COMMIT" ]; then echo "kgrun build: empty engine commit for cold compile" >&2; exit 4; fi
 if [ ! -d "$SRC_DIR/.git" ]; then
   rm -rf "$SRC_DIR"
@@ -217,10 +237,24 @@ echo "KGRUN_BUILD_OK bin=$BUILD_DIR/bin/llama-server"
 
 var (
 	cacheHitRe  = regexp.MustCompile(`KGRUN_BUILD_CACHE_HIT path=(\S+) sha256=(\S+)`)
+	cacheMissRe = regexp.MustCompile(`KGRUN_BUILD_CACHE_MISS reason=(\S+)`)
 	buildOKRe   = regexp.MustCompile(`KGRUN_BUILD_OK bin=(\S+)`)
 	coldCompile = "KGRUN_BUILD_COLD_COMPILE"
 	outputTailN = 2000
 )
+
+func cacheMissDiagnostic(o Options, reason string) string {
+	dataset := "<unconfigured>"
+	checked := ""
+	if o.BuildCache != nil {
+		dataset = o.BuildCache.KaggleDataset
+		if cands, err := CacheCandidates(o.InputRoot, o.BuildCache); err == nil && len(cands) > 0 {
+			checked = fmt.Sprintf(" (checked %s)", strings.Join(cands, ", "))
+		}
+	}
+	return fmt.Sprintf("cache_miss=%s dataset=%s%s; recovery: attach/verify dataset %s and run with --require-cache, or pass --patch-path <path> or --allow-unpatched",
+		reason, dataset, checked, dataset)
+}
 
 func tail(s string, n int) string {
 	if len(s) <= n {
@@ -254,6 +288,9 @@ func Run(ctx context.Context, runner DetachedRunner, opts Options) (Result, erro
 	}
 	out, err := runner.RunDetached(ctx, BuildScript(o), o.RemoteTimeout)
 	res.Stdout = out
+	if m := cacheMissRe.FindStringSubmatch(out); m != nil {
+		res.CacheMissReason = m[1]
+	}
 	if m := cacheHitRe.FindStringSubmatch(out); m != nil {
 		res.Action = "cache-hit"
 		res.CachePath, res.CacheSHA256 = m[1], m[2]
@@ -267,6 +304,9 @@ func Run(ctx context.Context, runner DetachedRunner, opts Options) (Result, erro
 		res.BinaryPath = m[1]
 	}
 	if err != nil {
+		if res.CacheMissReason != "" {
+			return res, fmt.Errorf("build: %s: %w: %s", cacheMissDiagnostic(o, res.CacheMissReason), err, tail(out, outputTailN))
+		}
 		return res, fmt.Errorf("build: remote build failed: %w: %s", err, tail(out, outputTailN))
 	}
 	if res.BinaryPath == "" {

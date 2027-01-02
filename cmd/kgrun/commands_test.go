@@ -49,12 +49,29 @@ func waitProcessGone(t *testing.T, cmd *exec.Cmd, pid int) {
 	}
 }
 
-func TestStopRemoteScriptStarttimeHandlesCommWithSpaces(t *testing.T) {
-	script := stopRemoteScript(remoteBootFile{
-		PID: 111, PGID: 111, PIDStartTime: "99", CmdlineMatch: "srv",
-		DmonPID: 222, DmonStart: "100",
-	})
-	if !strings.Contains(script, `sed 's/.*) //' "/proc/$pid/stat" 2>/dev/null | awk '{print $20}'`) {
+func runStopAtomicRealBash(t *testing.T, boot stopTestBoot, dmonPath string) (string, string) {
+	t.Helper()
+	bootJSON, _ := json.Marshal(boot)
+	bootPath := filepath.Join(t.TempDir(), "boot.json")
+	if err := os.WriteFile(bootPath, bootJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	nonce := "deadbeef02"
+	opts := stopOptions{vramTimeout: 100 * time.Millisecond, baselineMiB: 256}
+	script := strings.ReplaceAll(stopAtomicScript(opts, nonce), "/tmp/kgrun/state/boot.json", bootPath)
+	script = strings.ReplaceAll(script, "/tmp/kgrun/state/dmon.pid", dmonPath)
+	out, err := exec.Command("bash", "-c", script).CombinedOutput()
+	if err != nil {
+		t.Fatalf("atomic stop script failed: %v\n%s", err, out)
+	}
+	return string(out), nonce
+}
+
+func TestStopAtomicScriptStarttimeHandlesCommWithSpaces(t *testing.T) {
+	opts := stopOptions{vramTimeout: 100 * time.Millisecond, baselineMiB: 256}
+	nonce := "deadbeef02"
+	script := stopAtomicScript(opts, nonce)
+	if !strings.Contains(script, `sed 's/.*) //' "/proc/$kpid/stat" 2>/dev/null | awk '{print $20}'`) {
 		t.Fatalf("stop script must parse starttime via sed/awk field 20:\n%s", script)
 	}
 	if strings.Contains(script, `awk '{print $22}'`) {
@@ -90,15 +107,12 @@ func TestStopRemoteScriptStarttimeHandlesCommWithSpaces(t *testing.T) {
 	if err := os.WriteFile(tmpPid, []byte("1\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	stop := strings.ReplaceAll(stopRemoteScript(remoteBootFile{
-		PID: pid, PGID: 0, PIDStartTime: st, CmdlineMatch: "",
-	}), "/tmp/kgrun/state/dmon.pid", tmpPid)
-	out, err := exec.Command("bash", "-c", stop).CombinedOutput()
-	if err != nil {
-		t.Fatalf("stop script failed: %v\n%s", err, out)
-	}
-	if !strings.Contains(string(out), "STOP_EC:0:2") {
-		t.Fatalf("expected STOP_EC:0:2, got:\n%s", out)
+	out, gotNonce := runStopAtomicRealBash(t, stopTestBoot{
+		PID: pid, PGID: pid, PIDStartTime: st, CmdlineMatch: "sleep",
+	}, tmpPid)
+	ke, kd, refused, _, _, _ := parseStopAtomicOutput(out, gotNonce, opts)
+	if !ke || kd || refused {
+		t.Fatalf("expected killedEngine only (STOP_EC:0:2), got ke=%v kd=%v refused=%v:\n%s", ke, kd, refused, out)
 	}
 	if _, err := os.Stat(tmpPid); !os.IsNotExist(err) {
 		t.Fatalf("dmon.pid was not removed on stop: %v", err)
@@ -106,7 +120,7 @@ func TestStopRemoteScriptStarttimeHandlesCommWithSpaces(t *testing.T) {
 	waitProcessGone(t, cmd, pid)
 }
 
-func TestStopRemoteScriptKillsDmonAndReportsKilledDmon(t *testing.T) {
+func TestStopAtomicScriptKillsDmonAndReportsKilledDmon(t *testing.T) {
 	cmd := exec.Command("sleep", "30")
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
@@ -114,17 +128,17 @@ func TestStopRemoteScriptKillsDmonAndReportsKilledDmon(t *testing.T) {
 	pid := cmd.Process.Pid
 	t.Cleanup(func() { _ = cmd.Process.Kill() })
 	st := testProcStarttime(t, pid)
-	stop := stopRemoteScript(remoteBootFile{DmonPID: pid, DmonStart: st})
-	if !strings.Contains(stop, fmt.Sprintf("check_and_kill %d 0 '%s' '' 0; ec_d=$?", pid, st)) {
-		t.Fatalf("stop script missing dmon starttime check:\n%s", stop)
+	opts := stopOptions{vramTimeout: 100 * time.Millisecond, baselineMiB: 256}
+	script := stopAtomicScript(opts, "deadbeef02")
+	if !strings.Contains(script, `check_and_kill "$dpid" 0 "$dst" "$dcmd" 0`) {
+		t.Fatalf("stop script missing dmon starttime/cmdline check:\n%s", script)
 	}
-	stop = strings.ReplaceAll(stop, "/tmp/kgrun/state/dmon.pid", filepath.Join(t.TempDir(), "dmon.pid"))
-	out, err := exec.Command("bash", "-c", stop).CombinedOutput()
-	if err != nil {
-		t.Fatalf("stop script failed: %v\n%s", err, out)
-	}
-	if !strings.Contains(string(out), "STOP_EC:2:0") {
-		t.Fatalf("expected STOP_EC:2:0, got:\n%s", out)
+	out, gotNonce := runStopAtomicRealBash(t, stopTestBoot{
+		DmonPID: pid, DmonStart: st, DmonCmdlineMatch: "sleep",
+	}, filepath.Join(t.TempDir(), "dmon.pid"))
+	ke, kd, refused, _, _, _ := parseStopAtomicOutput(out, gotNonce, opts)
+	if ke || !kd || refused {
+		t.Fatalf("expected killedDmon only (STOP_EC:2:0), got ke=%v kd=%v refused=%v:\n%s", ke, kd, refused, out)
 	}
 	waitProcessGone(t, cmd, pid)
 }
@@ -171,7 +185,7 @@ func TestTightPollingIntervalsAndDeadlineClamp(t *testing.T) {
 }
 
 func TestCmdKgrunFileLineBudget(t *testing.T) {
-	for _, name := range []string{"commands.go", "up.go", "runlog.go", "main.go", "stop_verify.go"} {
+	for _, name := range []string{"commands.go", "up.go", "runlog.go", "main.go", "stop_verify.go", "status.go"} {
 		raw, err := os.ReadFile(name)
 		if err != nil {
 			t.Fatalf("read %s: %v", name, err)
@@ -197,14 +211,24 @@ func mockStopServer(t *testing.T, cfg mockStopCfg) (*secreturl.SecretURL, string
 	t.Helper()
 	jwe := "eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2R0NNIn0.." + "MOCK_IV_1.MOCK_CT_2.MOCK_TAG_3"
 	secPath := "/k/99999999/" + jwe + "/proxy"
-	var killCalls, vramCalls, healthCalls atomic.Int32
+	var wsDials, killCalls, vramCalls, healthCalls atomic.Int32
+	var kernelDeleted atomic.Bool
 	release := make(chan struct{})
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == secPath+"/api/kernels":
 			w.Header().Set("Content-Type", "application/json")
+			if kernelDeleted.Load() {
+				_, _ = w.Write([]byte(`[]`))
+				return
+			}
 			_, _ = w.Write([]byte(`[{"id":"kid-s"}]`))
+		case r.Method == http.MethodDelete && r.URL.Path == secPath+"/api/kernels/kid-s":
+			kernelDeleted.Store(true)
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodPost && r.URL.Path == secPath+"/api/shutdown":
+			w.WriteHeader(http.StatusOK)
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/interrupt"):
 			if cfg.stallInterrupt {
 				<-release
@@ -228,6 +252,7 @@ func mockStopServer(t *testing.T, cfg mockStopCfg) (*secreturl.SecretURL, string
 			}
 			w.WriteHeader(code)
 		case strings.HasPrefix(r.URL.Path, secPath+"/api/kernels/kid-s/channels"):
+			wsDials.Add(1)
 			hj, ok := w.(http.Hijacker)
 			if !ok {
 				return
@@ -266,6 +291,18 @@ func mockStopServer(t *testing.T, cfg mockStopCfg) (*secreturl.SecretURL, string
 
 			var out string
 			switch {
+			case strings.Contains(script, "__KGRUN_STOP_"):
+				// Atomic #54 script: one dial performs boot read, kill, and VRAM poll.
+				killCalls.Add(1)
+				vramCalls.Add(1)
+				si := strings.Index(script, "__KGRUN_STOP_")
+				rest := script[si:]
+				pfx := rest[:strings.Index(rest, "VRAM_BEGIN")]
+				ecLine := cfg.stopEC
+				if ecLine == "" {
+					ecLine = "STOP_EC:2:2\n"
+				}
+				out = ecLine + pfx + "VRAM_BEGIN\n" + cfg.vramOut + "\n" + pfx + "VRAM_END\n"
 			case strings.Contains(script, "cat /tmp/kgrun/state/boot.json"):
 				out = cfg.bootJSON
 			case strings.Contains(script, "check_and_kill"):
@@ -289,7 +326,7 @@ func mockStopServer(t *testing.T, cfg mockStopCfg) (*secreturl.SecretURL, string
 	if err != nil {
 		t.Fatal(err)
 	}
-	return sec, jwe, secPath, &killCalls, &vramCalls, &healthCalls
+	return sec, jwe, secPath, &wsDials, &killCalls, &healthCalls
 }
 
 func readStopMockFrame(br *bufio.Reader) ([]byte, error) {
@@ -342,15 +379,14 @@ func TestExecuteStopPIDAbsentFastPath(t *testing.T) {
 		name      string
 		bootJSON  string
 		stopEC    string
-		wantKills int32
 		keepProxy bool
 	}{
-		{name: "zero_pid_boot", bootJSON: `{"pid":0,"dmon_pid":0}`, wantKills: 0},
-		{name: "stop_ec_2_2", bootJSON: `{"pid":123,"dmon_pid":456}`, stopEC: "STOP_EC:2:2\n", wantKills: 1, keepProxy: true},
+		{name: "zero_pid_boot", bootJSON: `{"pid":0,"dmon_pid":0}`},
+		{name: "stop_ec_2_2", bootJSON: `{"pid":123,"dmon_pid":456}`, stopEC: "STOP_EC:2:2\n", keepProxy: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			sec, _, _, kills, vrams, healths := mockStopServer(t, mockStopCfg{
+			sec, _, _, dials, _, healths := mockStopServer(t, mockStopCfg{
 				bootJSON: tc.bootJSON, stopEC: tc.stopEC, vramOut: "100\n105\n", healthCode: http.StatusBadGateway,
 			})
 			start := time.Now()
@@ -364,8 +400,8 @@ func TestExecuteStopPIDAbsentFastPath(t *testing.T) {
 			if !res.Stopped || !res.HealthDown || res.KeptProxy != tc.keepProxy {
 				t.Fatalf("unexpected result: %+v", res)
 			}
-			if kills.Load() != tc.wantKills || vrams.Load() != 1 || healths.Load() != 1 {
-				t.Fatalf("counts kills=%d vrams=%d healths=%d, want %d/1/1", kills.Load(), vrams.Load(), healths.Load(), tc.wantKills)
+			if dials.Load() != 1 || healths.Load() != 1 {
+				t.Fatalf("counts dials=%d healths=%d, want 1/1", dials.Load(), healths.Load())
 			}
 		})
 	}
@@ -378,14 +414,14 @@ func TestExecuteStopStalledHealthAndStalledJWS(t *testing.T) {
 		})
 		start := time.Now()
 		res := executeStop(context.Background(), sec, stopOptions{
-			timeout: 400 * time.Millisecond, vramTimeout: 400 * time.Millisecond,
+			keepKernel: true, timeout: 400 * time.Millisecond, vramTimeout: 400 * time.Millisecond,
 			baselineMiB: 256, pidPath: filepath.Join(t.TempDir(), "kgrun.pid"),
 		})
 		if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
 			t.Fatalf("stalled health exceeded timeout: %v", elapsed)
 		}
-		if !res.HealthDown || !res.Stopped {
-			t.Fatalf("expected HealthDown=true Stopped=true, got %+v", res)
+		if res.HealthDown || res.Stopped || res.Error == "" {
+			t.Fatalf("expected HealthDown=false Stopped=false with error, got %+v", res)
 		}
 		if strings.Contains(res.Error, jwe) || strings.Contains(res.Error, secPath) {
 			t.Fatalf("secret leaked: %q", res.Error)

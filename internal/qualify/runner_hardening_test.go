@@ -89,6 +89,13 @@ func TestRunWiresSoakOOMAndHangCounts(t *testing.T) {
 		switch {
 		case strings.Contains(script, "cat /tmp/kgrun/state/vram_peak.log"):
 			return "11000,11500\n" + marker + "0\n", "", 0
+		case strings.Contains(script, "__KGRUN_BOOTLOG_"):
+			// Batched boot+log fetch (#54): reply in nonce-delimited sections.
+			i := strings.Index(script, "__KGRUN_BOOTLOG_")
+			j := strings.Index(script[i:], "_BOOT_BEGIN")
+			pfx := script[i : i+j+1]
+			boot := `{"state":"READY","engine_source":"kaggle_input","model_source":"kaggle_input","stderr_sink":"file"}`
+			return pfx + "BOOT_BEGIN\n" + boot + "\n" + pfx + "BOOT_END\n" + pfx + "LOG_BEGIN\n" + pfx + "LOG_END\n" + marker + "0\n", "", 0
 		case strings.Contains(script, "/tmp/kgrun/state/boot.json"):
 			return `{"state":"READY","engine_source":"kaggle_input","model_source":"kaggle_input","stderr_sink":"file"}` + "\n" + marker + "0\n", "", 0
 		case strings.Contains(script, "nvidia-smi"):

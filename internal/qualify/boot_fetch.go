@@ -56,3 +56,42 @@ func fetchRemoteBootJSONWith(ctx context.Context, exec qualifyShellExec, kernelI
 	}
 	return "", lastErr
 }
+
+func bootLogScript(nonce string) string {
+	pfx := "__KGRUN_BOOTLOG_" + nonce + "_"
+	return fmt.Sprintf(`printf '%[1]sBOOT_BEGIN\n'
+cat /tmp/kgrun/state/boot.json 2>/dev/null || true
+printf '\n%[1]sBOOT_END\n%[1]sLOG_BEGIN\n'
+tail -c 65536 /tmp/kgrun/state/engine.stdout.log 2>/dev/null || true
+printf '\n%[1]sLOG_END\n'
+`, pfx)
+}
+
+// fetchRemoteBootAndLog batches remote boot.json and engine.stdout.log tail
+// into 1 nonce-delimited JWS call, retrying once on transient failure or empty boot.json.
+func fetchRemoteBootAndLog(ctx context.Context, jwsClient *jws.Client, kernelID string) (string, string, error) {
+	return fetchRemoteBootAndLogWith(ctx, jwsQualifyExec(jwsClient, "boot.json"), kernelID)
+}
+
+func fetchRemoteBootAndLogWith(ctx context.Context, exec qualifyShellExec, kernelID string) (string, string, error) {
+	if exec == nil {
+		return "", "", fmt.Errorf("nil boot shell exec")
+	}
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		nonce := jws.ScriptNonce()
+		pfx := "__KGRUN_BOOTLOG_" + nonce + "_"
+		out, err := exec(ctx, kernelID, bootLogScript(nonce), 15*time.Second)
+		if err == nil {
+			bootRaw := strings.TrimSpace(jws.ExtractDelimitedBlock(out, pfx+"BOOT_BEGIN", pfx+"BOOT_END"))
+			logTail := jws.ExtractDelimitedBlock(out, pfx+"LOG_BEGIN", pfx+"LOG_END")
+			if bootRaw != "" {
+				return bootRaw, logTail, nil
+			}
+			lastErr = fmt.Errorf("empty remote boot.json")
+			continue
+		}
+		lastErr = err
+	}
+	return "", "", lastErr
+}

@@ -10,7 +10,6 @@ import (
 
 	"github.com/fantastic25hippo/kaggle/internal/config"
 	"github.com/fantastic25hippo/kaggle/internal/jws"
-	"github.com/fantastic25hippo/kaggle/internal/shellquote"
 )
 
 // NvidiaSMIQueryFields uses driver 580.178.04+ field names strictly:
@@ -202,71 +201,10 @@ func CollectGPU(ctx context.Context, client *jws.Client, kernelID string, opts G
 		SchemaVersion: config.SchemaVersion, RunID: opts.RunID, TSUTC: time.Now().UTC().Format(time.RFC3339), PlanSHA256: opts.PlanSHA256,
 		Host: HostInfo{CgroupMemoryStat: &CgroupMemStat{}, CgroupMemoryEvents: map[string]int64{}},
 	}
-	smiCmd := "nvidia-smi --query-gpu=" + NvidiaSMIQueryFields + " --format=csv,noheader,nounits"
-	if res, err := client.ExecShell(ctx, kernelID, smiCmd, timeout); err == nil && res != nil && strings.TrimSpace(res.Stdout) != "" {
-		if gpus, perr := ParseNvidiaSMIQuery(res.Stdout); perr == nil {
-			art.GPUs = gpus
-			art.StartTempC = make([]int, len(gpus))
-			for i, g := range gpus {
-				art.StartTempC[i] = g.TempC
-			}
-		}
-	}
-	hostScript := `set +e
-echo "[cpu_cores]"; nproc
-echo "[cpu_model]"; grep -m1 "model name" /proc/cpuinfo | cut -d: -f2-
-echo "[meminfo]"; grep -E "^(MemTotal|MemAvailable):" /proc/meminfo
-echo "[vmstat]"; grep -E "^(pgfault|pgmajfault) " /proc/vmstat
-echo "[proc_stat]"; head -n1 /proc/stat
-echo "[cgroup_max]"; cat /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory/memory.limit_in_bytes 2>/dev/null | head -n1
-echo "[cgroup_current]"; cat /sys/fs/cgroup/memory.current /sys/fs/cgroup/memory/memory.usage_in_bytes 2>/dev/null | head -n1
-echo "[cgroup_stat]"; cat /sys/fs/cgroup/memory.stat /sys/fs/cgroup/memory/memory.stat 2>/dev/null
-echo "[cgroup_events]"; cat /sys/fs/cgroup/memory.events 2>/dev/null
-echo "[df]"
-for mp in /dev/shm /tmp /kaggle/working; do
-  avail=$(df -Pm "$mp" 2>/dev/null | awk 'NR==2{print $4}')
-  [ -n "$avail" ] && echo "$mp $avail"
-done`
-	if res, err := client.ExecShell(ctx, kernelID, hostScript, timeout); err == nil && res != nil {
-		ParseCgroupMemory(res.Stdout, &art.Host)
-	}
-	if res, err := client.ExecShell(ctx, kernelID, "nvidia-smi topo -m 2>/dev/null || true", timeout); err == nil && res != nil {
-		art.Topology.TopoMatrix = strings.TrimSpace(res.Stdout)
-		art.Topology.TopoLinks = parseTopoLinks(art.Topology.TopoMatrix)
-	}
-	// probe-sys via staged kgrun-vm (RLIMIT_MEMLOCK + input disk bench),
-	// merged fail-open: any failure leaves those fields zero and the lean
-	// inline CUDA probe below still runs.
-	vmBin := opts.VMBinPath
-	sysScript := "bin=" + shellquote.Quote(vmBin) + "; if [ -z \"$bin\" ]; then bin=$(ls /tmp/kgrun/bin/kgrun-vm-* 2>/dev/null | head -n1); fi; if [ -n \"$bin\" ] && [ -x \"$bin\" ]; then \"$bin\" probe-sys; fi"
-	if res, err := client.ExecShell(ctx, kernelID, sysScript, timeout); err == nil && res != nil {
-		if po, perr := ParseProbeOutput(res.Stdout); perr == nil && po != nil {
-			mergeProbeSysValues(&art.Host, po)
-		}
-	}
-	if res, err := client.ExecPython(ctx, kernelID, inlineProbePython, timeout); err == nil && res != nil {
-		if po, perr := ParseProbeOutput(res.Stdout); perr == nil && po != nil {
-			art.Topology.P2PMatrix = po.P2PMatrix
-			art.Host.CUDAPinnedMaxMiB = po.CUDAPinnedMaxMiB
-			mergeProbeSysValues(&art.Host, po)
-			if po.InputSeqReadMiBS > 0 {
-				art.Host.InputSeqReadMiBS = po.InputSeqReadMiBS
-			}
-			if po.InputRand4KMiBS > 0 {
-				art.Host.InputRand4KMiBS = po.InputRand4KMiBS
-			}
-			if po.InputRand256KMiBS > 0 {
-				art.Host.InputRand256KMiBS = po.InputRand256KMiBS
-			}
-		}
-	}
-	if opts.DmonLogPath != "" {
-		cmd := fmt.Sprintf("cat '%s' 2>/dev/null || true", strings.ReplaceAll(opts.DmonLogPath, "'", "'\\''"))
-		if res, err := client.ExecShell(ctx, kernelID, cmd, timeout); err == nil && res != nil && strings.TrimSpace(res.Stdout) != "" {
-			if act, ov, perr := ParseDmon(res.Stdout, opts.ActiveSMThreshold); perr == nil {
-				art.DmonActive, art.DmonOverall = act, ov
-			}
-		}
+	nonce := jws.ScriptNonce()
+	script := buildCollectGPUScript(opts, nonce)
+	if res, err := client.ExecShell(ctx, kernelID, script, timeout); err == nil && res != nil {
+		parseCollectGPUOutput(res.Stdout, nonce, opts, art)
 	}
 	return art, nil
 }

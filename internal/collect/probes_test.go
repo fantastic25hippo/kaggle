@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -18,20 +17,22 @@ import (
 )
 
 // CollectGPU merges `kgrun-vm probe-sys` (rlimit + input disk bench) with
-// the lean inline CUDA ctypes probe (P2P + pinned), fail-open.
+// the lean inline CUDA ctypes probe (P2P + pinned) in 1 WS dial, fail-open.
 func TestCollectGPUMergesProbeSysAndInlineCUDA(t *testing.T) {
 	const (
 		sysJSON  = `{"rlimit_memlock_bytes":33554432,"input_seq_read_mib_s":111.11,"input_rand_4k_mib_s":22.22,"input_rand_256k_mib_s":33.33}` + "\n"
 		cudaJSON = `{"p2p_matrix":[[true,true],[true,true]],"cuda_pinned_max_mib":512}` + "\n"
 		smiCSV   = "0, Tesla T4, 580.178.04, 00000000:00:04.0, 3, 16, Disabled, 70, 1590, 5001, 1470, 5000, 62, 0x0, Not Active, Not Active\n"
+		dmonRaw  = "# gpu pwr gtemp mtemp sm mem enc dec jpg ofa mclk pclk rxpci txpci\n# Idx W C C % % % % % % MHz MHz MB/s MB/s\n 0 60 55 - 85 50 0 0 0 0 5000 1470 100 120\n"
 	)
-	var seenPython, sysInner string
-	b64Re := regexp.MustCompile(`b64decode\('([^']+)'\)`)
+	var seenInner string
+	var dials int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasPrefix(r.URL.Path, testPath+"/api/kernels/kid-1/channels") {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
+		dials++
 		hj := w.(http.Hijacker)
 		conn, rw, err := hj.Hijack()
 		if err != nil {
@@ -54,32 +55,15 @@ func TestCollectGPUMergesProbeSysAndInlineCUDA(t *testing.T) {
 			} `json:"content"`
 		}
 		_ = json.Unmarshal(rawReq, &req)
-		code := req.Content.Code
-		out := ""
-		if strings.Contains(code, "__KGRUN_EXIT_") {
-			// ExecShell: decode the base64-wrapped bash script and dispatch.
-			inner := code
-			if m := b64Re.FindStringSubmatch(code); len(m) == 2 {
-				if dec, derr := base64.StdEncoding.DecodeString(m[1]); derr == nil {
-					inner = string(dec)
-				}
-			}
-			mi := strings.Index(code, "__KGRUN_EXIT_")
-			me := strings.Index(code[mi:], ":")
-			marker := code[mi : mi+me+1]
-			switch {
-			case strings.Contains(inner, "probe-sys"):
-				sysInner = inner
-				out = sysJSON + marker + "0\n"
-			case strings.Contains(inner, "query-gpu"):
-				out = smiCSV + marker + "0\n"
-			default:
-				out = marker + "0\n"
-			}
-		} else {
-			seenPython = code
-			out = cudaJSON
-		}
+		inner, marker, pfx := decodeExecShellInner(req.Content.Code)
+		seenInner = inner
+		out := pfx + "SMI\n" + smiCSV +
+			pfx + "HOST\n[cpu_cores]\n4\n" +
+			pfx + "TOPO\nGPU0\tX\tPHB\nGPU1\tPHB\tX\n" +
+			pfx + "PROBESYS\n" + sysJSON +
+			pfx + "CUDA\n" + cudaJSON +
+			pfx + "DMON\n" + dmonRaw +
+			pfx + "END\n" + marker + "0\n"
 		_ = writeServerTextFrame(conn, map[string]any{
 			"channel":       "iopub",
 			"header":        map[string]any{"msg_type": "stream"},
@@ -98,13 +82,19 @@ func TestCollectGPUMergesProbeSysAndInlineCUDA(t *testing.T) {
 	sec, _ := secreturl.Parse(srv.URL + testPath)
 	jc := jws.New(sec, sec.HTTPClient(nil, 2*time.Second))
 	art, err := collect.CollectGPU(context.Background(), jc, "kid-1", collect.GPUCollectOptions{
-		RunID: "r-sys", PlanSHA256: "def", VMBinPath: "/tmp/kgrun/bin/kgrun-vm-fake",
+		RunID: "r-sys", PlanSHA256: "def", VMBinPath: "/tmp/kgrun/bin/kgrun-vm-fake", DmonLogPath: "/tmp/kgrun/state/dmon.log",
 	})
 	if err != nil {
 		t.Fatalf("CollectGPU: %v", err)
 	}
-	if !strings.Contains(sysInner, "/tmp/kgrun/bin/kgrun-vm-fake") || !strings.Contains(sysInner, "probe-sys") {
-		t.Fatalf("probe-sys script not dispatched as expected: %q", sysInner)
+	if dials != 1 {
+		t.Fatalf("expected exactly 1 WS dial for CollectGPU, got %d", dials)
+	}
+	if !strings.Contains(seenInner, "/tmp/kgrun/bin/kgrun-vm-fake") || !strings.Contains(seenInner, "probe-sys") {
+		t.Fatalf("probe-sys script not dispatched as expected: %q", seenInner)
+	}
+	if art.Host.CPUCores != 4 || len(art.Topology.TopoLinks) == 0 || art.DmonActive.Samples != 1 {
+		t.Fatalf("host/topo/dmon sections not parsed: cores=%d links=%v dmon=%+v", art.Host.CPUCores, art.Topology.TopoLinks, art.DmonActive)
 	}
 	if art.Host.RLimitMemlockBytes != 33554432 || art.Host.InputSeqReadMiBS != 111.11 ||
 		art.Host.InputRand4KMiBS != 22.22 || art.Host.InputRand256KMiBS != 33.33 {
@@ -113,7 +103,12 @@ func TestCollectGPUMergesProbeSysAndInlineCUDA(t *testing.T) {
 	if !art.LiveP2P() || art.Host.CUDAPinnedMaxMiB != 512 {
 		t.Fatalf("inline CUDA fields not merged: liveP2P=%v pinned=%d", art.LiveP2P(), art.Host.CUDAPinnedMaxMiB)
 	}
-	// Lean inline probe: CUDA-only, no rlimit/disk bench left in Python.
+	// Extract the embedded inline Python heredoc and verify it stays CUDA-only.
+	pyStart := strings.Index(seenInner, "python3 - <<'")
+	if pyStart < 0 {
+		t.Fatalf("missing inline python3 heredoc in batched script: %s", seenInner)
+	}
+	seenPython := seenInner[pyStart:]
 	for _, banned := range []string{"rlimit_memlock", "RLIMIT_MEMLOCK", "input_seq_read", "/kaggle/input"} {
 		if strings.Contains(seenPython, banned) {
 			t.Fatalf("inline probe still contains %q (moved to probe-sys): %s", banned, seenPython)

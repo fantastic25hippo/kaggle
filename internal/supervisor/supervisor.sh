@@ -36,7 +36,7 @@ BOOT_ID="$(date -u +%Y%m%dT%H%M%SZ)-$$"
 START_MS="$(date +%s%3N)"
 T_PROBE_MS=0; T_STAGE_MS=0; T_PREWARM_MS=0; T_START_MS=0
 ENGINE_SOURCE="unknown"; MODEL_SOURCE="unknown"; VRAM_PRE="[]"; VRAM_POST="[]"
-PID=0; PGID=0; PID_STARTTIME=""; DMON_PID=0; DMON_STARTTIME=""; LAST_ERR=""
+PID=0; PGID=0; PID_STARTTIME=""; CMDLINE_MATCH=""; DMON_PID=0; DMON_STARTTIME=""; DMON_CMDLINE_MATCH=""; LAST_ERR=""
 now_ms() { date +%s%3N; }
 json_esc() {
   local s="${1-}"; s="${s//\\/\\\\}"; s="${s//\"/\\\"}"; s="${s//$'\n'/\\n}"; s="${s//$'\r'/\\r}"; s="${s//$'\t'/\\t}"
@@ -64,42 +64,43 @@ query_vram_json() {
   printf '[%s]' "$out"
 }
 write_boot_json() {
-  local state="$1"
+  local state="$1" err_tail="${2:-}"
   local total_ms=$(( $(now_ms) - START_MS ))
-  local err_tail=""
-  [[ ( "$state" == "READY" || "$state" == "FAILED" ) && -f "$ENGINE_ERR" ]] && err_tail="$(collect_stderr_tail)"
+  [[ -z "$err_tail" && ( "$state" == "READY" || "$state" == "FAILED" ) && -f "$ENGINE_ERR" ]] && err_tail="$(collect_stderr_tail)"
   (
     exec 9>"$LOCK_FILE"
     flock -x 9
     local tmp
     tmp="$(mktemp "${STATE_DIR}/.boot.json.XXXXXX")"
-    printf '{"state":"%s","plan_sha256":"%s","hardware_id":"%s","engine_id":"%s","engine_version":"%s","model_id":"%s","engine_source":"%s","model_source":"%s","verify_mode":"%s","model_size_bytes":%d,"stderr_sink":"file","boot_id":"%s","pid":%d,"pgid":%d,"pid_starttime":"%s","dmon_pid":%d,"dmon_starttime":"%s","vram_pre_mib":%s,"vram_post_mib":%s,"timings_ms":{"probe":%d,"stage":%d,"prewarm":%d,"launch_to_ready":%d,"total":%d},"error":"%s","stderr_tail":"%s"}\n' \
-      "$(json_esc "$state")" \
-      "$(json_esc "${PLAN_SHA256:-}")" \
-      "$(json_esc "${HARDWARE_ID:-}")" \
-      "$(json_esc "${ENGINE_ID:-}")" \
-      "$(json_esc "${ENGINE_VERSION:-}")" \
-      "$(json_esc "${MODEL_ID:-}")" \
-      "$(json_esc "$ENGINE_SOURCE")" \
-      "$(json_esc "$MODEL_SOURCE")" \
-      "$(json_esc "$MODEL_VERIFY_MODE")" \
-      "${MODEL_SIZE_BYTES:-0}" \
-      "$(json_esc "$BOOT_ID")" \
-      "$PID" "$PGID" \
-      "$(json_esc "$PID_STARTTIME")" \
-      "$DMON_PID" \
-      "$(json_esc "$DMON_STARTTIME")" \
-      "$VRAM_PRE" "$VRAM_POST" \
+    printf '{"state":"%s","plan_sha256":"%s","hardware_id":"%s","engine_id":"%s","engine_version":"%s","model_id":"%s","engine_source":"%s","model_source":"%s","verify_mode":"%s","model_size_bytes":%d,"stderr_sink":"file","boot_id":"%s","pid":%d,"pgid":%d,"pid_starttime":"%s","cmdline_match":"%s","dmon_pid":%d,"dmon_starttime":"%s","dmon_cmdline_match":"%s","vram_pre_mib":%s,"vram_post_mib":%s,"timings_ms":{"probe":%d,"stage":%d,"prewarm":%d,"launch_to_ready":%d,"total":%d},"error":"%s","stderr_tail":"%s"}\n' \
+      "$(json_esc "$state")" "$(json_esc "${PLAN_SHA256:-}")" "$(json_esc "${HARDWARE_ID:-}")" \
+      "$(json_esc "${ENGINE_ID:-}")" "$(json_esc "${ENGINE_VERSION:-}")" "$(json_esc "${MODEL_ID:-}")" \
+      "$(json_esc "$ENGINE_SOURCE")" "$(json_esc "$MODEL_SOURCE")" "$(json_esc "$MODEL_VERIFY_MODE")" \
+      "${MODEL_SIZE_BYTES:-0}" "$(json_esc "$BOOT_ID")" "$PID" "$PGID" "$(json_esc "$PID_STARTTIME")" "$(json_esc "$CMDLINE_MATCH")" \
+      "$DMON_PID" "$(json_esc "$DMON_STARTTIME")" "$(json_esc "$DMON_CMDLINE_MATCH")" "$VRAM_PRE" "$VRAM_POST" \
       "$T_PROBE_MS" "$T_STAGE_MS" "$T_PREWARM_MS" "$T_START_MS" "$total_ms" \
-      "$(json_esc "$LAST_ERR")" \
-      "$(json_esc "$err_tail")" > "$tmp"
+      "$(json_esc "$LAST_ERR")" "$(json_esc "$err_tail")" > "$tmp"
     chmod 0600 "$tmp"
     mv -f "$tmp" "$BOOT_JSON"
   )
 }
+stop_guarded() {
+  local p="$1" pg="$2" st="$3" grp="${4:-0}"
+  [[ "$p" =~ ^[0-9]+$ && "$p" -gt 1 && -n "$st" && "$(read_pid_starttime "$p")" == "$st" ]] || return 0
+  local tgt="$p"; if [[ "$grp" == "1" ]]; then [[ "$pg" =~ ^[0-9]+$ && "$pg" -gt 1 ]] || pg="$p"; tgt="-$pg"; fi
+  kill -TERM "$tgt" 2>/dev/null || kill -TERM "$p" 2>/dev/null || true
+  for _ in 1 2 3 4 5; do kill -0 "$p" 2>/dev/null || break; sleep 0.1; done
+  kill -0 "$p" 2>/dev/null && { kill -KILL "$tgt" 2>/dev/null || kill -KILL "$p" 2>/dev/null || true; sleep 0.05; } || true
+}
 fail_boot() {
   LAST_ERR="$1"
-  write_boot_json "FAILED"
+  local err_tail=""; [[ -f "$ENGINE_ERR" ]] && err_tail="$(collect_stderr_tail)"
+  stop_guarded "$PID" "$PGID" "$PID_STARTTIME" 1
+  if [[ "$DMON_PID" =~ ^[0-9]+$ && "$DMON_PID" -gt 1 && -n "$DMON_STARTTIME" && "$(read_pid_starttime "$DMON_PID")" == "$DMON_STARTTIME" ]]; then
+    stop_guarded "$DMON_PID" 0 "$DMON_STARTTIME" 0; rm -f "$DMON_PID_FILE"
+  fi
+  VRAM_POST="$(query_vram_json)"
+  write_boot_json "FAILED" "$err_tail"
   cat "$BOOT_JSON"
   exit 1
 }
@@ -207,10 +208,7 @@ resolve_model() {
 }
 if [[ -f "$BOOT_JSON" ]]; then
   old_pid="$(sed -n 's/.*"pid":\([0-9]*\).*/\1/p' "$BOOT_JSON" | head -n1)"; old_pgid="$(sed -n 's/.*"pgid":\([0-9]*\).*/\1/p' "$BOOT_JSON" | head -n1)"; old_st="$(sed -n 's/.*"pid_starttime":"\([^"]*\)".*/\1/p' "$BOOT_JSON" | head -n1)"
-  if [[ "$old_pid" =~ ^[0-9]+$ && "$old_pid" -gt 1 && -n "$old_st" && "$(read_pid_starttime "$old_pid")" == "$old_st" ]]; then
-    [[ "$old_pgid" =~ ^[0-9]+$ && "$old_pgid" -gt 1 ]] || old_pgid="$old_pid"; kill -TERM "-$old_pgid" 2>/dev/null || true
-    for _ in 1 2 3 4 5; do kill -0 "$old_pid" 2>/dev/null || break; sleep 0.1; done; kill -0 "$old_pid" 2>/dev/null && kill -KILL "-$old_pgid" 2>/dev/null || true
-  fi
+  stop_guarded "$old_pid" "$old_pgid" "$old_st" 1
 fi
 write_boot_json "PROBING"
 t0="$(now_ms)"
@@ -256,9 +254,9 @@ setsid "$ENGINE_BIN" "${ENGINE_ARGV[@]}" </dev/null >>"$ENGINE_OUT" 2>>"$ENGINE_
 PID=$!
 sleep 0.05
 PGID="$(ps -o pgid= -p "$PID" 2>/dev/null | tr -d '[:space:]' || echo "$PID")"
-PID_STARTTIME="$(read_pid_starttime "$PID")"
+PID_STARTTIME="$(read_pid_starttime "$PID")"; CMDLINE_MATCH="${ENGINE_BIN##*/}"
 if (( DMON_PID > 0 )); then
-  DMON_STARTTIME="$(read_pid_starttime "$DMON_PID")"
+  DMON_STARTTIME="$(read_pid_starttime "$DMON_PID")"; DMON_CMDLINE_MATCH="nvidia-smi"
   [[ -z "$DMON_STARTTIME" ]] && DMON_PID=0
 fi
 write_boot_json "STARTING"
