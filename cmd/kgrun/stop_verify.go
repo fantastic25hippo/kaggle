@@ -258,11 +258,12 @@ type stopFlags struct {
 	keepProxy, keepKernel, allowEmptyVRAM, asJSON *bool
 	timeout, vramTO                               *time.Duration
 	baseline                                      *int
-	pidPath                                       *string
+	pidPath, format                               *string
 }
 
 func buildStopFlagSet() (*flag.FlagSet, stopFlags) {
 	fs := flag.NewFlagSet("stop", flag.ContinueOnError)
+	formatFlag, jsonFlag := addFormatFlags(fs)
 	return fs, stopFlags{
 		keepProxy:      fs.Bool("keep-proxy", false, "keep local proxy running"),
 		keepKernel:     fs.Bool("keep-kernel", false, "keep Kaggle Jupyter kernel and server running"),
@@ -271,7 +272,8 @@ func buildStopFlagSet() (*flag.FlagSet, stopFlags) {
 		baseline:       fs.Int("vram-baseline-mib", 256, "per-GPU VRAM baseline MiB"),
 		pidPath:        fs.String("pidfile", defaultRuntimeFile("kgrun.pid", "/tmp/kgrun.pid"), "local proxy pidfile"),
 		allowEmptyVRAM: fs.Bool("allow-empty-vram", false, "allow empty nvidia-smi output (CPU/mock runs)"),
-		asJSON:         fs.Bool("json", true, jsonOnlyFlagUsage),
+		format:         formatFlag,
+		asJSON:         jsonFlag,
 	}
 }
 
@@ -282,10 +284,11 @@ func runStop(fullArgs, args []string) int {
 		return 0
 	}
 	if err != nil || fs.NArg() > 0 || *f.timeout <= 0 || *f.vramTO <= 0 || *f.baseline < 0 {
-		return die(2, "usage: kgrun stop [--keep-proxy] [--keep-kernel] [--timeout 30s] [--vram-timeout 15s] [--vram-baseline-mib 256] [--allow-empty-vram] [--json]")
+		return die(2, "usage: kgrun stop [--keep-proxy] [--keep-kernel] [--timeout 30s] [--vram-timeout 15s] [--vram-baseline-mib 256] [--allow-empty-vram] [--format auto|text|json] [--json]")
 	}
-	if code := requireJSONOnly(*f.asJSON); code != 0 {
-		return code
+	format, err := resolveOutputFormat(fs, *f.format, *f.asJSON)
+	if err != nil {
+		return die(2, err)
 	}
 	keepProxy, keepKernel, timeout, vramTO, baseline, pidPath, allowEmptyVRAM := f.keepProxy, f.keepKernel, f.timeout, f.vramTO, f.baseline, f.pidPath, f.allowEmptyVRAM
 	*timeout = min(*timeout, stopHardTimeoutCap)
@@ -300,7 +303,7 @@ func runStop(fullArgs, args []string) int {
 		keepProxy: *keepProxy, keepKernel: *keepKernel, allowEmptyVRAM: *allowEmptyVRAM,
 		timeout: *timeout, vramTimeout: *vramTO, baselineMiB: *baseline, pidPath: *pidPath,
 	})
-	if err := writeJSON(out); err != nil || !out.Stopped {
+	if err := writeStopOutput(currentCLIStdout(), format, out); err != nil || !out.Stopped {
 		return 1
 	}
 	return 0

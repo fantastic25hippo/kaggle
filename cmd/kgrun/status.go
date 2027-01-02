@@ -130,18 +130,20 @@ func executeStatus(parent context.Context, fullArgs []string, opts statusOptions
 }
 
 type statusFlags struct {
-	pidPath, listen *string
-	timeout         *time.Duration
-	asJSON          *bool
+	pidPath, listen, format *string
+	timeout                 *time.Duration
+	asJSON                  *bool
 }
 
 func buildStatusFlagSet() (*flag.FlagSet, statusFlags) {
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
+	formatFlag, jsonFlag := addFormatFlags(fs)
 	return fs, statusFlags{
 		pidPath: fs.String("pidfile", defaultRuntimeFile("kgrun.pid", "/tmp/kgrun.pid"), "local proxy pidfile"),
 		listen:  fs.String("listen", "127.0.0.1:18080", "local proxy listen address"),
 		timeout: fs.Duration("timeout", 15*time.Second, "remote status timeout"),
-		asJSON:  fs.Bool("json", true, jsonOnlyFlagUsage),
+		format:  formatFlag,
+		asJSON:  jsonFlag,
 	}
 }
 
@@ -152,10 +154,11 @@ func runStatus(fullArgs, args []string) int {
 		return 0
 	}
 	if err != nil || fs.NArg() > 0 || *f.timeout <= 0 || secreturl.ValidateLoopbackListen(*f.listen) != nil {
-		return die(2, "usage: kgrun status [--pidfile path] [--listen addr] [--timeout 15s] [--json]")
+		return die(2, "usage: kgrun status [--pidfile path] [--listen addr] [--timeout 15s] [--format auto|text|json] [--json]")
 	}
-	if code := requireJSONOnly(*f.asJSON); code != 0 {
-		return code
+	format, err := resolveOutputFormat(fs, *f.format, *f.asJSON)
+	if err != nil {
+		return die(2, err)
 	}
 	pidPath, listen, timeout := f.pidPath, f.listen, f.timeout
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -165,7 +168,7 @@ func runStatus(fullArgs, args []string) int {
 		listen:  *listen,
 		timeout: *timeout,
 	})
-	if err := writeJSON(rep); err != nil {
+	if err := writeStatusOutput(currentCLIStdout(), format, rep); err != nil {
 		return die(1, err)
 	}
 	return code

@@ -113,10 +113,7 @@ func TestKgrunQualifyHelpShowsQualifyFlags(t *testing.T) {
 
 func TestKgrunJSONOnlyCommandsRejectJSONFalse(t *testing.T) {
 	cases := [][]string{
-		{"up", "--json=false"},
 		{"probe", "--json=false"},
-		{"stop", "--json=false"},
-		{"status", "--json=false"},
 		{"verify", "--json=false"},
 		{"qualify", "--profile", "phase2", "--json=false"},
 		{"qualify", "--profile", "phase3", "--json=false"},
@@ -131,6 +128,80 @@ func TestKgrunJSONOnlyCommandsRejectJSONFalse(t *testing.T) {
 			}
 			if !strings.Contains(errLog, "--json=false") {
 				t.Fatalf("kgrun %s expected clear --json=false error, got %q", name, errLog)
+			}
+		})
+	}
+}
+
+func TestKgrunLifecycleCommandsFormatAndJSONFlags(t *testing.T) {
+	flagSets := []struct {
+		name string
+		fs   *flag.FlagSet
+	}{
+		{"status", func() *flag.FlagSet { fs, _ := buildStatusFlagSet(); return fs }()},
+		{"up", func() *flag.FlagSet { fs, _ := buildUpFlagSet(); return fs }()},
+		{"stop", func() *flag.FlagSet { fs, _ := buildStopFlagSet(); return fs }()},
+	}
+	for _, tc := range flagSets {
+		t.Run(tc.name+"_registers_flags", func(t *testing.T) {
+			f := tc.fs.Lookup("format")
+			if f == nil {
+				t.Fatalf("%s missing --format flag", tc.name)
+			}
+			if f.DefValue != "auto" {
+				t.Fatalf("%s --format default = %q, want %q", tc.name, f.DefValue, "auto")
+			}
+			j := tc.fs.Lookup("json")
+			if j == nil {
+				t.Fatalf("%s missing --json flag", tc.name)
+			}
+		})
+	}
+
+	// Ensure --json=false and --format=text do not fail with exit code 2 (usage error).
+	t.Setenv("KAGGLE_JUPYTER_URL", "")
+	t.Setenv("KGRUN_URL_FILE", "")
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	for _, args := range [][]string{
+		{"status", "--json=false"},
+		{"status", "--format=text"},
+		{"up", "--json=false"},
+		{"up", "--format=text"},
+		{"stop", "--json=false"},
+		{"stop", "--format=text"},
+	} {
+		name := strings.Join(args, " ")
+		t.Run("accepts_"+name, func(t *testing.T) {
+			code, _, errLog := runKgrunCaptured(t, append([]string{"kgrun"}, args...))
+			if code == 2 {
+				t.Fatalf("kgrun %s exited 2 (usage error), want non-2 (err=%q)", name, errLog)
+			}
+		})
+	}
+
+	// Invalid --format and conflicting --format/--json combinations must exit 2.
+	for _, tc := range []struct {
+		args    []string
+		wantSub string
+	}{
+		{[]string{"status", "--format=yaml"}, "invalid --format"},
+		{[]string{"up", "--format=xml"}, "invalid --format"},
+		{[]string{"stop", "--format="}, "invalid --format"},
+		{[]string{"status", "--json=true", "--format=text"}, "conflicting flags"},
+		{[]string{"status", "--json=false", "--format=json"}, "conflicting flags"},
+		{[]string{"up", "--json", "--format=text"}, "conflicting flags"},
+		{[]string{"up", "--json=false", "--format=json"}, "conflicting flags"},
+		{[]string{"stop", "--json=true", "--format=text"}, "conflicting flags"},
+		{[]string{"stop", "--json=false", "--format=json"}, "conflicting flags"},
+	} {
+		name := strings.Join(tc.args, " ")
+		t.Run("rejects_"+name, func(t *testing.T) {
+			code, out, errLog := runKgrunCaptured(t, append([]string{"kgrun"}, tc.args...))
+			if code != 2 {
+				t.Fatalf("kgrun %s exited %d, want 2 (out=%q err=%q)", name, code, out, errLog)
+			}
+			if !strings.Contains(errLog, tc.wantSub) {
+				t.Fatalf("kgrun %s stderr %q missing %q", name, errLog, tc.wantSub)
 			}
 		})
 	}

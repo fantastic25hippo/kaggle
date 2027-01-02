@@ -194,7 +194,7 @@ func runServe(fullArgs, args []string) int {
 }
 
 func writeJSON(v any) error {
-	return writeJSONTo(os.Stdout, v)
+	return writeJSONTo(currentCLIStdout(), v)
 }
 
 func writeJSONTo(w io.Writer, v any) error {

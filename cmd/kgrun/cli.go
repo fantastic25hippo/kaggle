@@ -13,9 +13,81 @@ import (
 	"github.com/fantastic25hippo/kaggle/internal/proxy"
 )
 
-var cliStdout io.Writer = os.Stdout
+var (
+	defaultCLIStdout io.Writer = os.Stdout
+	cliStdout        io.Writer = defaultCLIStdout
+	cliStdoutIsTTY   func() bool
+)
 
-const jsonOnlyFlagUsage = "output JSON (JSON-only; --json=false is unsupported)"
+const (
+	jsonOnlyFlagUsage   = "output JSON (JSON-only; --json=false is unsupported)"
+	formatFlagUsage     = "output format: auto (text on TTY, json otherwise), text, or json"
+	jsonCompatFlagUsage = "output JSON (shorthand for --format=json; --json=false selects text)"
+)
+
+type outputFormat string
+
+const (
+	outputFormatAuto outputFormat = "auto"
+	outputFormatText outputFormat = "text"
+	outputFormatJSON outputFormat = "json"
+)
+
+func currentCLIStdout() io.Writer {
+	if cliStdout == nil || cliStdout == defaultCLIStdout {
+		return os.Stdout
+	}
+	return cliStdout
+}
+
+func isCLIStdoutTTY() bool {
+	if cliStdoutIsTTY != nil {
+		return cliStdoutIsTTY()
+	}
+	f, ok := currentCLIStdout().(*os.File)
+	if !ok || f == nil {
+		return false
+	}
+	fi, err := f.Stat()
+	return err == nil && fi.Mode()&os.ModeCharDevice != 0
+}
+
+func addFormatFlags(fs *flag.FlagSet) (*string, *bool) {
+	return fs.String("format", string(outputFormatAuto), formatFlagUsage),
+		fs.Bool("json", false, jsonCompatFlagUsage)
+}
+
+func resolveOutputFormat(fs *flag.FlagSet, formatVal string, jsonVal bool) (outputFormat, error) {
+	fmtChoice := outputFormat(formatVal)
+	switch fmtChoice {
+	case outputFormatAuto, outputFormatText, outputFormatJSON:
+	default:
+		return "", fmt.Errorf("invalid --format %q (expected auto|text|json)", formatVal)
+	}
+	visited := map[string]bool{}
+	if fs != nil {
+		fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
+	}
+	if visited["json"] {
+		if jsonVal {
+			if visited["format"] && fmtChoice == outputFormatText {
+				return "", fmt.Errorf("conflicting flags: --json=true cannot be combined with --format=text")
+			}
+			return outputFormatJSON, nil
+		}
+		if visited["format"] && fmtChoice == outputFormatJSON {
+			return "", fmt.Errorf("conflicting flags: --json=false cannot be combined with --format=json")
+		}
+		return outputFormatText, nil
+	}
+	if fmtChoice == outputFormatAuto {
+		if isCLIStdoutTTY() {
+			return outputFormatText, nil
+		}
+		return outputFormatJSON, nil
+	}
+	return fmtChoice, nil
+}
 
 type cliCommand struct {
 	name        string
@@ -203,7 +275,7 @@ func printCommandUsage(w io.Writer, usage, summary string, fs *flag.FlagSet) {
 }
 
 func parseKgrunFlags(fs *flag.FlagSet, args []string, usage, summary string) (bool, error) {
-	return parseKgrunFlagsTo(cliStdout, fs, args, usage, summary)
+	return parseKgrunFlagsTo(currentCLIStdout(), fs, args, usage, summary)
 }
 
 func parseKgrunFlagsTo(w io.Writer, fs *flag.FlagSet, args []string, usage, summary string) (bool, error) {
@@ -260,6 +332,7 @@ type upFlags struct {
 	model, engine, hardware, suite, kvType      *string
 	ctxSize                                     *int
 	force, reconf, collectGPU, saveStderr, json *bool
+	format                                      *string
 	installPi                                   *bool
 	piDir                                       *string
 	idleTimeout                                 *time.Duration
@@ -273,6 +346,7 @@ func buildUpFlagSet() (*flag.FlagSet, upFlags) {
 	var piDir string
 	fs.StringVar(&piDir, "pi-dir", "", "Pi agent directory containing models.json (explicit target for --install-pi)")
 	fs.StringVar(&piDir, "agent-dir", "", "alias for --pi-dir")
+	formatFlag, jsonFlag := addFormatFlags(fs)
 	return fs, upFlags{
 		listen:      fs.String("listen", "127.0.0.1:18080", "loopback listen address"),
 		configsDir:  fs.String("configs-dir", "", "path to configs directory (default $KGRUN_CONFIGS_DIR or discovered configs)"),
@@ -294,7 +368,8 @@ func buildUpFlagSet() (*flag.FlagSet, upFlags) {
 		reconf:      fs.Bool("reconfigure", false, "legacy alias for --force"),
 		collectGPU:  fs.Bool("collect-gpu", false, "collect remote GPU/host telemetry during up"),
 		saveStderr:  fs.Bool("save-stderr", false, "fetch engine stderr snippet even on clean READY"),
-		json:        fs.Bool("json", true, jsonOnlyFlagUsage),
+		format:      formatFlag,
+		json:        jsonFlag,
 		idleTimeout: fs.Duration("idle-timeout", 0, "stop remote engine and exit after this duration of inference inactivity (0 disables)"),
 	}
 }

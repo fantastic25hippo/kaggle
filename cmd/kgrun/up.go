@@ -169,8 +169,9 @@ func runUp(args []string) int {
 	if err != nil {
 		return die(2, err)
 	}
-	if code := requireJSONOnly(*f.json); code != 0 {
-		return code
+	format, err := resolveOutputFormat(fs, *f.format, *f.json)
+	if err != nil {
+		return die(2, err)
 	}
 	listen, configsDir, logPath, pidPath := f.listen, f.configsDir, f.logPath, f.pidPath
 	fromClip, skipBoot, readStdin, bootTO := f.fromClip, f.skipBoot, f.readStdin, f.bootTO
@@ -426,7 +427,7 @@ func runUp(args []string) int {
 			} else if _, serr := saveRunArtifacts(runsDir, runID, sec, resp, engineLog); serr != nil {
 				flog.Warn("runlog_save_failed", "event", "runlog_save_failed", "err", sec.ScrubError(serr))
 			}
-			_ = writeJSON(resp)
+			_ = writeUpOutput(currentCLIStdout(), format, resp)
 			if !resp.Ready {
 				return 1
 			}
