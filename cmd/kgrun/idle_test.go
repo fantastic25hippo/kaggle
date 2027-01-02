@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -132,7 +133,7 @@ func TestServeIdleAutostopCallsExecuteStopAndExitsCleanly(t *testing.T) {
 	if got := stopCalls.Load(); got != 1 {
 		t.Fatalf("executeStop calls = %d, want 1", got)
 	}
-	if _, err := os.Stat(pidPath); !os.IsNotExist(err) {
+	if _, err := os.Stat(pidPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected pidfile %s to be removed on idle autostop, err=%v", pidPath, err)
 	}
 }

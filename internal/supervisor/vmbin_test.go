@@ -3,6 +3,7 @@ package supervisor_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -238,7 +239,7 @@ func TestStageVMBinRESTPrimaryAndFallback(t *testing.T) {
 	if err != nil || string(got) != content {
 		t.Fatalf("REST staged content mismatch: len=%d err=%v", len(got), err)
 	}
-	if _, err := os.Stat(filepath.Join(mustGetwd(t), "kgrun-vm-"+sha+".gz")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(mustGetwd(t), "kgrun-vm-"+sha+".gz")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("REST gz payload should be cleaned up (err=%v)", err)
 	}
 

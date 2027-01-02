@@ -1,6 +1,7 @@
 package tests
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -12,7 +13,7 @@ func TestProfileScriptDeleted(t *testing.T) {
 	t.Parallel()
 	root := repoRoot(t)
 	legacy := filepath.Join(root, "kaggle", "profile.sh")
-	if _, err := os.Stat(legacy); !os.IsNotExist(err) {
+	if _, err := os.Stat(legacy); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("legacy kaggle/profile.sh must be deleted in PR 4")
 	}
 	if _, err := os.Stat(filepath.Join(root, "internal", "qualify", "runner.go")); err != nil {

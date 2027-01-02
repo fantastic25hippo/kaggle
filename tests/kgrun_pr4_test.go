@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -30,7 +31,7 @@ func TestKgrunPR4VerifyDryRun(t *testing.T) {
 	outDir := t.TempDir()
 	cfgDir := filepath.Join(root, "configs")
 
-	if _, err := os.Stat(filepath.Join(root, "kaggle", "profile.sh")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(root, "kaggle", "profile.sh")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("kaggle/profile.sh must be deleted")
 	}
 

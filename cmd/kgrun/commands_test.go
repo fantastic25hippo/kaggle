@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -114,7 +115,7 @@ func TestStopAtomicScriptStarttimeHandlesCommWithSpaces(t *testing.T) {
 	if !ke || kd || refused {
 		t.Fatalf("expected killedEngine only (STOP_EC:0:2), got ke=%v kd=%v refused=%v:\n%s", ke, kd, refused, out)
 	}
-	if _, err := os.Stat(tmpPid); !os.IsNotExist(err) {
+	if _, err := os.Stat(tmpPid); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("dmon.pid was not removed on stop: %v", err)
 	}
 	waitProcessGone(t, cmd, pid)

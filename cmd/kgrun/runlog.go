@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -115,7 +116,7 @@ func ensureRealDir0700(path string) error {
 			if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
 				return fmt.Errorf("refusing symlink or non-directory: %s", cur)
 			}
-		} else if os.IsNotExist(err) {
+		} else if errors.Is(err, os.ErrNotExist) {
 			if err := os.Mkdir(cur, 0o700); err != nil {
 				return err
 			}

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -49,13 +50,13 @@ func TestRunModelsSyncPiBasicAndDryRun(t *testing.T) {
 	if ec := runModelsSyncPi([]string{"--configs-dir", cfg, "--models-file", dry, "--dry-run"}); ec != 0 {
 		t.Fatalf("dry-run ec=%d", ec)
 	}
-	if _, err := os.Stat(dry); !os.IsNotExist(err) {
+	if _, err := os.Stat(dry); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("dry-run wrote file")
 	}
 	if ec := runModelsSyncPi([]string{"--configs-dir", cfg, "--models-file", dry, "--print-only"}); ec != 0 {
 		t.Fatalf("print-only ec=%d", ec)
 	}
-	if _, err := os.Stat(dry); !os.IsNotExist(err) {
+	if _, err := os.Stat(dry); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("print-only wrote file")
 	}
 	if ec := runModelsSyncPi([]string{"--configs-dir", cfg, "--pi-dir", filepath.Dir(dry)}); ec != 0 {
@@ -117,7 +118,7 @@ func TestRunModelsSyncPiFlagErrors(t *testing.T) {
 			}
 		})
 	}
-	if _, err := os.Stat(target); !os.IsNotExist(err) {
+	if _, err := os.Stat(target); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("rejected sync-pi wrote target")
 	}
 	if ec := runModels([]string{"bogus"}); ec != 2 {

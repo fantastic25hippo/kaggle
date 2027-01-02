@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -236,7 +237,7 @@ func TestSupervisorZeroHFBootStagesNonExecutableInput(t *testing.T) {
 		if err != nil || !bytes.Equal(got, engineBody) {
 			t.Fatalf("cached engine content mismatch: err=%v", err)
 		}
-		if _, err := os.Stat(filepath.Join(env.remoteDir, "cache", "engine", "archive.tar.gz")); !os.IsNotExist(err) {
+		if _, err := os.Stat(filepath.Join(env.remoteDir, "cache", "engine", "archive.tar.gz")); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("unexpected HF archive download: %v", err)
 		}
 	})
@@ -383,7 +384,7 @@ func TestSupervisorFailBootReapsChildren(t *testing.T) {
 				}
 			}
 		}
-		if _, err := os.Stat(filepath.Join(env.remoteDir, "state", "dmon.pid")); !os.IsNotExist(err) {
+		if _, err := os.Stat(filepath.Join(env.remoteDir, "state", "dmon.pid")); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("dmon.pid was not removed on fail_boot: %v", err)
 		}
 		errRaw, err := os.ReadFile(filepath.Join(env.remoteDir, "state", "engine.stderr.log"))
@@ -424,7 +425,7 @@ func TestSupervisorFailBootReapsChildren(t *testing.T) {
 		if testPidRunning(bs.DmonPID) {
 			t.Fatalf("orphan dmon pid %d still running after immediate engine exit", bs.DmonPID)
 		}
-		if _, err := os.Stat(filepath.Join(env.remoteDir, "state", "dmon.pid")); !os.IsNotExist(err) {
+		if _, err := os.Stat(filepath.Join(env.remoteDir, "state", "dmon.pid")); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("dmon.pid was not removed on fail_boot: %v", err)
 		}
 		errRaw, err := os.ReadFile(filepath.Join(env.remoteDir, "state", "engine.stderr.log"))

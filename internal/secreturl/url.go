@@ -193,7 +193,7 @@ func Resolve(opts ResolveOptions) (*SecretURL, error) {
 	fileExists := false
 	if path != "" {
 		if err := checkFile(path, true); err != nil {
-			if !os.IsNotExist(err) {
+			if !errors.Is(err, os.ErrNotExist) {
 				return nil, err
 			}
 		} else {
@@ -247,7 +247,7 @@ func SaveFile(path string, u *SecretURL) error {
 	if u == nil || func() bool { _, e := Parse(u.base); return e != nil }() {
 		return errors.New("invalid Kaggle Jupyter URL")
 	}
-	if err := checkFile(path, false); err != nil && !os.IsNotExist(err) {
+	if err := checkFile(path, false); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	f, err := os.CreateTemp(filepath.Dir(path), ".kgrun.url.*")

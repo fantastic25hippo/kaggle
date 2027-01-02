@@ -299,7 +299,7 @@ func TestBuildScriptBashExecution(t *testing.T) {
 		if !strings.Contains(out, "KGRUN_BUILD_OK bin="+filepath.Join(buildDir, "bin", "llama-server")) {
 			t.Fatalf("missing build ok marker:\n%s", out)
 		}
-		if _, err := os.Stat(stale); !os.IsNotExist(err) {
+		if _, err := os.Stat(stale); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("expected stale file %s removed by atomic swap, err=%v", stale, err)
 		}
 		info, err := os.Stat(filepath.Join(buildDir, "bin", "llama-server"))
