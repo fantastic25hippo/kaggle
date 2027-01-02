@@ -68,16 +68,63 @@ func TestRunBuildCacheHitJSON(t *testing.T) {
 	if fr.calls != 1 {
 		t.Fatalf("runner calls=%d want 1", fr.calls)
 	}
-	for _, want := range []string{"datasets/$BC_OWNER/$BC_SLUG/$BC_ARCHIVE", "BC_EXPECTED_BIN_SHA='" + testSHA256 + "'", "'abc1234'", "/usr/local/cuda/include"} {
+	for _, want := range []string{"datasets/$BC_OWNER/$BC_SLUG/$BC_ARCHIVE", "BC_EXPECTED_BIN_SHA=''", "'abc1234'", "/usr/local/cuda/include"} {
 		if !strings.Contains(fr.script, want) {
 			t.Fatalf("script missing %q\n%s", want, fr.script)
 		}
+	}
+	if strings.Contains(fr.script, "BC_EXPECTED_BIN_SHA='"+testSHA256+"'") {
+		t.Fatalf("script must not wire artifacts.binary_sha256 into BC_EXPECTED_BIN_SHA:\n%s", fr.script)
 	}
 	var out buildJSONOut
 	if err := json.Unmarshal(stdout.Bytes(), &out); err != nil {
 		t.Fatalf("stdout not JSON: %v (%s)", err, stdout.String())
 	}
 	if !out.OK || out.Action != "cache-hit" || !out.Verified || out.EngineID != "eng-a" || !out.CompileOnly {
+		t.Fatalf("unexpected JSON out: %+v", out)
+	}
+}
+
+func TestRunBuildCacheBinarySHADecoupled(t *testing.T) {
+	dir := writeBuildTestConfigs(t, true)
+	cacheBinSHA := strings.Repeat("b", 64)
+	engPath := filepath.Join(dir, "engines", "eng-a.json")
+	data, err := os.ReadFile(engPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(data, &doc); err != nil {
+		t.Fatal(err)
+	}
+	bc := doc["build_cache"].(map[string]any)
+	bc["binary_sha256"] = cacheBinSHA
+	updated, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(engPath, updated, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	fr := &fakeBuildRunner{out: "KGRUN_BUILD_CACHE_HIT path=/kaggle/input/datasets/owner1/cache-slug/cache.tar.gz sha256=" + testSHA256 +
+		"\nKGRUN_BUILD_OK bin=/tmp/llama.cpp/build/bin/llama-server\n"}
+	var stdout bytes.Buffer
+	code := runBuildWith([]string{"--configs-dir", dir, "--json", "--require-cache"}, fr, &stdout)
+	if code != 0 {
+		t.Fatalf("runBuildWith code=%d stdout=%s", code, stdout.String())
+	}
+	if !strings.Contains(fr.script, "BC_EXPECTED_BIN_SHA='"+cacheBinSHA+"'") {
+		t.Fatalf("expected BC_EXPECTED_BIN_SHA from build_cache.binary_sha256 (%s):\n%s", cacheBinSHA, fr.script)
+	}
+	if strings.Contains(fr.script, "BC_EXPECTED_BIN_SHA='"+testSHA256+"'") {
+		t.Fatalf("must not use artifacts.binary_sha256:\n%s", fr.script)
+	}
+	var out buildJSONOut
+	if err := json.Unmarshal(stdout.Bytes(), &out); err != nil {
+		t.Fatalf("stdout not JSON: %v", err)
+	}
+	if !out.OK || out.Action != "cache-hit" || !out.Verified {
 		t.Fatalf("unexpected JSON out: %+v", out)
 	}
 }

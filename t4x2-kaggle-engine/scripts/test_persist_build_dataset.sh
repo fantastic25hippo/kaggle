@@ -269,4 +269,87 @@ SHA256SUMS.txt  99" \
 tar -tzf "$TMP_ROOT/stage-special_dir/${SLUG}.tar.gz" | grep -qx "bin/llama-server" || fail "special_dir: archive missing bin/llama-server"
 grep -Fq "\"id\": \"$DATASET\"" "$TMP_ROOT/stage-special_dir/dataset-metadata.json" || fail "special_dir: dataset-metadata.json missing id"
 
-echo "test_persist_build_dataset: PASS (9/9 cases)"
+run_verify_only_case() {
+    local name="$1"
+    local log="$TMP_ROOT/log-$name"
+    local cnt="$TMP_ROOT/cnt-$name"
+    rm -f "$log" "$cnt"
+    PATH="$STUB_BIN:$PATH" \
+    KAGGLE_STUB_LOG="$log" \
+    KAGGLE_STUB_STATUS_COUNT="$cnt" \
+    T4X2_VERIFY_MAX_ATTEMPTS="${CASE_MAX_ATTEMPTS:-3}" \
+    T4X2_VERIFY_POLL_SECS=0 \
+        bash "$TARGET" --verify-only "$DATASET"
+}
+
+# Case 10: --verify-only succeeds without build dir or uploading when dataset is ready, files present, and isPrivate=true.
+OUT=""
+RC=0
+OUT="$(
+    KAGGLE_STUB_INITIAL_STATUS_OUT="ready" \
+    KAGGLE_STUB_INITIAL_STATUS_RC=0 \
+    KAGGLE_STUB_FILES_OUT="${SLUG}.tar.gz  1234
+SHA256SUMS.txt  99" \
+    KAGGLE_STUB_META_JSON='{"id":"'"$DATASET"'","isPrivate":true}' \
+    run_verify_only_case "verify_only_ok" 2>&1
+)" || RC=$?
+[ "$RC" -eq 0 ] || fail "verify_only_ok: expected exit 0, got $RC (out=$OUT)"
+! grep -q "datasets create" "$TMP_ROOT/log-verify_only_ok" || fail "verify_only_ok: must not call kaggle datasets create"
+! grep -q "datasets version" "$TMP_ROOT/log-verify_only_ok" || fail "verify_only_ok: must not call kaggle datasets version"
+grep -q "datasets status" "$TMP_ROOT/log-verify_only_ok" || fail "verify_only_ok: expected kaggle datasets status"
+grep -q "datasets files" "$TMP_ROOT/log-verify_only_ok" || fail "verify_only_ok: expected kaggle datasets files"
+grep -q "datasets metadata" "$TMP_ROOT/log-verify_only_ok" || fail "verify_only_ok: expected kaggle datasets metadata"
+printf '%s\n' "$OUT" | grep -q "persist_build_dataset: verified dataset=$DATASET" || fail "verify_only_ok: expected verified marker (out=$OUT)"
+
+# Case 11: --verify-only fails closed on HTTP 403 status.
+OUT=""
+RC=0
+OUT="$(
+    KAGGLE_STUB_INITIAL_STATUS_OUT="403 - Forbidden" \
+    KAGGLE_STUB_INITIAL_STATUS_RC=1 \
+    run_verify_only_case "verify_only_403" 2>&1
+)" || RC=$?
+[ "$RC" -ne 0 ] || fail "verify_only_403: expected non-zero exit"
+printf '%s\n' "$OUT" | grep -q "HTTP 403" || fail "verify_only_403: expected HTTP 403 diagnostic (out=$OUT)"
+
+# Case 12: --verify-only fails fast on HTTP 404 without retrying.
+OUT=""
+RC=0
+OUT="$(
+    CASE_MAX_ATTEMPTS=5 \
+    KAGGLE_STUB_INITIAL_STATUS_OUT="404 - Not Found" \
+    KAGGLE_STUB_INITIAL_STATUS_RC=1 \
+    run_verify_only_case "verify_only_404" 2>&1
+)" || RC=$?
+[ "$RC" -ne 0 ] || fail "verify_only_404: expected non-zero exit"
+[ "$(cat "$TMP_ROOT/cnt-verify_only_404")" -eq 1 ] || fail "verify_only_404: expected single status check on 404"
+
+# Case 13: --verify-only fails closed on isPrivate=false.
+OUT=""
+RC=0
+OUT="$(
+    KAGGLE_STUB_INITIAL_STATUS_OUT="ready" \
+    KAGGLE_STUB_INITIAL_STATUS_RC=0 \
+    KAGGLE_STUB_FILES_OUT="${SLUG}.tar.gz  1234
+SHA256SUMS.txt  99" \
+    KAGGLE_STUB_META_JSON='{"id":"'"$DATASET"'","isPrivate":false}' \
+    run_verify_only_case "verify_only_public" 2>&1
+)" || RC=$?
+[ "$RC" -ne 0 ] || fail "verify_only_public: expected non-zero exit on isPrivate=false"
+
+# Case 14: --verify-only fails closed on HTTP 403 metadata.
+OUT=""
+RC=0
+OUT="$(
+    KAGGLE_STUB_INITIAL_STATUS_OUT="ready" \
+    KAGGLE_STUB_INITIAL_STATUS_RC=0 \
+    KAGGLE_STUB_FILES_OUT="${SLUG}.tar.gz  1234
+SHA256SUMS.txt  99" \
+    KAGGLE_STUB_META_RC=1 \
+    KAGGLE_STUB_META_ERR="403 Client Error: Forbidden" \
+    run_verify_only_case "verify_only_meta_403" 2>&1
+)" || RC=$?
+[ "$RC" -ne 0 ] || fail "verify_only_meta_403: expected non-zero exit on metadata 403"
+printf '%s\n' "$OUT" | grep -q "HTTP 403" || fail "verify_only_meta_403: expected HTTP 403 diagnostic (out=$OUT)"
+
+echo "test_persist_build_dataset: PASS (14/14 cases)"

@@ -24,6 +24,11 @@ func TestValidateBuildCache(t *testing.T) {
 	if err := config.ValidateBuildCache(noSHA); err != nil {
 		t.Fatalf("empty archive_sha256 (pending verification) rejected: %v", err)
 	}
+	withBinSHA := valid
+	withBinSHA.BinarySHA256 = testSHA
+	if err := config.ValidateBuildCache(withBinSHA); err != nil {
+		t.Fatalf("valid build_cache.binary_sha256 rejected: %v", err)
+	}
 
 	mutate := func(fn func(*config.BuildCacheConfig)) config.BuildCacheConfig {
 		bc := valid
@@ -46,6 +51,9 @@ func TestValidateBuildCache(t *testing.T) {
 		"sha short":            mutate(func(bc *config.BuildCacheConfig) { bc.ArchiveSHA256 = "abc123" }),
 		"sha non-hex":          mutate(func(bc *config.BuildCacheConfig) { bc.ArchiveSHA256 = strings.Repeat("z", 64) }),
 		"sha 63 hex":           mutate(func(bc *config.BuildCacheConfig) { bc.ArchiveSHA256 = testSHA[:63] }),
+		"bin sha short":        mutate(func(bc *config.BuildCacheConfig) { bc.BinarySHA256 = "abc123" }),
+		"bin sha non-hex":      mutate(func(bc *config.BuildCacheConfig) { bc.BinarySHA256 = strings.Repeat("g", 64) }),
+		"bin sha 63 hex":       mutate(func(bc *config.BuildCacheConfig) { bc.BinarySHA256 = testSHA[:63] }),
 	}
 	for name, bc := range bad {
 		if err := config.ValidateBuildCache(bc); err == nil {
@@ -111,6 +119,43 @@ func TestLoadBuildCache(t *testing.T) {
 	}
 
 	dir = makeValidConfigsDir(t)
+	writeEngine(t, dir, map[string]any{
+		"kaggle_dataset": "owner/cache-slug",
+		"archive_name":   "cache.tar.gz",
+		"archive_sha256": testSHA,
+		"binary_sha256":  testSHA,
+	})
+	bundle, err = config.Load(dir, config.LoadOptions{})
+	if err != nil {
+		t.Fatalf("Load with valid build_cache.binary_sha256: %v", err)
+	}
+	if bundle.Engines["eng-a"].BuildCache.BinarySHA256 != testSHA {
+		t.Fatalf("unexpected BuildCache.BinarySHA256: %q", bundle.Engines["eng-a"].BuildCache.BinarySHA256)
+	}
+
+	dir = makeValidConfigsDir(t)
+	writeEngine(t, dir, map[string]any{
+		"kaggle_dataset": "owner/cache-slug",
+		"archive_name":   "cache.tar.gz",
+		"archive_sha256": testSHA,
+		"binary_sha256":  "not-hex",
+	})
+	if _, err := config.Load(dir, config.LoadOptions{}); err == nil {
+		t.Fatal("expected Load error for invalid build_cache.binary_sha256")
+	}
+
+	dir = makeValidConfigsDir(t)
+	writeEngine(t, dir, map[string]any{
+		"kaggle_dataset": "owner/cache-slug",
+		"archive_name":   "cache.tar.gz",
+		"archive_sha256": testSHA,
+		"unknown_field":  "nope",
+	})
+	if _, err := config.Load(dir, config.LoadOptions{}); err == nil {
+		t.Fatal("expected strict JSON decode error for unknown build_cache key")
+	}
+
+	dir = makeValidConfigsDir(t)
 	writeEngine(t, dir, nil)
 	bundle, err = config.Load(dir, config.LoadOptions{})
 	if err != nil {
@@ -118,5 +163,20 @@ func TestLoadBuildCache(t *testing.T) {
 	}
 	if bundle.Engines["eng-a"].BuildCache != nil {
 		t.Fatalf("expected nil BuildCache, got %+v", bundle.Engines["eng-a"].BuildCache)
+	}
+
+	repoBundle, err := config.Load(filepath.Join("..", "..", "configs"), config.LoadOptions{})
+	if err != nil {
+		t.Fatalf("Load repo configs: %v", err)
+	}
+	eng, ok := repoBundle.Engines["llamacpp-t4-7635c1fd"]
+	if !ok {
+		t.Fatal("missing llamacpp-t4-7635c1fd engine in repo configs")
+	}
+	if eng.Artifacts.BinarySHA256 == "" {
+		t.Fatal("expected artifacts.binary_sha256 to remain pinned")
+	}
+	if eng.BuildCache == nil || eng.BuildCache.ArchiveSHA256 == "" || eng.BuildCache.BinarySHA256 != "" {
+		t.Fatalf("unexpected repo build_cache: %+v", eng.BuildCache)
 	}
 }

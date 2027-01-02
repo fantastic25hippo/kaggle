@@ -22,11 +22,13 @@ const DefaultInputRoot = "/kaggle/input"
 // Cache miss reason classifications parsed from remote build script
 // KGRUN_BUILD_CACHE_MISS markers.
 const (
-	CacheMissNone          = ""
-	CacheMissNotConfigured = "not_configured"
-	CacheMissMissing       = "missing"
-	CacheMissUnsetSHA256   = "unset_sha256"
-	CacheMissSHAMismatch   = "sha256_mismatch"
+	CacheMissNone               = ""
+	CacheMissNotConfigured      = "not_configured"
+	CacheMissMissing            = "missing"
+	CacheMissUnsetSHA256        = "unset_sha256"
+	CacheMissSHAMismatch        = "sha256_mismatch"
+	CacheMissSHA256SumsMismatch = "sha256sums_mismatch"
+	CacheMissBinarySHAMismatch  = "binary_sha256_mismatch"
 )
 
 // DetachedRunner runs a bash script detached on the VM and returns its

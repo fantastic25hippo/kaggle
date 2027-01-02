@@ -100,43 +100,97 @@ func BuildScript(opts Options) string {
 		shellquote.Quote(o.PatchPath), shellquote.Quote(o.InputRoot), bool01(o.RequireCache), bool01(o.AllowUnpatched))
 	if o.BuildCache != nil {
 		owner, slug, _ := strings.Cut(o.BuildCache.KaggleDataset, "/")
+		expectedBinSHA := strings.ToLower(strings.TrimSpace(o.BinarySHA256))
+		if expectedBinSHA == "" {
+			expectedBinSHA = strings.ToLower(strings.TrimSpace(o.BuildCache.BinarySHA256))
+		}
 		fmt.Fprintf(&b, "BC_DATASET=%s\nBC_OWNER=%s\nBC_SLUG=%s\nBC_ARCHIVE=%s\nBC_EXPECTED_SHA=%s\nBC_EXPECTED_BIN_SHA=%s\n",
 			shellquote.Quote(o.BuildCache.KaggleDataset), shellquote.Quote(owner), shellquote.Quote(slug), shellquote.Quote(o.BuildCache.ArchiveName),
 			shellquote.Quote(strings.ToLower(strings.TrimSpace(o.BuildCache.ArchiveSHA256))),
-			shellquote.Quote(strings.ToLower(strings.TrimSpace(o.BinarySHA256))))
+			shellquote.Quote(expectedBinSHA))
 		b.WriteString(`
+DIR_PRIMARY="$INPUT_ROOT/datasets/$BC_OWNER/$BC_SLUG"
+DIR_FALLBACK="$INPUT_ROOT/$BC_SLUG"
 CAND_PRIMARY="$INPUT_ROOT/datasets/$BC_OWNER/$BC_SLUG/$BC_ARCHIVE"
 CAND_FALLBACK="$INPUT_ROOT/$BC_SLUG/$BC_ARCHIVE"
+MOUNT_DIR=""
+for cand_dir in "$DIR_PRIMARY" "$DIR_FALLBACK"; do
+  if [ -d "$cand_dir" ]; then MOUNT_DIR="$cand_dir"; break; fi
+done
 CACHE_PATH=""
 for cand in "$CAND_PRIMARY" "$CAND_FALLBACK"; do
   if [ -f "$cand" ]; then CACHE_PATH="$cand"; break; fi
 done
+lookup_sha256sum() {
+  local sums_file="$1" target="$2"
+  awk -v want="$target" '
+    /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
+    {
+      hash = tolower($1)
+      file = $2
+      sub(/^\*/, "", file)
+      sub(/^\.\//, "", file)
+      if (file == want) {
+        print hash
+        found = 1
+        exit 0
+      }
+    }
+    END { if (!found) exit 1 }
+  ' "$sums_file"
+}
 CACHE_OK=0
 CACHE_MISS_REASON=""
 ACTUAL_SHA=""
 if [ -n "$CACHE_PATH" ]; then
+  echo "KGRUN_BUILD_MOUNT_CHECK status=found dataset=$BC_DATASET mount_dir=${MOUNT_DIR:-$(dirname "$CACHE_PATH")} path=$CACHE_PATH"
   ACTUAL_SHA="$(sha256sum "$CACHE_PATH" | awk '{print $1}')"
   if [ -z "$BC_EXPECTED_SHA" ]; then
     CACHE_MISS_REASON="unset_sha256"
     echo "KGRUN_BUILD_CACHE_MISS reason=unset_sha256 dataset=$BC_DATASET path=$CACHE_PATH sha256=$ACTUAL_SHA"
-    if [ "$REQUIRE_CACHE" = "1" ]; then echo "kgrun build: --require-cache but no archive_sha256 configured for dataset $BC_DATASET ($CACHE_PATH)" >&2; exit 3; fi
+    if [ "$REQUIRE_CACHE" = "1" ]; then echo "kgrun build: --require-cache but no archive_sha256 configured for dataset $BC_DATASET ($CACHE_PATH). Recovery: pin build_cache.archive_sha256 to $ACTUAL_SHA in the engine config and re-run" >&2; exit 3; fi
     echo "kgrun build: cache present for dataset $BC_DATASET but unverified (no archive_sha256): $CACHE_PATH sha256=$ACTUAL_SHA; falling back to cold compile"
   elif [ "$ACTUAL_SHA" != "$BC_EXPECTED_SHA" ]; then
     CACHE_MISS_REASON="sha256_mismatch"
     echo "KGRUN_BUILD_CACHE_MISS reason=sha256_mismatch dataset=$BC_DATASET path=$CACHE_PATH actual=$ACTUAL_SHA expected=$BC_EXPECTED_SHA"
-    if [ "$REQUIRE_CACHE" = "1" ]; then echo "kgrun build: --require-cache cache SHA-256 mismatch for dataset $BC_DATASET ($CACHE_PATH): got $ACTUAL_SHA want $BC_EXPECTED_SHA" >&2; exit 3; fi
+    if [ "$REQUIRE_CACHE" = "1" ]; then echo "kgrun build: --require-cache cache SHA-256 mismatch for dataset $BC_DATASET ($CACHE_PATH): got $ACTUAL_SHA want $BC_EXPECTED_SHA. Recovery: verify dataset $BC_DATASET via persist_build_dataset.sh --verify-only $BC_DATASET or update build_cache.archive_sha256" >&2; exit 3; fi
     echo "kgrun build: cache SHA-256 mismatch for dataset $BC_DATASET ($CACHE_PATH): got $ACTUAL_SHA want $BC_EXPECTED_SHA; falling back to cold compile"
   else
-    CACHE_OK=1
+    MOUNT_SUMS="$(dirname "$CACHE_PATH")/SHA256SUMS.txt"
+    if [ -f "$MOUNT_SUMS" ]; then
+      SUMS_SHA=""
+      if ! SUMS_SHA="$(lookup_sha256sum "$MOUNT_SUMS" "$BC_ARCHIVE")"; then SUMS_SHA=""; fi
+      if [ -z "$SUMS_SHA" ] || [ "$SUMS_SHA" != "$ACTUAL_SHA" ]; then
+        CACHE_MISS_REASON="sha256sums_mismatch"
+        echo "KGRUN_BUILD_CACHE_MISS reason=sha256sums_mismatch dataset=$BC_DATASET path=$MOUNT_SUMS actual=$ACTUAL_SHA expected=${SUMS_SHA:-missing}"
+        if [ "$REQUIRE_CACHE" = "1" ]; then echo "kgrun build: --require-cache SHA256SUMS.txt mismatch for $BC_ARCHIVE in dataset $BC_DATASET ($MOUNT_SUMS): got $ACTUAL_SHA want ${SUMS_SHA:-missing}. Recovery: re-persist dataset $BC_DATASET and verify with persist_build_dataset.sh --verify-only $BC_DATASET" >&2; exit 3; fi
+        echo "kgrun build: SHA256SUMS.txt mismatch for $BC_ARCHIVE in dataset $BC_DATASET ($MOUNT_SUMS): got $ACTUAL_SHA want ${SUMS_SHA:-missing}; falling back to cold compile"
+      else
+        CACHE_OK=1
+      fi
+    else
+      CACHE_OK=1
+    fi
   fi
 else
   CACHE_MISS_REASON="missing"
+  if [ -n "$MOUNT_DIR" ]; then
+    MOUNT_FILES="$(ls -1 "$MOUNT_DIR" 2>/dev/null | head -n 20 | tr '\n' ',' | sed 's/,$//')"
+    echo "KGRUN_BUILD_MOUNT_CHECK status=archive_missing dataset=$BC_DATASET mount_dir=$MOUNT_DIR expected_archive=$BC_ARCHIVE entries=${MOUNT_FILES:-none}"
+    MOUNT_DIAG="dataset directory $MOUNT_DIR is mounted but missing archive $BC_ARCHIVE (entries: ${MOUNT_FILES:-none})"
+  else
+    MOUNTED_ENTRIES=""
+    if [ -d "$INPUT_ROOT" ]; then
+      MOUNTED_ENTRIES="$(ls -1 "$INPUT_ROOT" 2>/dev/null | head -n 20 | tr '\n' ',' | sed 's/,$//')"
+    fi
+    echo "KGRUN_BUILD_MOUNT_CHECK status=unmounted dataset=$BC_DATASET input_root=$INPUT_ROOT mounted=${MOUNTED_ENTRIES:-none}"
+    MOUNT_DIAG="dataset $BC_DATASET is not mounted under $INPUT_ROOT (mounted: ${MOUNTED_ENTRIES:-none})"
+  fi
   echo "KGRUN_BUILD_CACHE_MISS reason=missing dataset=$BC_DATASET tried=$CAND_PRIMARY,$CAND_FALLBACK"
-  if [ "$REQUIRE_CACHE" = "1" ]; then echo "kgrun build: --require-cache but build cache archive not found for dataset $BC_DATASET (checked $CAND_PRIMARY and $CAND_FALLBACK)" >&2; exit 3; fi
-  echo "kgrun build: build cache archive not found for dataset $BC_DATASET (checked $CAND_PRIMARY and $CAND_FALLBACK); falling back to cold compile"
+  if [ "$REQUIRE_CACHE" = "1" ]; then echo "kgrun build: --require-cache but build cache archive not found for dataset $BC_DATASET ($MOUNT_DIAG; checked $CAND_PRIMARY and $CAND_FALLBACK). Recovery: attach private dataset $BC_DATASET in Kaggle notebook inputs and verify token read scope with persist_build_dataset.sh --verify-only $BC_DATASET" >&2; exit 3; fi
+  echo "kgrun build: build cache archive not found for dataset $BC_DATASET ($MOUNT_DIAG; checked $CAND_PRIMARY and $CAND_FALLBACK); falling back to cold compile"
 fi
 if [ "$CACHE_OK" = "1" ]; then
-  echo "KGRUN_BUILD_CACHE_HIT path=$CACHE_PATH sha256=$ACTUAL_SHA"
   BUILD_TARGET="${BUILD_DIR%/}"
   if [ -z "$BUILD_TARGET" ] || [ "$BUILD_TARGET" = "/" ]; then echo "kgrun build: invalid BUILD_DIR=$BUILD_DIR" >&2; exit 3; fi
   BUILD_PARENT="$(dirname "$BUILD_TARGET")"
@@ -158,14 +212,37 @@ if [ "$CACHE_OK" = "1" ]; then
     echo "kgrun build: extracted cache missing executable bin/llama-server" >&2
     exit 3
   fi
+  if [ -f "$STAGE_DIR/SHA256SUMS.txt" ]; then
+    EMB_ARC_SHA=""
+    if EMB_ARC_SHA="$(lookup_sha256sum "$STAGE_DIR/SHA256SUMS.txt" "$BC_ARCHIVE" 2>/dev/null)"; then
+      if [ "$EMB_ARC_SHA" != "$ACTUAL_SHA" ]; then
+        rm -rf "$STAGE_DIR"
+        echo "KGRUN_BUILD_CACHE_MISS reason=sha256sums_mismatch dataset=$BC_DATASET path=$STAGE_DIR/SHA256SUMS.txt actual=$ACTUAL_SHA expected=$EMB_ARC_SHA"
+        echo "kgrun build: embedded SHA256SUMS.txt mismatch for $BC_ARCHIVE in dataset $BC_DATASET: got $ACTUAL_SHA want $EMB_ARC_SHA. Recovery: re-persist dataset $BC_DATASET and verify with persist_build_dataset.sh --verify-only $BC_DATASET" >&2
+        exit 3
+      fi
+    fi
+    EMB_BIN_SHA=""
+    if EMB_BIN_SHA="$(lookup_sha256sum "$STAGE_DIR/SHA256SUMS.txt" "bin/llama-server" 2>/dev/null)"; then
+      ACTUAL_BIN_SHA="$(sha256sum "$STAGE_DIR/bin/llama-server" | awk '{print $1}')"
+      if [ "$EMB_BIN_SHA" != "$ACTUAL_BIN_SHA" ]; then
+        rm -rf "$STAGE_DIR"
+        echo "KGRUN_BUILD_CACHE_MISS reason=sha256sums_mismatch dataset=$BC_DATASET path=$STAGE_DIR/SHA256SUMS.txt actual=$ACTUAL_BIN_SHA expected=$EMB_BIN_SHA"
+        echo "kgrun build: embedded SHA256SUMS.txt mismatch for bin/llama-server in dataset $BC_DATASET: got $ACTUAL_BIN_SHA want $EMB_BIN_SHA. Recovery: re-persist dataset $BC_DATASET and verify with persist_build_dataset.sh --verify-only $BC_DATASET" >&2
+        exit 3
+      fi
+    fi
+  fi
   if [ -n "$BC_EXPECTED_BIN_SHA" ]; then
     ACTUAL_BIN_SHA="$(sha256sum "$STAGE_DIR/bin/llama-server" | awk '{print $1}')"
     if [ "$ACTUAL_BIN_SHA" != "$BC_EXPECTED_BIN_SHA" ]; then
       rm -rf "$STAGE_DIR"
-      echo "kgrun build: binary SHA-256 mismatch for bin/llama-server: got $ACTUAL_BIN_SHA want $BC_EXPECTED_BIN_SHA" >&2
+      echo "KGRUN_BUILD_CACHE_MISS reason=binary_sha256_mismatch dataset=$BC_DATASET path=$CACHE_PATH actual=$ACTUAL_BIN_SHA expected=$BC_EXPECTED_BIN_SHA"
+      echo "kgrun build: binary SHA-256 mismatch for bin/llama-server in dataset $BC_DATASET: got $ACTUAL_BIN_SHA want $BC_EXPECTED_BIN_SHA. Recovery: verify build_cache.binary_sha256 matches the cached archive or re-persist dataset $BC_DATASET" >&2
       exit 3
     fi
   fi
+  echo "KGRUN_BUILD_CACHE_HIT path=$CACHE_PATH sha256=$ACTUAL_SHA"
   OLD_DIR=""
   if [ -e "$BUILD_TARGET" ]; then
     OLD_DIR="$BUILD_PARENT/.kgrun-build-old.$$"
