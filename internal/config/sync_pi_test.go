@@ -292,6 +292,7 @@ func TestSyncPiT3AutoRegistration(t *testing.T) {
 		}
 	}
 	t.Setenv("PI_MODELS_FILE", "")
+	t.Setenv("PI_CODING_AGENT_DIR", "")
 	t.Setenv("T3_SETTINGS_FILE", t3Settings)
 	res, err := config.SyncPi(config.SyncPiOptions{ConfigsDir: cfg, HomeDir: homeDir, Now: fixedNow})
 	if err != nil {
@@ -344,6 +345,7 @@ func TestSyncPiExplicitEnvAndUnparseableT3(t *testing.T) {
 
 	// Unparseable T3 settings: warning + primary target only.
 	t.Setenv("PI_MODELS_FILE", "")
+	t.Setenv("PI_CODING_AGENT_DIR", "")
 	badT3 := filepath.Join(tmp, "bad.json")
 	if err := os.WriteFile(badT3, []byte("{nope"), 0o600); err != nil {
 		t.Fatal(err)
@@ -467,4 +469,28 @@ func TestSyncPiRejectsSymlinkTargetAndBackup(t *testing.T) {
 		assertContent(backupPath, existingBak)
 		assertContent(target, initial)
 	})
+}
+
+func TestResolveSyncPiTargetsPiCodingAgentDirAndModelsFileOverride(t *testing.T) {
+	cfg, tmp := t.TempDir(), t.TempDir()
+	writeSyncPiConfigs(t, cfg)
+	homeDir, customAgent, t3Profile := filepath.Join(tmp, "home"), filepath.Join(tmp, "custom-agent"), filepath.Join(tmp, "t3-prof")
+	t3File := filepath.Join(tmp, "t3.json")
+	if err := os.WriteFile(t3File, []byte(`{"providerInstances":{"pi":{"driver":"pi","env":["PI_CODING_AGENT_DIR=`+t3Profile+`"]},"dup":{"driver":"pi","env":{"PI_CODING_AGENT_DIR":"`+customAgent+`/"}}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PI_CODING_AGENT_DIR", customAgent)
+	t.Setenv("PI_MODELS_FILE", "")
+	targets, warnings := config.ResolveSyncPiTargets(homeDir, t3File)
+	want := []string{filepath.Join(customAgent, "models.json"), filepath.Join(t3Profile, "models.json")}
+	if len(warnings) != 0 || !reflect.DeepEqual(targets, want) {
+		t.Fatalf("targets=%v warnings=%v want %v", targets, warnings, want)
+	}
+	explicit := filepath.Join(tmp, "single", "models.json")
+	t.Setenv("PI_MODELS_FILE", explicit)
+	t.Setenv("T3_SETTINGS_FILE", t3File)
+	res, err := config.SyncPi(config.SyncPiOptions{ConfigsDir: cfg, HomeDir: homeDir, Now: fixedNow})
+	if err != nil || len(res.Targets) != 1 || res.Targets[0].Path != explicit {
+		t.Fatalf("PI_MODELS_FILE override: res=%+v err=%v", res, err)
+	}
 }

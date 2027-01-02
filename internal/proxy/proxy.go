@@ -366,13 +366,18 @@ func (h *Handler) serveSSE(w http.ResponseWriter, r *http.Request, body []byte, 
 				msg = "data: " + UpstreamUnavailableJSON + "\n\n"
 				break
 			}
-			if st != http.StatusOK && !*wrote {
-				h.log.Warn("upstream_error", "status", st, "code", "", "stream", true, "path", h.s.Scrub(r.URL.Path), "upstream_status", st, "session_expired", false, "headers_sent", *wrote, "err", "")
-				w.Header().Set("Content-Type", ct)
-				*wrote = true
-				w.WriteHeader(st)
-				_, _ = io.WriteString(w, h.s.Scrub(string(b)))
-				return
+			if st != http.StatusOK {
+				scrubbed := h.s.Scrub(string(b))
+				h.log.Warn("upstream_error", "status", st, "code", "upstream_http_error", "stream", true, "path", h.s.Scrub(r.URL.Path), "upstream_status", st, "session_expired", false, "headers_sent", *wrote, "err", "")
+				if !*wrote {
+					w.Header().Set("Content-Type", ct)
+					*wrote = true
+					w.WriteHeader(st)
+					_, _ = io.WriteString(w, scrubbed)
+					return
+				}
+				msg = "data: " + formatSSEErrorJSON(st, scrubbed) + "\n\n"
+				break
 			}
 			db, fb, ce := buildChunks(b)
 			if ce != nil {
@@ -460,4 +465,36 @@ func buildChunks(raw []byte) ([]byte, []byte, error) {
 	}
 	fb, e2 := json.Marshal(c)
 	return db, fb, cmp.Or(e1, e2)
+}
+
+func formatSSEErrorJSON(status int, scrubbed string) string {
+	var obj map[string]any
+	if json.Unmarshal([]byte(scrubbed), &obj) == nil && obj["error"] != nil {
+		var compact bytes.Buffer
+		if json.Compact(&compact, []byte(scrubbed)) == nil {
+			return compact.String()
+		}
+	}
+	msg := strings.TrimSpace(scrubbed)
+	if msg == "" {
+		msg = http.StatusText(status)
+	}
+	b, _ := json.Marshal(struct {
+		Error struct {
+			Code    string `json:"code"`
+			Status  int    `json:"status"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}{
+		Error: struct {
+			Code    string `json:"code"`
+			Status  int    `json:"status"`
+			Message string `json:"message"`
+		}{
+			Code:    "upstream_http_error",
+			Status:  status,
+			Message: msg,
+		},
+	})
+	return string(b)
 }

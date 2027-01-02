@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"log/slog"
@@ -102,57 +101,39 @@ func run(args []string) int {
 		if err := secreturl.RejectExecArgs(args); err != nil {
 			return die(2, err)
 		}
-		return runExec(args, args[2:])
-	}
-	if len(args) >= 2 && (args[1] == "verify" || args[1] == "qualify") {
+	} else if len(args) >= 2 && (args[1] == "verify" || args[1] == "qualify") {
 		if err := rejectVerifyArgs(args); err != nil {
 			return die(2, err)
 		}
-		return runVerify(args, args[2:])
-	}
-	if err := secreturl.RejectArgs(args); err != nil {
+	} else if err := secreturl.RejectArgs(args); err != nil {
 		return die(2, err)
 	}
 	if len(args) < 2 {
-		return die(2, "usage: kgrun <serve|probe|up|save-url|exec|logs|stop|status|models|build|forensics|qualify|verify> [flags]")
+		return die(2, topLevelUsageLine())
 	}
-	switch args[1] {
-	case "up":
-		return runUp(args[2:])
-	case "save-url":
-		return runSaveURL(args[2:])
-	case "probe":
-		return runProbe(args, args[2:])
-	case "logs":
-		return runLogs(args, args[2:])
-	case "stop":
-		return runStop(args, args[2:])
-	case "status":
-		return runStatus(args, args[2:])
-	case "models":
-		return runModels(args[2:])
-	case "build":
-		return runBuild(args[2:])
-	case "forensics":
-		return runForensics(args[2:])
-	case "serve":
-	default:
-		return die(2, "usage: kgrun <serve|probe|up|save-url|exec|logs|stop|status|models|build|forensics|qualify|verify> [flags]")
+	if isHelpArg(args[1]) {
+		printTopLevelUsage(cliStdout)
+		return 0
 	}
-	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
-	listen, kaInt, cInt := fs.String("listen", "127.0.0.1:18080", "loopback listen address"), fs.Duration("keepalive-interval", keepalive.DefaultInterval, "keep-alive interval"), fs.Duration("keepalive-comment-interval", proxy.DefaultKeepAliveCommentInterval, "SSE comment interval")
-	idleTimeout := fs.Duration("idle-timeout", 0, "stop remote engine and exit after this duration of inference inactivity (0 disables)")
-	pidPath := fs.String("pidfile", defaultRuntimeFile("kgrun.pid", "/tmp/kgrun.pid"), "local proxy pidfile path")
-	readStdin := fs.Bool("read-stdin", false, "read Kaggle URL from stdin")
-	servedModel := fs.String("served-model", "", "active served model ID for request rewriting")
-	var aliases modelAliasFlag
-	fs.Var(&aliases, "model-alias", "repeatable model alias mapping (alias=target)")
-	if fs.Parse(args[2:]) != nil || fs.NArg() > 0 || *idleTimeout < 0 || secreturl.ValidateLoopbackListen(*listen) != nil {
+	cmd, ok := lookupKgrunCommand(args[1])
+	if !ok {
+		return die(2, topLevelUsageLine())
+	}
+	return cmd.run(args, args[2:])
+}
+
+func runServe(fullArgs, args []string) int {
+	fs, f := buildServeFlagSet()
+	helped, err := parseKgrunFlags(fs, args, "kgrun serve [flags]", "Run local loopback proxy to Kaggle Jupyter backend")
+	if helped {
+		return 0
+	}
+	if err != nil || fs.NArg() > 0 || *f.idleTimeout < 0 || secreturl.ValidateLoopbackListen(*f.listen) != nil {
 		return die(2, "invalid flags or arguments")
 	}
 	secret, err := secreturl.Resolve(secreturl.ResolveOptions{
-		Args:      args,
-		ReadStdin: *readStdin,
+		Args:      fullArgs,
+		ReadStdin: *f.readStdin,
 		Stdin:     os.Stdin,
 	})
 	if err != nil {
@@ -160,32 +141,32 @@ func run(args []string) int {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	ln, err := net.Listen("tcp", *listen)
+	ln, err := net.Listen("tcp", *f.listen)
 	if err != nil {
-		stderrLog.Error("bind failed", "event", "bind_failed", "listen", *listen, "err", secret.ScrubError(err))
+		stderrLog.Error("bind failed", "event", "bind_failed", "listen", *f.listen, "err", secret.ScrubError(err))
 		return die(1, "bind failed")
 	}
-	keeper := keepalive.New(secret, nil, *kaInt, newKeepAliveCallback(secret, stderrLog))
+	keeper := keepalive.New(secret, nil, *f.kaInt, newKeepAliveCallback(secret, stderrLog))
 	var idleWatcher *keepalive.IdleWatcher
 	idleWatcher = keepalive.NewIdleWatcher(
-		*idleTimeout,
+		*f.idleTimeout,
 		func(context.Context) {
-			triggerIdleStop(secret, *pidPath, *idleTimeout, idleWatcher.LastActivity(), stderrLog, stop)
+			triggerIdleStop(secret, *f.pidPath, *f.idleTimeout, idleWatcher.LastActivity(), stderrLog, stop)
 		},
 		keepalive.WithIdleOnTouch(func(t time.Time) {
-			writeIdleState(*pidPath, *idleTimeout, t)
+			writeIdleState(*f.pidPath, *f.idleTimeout, t)
 		}),
 	)
-	writeIdleState(*pidPath, *idleTimeout, idleWatcher.LastActivity())
+	writeIdleState(*f.pidPath, *f.idleTimeout, idleWatcher.LastActivity())
 	h, err := proxy.New(proxy.Config{
 		Secret:                   secret,
-		KeepAliveCommentInterval: *cInt,
+		KeepAliveCommentInterval: *f.cInt,
 		OnActivity:               keeper.Touch,
 		OnInferenceStart:         idleWatcher.BeginInference,
 		OnInferenceEnd:           idleWatcher.EndInference,
 		Logger:                   stderrLog,
-		ServedModelID:            strings.TrimSpace(*servedModel),
-		ModelAliasMap:            aliases,
+		ServedModelID:            strings.TrimSpace(*f.servedModel),
+		ModelAliasMap:            *f.aliases,
 		BearerToken:              os.Getenv("KGRUN_BEARER_TOKEN"),
 	})
 	if err != nil {
@@ -201,7 +182,7 @@ func run(args []string) int {
 		defer cancel()
 		_ = srv.Shutdown(sctx)
 	}()
-	stderrLog.Info("kgrun listening on "+ln.Addr().String(), "event", "serve_listen", "listen", ln.Addr().String(), "idle_timeout", idleTimeout.String())
+	stderrLog.Info("kgrun listening on "+ln.Addr().String(), "event", "serve_listen", "listen", ln.Addr().String(), "idle_timeout", f.idleTimeout.String())
 	err = srv.Serve(ln)
 	stop()
 	<-kaDone

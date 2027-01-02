@@ -201,8 +201,8 @@ func TestCLIUpRejectsBadReconfigureFlags(t *testing.T) {
 		if code != 0 {
 			t.Fatalf("up %s: expected exit 0, got %d (stdout=%q stderr=%q)", helpFlag, code, stdout, stderr)
 		}
-		if !strings.Contains(stderr, "Usage of up:") {
-			t.Fatalf("up %s: expected usage on stderr, got %q", helpFlag, stderr)
+		if !strings.Contains(stdout, "Usage: kgrun up") || stderr != "" {
+			t.Fatalf("up %s: expected usage on stdout and empty stderr, got stdout=%q stderr=%q", helpFlag, stdout, stderr)
 		}
 		assertNoSecretLeak(t, rawURL, stdout, stderr)
 	}

@@ -3,12 +3,26 @@ package build_test
 import (
 	"context"
 	"errors"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/fantastic25hippo/kaggle/internal/build"
 )
+
+func writeArchive(t *testing.T, root, rel, content string) string {
+	t.Helper()
+	p := filepath.Join(root, rel)
+	if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
 
 // Cache-miss diagnostics (#55): script markers, classified reasons, and
 // recovery guidance, over the S4 #46 fail-closed/atomic extraction script.

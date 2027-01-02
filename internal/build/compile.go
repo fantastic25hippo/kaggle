@@ -80,12 +80,12 @@ func bool01(b bool) string {
 	return "0"
 }
 
-// BuildScript renders the remote bash script for a build run. It mirrors
-// VerifyCache's rules on the VM: resolve the datasets mount then the slug
-// fallback, verify SHA-256, fail closed (exit 3) under require-cache on
-// missing archive/unset SHA/mismatch, otherwise restore a verified cache
-// or fall back to a cold compile of llama.cpp at Options.Commit with the
-// TP MoE cache patch applied idempotently.
+// BuildScript renders the remote bash script for a build run. On the VM it
+// resolves the datasets mount then the slug fallback, verifies SHA-256,
+// fails closed (exit 3) under require-cache on missing archive, unset SHA,
+// or SHA mismatch, and otherwise restores a verified cache or falls back to
+// a cold compile of llama.cpp at Options.Commit with the TP MoE cache patch
+// applied idempotently.
 //
 // CUDA include wiring: neither the patch nor the engine CMakeLists adds a
 // /usr/local/cuda/include fallback (both rely on find_package(CUDAToolkit)),

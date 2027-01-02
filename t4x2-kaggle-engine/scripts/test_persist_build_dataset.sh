@@ -247,4 +247,26 @@ OUT="$(
 [ "$RC" -ne 0 ] || fail "post_403: expected non-zero exit"
 ! printf '%s\n' "$OUT" | grep -q "persist_build_dataset: done" || fail "post_403: must not print done"
 
-echo "test_persist_build_dataset: PASS (8/8 cases)"
+# Case 9: BUILD_DIR containing pipe and space characters archives cleanly without sed breakage, and writes valid JSON metadata.
+SPECIAL_BUILD_DIR="$TMP_ROOT/build|dir with spaces"
+mkdir -p "$SPECIAL_BUILD_DIR/bin" "$SPECIAL_BUILD_DIR/CMakeFiles"
+printf '#!/usr/bin/env bash\necho ok\n' > "$SPECIAL_BUILD_DIR/bin/llama-server"
+chmod +x "$SPECIAL_BUILD_DIR/bin/llama-server"
+printf 'obj' > "$SPECIAL_BUILD_DIR/foo.o"
+OUT=""
+RC=0
+OUT="$(
+    BUILD_DIR="$SPECIAL_BUILD_DIR" \
+    KAGGLE_STUB_INITIAL_STATUS_OUT="404 - Not Found" \
+    KAGGLE_STUB_INITIAL_STATUS_RC=1 \
+    KAGGLE_STUB_POLL_OUT="ready" \
+    KAGGLE_STUB_FILES_OUT="${SLUG}.tar.gz  1234
+SHA256SUMS.txt  99" \
+    KAGGLE_STUB_META_JSON='{"id":"'"$DATASET"'","isPrivate":true}' \
+    run_case "special_dir" 2>&1
+)" || RC=$?
+[ "$RC" -eq 0 ] || fail "special_dir: expected exit 0, got $RC (out=$OUT)"
+tar -tzf "$TMP_ROOT/stage-special_dir/${SLUG}.tar.gz" | grep -qx "bin/llama-server" || fail "special_dir: archive missing bin/llama-server"
+grep -Fq "\"id\": \"$DATASET\"" "$TMP_ROOT/stage-special_dir/dataset-metadata.json" || fail "special_dir: dataset-metadata.json missing id"
+
+echo "test_persist_build_dataset: PASS (9/9 cases)"

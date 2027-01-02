@@ -46,26 +46,49 @@ func scrubLogLine(sec *secreturl.SecretURL, line string) string {
 	return line
 }
 
+type logsFlags struct {
+	source, stream, logPath, remoteDir *string
+	tailLines, maxBytes                *int
+	follow, readStdin                  *bool
+	pollInterval                       *time.Duration
+}
+
+func buildLogsFlagSet() (*flag.FlagSet, logsFlags) {
+	fs := flag.NewFlagSet("logs", flag.ContinueOnError)
+	return fs, logsFlags{
+		source:       fs.String("source", "engine", "log source: engine, daemon, or proxy"),
+		tailLines:    fs.Int("tail", supervisor.DefaultLogTailLines, "number of trailing lines to show"),
+		follow:       fs.Bool("follow", false, "stream new log lines until interrupted"),
+		stream:       fs.String("stream", "stderr", "remote engine stream: stderr, stdout, or both"),
+		maxBytes:     fs.Int("max-bytes", supervisor.DefaultMaxLogBytes, "maximum bytes per fetch"),
+		logPath:      fs.String("log", defaultRuntimeFile("kgrun.log", "/tmp/kgrun.log"), "local proxy/daemon log path"),
+		remoteDir:    fs.String("remote-dir", supervisor.DefaultRemoteDir, "remote kgrun state base directory"),
+		pollInterval: fs.Duration("poll-interval", 0, "poll interval for --follow"),
+		readStdin:    fs.Bool("read-stdin", false, "read Kaggle URL from stdin"),
+	}
+}
+
 func runLogs(fullArgs, args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	return runLogsWithContext(ctx, fullArgs, args, logsStdout)
+	var out io.Writer = logsStdout
+	if logsStdout == os.Stdout {
+		out = cliStdout
+	}
+	return runLogsWithContext(ctx, fullArgs, args, out)
 }
 
 func runLogsWithContext(ctx context.Context, fullArgs, args []string, out io.Writer) int {
-	fs := flag.NewFlagSet("logs", flag.ContinueOnError)
-	source := fs.String("source", "engine", "log source: engine, daemon, or proxy")
-	tailLines := fs.Int("tail", supervisor.DefaultLogTailLines, "number of trailing lines to show")
-	follow := fs.Bool("follow", false, "stream new log lines until interrupted")
-	stream := fs.String("stream", "stderr", "remote engine stream: stderr, stdout, or both")
-	maxBytes := fs.Int("max-bytes", supervisor.DefaultMaxLogBytes, "maximum bytes per fetch")
-	logPath := fs.String("log", defaultRuntimeFile("kgrun.log", "/tmp/kgrun.log"), "local proxy/daemon log path")
-	remoteDir := fs.String("remote-dir", supervisor.DefaultRemoteDir, "remote kgrun state base directory")
-	pollInterval := fs.Duration("poll-interval", 0, "poll interval for --follow")
-	readStdin := fs.Bool("read-stdin", false, "read Kaggle URL from stdin")
-	if err := fs.Parse(args); err != nil || fs.NArg() > 0 {
+	fs, f := buildLogsFlagSet()
+	helped, err := parseKgrunFlagsTo(out, fs, args, "kgrun logs [flags]", "Fetch or follow remote engine or local proxy logs")
+	if helped {
+		return 0
+	}
+	if err != nil || fs.NArg() > 0 {
 		return die(2, "usage: kgrun logs [--source engine|daemon|proxy] [--tail 200] [--follow] [--stream stderr|stdout|both] [--max-bytes 262144] [--read-stdin]")
 	}
+	source, tailLines, follow, stream := f.source, f.tailLines, f.follow, f.stream
+	maxBytes, logPath, remoteDir, pollInterval, readStdin := f.maxBytes, f.logPath, f.remoteDir, f.pollInterval, f.readStdin
 	if *tailLines < 0 || *maxBytes <= 0 {
 		return die(2, "invalid --tail or --max-bytes")
 	}
