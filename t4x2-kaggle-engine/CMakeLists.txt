@@ -6,6 +6,8 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
+option(T4X2_WERROR "Treat C++ compiler warnings as errors" OFF)
+
 # Keep CPU tuning portable (no -march=native) for sm_75 / laptop parity.
 set(GGML_NATIVE OFF CACHE BOOL "Disable native CPU tuning (GGML_NATIVE=OFF)" FORCE)
 add_compile_definitions(GGML_NATIVE=OFF)
@@ -52,7 +54,10 @@ add_library(t4x2_obs STATIC
   obs/cuda_guard.cpp
 )
 target_include_directories(t4x2_obs PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/obs")
-target_compile_options(t4x2_obs PRIVATE -Wall -Wextra -Wpedantic)
+target_compile_options(t4x2_obs PRIVATE
+  $<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wpedantic>
+  $<$<AND:$<BOOL:${T4X2_WERROR}>,$<COMPILE_LANGUAGE:CXX>>:-Werror>
+)
 if(T4X2_ENABLE_CUDA)
   target_compile_definitions(t4x2_obs PUBLIC T4X2_ENABLE_CUDA=1)
   target_link_libraries(t4x2_obs PUBLIC CUDA::cudart "${T4X2_RESOLVED_LIBCUDA}")
@@ -61,7 +66,10 @@ endif()
 enable_testing()
 add_executable(obs_tests obs/tests/test_obs.cpp)
 target_link_libraries(obs_tests PRIVATE t4x2_obs)
-target_compile_options(obs_tests PRIVATE -Wall -Wextra)
+target_compile_options(obs_tests PRIVATE
+  $<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra>
+  $<$<AND:$<BOOL:${T4X2_WERROR}>,$<COMPILE_LANGUAGE:CXX>>:-Werror>
+)
 add_test(NAME obs_tests COMMAND obs_tests)
 
 # Parallel worktrees add pillars independently; only descend when present so
@@ -90,7 +98,10 @@ if(TARGET t4x2_runtime AND TARGET t4x2_models)
     "${CMAKE_CURRENT_SOURCE_DIR}/models"
   )
   target_compile_definitions(t4x2-engine PRIVATE T4X2_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
-  target_compile_options(t4x2-engine PRIVATE -Wall -Wextra)
+  target_compile_options(t4x2-engine PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra>
+    $<$<AND:$<BOOL:${T4X2_WERROR}>,$<COMPILE_LANGUAGE:CXX>>:-Werror>
+  )
   target_link_libraries(t4x2-engine PRIVATE t4x2_obs t4x2_runtime t4x2_models)
 
   add_test(NAME t4x2_engine_help COMMAND t4x2-engine --help)
