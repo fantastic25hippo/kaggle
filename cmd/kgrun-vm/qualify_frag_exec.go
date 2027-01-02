@@ -341,6 +341,9 @@ func runQualifyFragment(ctx context.Context, cfg qualifyConfig, deps qualifyDeps
 				wired = false
 			}
 		}
+		if b, ok := lastMoe["counters_wired"].(bool); ok && !b {
+			wired = false
+		}
 		moeSummary["counters_wired"] = wired
 		for _, k := range []string{"gguf_fd_closed", "pinned_mib", "meta_split1_syncs", "host_call_overhead_pct", "host_call_us_per_layer"} {
 			switch k {
@@ -414,15 +417,7 @@ func runQualifyFragment(ctx context.Context, cfg qualifyConfig, deps qualifyDeps
 	if cgEnd.OOMKill != nil {
 		cgroupFrag["oom_kill"] = *cgEnd.OOMKill
 	}
-	var ledger any
-	if cfg.LaunchB != nil && cfg.LaunchB.Capacity != nil {
-		for _, k := range []string{"ledger_mib", "per_gpu_ledger_mib", "vram_ledger_mib"} {
-			if v, ok := cfg.LaunchB.Capacity[k]; ok && v != nil {
-				ledger = v
-				break
-			}
-		}
-	}
+	ledger := vmResolveLedger(cfg.LaunchB, lastMoe)
 	tgCase := ""
 	if len(cfg.TGTokens) > 0 {
 		mx := cfg.TGTokens[0]

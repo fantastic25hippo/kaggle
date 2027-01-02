@@ -45,7 +45,7 @@ new file mode 100644
 index 0000000..968c339
 --- /dev/null
 +++ b/ggml/include/t4x2-fx-desc.h
-@@ -0,0 +1,26 @@
+@@ -0,0 +1,75 @@
 +#pragma once
 +
 +// Shared ABI between the host-side TP MoE cache (src/t4x2-tp-moe-cache.cpp)
@@ -58,7 +58,10 @@ index 0000000..968c339
 +// (host-only timing fields live in a separate CPU vector, never here.)
 +
 +#include <cstdint>
++#include <mutex>
 +#include <type_traits>
++#include <utility>
++#include <vector>
 +
 +static constexpr uint32_t T4X2_FX_NFIELDS = 6;
 +
@@ -72,6 +75,52 @@ index 0000000..968c339
 +
 +static_assert(std::is_standard_layout<t4x2_fx_desc>::value, "t4x2_fx_desc must be standard layout");
 +static_assert(sizeof(t4x2_fx_desc) % 8 == 0, "t4x2_fx_desc size must be 8-byte aligned");
++
++// Off-hot-path CUDA-event H2D timing bridge shared between libllama and libggml-cuda
++// via process-lifetime pointer exported in T4X2_H2D_BRIDGE_PTR (works across RTLD_LOCAL DSOs).
++struct t4x2_h2d_bridge {
++    using drain_fn_t = double (*)(void *);
++    std::mutex mtx;
++    double accum_ms = 0.0;
++    std::vector<std::pair<drain_fn_t, void *>> drains;
++
++    void reset() {
++        std::lock_guard<std::mutex> lk(mtx);
++        accum_ms = 0.0;
++    }
++    void add_ms(double ms) {
++        if (ms <= 0.0) return;
++        std::lock_guard<std::mutex> lk(mtx);
++        accum_ms += ms;
++    }
++    void register_drain(drain_fn_t fn, void * ctx) {
++        if (fn == nullptr || ctx == nullptr) return;
++        std::lock_guard<std::mutex> lk(mtx);
++        for (const auto & p : drains) {
++            if (p.second == ctx) return;
++        }
++        drains.emplace_back(fn, ctx);
++    }
++    void unregister_drain(void * ctx) {
++        std::lock_guard<std::mutex> lk(mtx);
++        for (auto it = drains.begin(); it != drains.end(); ++it) {
++            if (it->second == ctx) {
++                drains.erase(it);
++                break;
++            }
++        }
++    }
++    double drain_and_get_ms() {
++        std::lock_guard<std::mutex> lk(mtx);
++        for (const auto & p : drains) {
++            if (p.first != nullptr) {
++                const double ms = p.first(p.second);
++                if (ms > 0.0) accum_ms += ms;
++            }
++        }
++        return accum_ms;
++    }
++};
 diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
 index 478668a..a4b063c 100644
 --- a/ggml/src/ggml-backend-meta.cpp
@@ -361,7 +410,7 @@ index a3f41a8..a671b69 100644
          t4x2_waited = true;
      }
  #endif
-@@ -692,9 +745,16 @@ static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_
+@@ -692,9 +745,75 @@ static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_
      as.fills.push_back(dst);
  
      // the result is the list, in place
@@ -372,14 +421,73 @@ index a3f41a8..a671b69 100644
 +        const int32_t rm_stride = dst->op_params[GGML_INTERNAL_OP_PARAMS + 6];
 +        row_map = (const int32_t *) (intptr_t) (rm_addr + (int64_t) ctx.device * rm_stride);
 +    }
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++    int t4x2_h2d_slot = -1;
++    if (side == as.streams[0]) {
++        if (!as.t4x2_h2d_registered) {
++            const char * bp = getenv("T4X2_H2D_BRIDGE_PTR");
++            if (bp != nullptr && *bp != '\0') {
++                auto * br = (t4x2_h2d_bridge *) (uintptr_t) strtoull(bp, nullptr, 16);
++                if (br != nullptr) {
++                    as.t4x2_h2d_bridge = br;
++                    as.t4x2_h2d_device = ctx.device;
++                    br->register_drain([](void * vp) -> double {
++                        auto * a = (ggml_cuda_internal_async *) vp;
++                        double tot = 0.0;
++                        int prev = 0;
++                        if (a->t4x2_h2d_device >= 0) { cudaGetDevice(&prev); cudaSetDevice(a->t4x2_h2d_device); }
++                        for (int i = 0; i < ggml_cuda_internal_async::T4X2_H2D_EVT_CAP; ++i) {
++                            if (!a->t4x2_h2d_recorded[i] || !a->t4x2_h2d_start[i] || !a->t4x2_h2d_stop[i]) continue;
++                            if (cudaEventQuery(a->t4x2_h2d_stop[i]) == cudaSuccess) {
++                                float ms = 0.0f;
++                                if (cudaEventElapsedTime(&ms, a->t4x2_h2d_start[i], a->t4x2_h2d_stop[i]) == cudaSuccess && ms > 0.0f) tot += (double) ms;
++                                a->t4x2_h2d_recorded[i] = false;
++                            }
++                        }
++                        if (a->t4x2_h2d_device >= 0) cudaSetDevice(prev);
++                        return tot;
++                    }, &as);
++                    as.t4x2_h2d_registered = true;
++                }
++            }
++        }
++        cudaStreamCaptureStatus h2d_scs = cudaStreamCaptureStatusNone;
++        if (cudaStreamIsCapturing(side, &h2d_scs) != cudaSuccess) { (void) cudaGetLastError(); h2d_scs = cudaStreamCaptureStatusNone; }
++        const int idx = as.t4x2_h2d_next % ggml_cuda_internal_async::T4X2_H2D_EVT_CAP;
++        bool can_use = !as.t4x2_h2d_recorded[idx];
++        if (!can_use && h2d_scs == cudaStreamCaptureStatusNone && as.t4x2_h2d_stop[idx] != nullptr) {
++            if (cudaEventQuery(as.t4x2_h2d_stop[idx]) == cudaSuccess) {
++                float ms = 0.0f;
++                if (cudaEventElapsedTime(&ms, as.t4x2_h2d_start[idx], as.t4x2_h2d_stop[idx]) == cudaSuccess && ms > 0.0f && as.t4x2_h2d_bridge != nullptr) {
++                    ((t4x2_h2d_bridge *) as.t4x2_h2d_bridge)->add_ms((double) ms);
++                }
++                as.t4x2_h2d_recorded[idx] = false;
++                can_use = true;
++            }
++        }
++        if (can_use) {
++            if (as.t4x2_h2d_start[idx] == nullptr) CUDA_CHECK(cudaEventCreate(&as.t4x2_h2d_start[idx]));
++            if (as.t4x2_h2d_stop[idx]  == nullptr) CUDA_CHECK(cudaEventCreate(&as.t4x2_h2d_stop[idx]));
++            CUDA_CHECK(cudaEventRecord(as.t4x2_h2d_start[idx], side));
++            t4x2_h2d_slot = idx;
++        }
++    }
++#endif
      const ggml_cuda_kernel_launch_params launch_params(dim3(CUDA_CACHE_FILL_BLOCKS), dim3(CUDA_CACHE_BLOCK_SIZE), 0, side);
      ggml_cuda_kernel_launch(cache_fill, launch_params,
 -        (const int32_t *) dst->data, host, (char *) rows->data, (int) dst->ne[0], (int64_t) rows->nb[dim]);
 +        (const int32_t *) dst->data, host, (char *) rows->data, (int) dst->ne[0], (int64_t) rows->nb[dim], row_map);
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++    if (t4x2_h2d_slot >= 0) {
++        CUDA_CHECK(cudaEventRecord(as.t4x2_h2d_stop[t4x2_h2d_slot], side));
++        as.t4x2_h2d_recorded[t4x2_h2d_slot] = true;
++        as.t4x2_h2d_next = (t4x2_h2d_slot + 1) % ggml_cuda_internal_async::T4X2_H2D_EVT_CAP;
++    }
++#endif
  }
  
  // ggml_internal_cache_book: the part of ggml_internal_cache_assign that its result does not need, in place on lru:
-@@ -1306,7 +1366,8 @@ void ggml_cuda_internal_t4x2_bind(ggml_backend_cuda_context & ctx, const ggml_cg
+@@ -1306,7 +1425,8 @@ void ggml_cuda_internal_t4x2_bind(ggml_backend_cuda_context & ctx, const ggml_cg
              continue;
          }
          const char * aid = ggml_internal_op_id(hc->src[0]);
@@ -389,7 +497,35 @@ index a3f41a8..a671b69 100644
              continue;
          }
          const int32_t ustride = hc->op_params[GGML_INTERNAL_OP_PARAMS + 7];
-@@ -1708,6 +1769,229 @@ static bool ggml_cuda_internal_top_k_rows_supported(const ggml_tensor * op) {
+@@ -1350,8 +1470,27 @@ ggml_cuda_internal_async::~ggml_cuda_internal_async() {
+ #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+     if (t4x2_db_host != nullptr) {
+         (void) cudaFreeHost(t4x2_db_host);
+         t4x2_db_host = nullptr;
+     }
++    if (t4x2_h2d_registered && t4x2_h2d_bridge != nullptr) {
++        auto * br = (t4x2_h2d_bridge *) t4x2_h2d_bridge;
++        double tot = 0.0;
++        for (int i = 0; i < T4X2_H2D_EVT_CAP; ++i) {
++            if (!t4x2_h2d_recorded[i] || !t4x2_h2d_start[i] || !t4x2_h2d_stop[i]) continue;
++            if (cudaEventQuery(t4x2_h2d_stop[i]) == cudaSuccess) {
++                float ms = 0.0f;
++                if (cudaEventElapsedTime(&ms, t4x2_h2d_start[i], t4x2_h2d_stop[i]) == cudaSuccess && ms > 0.0f) tot += (double) ms;
++                t4x2_h2d_recorded[i] = false;
++            }
++        }
++        br->add_ms(tot);
++        br->unregister_drain(this);
++        t4x2_h2d_registered = false;
++    }
++    for (int i = 0; i < T4X2_H2D_EVT_CAP; ++i) {
++        if (t4x2_h2d_start[i] != nullptr) { (void) cudaEventDestroy(t4x2_h2d_start[i]); t4x2_h2d_start[i] = nullptr; }
++        if (t4x2_h2d_stop[i]  != nullptr) { (void) cudaEventDestroy(t4x2_h2d_stop[i]);  t4x2_h2d_stop[i]  = nullptr; }
++    }
+ #endif
+     if (event != nullptr) {
+         CUDA_CHECK(cudaEventDestroy(event));
+@@ -1708,6 +1847,229 @@ static bool ggml_cuda_internal_top_k_rows_supported(const ggml_tensor * op) {
          (op->type == GGML_TYPE_I32 || op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32);
  }
  
@@ -619,7 +755,7 @@ index a3f41a8..a671b69 100644
  struct ggml_cuda_internal_op {
      const char * id;
      bool (*supported)(const ggml_tensor * op);
-@@ -1721,6 +2005,9 @@ static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
+@@ -1721,6 +2083,9 @@ static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
      { "ggml_internal_cache_assign", ggml_cuda_internal_cache_assign_supported, ggml_cuda_internal_cache_assign },
      { "ggml_internal_cache_book",   ggml_cuda_internal_cache_book_supported,   ggml_cuda_internal_cache_book   },
      { "ggml_internal_cache_fill",   ggml_cuda_internal_cache_fill_supported,   ggml_cuda_internal_cache_fill   },
@@ -633,12 +769,20 @@ diff --git a/ggml/src/ggml-cuda/internal-ops.cuh b/ggml/src/ggml-cuda/internal-o
 index 57f61b5..fc18557 100644
 --- a/ggml/src/ggml-cuda/internal-ops.cuh
 +++ b/ggml/src/ggml-cuda/internal-ops.cuh
-@@ -54,6 +54,7 @@ struct ggml_cuda_internal_async {
+@@ -54,6 +54,15 @@ struct ggml_cuda_internal_async {
      struct t4x2_host_bind { char * host; unsigned long long db_dev; uint32_t req_id; };
      std::unordered_map<const ggml_tensor *, t4x2_host_bind> t4x2_bound_assign;
      bool t4x2_wait_pending = false;
 +    bool t4x2_fused_fills_active = false; // multi-fill side0 serialization until join
      bool t4x2_has_non_direct = false;
++    static constexpr int T4X2_H2D_EVT_CAP = 512;
++    cudaEvent_t t4x2_h2d_start[T4X2_H2D_EVT_CAP] = {};
++    cudaEvent_t t4x2_h2d_stop[T4X2_H2D_EVT_CAP]  = {};
++    bool        t4x2_h2d_recorded[T4X2_H2D_EVT_CAP] = {};
++    int         t4x2_h2d_next = 0;
++    int         t4x2_h2d_device = -1;
++    bool        t4x2_h2d_registered = false;
++    void      * t4x2_h2d_bridge = nullptr;
  
      ~ggml_cuda_internal_async();
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
@@ -727,6 +871,26 @@ index 4b7c590..7019a1e 100644
          /*.layer_inp_dev =*/ layer_inp_dev,
          /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
          /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
+@@ -3684,6 +3700,9 @@ void llama_context::sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph
+         if (lctx0->moe_cache) {
+             lctx0->moe_cache->t4x2_record_graph_recapture();
+         }
++        if (lctx0->t4x2_cache) {
++            lctx0->t4x2_cache->record_graph_recapture();
++        }
+     }
+     // reallocating after the backend assignments changed is expected, trace only the unexpected ones
+     if (backend_ids_changed) {
+@@ -3783,6 +3802,9 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+         ggml_backend_synchronize(backend);
+         if (lctx->moe_cache) {
+             lctx->moe_cache->t4x2_record_sync();
+         }
++        if (lctx->t4x2_cache) {
++            lctx->t4x2_cache->record_sync();
++        }
+ 
+         st.used.assign(n_expert, false);
 diff --git a/src/llama-context.h b/src/llama-context.h
 index e97b1ec..4cae89b 100644
 --- a/src/llama-context.h
@@ -1171,7 +1335,7 @@ new file mode 100644
 index 0000000..4816ee1
 --- /dev/null
 +++ b/src/t4x2-tp-moe-cache.cpp
-@@ -0,0 +1,1740 @@
+@@ -0,0 +1,1846 @@
 +#include "t4x2-tp-moe-cache.h"
 +
 +#include "llama-impl.h"
@@ -1293,6 +1457,7 @@ index 0000000..4816ee1
 +    int32_t n_slots_total = 0;
 +    int32_t n_hot = 0;
 +    int32_t n_stage = 0;
++    size_t  used_gpu_bytes[2] = {0, 0};
 +    ggml_context * bank_ctx = nullptr;
 +    ggml_backend_buffer_t bank_buf = nullptr;
 +    std::atomic<uint64_t> reads{0};
@@ -1678,10 +1843,18 @@ index 0000000..4816ee1
 +    std::atomic<uint64_t> hits{0};
 +    std::atomic<uint64_t> misses{0};
 +    std::atomic<uint64_t> miss_bytes{0};
-+    // Real v1 counters (structurally 0 on the active GPU TP path; read live in emit_obs).
++    // Real v1 counters (read live in emit_obs).
 +    std::atomic<uint64_t> spilled_expert_cpu_fallback_count{0};
 +    std::atomic<uint64_t> hot_eviction_on_miss_count{0};
-+    std::atomic<uint64_t> exposed_h2d_ns{0};
++    std::atomic<uint64_t> sync_counter{0};
++    std::atomic<uint64_t> graph_recapture_count{0};
++    std::atomic<uint64_t> meta_split1_syncs{0};
++    // Lightweight doorbell / host_cb timing counters (dev0 only, zero syncs).
++    std::atomic<uint64_t> host_call_count{0};
++    std::atomic<uint64_t> host_call_overhead_ns{0};
++    std::atomic<uint64_t> host_call_total_ns{0};
++    std::atomic<int64_t>  first_host_cb_ns{0};
++    std::atomic<int64_t>  last_host_cb_ns{0};
 +    // Phase-separated hot-set forensics (env T4X2_OBS_FORENSICS=1; inert otherwise).
 +    bool forensics_enabled = false;
 +    unsigned char * fx_dev_ptr = nullptr; // GPU0 cudaMalloc descriptor+counters+hists
@@ -1692,8 +1865,6 @@ index 0000000..4816ee1
 +    mutable bool fx_dumped = false;
 +    void fx_dump() const;
 +    size_t fx_bytes_per_expert(int32_t il) const; // sum of present-role shard_bytes[0]
-+    uint64_t sync_counter = 0;
-+    uint64_t graph_recapture_count = 0;
 +    std::vector<float> decay_tables;
 +
 +    impl(const llama_model & m, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts);
@@ -1893,6 +2064,23 @@ index 0000000..4816ee1
 +    st->n_slots_total = n_slots_total;
 +    st->n_hot = n_hot;
 +    st->n_stage = n_stage;
++    st->used_gpu_bytes[0] = used_gpu;
++    st->used_gpu_bytes[1] = used_gpu;
++#if defined(GGML_USE_CUDA)
++    {
++        int prev_dev = 0;
++        cudaGetDevice(&prev_dev);
++        for (int d = 0; d < 2; ++d) {
++            if (cudaSetDevice(d) == cudaSuccess) {
++                size_t df = 0, dt = 0;
++                if (cudaMemGetInfo(&df, &dt) == cudaSuccess && dt > df) {
++                    st->used_gpu_bytes[d] = dt - df;
++                }
++            }
++        }
++        cudaSetDevice(prev_dev);
++    }
++#endif
 +    auto cleanup_boot = [&]() {
 +        if (st->cold_base != nullptr) {
 +            ::munmap(st->cold_base, st->cold_bytes);
@@ -2080,9 +2268,21 @@ index 0000000..4816ee1
 +    }
 +}
 +
++static t4x2_h2d_bridge * t4x2_get_h2d_bridge() {
++    static t4x2_h2d_bridge * br = new t4x2_h2d_bridge();
++    return br;
++}
++
 +t4x2_tp_moe_cache::impl::impl(const llama_model & m, bool no_alloc,
 +        const std::vector<ggml_backend_t> & backends,
 +        const std::vector<ggml_backend_buffer_type_t> & bufts) : model(m) {
++    {
++        t4x2_h2d_bridge * br = t4x2_get_h2d_bridge();
++        br->reset();
++        char ptr_buf[32];
++        std::snprintf(ptr_buf, sizeof(ptr_buf), "%llx", (unsigned long long) (uintptr_t) br);
++        setenv("T4X2_H2D_BRIDGE_PTR", ptr_buf, 1);
++    }
 +    state = get_state(&m);
 +    if (m.devices.empty() || !m.devices[0].is_meta) {
 +        throw std::runtime_error("T4X2 TP cache: requires META TP=2 device");
@@ -2555,7 +2755,8 @@ index 0000000..4816ee1
 +        uint64_t n_bytes = 0;
 +        bool counted_role = false; // count copied experts once, on the first present role (r may not be 0)
 +        const bool fx = forensics_enabled && c->dev == 0;
-+        const auto fx_mem_t0 = fx ? std::chrono::steady_clock::now() : t4x2_pump_t0;
++        const bool track_hc = (c->dev == 0);
++        const auto fx_mem_t0 = (fx || track_hc) ? std::chrono::steady_clock::now() : t4x2_pump_t0;
 +        uint64_t fx_mem_ns = 0;
 +        for (int r = 0; r < 4; ++r) {
 +            if (L.ti_role[r] < 0) continue;
@@ -2579,11 +2780,13 @@ index 0000000..4816ee1
 +            }
 +            counted_role = true;
 +        }
-+        if (fx) {
++        if (fx || track_hc) {
 +            fx_mem_ns = (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
 +                std::chrono::steady_clock::now() - fx_mem_t0).count();
-+            uint64_t * ht = &fx_host_timing[((size_t) il * 2 + 1) * 3];
-+            __atomic_fetch_add(&ht[0], fx_mem_ns, __ATOMIC_RELAXED);
++            if (fx) {
++                uint64_t * ht = &fx_host_timing[((size_t) il * 2 + 1) * 3];
++                __atomic_fetch_add(&ht[0], fx_mem_ns, __ATOMIC_RELAXED);
++            }
 +        }
 +        c->miss_count.fetch_add(n_copied, std::memory_order_relaxed);
 +        c->miss_bytes.fetch_add(n_bytes, std::memory_order_relaxed);
@@ -2592,14 +2795,24 @@ index 0000000..4816ee1
 +        miss_bytes.fetch_add(c->miss_bytes.load(std::memory_order_relaxed), std::memory_order_relaxed);
 +        c->miss_count.store(0, std::memory_order_relaxed);
 +        c->miss_bytes.store(0, std::memory_order_relaxed);
-+        exposed_h2d_ns.fetch_add((uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
-+            std::chrono::steady_clock::now() - t4x2_pump_t0).count(), std::memory_order_relaxed);
-+        if (fx) {
-+            const uint64_t pump_ns = (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
-+                std::chrono::steady_clock::now() - t4x2_pump_t0).count();
-+            uint64_t * ht = &fx_host_timing[((size_t) il * 2 + 1) * 3];
-+            __atomic_fetch_add(&ht[1], pump_ns, __ATOMIC_RELAXED);
-+            __atomic_fetch_add(&ht[2], pump_ns >= fx_mem_ns ? pump_ns - fx_mem_ns : 0, __ATOMIC_RELAXED);
++        if (fx || track_hc) {
++            const auto t_end = std::chrono::steady_clock::now();
++            const uint64_t pump_ns = (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(t_end - t4x2_pump_t0).count();
++            const uint64_t other_ns = pump_ns >= fx_mem_ns ? pump_ns - fx_mem_ns : 0;
++            if (track_hc) {
++                const int64_t now_ns = (int64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(t_end.time_since_epoch()).count();
++                int64_t expected0 = 0;
++                first_host_cb_ns.compare_exchange_strong(expected0, now_ns, std::memory_order_relaxed);
++                last_host_cb_ns.store(now_ns, std::memory_order_relaxed);
++                host_call_count.fetch_add(1, std::memory_order_relaxed);
++                host_call_overhead_ns.fetch_add(other_ns, std::memory_order_relaxed);
++                host_call_total_ns.fetch_add(pump_ns, std::memory_order_relaxed);
++            }
++            if (fx) {
++                uint64_t * ht = &fx_host_timing[((size_t) il * 2 + 1) * 3];
++                __atomic_fetch_add(&ht[1], pump_ns, __ATOMIC_RELAXED);
++                __atomic_fetch_add(&ht[2], other_ns, __ATOMIC_RELAXED);
++            }
 +        }
 +        return;
 +    }
@@ -2618,7 +2831,8 @@ index 0000000..4816ee1
 +    c->miss_count.fetch_add(uniq.size(), std::memory_order_relaxed);
 +    c->hit_count.fetch_add((uint64_t) std::max(0, n_hit), std::memory_order_relaxed);
 +    const bool fx = forensics_enabled && c->dev == 0;
-+    const auto fx_mem_t0 = fx ? std::chrono::steady_clock::now() : t4x2_pump_t0;
++    const bool track_hc = (c->dev == 0);
++    const auto fx_mem_t0 = (fx || track_hc) ? std::chrono::steady_clock::now() : t4x2_pump_t0;
 +    uint64_t fx_mem_ns = 0;
 +    for (int r = 0; r < 4; ++r) {
 +        if (L.ti_role[r] < 0) continue;
@@ -2638,11 +2852,13 @@ index 0000000..4816ee1
 +            c->miss_bytes.fetch_add(shard, std::memory_order_relaxed);
 +        }
 +    }
-+    if (fx) {
++    if (fx || track_hc) {
 +        fx_mem_ns = (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
 +            std::chrono::steady_clock::now() - fx_mem_t0).count();
-+        uint64_t * ht = &fx_host_timing[((size_t) il * 2 + 0) * 3];
-+        __atomic_fetch_add(&ht[0], fx_mem_ns, __ATOMIC_RELAXED);
++        if (fx) {
++            uint64_t * ht = &fx_host_timing[((size_t) il * 2 + 0) * 3];
++            __atomic_fetch_add(&ht[0], fx_mem_ns, __ATOMIC_RELAXED);
++        }
 +    }
 +    hits.fetch_add(c->hit_count.load(std::memory_order_relaxed), std::memory_order_relaxed);
 +    misses.fetch_add(c->miss_count.load(std::memory_order_relaxed), std::memory_order_relaxed);
@@ -2650,14 +2866,24 @@ index 0000000..4816ee1
 +    c->miss_count.store(0, std::memory_order_relaxed);
 +    c->hit_count.store(0, std::memory_order_relaxed);
 +    c->miss_bytes.store(0, std::memory_order_relaxed);
-+    exposed_h2d_ns.fetch_add((uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
-+        std::chrono::steady_clock::now() - t4x2_pump_t0).count(), std::memory_order_relaxed);
-+    if (fx) {
-+        const uint64_t pump_ns = (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
-+            std::chrono::steady_clock::now() - t4x2_pump_t0).count();
-+        uint64_t * ht = &fx_host_timing[((size_t) il * 2 + 0) * 3];
-+        __atomic_fetch_add(&ht[1], pump_ns, __ATOMIC_RELAXED);
-+        __atomic_fetch_add(&ht[2], pump_ns >= fx_mem_ns ? pump_ns - fx_mem_ns : 0, __ATOMIC_RELAXED);
++    if (fx || track_hc) {
++        const auto t_end = std::chrono::steady_clock::now();
++        const uint64_t pump_ns = (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(t_end - t4x2_pump_t0).count();
++        const uint64_t other_ns = pump_ns >= fx_mem_ns ? pump_ns - fx_mem_ns : 0;
++        if (track_hc) {
++            const int64_t now_ns = (int64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(t_end.time_since_epoch()).count();
++            int64_t expected0 = 0;
++            first_host_cb_ns.compare_exchange_strong(expected0, now_ns, std::memory_order_relaxed);
++            last_host_cb_ns.store(now_ns, std::memory_order_relaxed);
++            host_call_count.fetch_add(1, std::memory_order_relaxed);
++            host_call_overhead_ns.fetch_add(other_ns, std::memory_order_relaxed);
++            host_call_total_ns.fetch_add(pump_ns, std::memory_order_relaxed);
++        }
++        if (fx) {
++            uint64_t * ht = &fx_host_timing[((size_t) il * 2 + 0) * 3];
++            __atomic_fetch_add(&ht[1], pump_ns, __ATOMIC_RELAXED);
++            __atomic_fetch_add(&ht[2], other_ns, __ATOMIC_RELAXED);
++        }
 +    }
 +}
 +
@@ -2755,17 +2981,51 @@ index 0000000..4816ee1
 +    return out;
 +}
 +
++void t4x2_tp_moe_cache::record_sync() {
++    if (pimpl) pimpl->sync_counter.fetch_add(1, std::memory_order_relaxed);
++}
++
++void t4x2_tp_moe_cache::record_graph_recapture() {
++    if (pimpl) pimpl->graph_recapture_count.fetch_add(1, std::memory_order_relaxed);
++}
++
++void t4x2_tp_moe_cache::record_meta_split1_sync() {
++    if (pimpl) pimpl->meta_split1_syncs.fetch_add(1, std::memory_order_relaxed);
++}
++
 +void t4x2_tp_moe_cache::emit_obs(bool final) const {
 +    const char * en = getenv("T4X2_OBS_MOE");
 +    if (en == nullptr || std::atoi(en) != 1) {
 +        return;
 +    }
 +    const t4x2_model_state * st = pimpl ? pimpl->state.get() : nullptr;
-+    const uint64_t syncc = pimpl ? pimpl->sync_counter : 0;
-+    const uint64_t rec = pimpl ? pimpl->graph_recapture_count : 0;
++    const uint64_t syncc = pimpl ? pimpl->sync_counter.load(std::memory_order_relaxed) : 0;
++    const uint64_t rec = pimpl ? pimpl->graph_recapture_count.load(std::memory_order_relaxed) : 0;
++    const uint64_t meta_syncs = pimpl ? pimpl->meta_split1_syncs.load(std::memory_order_relaxed) : 0;
 +    const uint64_t hits = pimpl ? pimpl->hits.load(std::memory_order_relaxed) : 0;
 +    const uint64_t misses = pimpl ? pimpl->misses.load(std::memory_order_relaxed) : 0;
 +    const uint64_t bytes = pimpl ? pimpl->miss_bytes.load(std::memory_order_relaxed) : 0;
++    const uint64_t spilled = pimpl ? pimpl->spilled_expert_cpu_fallback_count.load(std::memory_order_relaxed) : 0;
++    const uint64_t hot_evict = pimpl ? pimpl->hot_eviction_on_miss_count.load(std::memory_order_relaxed) : 0;
++    const double exposed_h2d_ms = final ? t4x2_get_h2d_bridge()->drain_and_get_ms() : 0.0;
++    // Per-GPU VRAM ledger: boot used_gpu + hot_bank + meta_buf + DESIGN.md scratch/KV reserve (1038 MiB).
++    constexpr double kMiB = 1024.0 * 1024.0;
++    constexpr uint64_t kScratchReserveBytes = 1038ull * 1024 * 1024;
++    const uint64_t hot_bytes = pimpl ? pimpl->hot_bank_bytes : 0;
++    const uint64_t meta_bytes = (pimpl && pimpl->meta_buf) ? (uint64_t) ggml_backend_buffer_get_size(pimpl->meta_buf) : 0;
++    const uint64_t fx_bytes0 = (pimpl && pimpl->fx_dev_ptr) ? (uint64_t) pimpl->fx_elems * sizeof(uint64_t) : 0;
++    const double ledger_gpu0 = (double) ((st ? st->used_gpu_bytes[0] : 0) + hot_bytes + meta_bytes + fx_bytes0 + kScratchReserveBytes) / kMiB;
++    const double ledger_gpu1 = (double) ((st ? st->used_gpu_bytes[1] : 0) + hot_bytes + meta_bytes + kScratchReserveBytes) / kMiB;
++    // Doorbell / host_cb overhead metrics (dev0).
++    const uint64_t hc_calls = pimpl ? pimpl->host_call_count.load(std::memory_order_relaxed) : 0;
++    const uint64_t hc_ovh_ns = pimpl ? pimpl->host_call_overhead_ns.load(std::memory_order_relaxed) : 0;
++    const uint64_t hc_tot_ns = pimpl ? pimpl->host_call_total_ns.load(std::memory_order_relaxed) : 0;
++    const int64_t hc_t0 = pimpl ? pimpl->first_host_cb_ns.load(std::memory_order_relaxed) : 0;
++    const int64_t hc_t1 = pimpl ? pimpl->last_host_cb_ns.load(std::memory_order_relaxed) : 0;
++    const double hc_us_per_layer = hc_calls > 0 ? ((double) hc_ovh_ns / (double) hc_calls) / 1000.0 : 0.0;
++    const uint64_t wall_ns = (hc_t1 > hc_t0) ? (uint64_t) (hc_t1 - hc_t0) : 0;
++    const uint64_t denom_ns = std::max(wall_ns, hc_tot_ns);
++    const double hc_overhead_pct = denom_ns > 0 ? 100.0 * (double) hc_ovh_ns / (double) denom_ns : 0.0;
 +    int hot = 0;
 +    int slots = 0;
 +    if (pimpl) {
@@ -2773,17 +3033,27 @@ index 0000000..4816ee1
 +            if (bl.n_hot > 0) { hot = bl.n_hot; slots = bl.n_slots; break; }
 +        }
 +    }
-+    std::fprintf(stderr, "T4X2_OBS_MOE gguf_fd_closed=%d gguf_post_boot_read_bytes=%llu pinned_mib=%.2f cold_pool_mib=%.2f hot_bank_mib=%.2f hot_slots_per_layer=%d n_moe_layers=%d sync_counter=%llu graph_recapture_count=%llu spilled_expert_cpu_fallback_count=%llu hot_eviction_on_miss_count=%llu exposed_h2d_ms=%.3f hits=%llu misses=%llu h2d_miss_bytes=%llu\n",
-+        (st && st->gguf_fd_closed) ? 1 : 0,
++    std::fprintf(stderr,
++        "T4X2_OBS_MOE {\"gguf_fd_closed\":%s,\"gguf_post_boot_read_bytes\":%llu,"
++        "\"pinned_mib\":%.2f,\"cold_pool_mib\":%.2f,\"hot_bank_mib\":%.2f,"
++        "\"hot_slots_per_layer\":%d,\"n_moe_layers\":%d,"
++        "\"ledger_mib\":[%.2f,%.2f],"
++        "\"meta_split1_syncs\":%llu,\"host_call_overhead_pct\":%.3f,\"host_call_us_per_layer\":%.3f,"
++        "\"sync_counter\":%llu,\"graph_recapture_count\":%llu,"
++        "\"spilled_expert_cpu_fallback_count\":%llu,\"hot_eviction_on_miss_count\":%llu,"
++        "\"exposed_h2d_ms\":%.3f,\"counters_wired\":true,"
++        "\"hits\":%llu,\"misses\":%llu,\"h2d_miss_bytes\":%llu}\n",
++        (st && st->gguf_fd_closed) ? "true" : "false",
 +        (unsigned long long) (st ? st->post_boot_read_bytes : 0),
-+        pimpl ? pimpl->pinned_bytes / (1024.0 * 1024.0) : 0.0,
-+        st ? st->cold_bytes / (1024.0 * 1024.0) : 0.0,
-+        pimpl ? pimpl->hot_bank_bytes / (1024.0 * 1024.0) : 0.0,
++        pimpl ? pimpl->pinned_bytes / kMiB : 0.0,
++        st ? st->cold_bytes / kMiB : 0.0,
++        (double) hot_bytes / kMiB,
 +        hot, st ? st->n_moe_layers : 0,
++        ledger_gpu0, ledger_gpu1,
++        (unsigned long long) meta_syncs, hc_overhead_pct, hc_us_per_layer,
 +        (unsigned long long) syncc, (unsigned long long) rec,
-+        (unsigned long long) (pimpl ? pimpl->spilled_expert_cpu_fallback_count.load(std::memory_order_relaxed) : 0),
-+        (unsigned long long) (pimpl ? pimpl->hot_eviction_on_miss_count.load(std::memory_order_relaxed) : 0),
-+        pimpl ? (double) pimpl->exposed_h2d_ns.load(std::memory_order_relaxed) / 1e6 : 0.0,
++        (unsigned long long) spilled, (unsigned long long) hot_evict,
++        exposed_h2d_ms,
 +        (unsigned long long) hits, (unsigned long long) misses, (unsigned long long) bytes);
 +    std::fflush(stderr);
 +    if (final && pimpl && pimpl->forensics_enabled) {
@@ -2917,7 +3187,7 @@ new file mode 100644
 index 0000000..8e38c06
 --- /dev/null
 +++ b/src/t4x2-tp-moe-cache.h
-@@ -0,0 +1,48 @@
+@@ -0,0 +1,51 @@
 +#pragma once
 +
 +#include "ggml-backend.h"
@@ -2960,6 +3230,9 @@ index 0000000..8e38c06
 +            ggml_tensor * cur, ggml_tensor * selected_experts,
 +            llama_moe_cache_build_experts_t build, void * user_data) const;
 +
++    void record_sync();
++    void record_graph_recapture();
++    void record_meta_split1_sync();
 +    void emit_obs(bool final = false) const;
 +
 +    struct impl;
