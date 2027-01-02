@@ -2,28 +2,17 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/fantastic25hippo/kaggle/internal/qualifycore"
 )
 
 // ---- backend log telemetry (MOE lines + layer dumps) ----
-
-func vmDecodeObjAt(text string, start int) map[string]any {
-	if start < 0 || start >= len(text) {
-		return nil
-	}
-	dec := json.NewDecoder(strings.NewReader(text[start:]))
-	var obj map[string]any
-	if err := dec.Decode(&obj); err != nil || obj == nil {
-		return nil
-	}
-	return obj
-}
 
 func vmParseMoeLines(text string) []map[string]any {
 	out := []map[string]any{}
@@ -43,7 +32,7 @@ func vmParseMoeLines(text string) []map[string]any {
 		if brace < 0 {
 			continue
 		}
-		obj := vmDecodeObjAt(line, marker+len("T4X2_OBS_MOE")+brace)
+		obj := qualifycore.DecodeObjectAt(line, marker+len("T4X2_OBS_MOE")+brace)
 		if obj == nil {
 			continue
 		}
@@ -75,7 +64,7 @@ func vmParseDumpLines(text string) []map[string]any {
 			if brace < 0 {
 				break
 			}
-			if obj := vmDecodeObjAt(line, mi+brace); obj != nil {
+			if obj := qualifycore.DecodeObjectAt(line, mi+brace); obj != nil {
 				out = append(out, obj)
 			}
 			break
@@ -100,46 +89,17 @@ func vmReadRchar(procRoot string, pid int) *int64 {
 }
 
 func vmFullEnv(tpCache int, launchEnv map[string]string, obsSubdir string) []string {
-	env := map[string]string{}
-	for _, kv := range os.Environ() {
-		if k, v, ok := strings.Cut(kv, "="); ok {
-			if tpCache == 1 && k == "GGML_CUDA_DISABLE_GRAPHS" {
-				continue
-			}
-			env[k] = v
-		}
-	}
-	for k, v := range launchEnv {
-		env[k] = v
-	}
-	env["T4X2_OBS_DIR"] = obsSubdir
-	env["T4X2_OBS_LEVEL"] = "step"
-	if tpCache == 1 {
-		env["T4X2_TP_CACHE"] = "1"
-	}
-	keys := make([]string, 0, len(env))
-	for k := range env {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	out := make([]string, 0, len(keys))
-	for _, k := range keys {
-		out = append(out, k+"="+env[k])
-	}
-	return out
+	return qualifycore.FormatEnv(qualifycore.BuildBackendEnv(tpCache, launchEnv, obsSubdir, false))
 }
 
 func vmLaunchHasSpill(l *vmLaunch) bool {
 	if l == nil {
 		return false
 	}
-	if l.HasSpill != nil {
-		return *l.HasSpill
-	}
-	return l.SpilledRoutedGiB > 1e-9
+	return qualifycore.HasSpill(l.HasSpill, l.SpilledRoutedGiB)
 }
 
-// vmTeardownCheck mirrors gpu_teardown_check (hard bar 256 MiB).
+// vmTeardownCheck mirrors gpu_teardown_check (hard bar qualifycore.LocalBarMiB).
 func vmTeardownCheck(mon *gpuMonitor, post map[int]gpuRow) (map[string]any, []float64, []float64) {
 	snap := mon.snapshot()
 	peakStr := map[string]any{}
@@ -153,7 +113,7 @@ func vmTeardownCheck(mon *gpuMonitor, post map[int]gpuRow) (map[string]any, []fl
 		}
 		return map[string]any{
 			"available": snap.Available, "peak_mib": peakStr, "samples": snap.Samples,
-			"post_teardown_mib": map[string]any{}, "hard_bar_mib": 256.0,
+			"post_teardown_mib": map[string]any{}, "hard_bar_mib": qualifycore.LocalBarMiB,
 			"within_hard_bar": false, "at_target_0_0": false, "pass": false, "error": errTxt,
 		}, nil, []float64{}
 	}
@@ -179,7 +139,7 @@ func vmTeardownCheck(mon *gpuMonitor, post map[int]gpuRow) (map[string]any, []fl
 		postStr[fmt.Sprint(idx)] = used
 		peakList = append(peakList, peakByIdx[idx])
 		postList = append(postList, used)
-		if used > 256 {
+		if used > qualifycore.LocalBarMiB {
 			within = false
 		}
 		if used != 0 {
@@ -192,7 +152,7 @@ func vmTeardownCheck(mon *gpuMonitor, post map[int]gpuRow) (map[string]any, []fl
 	}
 	return map[string]any{
 		"available": true, "peak_mib": peakOut, "samples": snap.Samples,
-		"post_teardown_mib": postStr, "hard_bar_mib": 256.0,
+		"post_teardown_mib": postStr, "hard_bar_mib": qualifycore.LocalBarMiB,
 		"within_hard_bar": within, "at_target_0_0": atTarget, "pass": within,
 	}, peakList, postList
 }

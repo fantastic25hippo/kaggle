@@ -3,6 +3,8 @@ package qualify
 import (
 	"sort"
 	"strings"
+
+	"github.com/fantastic25hippo/kaggle/internal/qualifycore"
 )
 
 func medianFloat(vals any) any {
@@ -16,12 +18,7 @@ func medianFloat(vals any) any {
 	if len(fs) == 0 {
 		return nil
 	}
-	sort.Float64s(fs)
-	mid := len(fs) / 2
-	if len(fs)%2 == 1 {
-		return fs[mid]
-	}
-	return (fs[mid-1] + fs[mid]) / 2.0
+	return qualifycore.MedianFloat64(fs)
 }
 
 func medianNum(v any) (float64, bool) {
