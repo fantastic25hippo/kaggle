@@ -2,6 +2,7 @@ package collect
 
 import (
 	"encoding/json"
+	"fmt"
 	"slices"
 	"strconv"
 	"strings"
@@ -44,15 +45,21 @@ type probeOutput struct {
 }
 
 func ParseProbeOutput(raw string) (*probeOutput, error) {
-	lines := strings.Split(strings.TrimSpace(raw), "\n")
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return &probeOutput{}, nil
+	}
+	lines := strings.Split(trimmed, "\n")
 	for i := len(lines) - 1; i >= 0; i-- {
 		if line := strings.TrimSpace(lines[i]); strings.HasPrefix(line, "{") && strings.HasSuffix(line, "}") {
 			var out probeOutput
-			err := json.Unmarshal([]byte(line), &out)
-			return &out, err
+			if err := json.Unmarshal([]byte(line), &out); err != nil {
+				return nil, fmt.Errorf("parse probe JSON: %w", err)
+			}
+			return &out, nil
 		}
 	}
-	return &probeOutput{}, nil
+	return nil, fmt.Errorf("no JSON object found in probe output")
 }
 
 // mergeProbeSysValues merges the probe-sys / disk-bench fields of a parsed

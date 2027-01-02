@@ -1,10 +1,13 @@
 package collect_test
 
 import (
+	"bufio"
 	"context"
 	"crypto/sha1"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -119,4 +122,145 @@ func TestCollectGPUMergesProbeSysAndInlineCUDA(t *testing.T) {
 			t.Fatalf("inline probe missing %q: %s", want, seenPython)
 		}
 	}
+}
+
+func decodeExecShellInner(code string) (inner, marker, gpuPrefix string) {
+	if i := strings.Index(code, "b64decode('"); i >= 0 {
+		rest := code[i+len("b64decode('"):]
+		if j := strings.IndexByte(rest, '\''); j >= 0 {
+			if raw, err := base64.StdEncoding.DecodeString(rest[:j]); err == nil {
+				inner = string(raw)
+			}
+		}
+	}
+	if mi := strings.Index(code, "__KGRUN_EXIT_"); mi >= 0 {
+		if me := strings.Index(code[mi:], ":"); me >= 0 {
+			marker = code[mi : mi+me+1]
+		}
+	}
+	if gi := strings.Index(inner, "__KGRUN_GPU_"); gi >= 0 {
+		rest := inner[gi:]
+		if ge := strings.Index(rest, "SMI"); ge >= 0 {
+			gpuPrefix = rest[:ge]
+		}
+	}
+	return inner, marker, gpuPrefix
+}
+
+func newCollectGPUTestClient(t *testing.T, reply func(inner, marker, pfx string) (stdout, stderr string, delay time.Duration)) (*jws.Client, *int) {
+	t.Helper()
+	var dials int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.URL.Path, testPath+"/api/kernels/kid-1/channels") {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		dials++
+		hj := w.(http.Hijacker)
+		conn, rw, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		sum := sha1.Sum([]byte(r.Header.Get("Sec-WebSocket-Key") + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+		_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + base64.StdEncoding.EncodeToString(sum[:]) + "\r\n\r\n")
+		_ = rw.Flush()
+		rawReq, err := readClientFrame(rw.Reader)
+		if err != nil {
+			return
+		}
+		var req struct {
+			Header struct {
+				MsgID string `json:"msg_id"`
+			} `json:"header"`
+			Content struct {
+				Code string `json:"code"`
+			} `json:"content"`
+		}
+		_ = json.Unmarshal(rawReq, &req)
+		inner, marker, pfx := decodeExecShellInner(req.Content.Code)
+		stdout, stderr, delay := reply(inner, marker, pfx)
+		if delay > 0 {
+			time.Sleep(delay)
+		}
+		if stdout != "" {
+			_ = writeServerTextFrame(conn, map[string]any{
+				"channel":       "iopub",
+				"header":        map[string]any{"msg_type": "stream"},
+				"parent_header": map[string]any{"msg_id": req.Header.MsgID},
+				"content":       map[string]any{"name": "stdout", "text": stdout},
+			})
+		}
+		if stderr != "" {
+			_ = writeServerTextFrame(conn, map[string]any{
+				"channel":       "iopub",
+				"header":        map[string]any{"msg_type": "stream"},
+				"parent_header": map[string]any{"msg_id": req.Header.MsgID},
+				"content":       map[string]any{"name": "stderr", "text": stderr},
+			})
+		}
+		_ = writeServerTextFrame(conn, map[string]any{
+			"channel":       "shell",
+			"header":        map[string]any{"msg_type": "execute_reply"},
+			"parent_header": map[string]any{"msg_id": req.Header.MsgID},
+			"content":       map[string]any{"status": "ok"},
+		})
+	}))
+	t.Cleanup(srv.Close)
+	sec, err := secreturl.Parse(srv.URL + testPath)
+	if err != nil {
+		t.Fatalf("secreturl.Parse: %v", err)
+	}
+	return jws.New(sec, sec.HTTPClient(nil, 2*time.Second)), &dials
+}
+
+func readClientFrame(br *bufio.Reader) ([]byte, error) {
+	var h [14]byte
+	if _, err := io.ReadFull(br, h[:2]); err != nil {
+		return nil, err
+	}
+	masked := h[1]&0x80 != 0
+	ln := uint64(h[1] & 0x7f)
+	if ln == 126 {
+		_, _ = io.ReadFull(br, h[2:4])
+		ln = uint64(binary.BigEndian.Uint16(h[2:4]))
+	} else if ln == 127 {
+		_, _ = io.ReadFull(br, h[2:10])
+		ln = binary.BigEndian.Uint64(h[2:10])
+	}
+	if masked {
+		_, _ = io.ReadFull(br, h[10:14])
+	}
+	d := make([]byte, ln)
+	if _, err := io.ReadFull(br, d); err != nil {
+		return nil, err
+	}
+	if masked {
+		for i := range d {
+			d[i] ^= h[10+i%4]
+		}
+	}
+	return d, nil
+}
+
+func writeServerTextFrame(w io.Writer, msg any) error {
+	p, _ := json.Marshal(msg)
+	var h [10]byte
+	h[0] = 0x81
+	hl := 2
+	switch {
+	case len(p) < 126:
+		h[1] = byte(len(p))
+	case len(p) <= 0xffff:
+		h[1] = 126
+		binary.BigEndian.PutUint16(h[2:4], uint16(len(p)))
+		hl = 4
+	default:
+		h[1] = 127
+		binary.BigEndian.PutUint64(h[2:10], uint64(len(p)))
+		hl = 10
+	}
+	_, _ = w.Write(h[:hl])
+	_, err := w.Write(p)
+	return err
 }

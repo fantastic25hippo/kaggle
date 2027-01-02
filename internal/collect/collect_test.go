@@ -1,13 +1,8 @@
 package collect_test
 
 import (
-	"bufio"
 	"context"
-	"crypto/sha1"
-	"encoding/base64"
-	"encoding/binary"
 	"encoding/json"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -204,90 +199,21 @@ func TestAssembleBoot(t *testing.T) {
 	}
 }
 
-func decodeExecShellInner(code string) (inner, marker, gpuPrefix string) {
-	if i := strings.Index(code, "b64decode('"); i >= 0 {
-		rest := code[i+len("b64decode('"):]
-		if j := strings.IndexByte(rest, '\''); j >= 0 {
-			if raw, err := base64.StdEncoding.DecodeString(rest[:j]); err == nil {
-				inner = string(raw)
-			}
-		}
-	}
-	if mi := strings.Index(code, "__KGRUN_EXIT_"); mi >= 0 {
-		if me := strings.Index(code[mi:], ":"); me >= 0 {
-			marker = code[mi : mi+me+1]
-		}
-	}
-	if gi := strings.Index(inner, "__KGRUN_GPU_"); gi >= 0 {
-		rest := inner[gi:]
-		if ge := strings.Index(rest, "SMI"); ge >= 0 {
-			gpuPrefix = rest[:ge]
-		}
-	}
-	return inner, marker, gpuPrefix
-}
-
 func TestCollectGPUAndLiveP2P(t *testing.T) {
-	var dials int
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasPrefix(r.URL.Path, testPath+"/api/kernels/kid-1/channels") {
-			dials++
-			hj := w.(http.Hijacker)
-			conn, rw, err := hj.Hijack()
-			if err != nil {
-				return
-			}
-			defer conn.Close()
-			sum := sha1.Sum([]byte(r.Header.Get("Sec-WebSocket-Key") + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
-			_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + base64.StdEncoding.EncodeToString(sum[:]) + "\r\n\r\n")
-			_ = rw.Flush()
-			for {
-				rawReq, err := readClientFrame(rw.Reader)
-				if err != nil {
-					return
-				}
-				var req struct {
-					Header struct {
-						MsgID string `json:"msg_id"`
-					} `json:"header"`
-					Content struct {
-						Code string `json:"code"`
-					} `json:"content"`
-				}
-				_ = json.Unmarshal(rawReq, &req)
-				_, marker, pfx := decodeExecShellInner(req.Content.Code)
-				out := pfx + "SMI\n" +
-					"0, Tesla T4, 580.178.04, 00000000:00:04.0, 3, 16, Disabled, 70, 1590, 5001, 1470, 5000, 62, 0x0, Not Active, Not Active\n" +
-					pfx + "CUDA\n" +
-					`{"p2p_matrix":[[true,true],[true,true]],"rlimit_memlock_bytes":67108864}` + "\n" +
-					pfx + "END\n" + marker + "0\n"
-				_ = writeServerTextFrame(conn, map[string]any{
-					"channel":       "iopub",
-					"header":        map[string]any{"msg_type": "stream"},
-					"parent_header": map[string]any{"msg_id": req.Header.MsgID},
-					"content":       map[string]any{"name": "stdout", "text": out},
-				})
-				_ = writeServerTextFrame(conn, map[string]any{
-					"channel":       "shell",
-					"header":        map[string]any{"msg_type": "execute_reply"},
-					"parent_header": map[string]any{"msg_id": req.Header.MsgID},
-					"content":       map[string]any{"status": "ok"},
-				})
-				return
-			}
-		}
-		w.WriteHeader(http.StatusNotFound)
-	}))
-	defer srv.Close()
-
-	sec, _ := secreturl.Parse(srv.URL + testPath)
-	jc := jws.New(sec, sec.HTTPClient(nil, 2*time.Second))
+	jc, dials := newCollectGPUTestClient(t, func(inner, marker, pfx string) (string, string, time.Duration) {
+		out := pfx + "SMI\n" +
+			"0, Tesla T4, 580.178.04, 00000000:00:04.0, 3, 16, Disabled, 70, 1590, 5001, 1470, 5000, 62, 0x0, Not Active, Not Active\n" +
+			pfx + "CUDA\n" +
+			`{"p2p_matrix":[[true,true],[true,true]],"rlimit_memlock_bytes":67108864}` + "\n" +
+			pfx + "END\n" + marker + "0\n"
+		return out, "", 0
+	})
 	art, err := collect.CollectGPU(context.Background(), jc, "kid-1", collect.GPUCollectOptions{RunID: "r1", PlanSHA256: "abc"})
 	if err != nil {
 		t.Fatalf("CollectGPU: %v", err)
 	}
-	if dials != 1 {
-		t.Fatalf("expected exactly 1 WS dial for CollectGPU, got %d", dials)
+	if *dials != 1 {
+		t.Fatalf("expected exactly 1 WS dial for CollectGPU, got %d", *dials)
 	}
 	if art.SchemaVersion != 2 || len(art.GPUs) != 1 || !art.LiveP2P() || !reflect.DeepEqual(art.StartTempC, []int{62}) {
 		t.Fatalf("unexpected GPUArtifact: gpus=%d liveP2P=%v startTempC=%v", len(art.GPUs), art.LiveP2P(), art.StartTempC)
@@ -296,63 +222,19 @@ func TestCollectGPUAndLiveP2P(t *testing.T) {
 
 func TestCollectGPUUsesCtypesCUDARTProbe(t *testing.T) {
 	var seenProbe string
-	var dials int
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasPrefix(r.URL.Path, testPath+"/api/kernels/kid-1/channels") {
-			dials++
-			hj := w.(http.Hijacker)
-			conn, rw, err := hj.Hijack()
-			if err != nil {
-				return
-			}
-			defer conn.Close()
-			sum := sha1.Sum([]byte(r.Header.Get("Sec-WebSocket-Key") + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
-			_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + base64.StdEncoding.EncodeToString(sum[:]) + "\r\n\r\n")
-			_ = rw.Flush()
-			rawReq, err := readClientFrame(rw.Reader)
-			if err != nil {
-				return
-			}
-			var req struct {
-				Header struct {
-					MsgID string `json:"msg_id"`
-				} `json:"header"`
-				Content struct {
-					Code string `json:"code"`
-				} `json:"content"`
-			}
-			_ = json.Unmarshal(rawReq, &req)
-			inner, marker, pfx := decodeExecShellInner(req.Content.Code)
-			seenProbe = inner
-			out := pfx + "CUDA\n" +
-				`{"p2p_matrix":[[true,true],[true,true]],"rlimit_memlock_bytes":67108864,"cuda_pinned_max_mib":512}` + "\n" +
-				pfx + "END\n" + marker + "0\n"
-			_ = writeServerTextFrame(conn, map[string]any{
-				"channel":       "iopub",
-				"header":        map[string]any{"msg_type": "stream"},
-				"parent_header": map[string]any{"msg_id": req.Header.MsgID},
-				"content":       map[string]any{"name": "stdout", "text": out},
-			})
-			_ = writeServerTextFrame(conn, map[string]any{
-				"channel":       "shell",
-				"header":        map[string]any{"msg_type": "execute_reply"},
-				"parent_header": map[string]any{"msg_id": req.Header.MsgID},
-				"content":       map[string]any{"status": "ok"},
-			})
-			return
-		}
-		w.WriteHeader(http.StatusNotFound)
-	}))
-	defer srv.Close()
-
-	sec, _ := secreturl.Parse(srv.URL + testPath)
-	jc := jws.New(sec, sec.HTTPClient(nil, 2*time.Second))
+	jc, dials := newCollectGPUTestClient(t, func(inner, marker, pfx string) (string, string, time.Duration) {
+		seenProbe = inner
+		out := pfx + "CUDA\n" +
+			`{"p2p_matrix":[[true,true],[true,true]],"rlimit_memlock_bytes":67108864,"cuda_pinned_max_mib":512}` + "\n" +
+			pfx + "END\n" + marker + "0\n"
+		return out, "", 0
+	})
 	art, err := collect.CollectGPU(context.Background(), jc, "kid-1", collect.GPUCollectOptions{RunID: "r2", PlanSHA256: "def"})
 	if err != nil {
 		t.Fatalf("CollectGPU: %v", err)
 	}
-	if dials != 1 {
-		t.Fatalf("expected exactly 1 WS dial for CollectGPU, got %d", dials)
+	if *dials != 1 {
+		t.Fatalf("expected exactly 1 WS dial for CollectGPU, got %d", *dials)
 	}
 	if strings.Contains(seenProbe, "import torch") {
 		t.Fatalf("inline probe must not import torch: %s", seenProbe)
@@ -384,53 +266,175 @@ func TestParseProbeOutputPinnedAndSeqRead(t *testing.T) {
 	}
 }
 
-func readClientFrame(br *bufio.Reader) ([]byte, error) {
-	var h [14]byte
-	if _, err := io.ReadFull(br, h[:2]); err != nil {
-		return nil, err
-	}
-	masked := h[1]&0x80 != 0
-	ln := uint64(h[1] & 0x7f)
-	if ln == 126 {
-		_, _ = io.ReadFull(br, h[2:4])
-		ln = uint64(binary.BigEndian.Uint16(h[2:4]))
-	} else if ln == 127 {
-		_, _ = io.ReadFull(br, h[2:10])
-		ln = binary.BigEndian.Uint64(h[2:10])
-	}
-	if masked {
-		_, _ = io.ReadFull(br, h[10:14])
-	}
-	d := make([]byte, ln)
-	if _, err := io.ReadFull(br, d); err != nil {
-		return nil, err
-	}
-	if masked {
-		for i := range d {
-			d[i] ^= h[10+i%4]
+func TestCollectGPUTransportAndTimeoutErrors(t *testing.T) {
+	t.Run("transport_failure", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "upstream unavailable", http.StatusServiceUnavailable)
+		}))
+		defer srv.Close()
+		sec, err := secreturl.Parse(srv.URL + testPath)
+		if err != nil {
+			t.Fatalf("secreturl.Parse: %v", err)
 		}
-	}
-	return d, nil
+		jc := jws.New(sec, sec.HTTPClient(nil, 2*time.Second))
+		art, err := collect.CollectGPU(context.Background(), jc, "kid-1", collect.GPUCollectOptions{RunID: "r-err"})
+		if err == nil {
+			t.Fatalf("expected transport error, got nil (art=%+v)", art)
+		}
+		if art != nil {
+			t.Fatalf("expected nil artifact on transport error, got %+v", art)
+		}
+	})
+
+	t.Run("timeout", func(t *testing.T) {
+		jc, _ := newCollectGPUTestClient(t, func(inner, marker, pfx string) (string, string, time.Duration) {
+			return "", "", 500 * time.Millisecond
+		})
+		art, err := collect.CollectGPU(context.Background(), jc, "kid-1", collect.GPUCollectOptions{
+			RunID:   "r-to",
+			Timeout: 50 * time.Millisecond,
+		})
+		if err == nil {
+			t.Fatalf("expected timeout error, got nil (art=%+v)", art)
+		}
+		if art != nil {
+			t.Fatalf("expected nil artifact on timeout, got %+v", art)
+		}
+	})
+
+	t.Run("nonzero_exit_code", func(t *testing.T) {
+		jc, _ := newCollectGPUTestClient(t, func(inner, marker, pfx string) (string, string, time.Duration) {
+			return pfx + "SMI\n" + pfx + "END\n" + marker + "2\n", "bash: syntax error\n", 0
+		})
+		art, err := collect.CollectGPU(context.Background(), jc, "kid-1", collect.GPUCollectOptions{RunID: "r-ec"})
+		if err == nil || !strings.Contains(err.Error(), "exit code 2") || !strings.Contains(err.Error(), "bash: syntax error") {
+			t.Fatalf("expected exit code 2 error with stderr, got %v", err)
+		}
+		if art != nil {
+			t.Fatalf("expected nil artifact on non-zero exit code, got %+v", art)
+		}
+	})
 }
 
-func writeServerTextFrame(w io.Writer, msg any) error {
-	p, _ := json.Marshal(msg)
-	var h [10]byte
-	h[0] = 0x81
-	hl := 2
-	switch {
-	case len(p) < 126:
-		h[1] = byte(len(p))
-	case len(p) <= 0xffff:
-		h[1] = 126
-		binary.BigEndian.PutUint16(h[2:4], uint16(len(p)))
-		hl = 4
-	default:
-		h[1] = 127
-		binary.BigEndian.PutUint64(h[2:10], uint64(len(p)))
-		hl = 10
+func TestCollectGPUParseErrorsAndOptionalSections(t *testing.T) {
+	validSMI := "0, Tesla T4, 580.178.04, 00000000:00:04.0, 3, 16, Disabled, 70, 1590, 5001, 1470, 5000, 62, 0x0, Not Active, Not Active\n"
+	validCUDA := `{"p2p_matrix":[[true,true],[true,true]],"cuda_pinned_max_mib":512}` + "\n"
+
+	cases := []struct {
+		name      string
+		opts      collect.GPUCollectOptions
+		buildOut  func(pfx string) string
+		wantErr   []string
+		wantValid bool
+	}{
+		{
+			name: "missing_nonce_markers",
+			opts: collect.GPUCollectOptions{RunID: "r-nomarker"},
+			buildOut: func(pfx string) string {
+				return validSMI
+			},
+			wantErr: []string{"section markers"},
+		},
+		{
+			name: "empty_stdout",
+			opts: collect.GPUCollectOptions{RunID: "r-empty"},
+			buildOut: func(pfx string) string {
+				return ""
+			},
+			wantErr: []string{"section markers"},
+		},
+		{
+			name: "malformed_smi",
+			opts: collect.GPUCollectOptions{RunID: "r-badsmi"},
+			buildOut: func(pfx string) string {
+				return pfx + "SMI\nnot,enough,columns\n" + pfx + "CUDA\n" + validCUDA + pfx + "END\n"
+			},
+			wantErr: []string{"SMI section"},
+		},
+		{
+			name: "malformed_probesys_json",
+			opts: collect.GPUCollectOptions{RunID: "r-badsys"},
+			buildOut: func(pfx string) string {
+				return pfx + "SMI\n" + validSMI + pfx + "PROBESYS\n{not-json}\n" + pfx + "CUDA\n" + validCUDA + pfx + "END\n"
+			},
+			wantErr: []string{"PROBESYS section"},
+		},
+		{
+			name: "malformed_probesys_non_json",
+			opts: collect.GPUCollectOptions{RunID: "r-badsys-txt"},
+			buildOut: func(pfx string) string {
+				return pfx + "SMI\n" + validSMI + pfx + "PROBESYS\nerror: failed to open /kaggle/input\n" + pfx + "CUDA\n" + validCUDA + pfx + "END\n"
+			},
+			wantErr: []string{"PROBESYS section"},
+		},
+		{
+			name: "malformed_cuda_json",
+			opts: collect.GPUCollectOptions{RunID: "r-badcuda"},
+			buildOut: func(pfx string) string {
+				return pfx + "SMI\n" + validSMI + pfx + "CUDA\n{broken\n" + pfx + "END\n"
+			},
+			wantErr: []string{"CUDA section"},
+		},
+		{
+			name: "malformed_dmon",
+			opts: collect.GPUCollectOptions{RunID: "r-baddmon", DmonLogPath: "/tmp/kgrun/state/dmon.log"},
+			buildOut: func(pfx string) string {
+				return pfx + "SMI\n" + validSMI + pfx + "CUDA\n" + validCUDA + pfx + "DMON\ngarbage without header\n" + pfx + "END\n"
+			},
+			wantErr: []string{"DMON section"},
+		},
+		{
+			name: "multiple_malformed_sections_joined",
+			opts: collect.GPUCollectOptions{RunID: "r-multi", DmonLogPath: "/tmp/kgrun/state/dmon.log"},
+			buildOut: func(pfx string) string {
+				return pfx + "SMI\nbad,row\n" + pfx + "PROBESYS\n{bad}\n" + pfx + "CUDA\nnot-json\n" + pfx + "DMON\nno header\n" + pfx + "END\n"
+			},
+			wantErr: []string{"SMI section", "PROBESYS section", "CUDA section", "DMON section"},
+		},
+		{
+			name: "empty_optional_sections_succeed",
+			opts: collect.GPUCollectOptions{RunID: "r-opt", DmonLogPath: "/tmp/kgrun/state/dmon.log"},
+			buildOut: func(pfx string) string {
+				return pfx + "SMI\n" + validSMI +
+					pfx + "TOPO\n\n" +
+					pfx + "PROBESYS\n   \n" +
+					pfx + "CUDA\n" + validCUDA +
+					pfx + "DMON\n\n" +
+					pfx + "END\n"
+			},
+			wantValid: true,
+		},
 	}
-	_, _ = w.Write(h[:hl])
-	_, err := w.Write(p)
-	return err
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			jc, dials := newCollectGPUTestClient(t, func(inner, marker, pfx string) (string, string, time.Duration) {
+				return tc.buildOut(pfx) + marker + "0\n", "", 0
+			})
+			art, err := collect.CollectGPU(context.Background(), jc, "kid-1", tc.opts)
+			if *dials != 1 {
+				t.Fatalf("expected 1 WS dial, got %d", *dials)
+			}
+			if tc.wantValid {
+				if err != nil {
+					t.Fatalf("expected success, got error: %v", err)
+				}
+				if art == nil || len(art.GPUs) != 1 || !art.LiveP2P() {
+					t.Fatalf("unexpected artifact: %+v", art)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("expected error containing %v, got nil (art=%+v)", tc.wantErr, art)
+			}
+			if art != nil {
+				t.Fatalf("expected nil artifact on parse error, got %+v", art)
+			}
+			for _, sub := range tc.wantErr {
+				if !strings.Contains(err.Error(), sub) {
+					t.Fatalf("error %q missing expected substring %q", err.Error(), sub)
+				}
+			}
+		})
+	}
 }

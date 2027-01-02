@@ -395,10 +395,14 @@ func TestKgrunUpCollectGPUGating(t *testing.T) {
 				switch {
 				case strings.Contains(script, "__KGRUN_REUSED__"):
 					return readyBootJSON + "\n" + marker + "0\n", "", 0
-				case strings.Contains(script, "nvidia-smi"):
-					return "0, Tesla T4, 580.178.04, 0000:00:04.0, 3, 16, Disabled, 70.00, 1590, 5001, 1590, 5001, 45, 0x0, Not Active, Not Active\n" + marker + "0\n", "", 0
-				case strings.Contains(code, "cudaDeviceCanAccessPeer"):
-					return `{"p2p_matrix":[[true,true],[true,true]],"rlimit_memlock_bytes":67108864,"cuda_pinned_max_mib":128}` + "\n", "", 0
+				case strings.Contains(script, "__KGRUN_GPU_"):
+					gi := strings.Index(script, "__KGRUN_GPU_")
+					pfx := script[gi : gi+strings.Index(script[gi:], "SMI")]
+					out := pfx + "SMI\n" +
+						"0, Tesla T4, 580.178.04, 00000000:00:04.0, 3, 16, Disabled, 70.00, 1590, 5001, 1590, 5001, 45, 0x0, Not Active, Not Active\n" +
+						pfx + "CUDA\n" + `{"p2p_matrix":[[true,true],[true,true]],"rlimit_memlock_bytes":67108864,"cuda_pinned_max_mib":128}` + "\n" +
+						pfx + "END\n"
+					return out + marker + "0\n", "", 0
 				default:
 					return marker + "0\n", "", 0
 				}
