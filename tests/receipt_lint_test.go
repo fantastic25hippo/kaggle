@@ -357,12 +357,19 @@ func TestEvaluateReceiptOKAllPassAndPerClauseFailures(t *testing.T) {
 		{"clause3_cgroup_safety", func(m map[string]any) { m["cgroup"].(map[string]any)["oom_kill"] = 1 }, "clause3 cgroup safety"},
 		{"clause4_vram_ledger", func(m map[string]any) { m["vram_peak_mib"] = []any{99999.0, 1000.0} }, "clause4 VRAM"},
 		{"clause4_vram_ledger", func(m map[string]any) { delete(m, "ledger_mib") }, "clause4 ledger closure"},
+		{"clause4_vram_ledger", func(m map[string]any) { m["ledger_mib"] = []any{1000.0, 1257.0} }, "clause4 ledger closure"},
 		{"clause5_pinned_ceiling", func(m map[string]any) { m["pinned_mib"] = 513.0 }, "clause5 pinned ceiling"},
 		{"clause6_teardown", func(m map[string]any) { m["teardown_vram_mib"] = []any{1, 0} }, "clause6 teardown"},
 		{"clause7_graph_sync", func(m map[string]any) { m["meta_split1_syncs"] = 1 }, "clause7 graph & sync"},
 		{"clause7_graph_sync", func(m map[string]any) { m["host_call_us_per_layer"] = 7.0 }, "clause7 graph & sync"},
+		{"clause7_graph_sync", func(m map[string]any) { delete(m, "host_call_us_per_layer") }, "clause7 graph & sync"},
+		{"clause7_graph_sync", func(m map[string]any) { delete(m, "host_call_overhead_pct") }, "clause7 graph & sync"},
 		{"clause8_counters", func(m map[string]any) { m["counters_wired"] = false }, "clause8 counters"},
 		{"clause8_counters", func(m map[string]any) { m["moe_telemetry"].(map[string]any)["spilled_expert_cpu_fallback_count"] = 1 }, "clause8 counters"},
+		{"clause8_counters", func(m map[string]any) {
+			m["moe_telemetry"].(map[string]any)["sync_counter"] = 0
+			m["nsys"] = map[string]any{"cudaStreamSynchronize_calls": 42}
+		}, "unwired constant-zero sync_counter=0"},
 		{"clause9_throughput", func(m map[string]any) { m["throughput"].(map[string]any)["full_decode_tok_s"] = 79.0 }, "clause9 throughput"},
 		{"clause9_throughput", func(m map[string]any) { m["throughput"].(map[string]any)["pp1024_tok_s"] = 749.0 }, "clause9 throughput"},
 	}

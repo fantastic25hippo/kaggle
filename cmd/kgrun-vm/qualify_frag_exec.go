@@ -328,33 +328,33 @@ func runQualifyFragment(ctx context.Context, cfg qualifyConfig, deps qualifyDeps
 	var lastMoe map[string]any
 	if len(moeB) > 0 {
 		lastMoe = moeB[len(moeB)-1]
-		for _, k := range []string{"sync_counter", "graph_recapture_count", "spilled_expert_cpu_fallback_count", "hot_eviction_on_miss_count", "exposed_h2d_ms"} {
-			moeSummary[k] = vmFirstInt(lastMoe, k)
-			if k == "exposed_h2d_ms" {
-				moeSummary[k] = vmNullableFloat(lastMoe[k])
-			}
-		}
-		moeSummary["exposed_h2d_ms_present"] = vmNullableFloat(lastMoe["exposed_h2d_ms"]) != nil
 		wired := true
 		for _, k := range []string{"sync_counter", "graph_recapture_count", "spilled_expert_cpu_fallback_count", "hot_eviction_on_miss_count", "exposed_h2d_ms"} {
+			if k == "exposed_h2d_ms" {
+				moeSummary[k] = vmNullableFloat(lastMoe[k])
+			} else {
+				moeSummary[k] = vmFirstInt(lastMoe, k)
+			}
 			if lastMoe[k] == nil {
 				wired = false
 			}
 		}
+		if cw, ok := lastMoe["counters_wired"].(bool); ok && !cw {
+			wired = false
+		}
+		moeSummary["exposed_h2d_ms_present"] = vmNullableFloat(lastMoe["exposed_h2d_ms"]) != nil
 		moeSummary["counters_wired"] = wired
-		for _, k := range []string{"gguf_fd_closed", "pinned_mib", "meta_split1_syncs", "host_call_overhead_pct", "host_call_us_per_layer"} {
-			switch k {
-			case "gguf_fd_closed":
-				if b, ok := lastMoe[k].(bool); ok {
-					moeSummary[k] = b
-				} else {
-					moeSummary[k] = nil
-				}
-			case "meta_split1_syncs":
-				moeSummary[k] = vmFirstInt(lastMoe, k)
-			default:
-				moeSummary[k] = vmNullableFloat(lastMoe[k])
-			}
+		if v := lastMoe["ledger_mib"]; v != nil {
+			moeSummary["ledger_mib"] = v
+		}
+		if b, ok := lastMoe["gguf_fd_closed"].(bool); ok {
+			moeSummary["gguf_fd_closed"] = b
+		} else {
+			moeSummary["gguf_fd_closed"] = nil
+		}
+		moeSummary["meta_split1_syncs"] = vmFirstInt(lastMoe, "meta_split1_syncs")
+		for _, k := range []string{"pinned_mib", "host_call_overhead_pct", "host_call_us_per_layer"} {
+			moeSummary[k] = vmNullableFloat(lastMoe[k])
 		}
 		moeSummary["gguf_post_boot_read_bytes"] = vmFirstInt(lastMoe, "gguf_post_boot_read_bytes")
 	}
@@ -414,13 +414,20 @@ func runQualifyFragment(ctx context.Context, cfg qualifyConfig, deps qualifyDeps
 	if cgEnd.OOMKill != nil {
 		cgroupFrag["oom_kill"] = *cgEnd.OOMKill
 	}
+	var capMap map[string]any
+	if cfg.LaunchB != nil {
+		capMap = cfg.LaunchB.Capacity
+	}
 	var ledger any
-	if cfg.LaunchB != nil && cfg.LaunchB.Capacity != nil {
+	for _, src := range []map[string]any{capMap, lastMoe} {
 		for _, k := range []string{"ledger_mib", "per_gpu_ledger_mib", "vram_ledger_mib"} {
-			if v, ok := cfg.LaunchB.Capacity[k]; ok && v != nil {
+			if v := src[k]; v != nil {
 				ledger = v
 				break
 			}
+		}
+		if ledger != nil {
+			break
 		}
 	}
 	tgCase := ""

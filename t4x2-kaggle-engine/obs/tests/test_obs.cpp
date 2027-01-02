@@ -7,6 +7,7 @@
 #include "waterfall.hpp"
 
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <algorithm>
 #include <csignal>
@@ -22,6 +23,7 @@
 #include <string>
 #include <sys/resource.h>
 #include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -1408,6 +1410,78 @@ static void test_obs_producers_and_live_counters() {
     CHECK_TRUE(contains(js, "\"sched_copy_misses\":3"));
     CHECK_TRUE(contains(js, "\"gguf_fd_closed\":false"));
     CHECK_TRUE(contains(js, "\"gguf_post_boot_read_bytes\":0"));
+  }
+  // Full (guard_mib=13887) and Cap20 (guard_mib=9600) TP MoE cache emit_obs JSON contract,
+  // including zero-miss exposed_h2d_ms=0.0 edge case.
+  {
+    const std::string full_line =
+        "T4X2_OBS_MOE {\"gguf_fd_closed\":true,\"gguf_post_boot_read_bytes\":0,"
+        "\"pinned_mib\":256.00,\"cold_pool_mib\":6407.00,\"hot_bank_mib\":11061.00,"
+        "\"guard_mib\":13887,\"ledger_mib\":[13887.00,13887.00],"
+        "\"hot_slots_per_layer\":276,\"n_moe_layers\":40,"
+        "\"sync_counter\":4,\"meta_split1_syncs\":0,\"graph_recapture_count\":1,"
+        "\"spilled_expert_cpu_fallback_count\":0,\"hot_eviction_on_miss_count\":0,"
+        "\"exposed_h2d_ms\":3.450,\"host_call_us_per_layer\":1.924,\"host_call_overhead_pct\":1.250,"
+        "\"hits\":150078,\"misses\":50262,\"h2d_miss_bytes\":51110608896,"
+        "\"tg_hits\":150078,\"tg_misses\":50262,\"tg_miss_bytes\":51110608896,"
+        "\"counters_wired\":true}";
+    WaterfallTracker w_full;
+    CHECK_TRUE(w_full.apply_t4x2_obs_moe(full_line));
+    const CachePhaseStats& tg_full = w_full.cache(StepPhase::TG);
+    CHECK_TRUE(tg_full.counters_wired);
+    CHECK_EQ_INT(tg_full.sync_counter, 4);
+    CHECK_EQ_INT(tg_full.graph_recapture_count, 1);
+    CHECK_EQ_INT(tg_full.spilled_expert_cpu_fallback_count, 0);
+    CHECK_EQ_INT(tg_full.hot_eviction_on_miss_count, 0);
+    CHECK_TRUE(tg_full.has_exposed_h2d_ms && approx(tg_full.exposed_h2d_ms, 3.450));
+    CHECK_TRUE(tg_full.has_gguf_fd_closed && tg_full.gguf_fd_closed);
+    CHECK_EQ_INT(tg_full.gguf_post_boot_read_bytes, 0);
+    CHECK_EQ_INT(tg_full.expert_hit_count, 150078);
+    CHECK_EQ_INT(tg_full.expert_access_count, 150078 + 50262);
+    CHECK_EQ_INT(tg_full.h2d_miss_bytes, 51110608896ULL);
+
+    const std::string cap20_zero_miss_line =
+        "T4X2_OBS_MOE {\"gguf_fd_closed\":true,\"gguf_post_boot_read_bytes\":0,"
+        "\"pinned_mib\":256.00,\"cold_pool_mib\":14981.00,\"hot_bank_mib\":6774.00,"
+        "\"guard_mib\":9600,\"ledger_mib\":[9600.00,9600.00],"
+        "\"hot_slots_per_layer\":146,\"n_moe_layers\":40,"
+        "\"sync_counter\":2,\"meta_split1_syncs\":0,\"graph_recapture_count\":0,"
+        "\"spilled_expert_cpu_fallback_count\":0,\"hot_eviction_on_miss_count\":0,"
+        "\"exposed_h2d_ms\":0.000,\"host_call_us_per_layer\":0.000,\"host_call_overhead_pct\":0.000,"
+        "\"hits\":4096,\"misses\":0,\"h2d_miss_bytes\":0,"
+        "\"tg_hits\":4096,\"tg_misses\":0,\"tg_miss_bytes\":0,"
+        "\"counters_wired\":true}";
+    WaterfallTracker w_cap;
+    CHECK_TRUE(w_cap.apply_t4x2_obs_moe(cap20_zero_miss_line));
+    const CachePhaseStats& tg_cap = w_cap.cache(StepPhase::TG);
+    CHECK_TRUE(tg_cap.counters_wired);
+    CHECK_EQ_INT(tg_cap.sync_counter, 2);
+    CHECK_EQ_INT(tg_cap.graph_recapture_count, 0);
+    CHECK_TRUE(tg_cap.has_exposed_h2d_ms && approx(tg_cap.exposed_h2d_ms, 0.0));
+  }
+  // Concurrent atomic increments mirroring t4x2_tp_moe_cache::record_sync() / record_graph_recapture().
+  {
+    struct AtomicCounterHarness {
+      std::atomic<uint64_t> sync_counter{0};
+      std::atomic<uint64_t> graph_recapture_count{0};
+      void record_sync() { sync_counter.fetch_add(1, std::memory_order_relaxed); }
+      void record_graph_recapture() { graph_recapture_count.fetch_add(1, std::memory_order_relaxed); }
+    } harness;
+    constexpr int kThreads = 8;
+    constexpr int kIters = 10000;
+    std::vector<std::thread> threads;
+    threads.reserve(kThreads);
+    for (int t = 0; t < kThreads; ++t) {
+      threads.emplace_back([&]() {
+        for (int i = 0; i < kIters; ++i) {
+          harness.record_sync();
+          if ((i & 3) == 0) harness.record_graph_recapture();
+        }
+      });
+    }
+    for (auto& th : threads) th.join();
+    CHECK_EQ_INT(harness.sync_counter.load(std::memory_order_relaxed), kThreads * kIters);
+    CHECK_EQ_INT(harness.graph_recapture_count.load(std::memory_order_relaxed), kThreads * (kIters / 4));
   }
 }
 

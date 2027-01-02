@@ -195,6 +195,26 @@ func NormalizeMoeRecord(raw map[string]any) map[string]any {
 	if b, ok := raw["gguf_fd_closed"].(bool); ok {
 		ggufFdClosed = b
 	}
+	var countersWired any
+	if b, ok := raw["counters_wired"].(bool); ok {
+		countersWired = b
+	}
+	var ledgerMiB any
+	if lst := asList(raw["ledger_mib"]); len(lst) > 0 {
+		outLedger := make([]any, 0, len(lst))
+		allNum := true
+		for _, e := range lst {
+			if f := Fnum(e); f != nil {
+				outLedger = append(outLedger, *f)
+			} else {
+				allNum = false
+				break
+			}
+		}
+		if allNum {
+			ledgerMiB = outLedger
+		}
+	}
 	exposedPresent := Fnum(raw["exposed_h2d_ms"]) != nil
 	return map[string]any{
 		"global_hit_pct_count": hitPctCount, "global_hit_pct_count_method": countMethod,
@@ -219,6 +239,8 @@ func NormalizeMoeRecord(raw map[string]any) map[string]any {
 		"pinned_mib":                        nullableFloatVal(raw["pinned_mib"]),
 		"cold_pool_mib":                     nullableFloatVal(raw["cold_pool_mib"]),
 		"hot_bank_mib":                      nullableFloatVal(raw["hot_bank_mib"]),
+		"ledger_mib":                        ledgerMiB,
+		"counters_wired":                    countersWired,
 		"meta_split1_syncs":                 nullableInt(firstIntVal(raw, "meta_split1_syncs")),
 		"host_call_overhead_pct":            nullableFloatVal(raw["host_call_overhead_pct"]),
 		"host_call_us_per_layer":            nullableFloatVal(raw["host_call_us_per_layer"]),
