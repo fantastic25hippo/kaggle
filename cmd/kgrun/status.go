@@ -52,10 +52,6 @@ type statusOptions struct {
 
 func probeLocalProxy(ctx context.Context, pidPath, listen string, timeout time.Duration) localProxyStatus {
 	st := localProxyStatus{PIDFile: pidPath, Listen: listen}
-	if idleSt, ok := readIdleState(pidPath); ok {
-		st.IdleTimeout = idleSt.IdleTimeout
-		st.LastActivity = idleSt.LastActivity
-	}
 	if b, err := os.ReadFile(pidPath); err == nil {
 		if pid, pe := strconv.Atoi(strings.TrimSpace(string(b))); pe == nil && isKgrunPID(pid) {
 			st.PID = pid
@@ -72,6 +68,12 @@ func probeLocalProxy(ctx context.Context, pidPath, listen string, timeout time.D
 	req, err := http.NewRequestWithContext(pCtx, http.MethodGet, "http://"+listen+"/health", nil)
 	if err != nil {
 		st.Error = err.Error()
+		if st.Alive {
+			if idleSt, ok := readIdleState(pidPath); ok {
+				st.IdleTimeout = idleSt.IdleTimeout
+				st.LastActivity = idleSt.LastActivity
+			}
+		}
 		return st
 	}
 	hc := &http.Client{
@@ -83,6 +85,12 @@ func probeLocalProxy(ctx context.Context, pidPath, listen string, timeout time.D
 	resp, err := hc.Do(req)
 	if err != nil {
 		st.Error = err.Error()
+		if st.Alive {
+			if idleSt, ok := readIdleState(pidPath); ok {
+				st.IdleTimeout = idleSt.IdleTimeout
+				st.LastActivity = idleSt.LastActivity
+			}
+		}
 		return st
 	}
 	httpbody.DrainAndClose(resp.Body)
@@ -90,6 +98,12 @@ func probeLocalProxy(ctx context.Context, pidPath, listen string, timeout time.D
 	st.HealthStatus = resp.StatusCode
 	if resp.StatusCode != http.StatusOK {
 		st.Error = fmt.Sprintf("health returned %d", resp.StatusCode)
+	}
+	if st.Alive || st.Reachable {
+		if idleSt, ok := readIdleState(pidPath); ok {
+			st.IdleTimeout = idleSt.IdleTimeout
+			st.LastActivity = idleSt.LastActivity
+		}
 	}
 	return st
 }

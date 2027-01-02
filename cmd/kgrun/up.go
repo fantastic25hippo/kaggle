@@ -9,7 +9,6 @@ import (
 	"flag"
 	"fmt"
 	"net"
-	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -21,7 +20,6 @@ import (
 
 	"github.com/fantastic25hippo/kaggle/internal/collect"
 	"github.com/fantastic25hippo/kaggle/internal/config"
-	"github.com/fantastic25hippo/kaggle/internal/httpbody"
 	"github.com/fantastic25hippo/kaggle/internal/jws"
 	"github.com/fantastic25hippo/kaggle/internal/plan"
 	"github.com/fantastic25hippo/kaggle/internal/secreturl"
@@ -138,28 +136,6 @@ type upResponse struct {
 	GPU           *collect.GPUArtifact  `json:"gpu,omitempty"`
 }
 
-func engineNeedsP2P(eng config.Engine) bool {
-	for _, ov := range eng.P2POverrides {
-		if len(ov.Params)+len(ov.ExtraArgs)+len(ov.Env) > 0 {
-			return true
-		}
-	}
-	return false
-}
-
-func populateModelLoadStats(ba *collect.BootArtifact, bundle *config.Bundle, modelID string) {
-	if ba == nil || ba.ModelSizeBytes != 0 || bundle == nil {
-		return
-	}
-	var total int64
-	for _, f := range bundle.Models[modelID].Artifact.Files {
-		total += f.SizeBytes
-	}
-	if total > 0 {
-		ba.ModelSizeBytes, ba.EffectiveLoadGiBS = total, collect.ComputeEffectiveLoadGiBS(total, int64(ba.TimingsMS["launch_to_ready"]))
-	}
-}
-
 func runUp(args []string) int {
 	fs, f := buildUpFlagSet()
 	helped, err := parseKgrunFlags(fs, args, "kgrun up [flags]", "Bootstrap remote engine and start local proxy")
@@ -255,6 +231,7 @@ func runUp(args []string) int {
 		return die(1, msg)
 	}
 	resp := upResponse{Listen: *listen}
+	warmReused := false
 	flog.Info("up_start", "event", "up_start", "listen", *listen, "model", modelVal, "ctx", *ctxSize, "kv_type", kvVal, "reconfigure", *force || *reconf, "force", *force || *reconf, "skip_bootstrap", *skipBoot)
 	if !*skipBoot {
 		ctx, cancel := context.WithTimeout(context.Background(), *bootTO)
@@ -269,6 +246,8 @@ func runUp(args []string) int {
 		prog.phaseDone("config_load", tPhase, "")
 		defaultIdleTimeout = bundle.Defaults.IdleTimeout
 		eng, engOK := bundle.Engines[cmp.Or(*engine, bundle.Defaults.DefaultEngine)]
+		needsP2P := engOK && engineNeedsP2P(eng)
+		healthPath := eng.Runtime.HealthPath
 		hc := sec.HTTPClient(nil, 30*time.Second)
 		jc := jws.New(sec, hc)
 		tPhase = prog.phaseStart("ensure_kernel")
@@ -279,49 +258,72 @@ func runUp(args []string) int {
 			return fail("up_bootstrap_failed", "", sec.ScrubError(err).Error(), err)
 		}
 		prog.phaseDone("ensure_kernel", tPhase, "")
-		if *collectGPU || (engOK && engineNeedsP2P(eng)) {
-			tPhase = prog.phaseStart("collect_gpu")
-			gpuArt, gpuErr := collect.CollectGPU(ctx, jc, kid, collect.GPUCollectOptions{RunID: runID, Timeout: 30 * time.Second})
-			resp.UpTimingsMS.CollectGPUMS = time.Since(tPhase).Milliseconds()
-			if gpuErr == nil {
-				resp.GPU, resp.LiveP2P = gpuArt, gpuArt.LiveP2P()
-				prog.phaseDone("collect_gpu", tPhase, fmt.Sprintf("live_p2p=%t", resp.LiveP2P))
-			} else {
-				prog.phaseFail("collect_gpu", tPhase, gpuErr)
-			}
-		}
-		req := plan.Request{HardwareID: *hardware, EngineID: *engine, ModelID: *model, SuiteID: *suite, LiveP2P: resp.LiveP2P, CtxOverride: *ctxSize}
+		baseReq := plan.Request{HardwareID: *hardware, EngineID: *engine, ModelID: *model, SuiteID: *suite, CtxOverride: *ctxSize}
 		if *kvType != "" {
-			req.ParamOverrides = map[string]any{"kv_type": *kvType}
+			baseReq.ParamOverrides = map[string]any{"kv_type": *kvType}
 		}
-		tPhase = prog.phaseStart("plan_compile")
-		rp, err := plan.Compile(bundle, req)
-		resp.UpTimingsMS.PlanCompileMS = time.Since(tPhase).Milliseconds()
-		if err != nil {
-			prog.phaseFail("plan_compile", tPhase, err)
-			return fail("up_plan_failed", "", sec.ScrubError(err).Error(), err)
+		var (
+			rp          *plan.RunPlan
+			bs          *supervisor.BootState
+			be          error
+			vmBinRemote string
+		)
+		if !*force && !*reconf && !*collectGPU {
+			tCheck := time.Now()
+			if warmRP, warmBS, warmP2P, ok := tryWarmRemoteReuse(ctx, sec, hc, jc, kid, bundle, baseReq, needsP2P, healthPath); ok {
+				rp, bs, resp.LiveP2P, warmReused = warmRP, warmBS, warmP2P, true
+			}
+			resp.UpTimingsMS.CheckExistingMS = time.Since(tCheck).Milliseconds()
+		}
+		if !warmReused {
+			if *collectGPU || needsP2P {
+				if vmLocal, lokErr := supervisor.LocateVMBin(); lokErr == nil && vmLocal != "" {
+					tStageVM := prog.phaseStart("stage_vm_bin")
+					staged, serr := supervisor.StageVMBin(ctx, jc, kid, vmLocal, supervisor.VMBinStageOptions{RemoteDir: supervisor.DefaultRemoteDir})
+					if serr != nil {
+						prog.phaseFail("stage_vm_bin", tStageVM, serr)
+						return fail("up_bootstrap_failed", "", sec.ScrubError(serr).Error(), serr)
+					}
+					prog.phaseDone("stage_vm_bin", tStageVM, "")
+					vmBinRemote = staged
+				}
+				tPhase = prog.phaseStart("collect_gpu")
+				gpuArt, gpuErr := collect.CollectGPU(ctx, jc, kid, collect.GPUCollectOptions{
+					RunID: runID, Timeout: 30 * time.Second, VMBinPath: vmBinRemote,
+				})
+				resp.UpTimingsMS.CollectGPUMS = time.Since(tPhase).Milliseconds()
+				if gpuErr == nil {
+					resp.GPU, resp.LiveP2P = gpuArt, gpuArt.LiveP2P()
+					prog.phaseDone("collect_gpu", tPhase, fmt.Sprintf("live_p2p=%t", resp.LiveP2P))
+				} else {
+					prog.phaseFail("collect_gpu", tPhase, gpuErr)
+				}
+			}
+			req := baseReq
+			req.LiveP2P = resp.LiveP2P
+			tPhase = prog.phaseStart("plan_compile")
+			rp, err = plan.Compile(bundle, req)
+			resp.UpTimingsMS.PlanCompileMS = time.Since(tPhase).Milliseconds()
+			if err != nil {
+				prog.phaseFail("plan_compile", tPhase, err)
+				return fail("up_plan_failed", "", sec.ScrubError(err).Error(), err)
+			}
+			prog.phaseDone("plan_compile", tPhase, fmt.Sprintf("engine=%s model=%s", rp.EngineID, rp.ModelID))
 		}
 		expectedModelID, modelAliases = deriveModelAliases(bundle, rp)
-		prog.phaseDone("plan_compile", tPhase, fmt.Sprintf("engine=%s model=%s", rp.EngineID, rp.ModelID))
 		resp.PlanSHA256, resp.HardwareID, resp.EngineID, resp.ModelID = rp.PlanSHA256, rp.HardwareID, rp.EngineID, rp.ModelID
 		if resp.GPU != nil {
 			resp.GPU.PlanSHA256 = rp.PlanSHA256
 		}
-		checkUpstreamHealth := func() bool {
-			if hreq, he := sec.NewRequest(ctx, http.MethodGet, "/proxy/8080/health", "", nil); he == nil {
-				if hresp, he := hc.Do(hreq); he == nil {
-					httpbody.DrainAndClose(hresp.Body)
-					return hresp.StatusCode == http.StatusOK
-				}
-			}
-			return false
+		if !warmReused {
+			setPhase, stopHeartbeat := prog.startPhaseHeartbeat(ctx, "")
+			bs, be = supervisor.StageAndStart(ctx, jc, kid, rp, bundle, supervisor.StageConfig{
+				Force:       *force || *reconf,
+				VMBinRemote: vmBinRemote,
+				OnPhase:     setPhase,
+			})
+			stopHeartbeat()
 		}
-		setPhase, stopHeartbeat := prog.startPhaseHeartbeat(ctx, "")
-		bs, be := supervisor.StageAndStart(ctx, jc, kid, rp, bundle, supervisor.StageConfig{
-			Force:   *force || *reconf,
-			OnPhase: setPhase,
-		})
-		stopHeartbeat()
 		if bs != nil && (*saveStderr || bs.State == "FAILED") {
 			if rawLog, le := supervisor.FetchEngineStderrSnippet(ctx, jc, kid, supervisor.DefaultRemoteDir, supervisor.MaxEngineStderrBytes); le == nil {
 				engineLog = sec.Scrub(rawLog)
@@ -342,7 +344,7 @@ func runUp(args []string) int {
 			resp.Boot = ba
 		}
 		resp.Noop, resp.Bootstrapped = bs.Reused, !bs.Reused
-		resp.UpstreamReady = (bs != nil && bs.State == "READY") || checkUpstreamHealth()
+		resp.UpstreamReady = (bs != nil && bs.State == "READY") || checkUpstreamHealth(ctx, sec, hc, healthPath)
 	} else {
 		resp.UpstreamReady = true
 	}
@@ -356,13 +358,45 @@ func runUp(args []string) int {
 		return fail("up_lock_busy", "", "another kgrun up holds the lock", err)
 	}
 	defer func() { _ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN) }()
-	_, _ = stopLocalProxy(*pidPath)
-	env := slices.DeleteFunc(os.Environ(), func(kv string) bool { return strings.HasPrefix(kv, secreturl.EnvVar+"=") })
-	useSD := os.Getenv("KGRUN_NO_SYSTEMD") != "1" && func() bool { _, e := exec.LookPath("systemd-run"); return e == nil }() && (os.Getenv("DBUS_SESSION_BUS_ADDRESS") != "" || (os.Getenv("XDG_RUNTIME_DIR") != "" && func() bool { _, e := os.Stat(filepath.Join(os.Getenv("XDG_RUNTIME_DIR"), "bus")); return e == nil }()))
 	effIdleTimeout, ie := resolveUpIdleTimeout(*idleTimeout, visited["idle-timeout"], defaultIdleTimeout)
 	if ie != nil {
 		return die(2, ie)
 	}
+	finishReady := func(launcher string) int {
+		resp.UpTimingsMS.LocalProxyMS, resp.LocalBound = time.Since(tProxy).Milliseconds(), true
+		prog.phaseDone("local_proxy", tProxy, fmt.Sprintf("listen=%s launcher=%s", *listen, launcher))
+		tV1 := time.Now()
+		resp.V1ModelsReady = checkV1ModelsReady(*listen, expectedModelID)
+		resp.UpTimingsMS.V1ModelsReadyMS = time.Since(tV1).Milliseconds()
+		resp.Ready, resp.UpTimingsMS.TotalMS = resp.LocalBound && resp.UpstreamReady && resp.V1ModelsReady, time.Since(started).Milliseconds()
+		if *installPi && resp.Ready {
+			if _, serr := syncPiOnUp(resolvedConfigsDir, *piDir, syncPiModelID(*model, resp.ModelID), *ctxSize, *kvType, flog, prog); serr != nil {
+				return fail("up_sync_pi_failed", launcher, sec.ScrubError(serr).Error(), serr)
+			}
+			resp.PiSynced = true
+		}
+		prog.logf("phase=ready status=done ready=%t duration_ms=%d", resp.Ready, resp.UpTimingsMS.TotalMS)
+		timingsJSON, _ := json.Marshal(resp.UpTimingsMS)
+		flog.Info("up_ready", "event", "up_ready", "ready", resp.Ready, "listen", *listen, "model", cmp.Or(resp.ModelID, modelVal), "ctx", *ctxSize, "kv_type", kvVal, "plan_sha256", resp.PlanSHA256, "bootstrapped", resp.Bootstrapped, "noop", resp.Noop, "launcher", launcher, "v1_models_ready", resp.V1ModelsReady, "pi_synced", resp.PiSynced, "up_timings_ms", string(timingsJSON), "duration_ms", resp.UpTimingsMS.TotalMS)
+		if runsDir, rerr := resolveRunsDir(); rerr != nil {
+			flog.Warn("runlog_dir_failed", "event", "runlog_dir_failed", "err", sec.ScrubError(rerr))
+		} else if _, serr := saveRunArtifacts(runsDir, runID, sec, resp, engineLog); serr != nil {
+			flog.Warn("runlog_save_failed", "event", "runlog_save_failed", "err", sec.ScrubError(serr))
+		}
+		_ = writeJSON(resp)
+		if !resp.Ready {
+			return 1
+		}
+		return 0
+	}
+	if warmReused && !*force && !*reconf && !*skipBoot {
+		if _, ok := canReuseLocalProxy(*pidPath, *listen, expectedModelID, modelAliases, effIdleTimeout); ok {
+			return finishReady("reused")
+		}
+	}
+	_, _ = stopLocalProxy(*pidPath)
+	env := slices.DeleteFunc(os.Environ(), func(kv string) bool { return strings.HasPrefix(kv, secreturl.EnvVar+"=") })
+	useSD := os.Getenv("KGRUN_NO_SYSTEMD") != "1" && func() bool { _, e := exec.LookPath("systemd-run"); return e == nil }() && (os.Getenv("DBUS_SESSION_BUS_ADDRESS") != "" || (os.Getenv("XDG_RUNTIME_DIR") != "" && func() bool { _, e := os.Stat(filepath.Join(os.Getenv("XDG_RUNTIME_DIR"), "bus")); return e == nil }()))
 	serveArgs := appendIdleServeArgs(buildServeArgs(*listen, expectedModelID, modelAliases), effIdleTimeout, *pidPath)
 	for _, sd := range map[bool][]bool{true: {true, false}, false: {false}}[useSD] {
 		launcher := map[bool]string{true: "systemd", false: "setsid"}[sd]
@@ -406,31 +440,7 @@ func runUp(args []string) int {
 				_ = cmd.Process.Kill()
 				return fail("up_pidfile_failed", launcher, fmt.Sprintf("cannot write pidfile: %v", err), err)
 			}
-			resp.UpTimingsMS.LocalProxyMS, resp.LocalBound = time.Since(tProxy).Milliseconds(), true
-			prog.phaseDone("local_proxy", tProxy, fmt.Sprintf("listen=%s launcher=%s", *listen, launcher))
-			tV1 := time.Now()
-			resp.V1ModelsReady = checkV1ModelsReady(*listen, expectedModelID)
-			resp.UpTimingsMS.V1ModelsReadyMS = time.Since(tV1).Milliseconds()
-			resp.Ready, resp.UpTimingsMS.TotalMS = resp.LocalBound && resp.UpstreamReady && resp.V1ModelsReady, time.Since(started).Milliseconds()
-			if *installPi && resp.Ready {
-				if _, serr := syncPiOnUp(resolvedConfigsDir, *piDir, syncPiModelID(*model, resp.ModelID), *ctxSize, *kvType, flog, prog); serr != nil {
-					return fail("up_sync_pi_failed", launcher, sec.ScrubError(serr).Error(), serr)
-				}
-				resp.PiSynced = true
-			}
-			prog.logf("phase=ready status=done ready=%t duration_ms=%d", resp.Ready, resp.UpTimingsMS.TotalMS)
-			timingsJSON, _ := json.Marshal(resp.UpTimingsMS)
-			flog.Info("up_ready", "event", "up_ready", "ready", resp.Ready, "listen", *listen, "model", cmp.Or(resp.ModelID, modelVal), "ctx", *ctxSize, "kv_type", kvVal, "plan_sha256", resp.PlanSHA256, "bootstrapped", resp.Bootstrapped, "noop", resp.Noop, "launcher", launcher, "v1_models_ready", resp.V1ModelsReady, "pi_synced", resp.PiSynced, "up_timings_ms", string(timingsJSON), "duration_ms", resp.UpTimingsMS.TotalMS)
-			if runsDir, rerr := resolveRunsDir(); rerr != nil {
-				flog.Warn("runlog_dir_failed", "event", "runlog_dir_failed", "err", sec.ScrubError(rerr))
-			} else if _, serr := saveRunArtifacts(runsDir, runID, sec, resp, engineLog); serr != nil {
-				flog.Warn("runlog_save_failed", "event", "runlog_save_failed", "err", sec.ScrubError(serr))
-			}
-			_ = writeJSON(resp)
-			if !resp.Ready {
-				return 1
-			}
-			return 0
+			return finishReady(launcher)
 		}
 		_ = cmd.Process.Kill()
 		if !sd {
@@ -439,40 +449,6 @@ func runUp(args []string) int {
 		}
 	}
 	return die(1, "failed to start kgrun serve")
-}
-
-func deriveModelAliases(bundle *config.Bundle, rp *plan.RunPlan) (string, map[string]string) {
-	if rp == nil {
-		return "", nil
-	}
-	served := cmp.Or(rp.ServedModelID, rp.ModelID)
-	if served == "" {
-		return "", nil
-	}
-	aliases := map[string]string{}
-	add := func(alias string) {
-		if alias != "" && alias != served {
-			aliases[alias] = served
-		}
-	}
-	add(rp.ModelID)
-	providerID := ""
-	if bundle != nil {
-		providerID = bundle.Defaults.ProviderID
-		if m, ok := bundle.Models[rp.ModelID]; ok {
-			add(m.DisplayName)
-		}
-	}
-	if providerID != "" {
-		if rp.ModelID != "" {
-			add(providerID + "/" + rp.ModelID)
-		}
-		add(providerID + "/" + served)
-	}
-	if len(aliases) == 0 {
-		return served, nil
-	}
-	return served, aliases
 }
 
 // buildServeArgs and the idle-autostop helpers live in idle.go.

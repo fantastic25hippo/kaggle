@@ -53,6 +53,10 @@ type StageConfig struct {
 	// no binary is available staging is skipped and supervisor.sh
 	// falls back to curl health checks (no prewarm without kgrun-vm).
 	VMBinPath string
+	// VMBinRemote, when non-empty, is an already-staged remote kgrun-vm path
+	// from earlier in the same run; StageAndStart uses it directly without
+	// calling StageVMBin a second time.
+	VMBinRemote string
 	// VMBinChunkBytes overrides ChunkBytes for the kgrun-vm upload only
 	// (live-gate benchmarking of chunk sizes / transports).
 	VMBinChunkBytes int
@@ -138,21 +142,25 @@ func StageAndStart(ctx context.Context, client *jws.Client, kernelID string, p *
 	// the preamble can require the staged binary, and plan.env can export
 	// KGRUN_VM_BIN=<remote path> for supervisor.sh. Missing binary during
 	// the transition is not an error: supervisor.sh falls back cleanly.
-	vmLocal := cfg.VMBinPath
-	if vmLocal == "" {
-		if located, lokErr := LocateVMBin(); lokErr == nil {
-			vmLocal = located
+	if cfg.VMBinRemote != "" {
+		cfg.vmBinRemote = cfg.VMBinRemote
+	} else {
+		vmLocal := cfg.VMBinPath
+		if vmLocal == "" {
+			if located, lokErr := LocateVMBin(); lokErr == nil {
+				vmLocal = located
+			}
 		}
-	}
-	if vmLocal != "" {
-		cfg.reportPhase("stage_vm_bin")
-		staged, serr := StageVMBin(ctx, client, kernelID, vmLocal, VMBinStageOptions{
-			RemoteDir: cfg.RemoteDir, ChunkBytes: cmp.Or(cfg.VMBinChunkBytes, cfg.ChunkBytes),
-		})
-		if serr != nil {
-			return nil, fmt.Errorf("stage kgrun-vm: %w", serr)
+		if vmLocal != "" {
+			cfg.reportPhase("stage_vm_bin")
+			staged, serr := StageVMBin(ctx, client, kernelID, vmLocal, VMBinStageOptions{
+				RemoteDir: cfg.RemoteDir, ChunkBytes: cmp.Or(cfg.VMBinChunkBytes, cfg.ChunkBytes),
+			})
+			if serr != nil {
+				return nil, fmt.Errorf("stage kgrun-vm: %w", serr)
+			}
+			cfg.vmBinRemote = staged
 		}
-		cfg.vmBinRemote = staged
 	}
 	planJSON, err := json.MarshalIndent(p, "", "  ")
 	if err != nil {

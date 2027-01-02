@@ -132,9 +132,26 @@ func executeStop(parent context.Context, secret *secreturl.SecretURL, opts stopO
 		}
 		return capD
 	}
-	kid, err := jc.EnsureKernel(ctx)
+	kid, err := jc.FindKernel(ctx)
 	if err != nil {
 		return fail(err)
+	}
+	if kid == "" {
+		out.HealthDown = checkHealthDown(ctx, secret, hc)
+		stopProxy()
+		kernelTeardownOK := true
+		if !opts.keepKernel {
+			if out.HealthDown {
+				kernelTeardownOK = teardownJupyter(ctx, jc, secret, &out)
+			} else {
+				kernelTeardownOK = false
+			}
+		}
+		out.Stopped = out.HealthDown && kernelTeardownOK
+		if !out.Stopped && out.Error == "" {
+			out.Error = "remote health still up with no active kernel"
+		}
+		return out
 	}
 	nonce := jws.ScriptNonce()
 	stopRes, err := jc.ExecShell(ctx, kid, stopAtomicScript(opts, nonce), remTO(opts.timeout))
@@ -143,7 +160,7 @@ func executeStop(parent context.Context, secret *secreturl.SecretURL, opts stopO
 	}
 	var pidAbsent, vramOK bool
 	out.KilledEngine, out.KilledDmon, out.RefusedMismatch, pidAbsent, out.VRAMUsedMiB, vramOK = parseStopAtomicOutput(stopRes.Stdout, nonce, opts)
-	if pidAbsent {
+	if pidAbsent || !vramOK {
 		out.HealthDown = checkHealthDown(ctx, secret, hc)
 	} else {
 		dl := time.Now().Add(opts.vramTimeout)
@@ -152,7 +169,7 @@ func executeStop(parent context.Context, secret *secreturl.SecretURL, opts stopO
 		}
 		for {
 			out.HealthDown = checkHealthDown(ctx, secret, hc)
-			if (vramOK && out.HealthDown) || ctx.Err() != nil || !sleepForPoll(dl, stopVRAMPollInterval) {
+			if out.HealthDown || ctx.Err() != nil || !sleepForPoll(dl, stopVRAMPollInterval) {
 				break
 			}
 		}

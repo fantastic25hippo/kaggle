@@ -168,11 +168,81 @@ func TestIdleWatcherBeginVsTryBeginStopRace(t *testing.T) {
 
 func TestIdleWatcherDisabledWhenZero(t *testing.T) {
 	var fired atomic.Bool
-	w := NewIdleWatcher(0, func(context.Context) { fired.Store(true) }, WithIdlePollInterval(5*time.Millisecond))
+	var touches atomic.Int32
+	w := NewIdleWatcher(
+		0,
+		func(context.Context) { fired.Store(true) },
+		WithIdlePollInterval(5*time.Millisecond),
+		WithIdleOnTouch(func(time.Time) { touches.Add(1) }),
+	)
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
-	w.Run(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		w.Run(ctx)
+	}()
+	for i := 0; i < 20; i++ {
+		w.BeginInference()
+		w.EndInference()
+	}
+	<-done
 	if fired.Load() {
 		t.Fatal("onIdle must not fire when timeout == 0")
+	}
+	if got := touches.Load(); got != 0 {
+		t.Fatalf("onTouch called %d times when timeout == 0, want 0", got)
+	}
+}
+
+func TestIdleWatcherCoalescesTouchBurst(t *testing.T) {
+	var touches atomic.Int32
+	var lastMu sync.Mutex
+	var lastTouch time.Time
+	w := NewIdleWatcher(
+		5*time.Second,
+		nil,
+		WithIdlePollInterval(10*time.Millisecond),
+		WithIdleTouchInterval(80*time.Millisecond),
+		WithIdleOnTouch(func(ts time.Time) {
+			touches.Add(1)
+			lastMu.Lock()
+			lastTouch = ts
+			lastMu.Unlock()
+		}),
+	)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		w.Run(ctx)
+	}()
+
+	// Fire a burst of 50 concurrent begin/end pairs within ~5ms.
+	var wg sync.WaitGroup
+	for i := 0; i < 50; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if w.BeginInference() {
+				w.EndInference()
+			}
+		}()
+	}
+	wg.Wait()
+	// Wait past one touchInterval so trailing edge flushes.
+	time.Sleep(150 * time.Millisecond)
+	cancel()
+	<-done
+
+	got := touches.Load()
+	if got < 1 || got > 3 {
+		t.Fatalf("expected coalesced onTouch calls in [1..3] for 100 burst events, got %d", got)
+	}
+	lastMu.Lock()
+	lt := lastTouch
+	lastMu.Unlock()
+	if lt.IsZero() {
+		t.Fatal("expected non-zero lastTouch timestamp")
 	}
 }

@@ -64,6 +64,11 @@ EOF
     dcmd=$(printf '%%s' "$dcmd_b64" | base64 -d 2>/dev/null || true)
   fi
 fi
+pid_alive() {
+  kill -0 "$1" 2>/dev/null || return 1
+  st=$(sed 's/.*) //' "/proc/$1/stat" 2>/dev/null | awk '{print $1}')
+  [ -n "$st" ] && [ "$st" != "Z" ]
+}
 check_and_kill() {
   kpid="$1"; kpgid="$2"; kwant_st="$3"; kwant_cmd="$4"; kis_grp="$5"
   [ -n "$kpid" ] && [ "$kpid" -gt 0 ] 2>/dev/null || return 2
@@ -81,12 +86,14 @@ check_and_kill() {
   printf '%%s' "$cur_cmd" | grep -qF -- "$kwant_cmd" || return 3
   if [ "$kis_grp" = "1" ] && [ -n "$kpgid" ] && [ "$kpgid" -gt 0 ] 2>/dev/null; then
     kill -TERM -"$kpgid" 2>/dev/null || kill -TERM "$kpid" 2>/dev/null || true
-    sleep 1
-    kill -0 "$kpid" 2>/dev/null && (kill -KILL -"$kpgid" 2>/dev/null || kill -KILL "$kpid" 2>/dev/null || true)
+    wi=0
+    while [ "$wi" -lt 20 ] && pid_alive "$kpid"; do sleep 0.05; wi=$((wi + 1)); done
+    pid_alive "$kpid" && (kill -KILL -"$kpgid" 2>/dev/null || kill -KILL "$kpid" 2>/dev/null || true)
   else
     kill -TERM "$kpid" 2>/dev/null || true
-    sleep 1
-    kill -0 "$kpid" 2>/dev/null && kill -KILL "$kpid" 2>/dev/null || true
+    wi=0
+    while [ "$wi" -lt 20 ] && pid_alive "$kpid"; do sleep 0.05; wi=$((wi + 1)); done
+    pid_alive "$kpid" && kill -KILL "$kpid" 2>/dev/null || true
   fi
   return 0
 }
