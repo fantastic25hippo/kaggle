@@ -134,6 +134,21 @@ func TestRunUpFlagValidationErrors(t *testing.T) {
 			wantSub: "invalid --ctx: must be 0 or >= 512",
 		},
 		{
+			name:    "context_length_alias_below_min",
+			args:    []string{"--context-length", "256"},
+			wantSub: "invalid --ctx: must be 0 or >= 512",
+		},
+		{
+			name:    "empty_pi_dir",
+			args:    []string{"--pi-dir="},
+			wantSub: "--pi-dir/--agent-dir requires a path",
+		},
+		{
+			name:    "empty_agent_dir",
+			args:    []string{"--agent-dir="},
+			wantSub: "--pi-dir/--agent-dir requires a path",
+		},
+		{
 			name:      "kv_type_unsupported",
 			args:      []string{"--kv-type", "q8_0"},
 			wantSub:   "invalid --kv-type: only f16 is supported",

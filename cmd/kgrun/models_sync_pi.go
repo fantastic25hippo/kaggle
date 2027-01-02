@@ -14,11 +14,15 @@ const syncPiUsage = "usage: kgrun models sync-pi [--configs-dir configs] [--mode
 
 func runModelsSyncPi(args []string) int {
 	fs := flag.NewFlagSet("models sync-pi", flag.ContinueOnError)
-	configsDir := fs.String("configs-dir", "", "path to configs directory (default $KGRUN_CONFIGS_DIR or configs)")
+	configsDir := fs.String("configs-dir", "", "path to configs directory (default $KGRUN_CONFIGS_DIR or discovered configs)")
 	modelsFile := fs.String("models-file", "", "target Pi models.json (also $PI_MODELS_FILE; disables T3 profile auto-registration)")
-	piDir := fs.String("pi-dir", "", "Pi agent directory containing models.json (explicit target)")
+	var piDir string
+	fs.StringVar(&piDir, "pi-dir", "", "Pi agent directory containing models.json (explicit target)")
+	fs.StringVar(&piDir, "agent-dir", "", "alias for --pi-dir")
 	modelID := fs.String("model", "", "model ID for --ctx/--max-tokens overrides (default first exported model)")
-	ctx := fs.Int("ctx", 0, "override contextWindow for target model (integer >= 512)")
+	var ctx int
+	fs.IntVar(&ctx, "ctx", 0, "override contextWindow for target model (integer >= 512)")
+	fs.IntVar(&ctx, "context-length", 0, "alias for --ctx")
 	maxTokens := fs.Int("max-tokens", 0, "override maxTokens for target model (integer >= 1 and <= contextWindow)")
 	kvType := fs.String("kv-type", "", "optional KV cache type validation (must be f16)")
 	includeArchived := fs.Bool("include-archived", false, "include archived models")
@@ -38,21 +42,21 @@ func runModelsSyncPi(args []string) int {
 	if visited["models-file"] && *modelsFile == "" {
 		return die(2, "kgrun models sync-pi: --models-file requires a path")
 	}
-	if visited["pi-dir"] && *piDir == "" {
+	if (visited["pi-dir"] || visited["agent-dir"]) && piDir == "" {
 		return die(2, "kgrun models sync-pi: --pi-dir requires a path")
 	}
-	if *modelsFile != "" && *piDir != "" {
+	if *modelsFile != "" && piDir != "" {
 		return die(2, syncPiUsage)
 	}
 	targetFile := *modelsFile
-	if *piDir != "" {
-		targetFile = filepath.Join(*piDir, "models.json")
+	if piDir != "" {
+		targetFile = filepath.Join(piDir, "models.json")
 	}
 	opts := config.SyncPiOptions{
 		ConfigsDir:      *configsDir,
 		ModelsFile:      targetFile,
 		ModelID:         *modelID,
-		ContextWindow:   *ctx,
+		ContextWindow:   ctx,
 		MaxTokens:       *maxTokens,
 		KVType:          *kvType,
 		IncludeArchived: *includeArchived,

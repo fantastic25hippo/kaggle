@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -75,13 +76,7 @@ func SyncPi(opts SyncPiOptions) (*SyncPiResult, error) {
 	if opts.MaxTokens != 0 && opts.MaxTokens < 1 {
 		return nil, fmt.Errorf("--max-tokens must be an integer >= 1 (got: %d)", opts.MaxTokens)
 	}
-	configsDir := opts.ConfigsDir
-	if configsDir == "" {
-		configsDir = os.Getenv("KGRUN_CONFIGS_DIR")
-	}
-	if configsDir == "" {
-		configsDir = "configs"
-	}
+	configsDir := ResolveConfigsDir(opts.ConfigsDir)
 	bundle, err := Load(configsDir, LoadOptions{IncludeArchived: opts.IncludeArchived})
 	if err != nil {
 		return nil, err
@@ -200,7 +195,12 @@ func ApplyPiOverrides(provider *PiProviderConfig, modelID string, ctx, maxTokens
 // Unparseable T3 settings yield a warning and only the default target,
 // matching the shell script. T3 settings are only read, never written.
 func ResolveSyncPiTargets(homeDir, t3SettingsFile string) ([]string, []string) {
-	targets := []string{filepath.Join(homeDir, ".pi", "agent", "models.json")}
+	primaryDir := strings.TrimSpace(os.Getenv("PI_CODING_AGENT_DIR"))
+	if primaryDir == "" {
+		primaryDir = filepath.Join(homeDir, ".pi", "agent")
+	}
+	primary := filepath.Join(primaryDir, "models.json")
+	targets := []string{primary}
 	var warnings []string
 	if t3SettingsFile == "" {
 		return targets, warnings
@@ -214,11 +214,12 @@ func ResolveSyncPiTargets(homeDir, t3SettingsFile string) ([]string, []string) {
 		warnings = append(warnings, "could not parse T3 settings; skipping Pi profile auto-registration")
 		return targets, warnings
 	}
-	seen := map[string]bool{targets[0]: true}
+	seen := map[string]bool{filepath.Clean(primary): true}
 	for _, dir := range t3PiAgentDirs(doc) {
 		target := filepath.Join(dir, "models.json")
-		if !seen[target] {
-			seen[target] = true
+		cleanTarget := filepath.Clean(target)
+		if !seen[cleanTarget] {
+			seen[cleanTarget] = true
 			targets = append(targets, target)
 		}
 	}
@@ -261,8 +262,13 @@ func t3PiAgentDirs(doc any) []string {
 			add(e["PI_CODING_AGENT_DIR"])
 		}
 	}
-	for id, instAny := range instances {
-		inst, _ := instAny.(map[string]any)
+	ids := make([]string, 0, len(instances))
+	for id := range instances {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		inst, _ := instances[id].(map[string]any)
 		if inst == nil {
 			continue
 		}

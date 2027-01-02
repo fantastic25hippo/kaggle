@@ -45,13 +45,7 @@ func runModelsListTo(w io.Writer, args []string) int {
 	if fs.NArg() > 0 {
 		return die(2, modelsListUsage)
 	}
-	cfgDir := strings.TrimSpace(*configsDir)
-	if cfgDir == "" {
-		cfgDir = strings.TrimSpace(os.Getenv("KGRUN_CONFIGS_DIR"))
-	}
-	if cfgDir == "" {
-		cfgDir = "configs"
-	}
+	cfgDir := config.ResolveConfigsDir(*configsDir)
 	bundle, err := config.Load(cfgDir, config.LoadOptions{IncludeArchived: *includeArchived})
 	if err != nil {
 		return die(1, err)

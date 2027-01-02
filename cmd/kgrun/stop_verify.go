@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/fantastic25hippo/kaggle/internal/config"
 	"github.com/fantastic25hippo/kaggle/internal/httpbody"
 	"github.com/fantastic25hippo/kaggle/internal/jws"
 	"github.com/fantastic25hippo/kaggle/internal/qualify"
@@ -347,7 +348,7 @@ func runVerify(fullArgs, args []string) int {
 	modelID := fs.String("model", "", "model cartridge id")
 	engineID := fs.String("engine", "", "engine config id")
 	hwID := fs.String("hardware", "", "hardware config id")
-	configsDir := fs.String("configs-dir", "configs", "path to configs directory")
+	configsDir := fs.String("configs-dir", "", "path to configs directory (default $KGRUN_CONFIGS_DIR or discovered configs)")
 	nsysMode := fs.String("nsys", "auto", "nsys profiling mode (auto|on|off)")
 	dryRun := fs.Bool("dry-run", false, "validate configs and fixture with zero GPU/network spend")
 	outDir := fs.String("out", "", "directory to write boot.json, gpu.json, workload.json")
@@ -372,7 +373,7 @@ func runVerify(fullArgs, args []string) int {
 	}
 	opts := qualify.RunOptions{
 		SuiteID: *suiteID, HardwareID: *hwID, EngineID: *engineID, ModelID: *modelID,
-		ConfigsDir: *configsDir, NsysMode: *nsysMode, OutDir: *outDir, ProxyBaseURL: *proxyURL, DryRun: *dryRun, VMBinPath: *vmBin,
+		ConfigsDir: config.ResolveConfigsDir(*configsDir), NsysMode: *nsysMode, OutDir: *outDir, ProxyBaseURL: *proxyURL, DryRun: *dryRun, VMBinPath: *vmBin,
 	}
 	if *dryRun {
 		res, err := qualify.Run(context.Background(), qualify.RunDeps{}, opts)

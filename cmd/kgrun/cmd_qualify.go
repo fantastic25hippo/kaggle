@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/fantastic25hippo/kaggle/internal/config"
 	"github.com/fantastic25hippo/kaggle/internal/qualify"
 )
 
@@ -30,7 +31,7 @@ func runQualifyProfile(args []string) int {
 	repeats := fs.Int("repeats", 3, "interleaved A/B/A repeat count (must be >=3)")
 	capVRAM := fs.Int("cap-vram-mib", 0, "candidate cap VRAM MiB (0 with --mode cap selects 20000)")
 	vmBin := fs.String("vm-bin", "", "staged kgrun-vm path for qualify-vm (default: $KGRUN_VM_BIN or PATH)")
-	configsDir := fs.String("configs-dir", "configs", "path to configs directory")
+	configsDir := fs.String("configs-dir", "", "path to configs directory (default $KGRUN_CONFIGS_DIR or discovered configs)")
 	engine := fs.String("t4x2-engine", "", "optional t4x2-engine binary for plan-only launch args")
 	backend := fs.String("backend", "", "path to patched t4x2-llama-server (B/candidate)")
 	dumpLayer := fs.String("dump-layer", "", "candidate layer dump file/dir")
@@ -49,12 +50,13 @@ func runQualifyProfile(args []string) int {
 	if *profile != "phase2" && *profile != "phase3" {
 		return die(2, "invalid --profile (expected phase2|phase3)")
 	}
+	resolvedConfigsDir := config.ResolveConfigsDir(*configsDir)
 	resolvedModel := *model
 	if resolvedModel == "" {
 		var err error
-		resolvedModel, err = qualify.ResolveDefaultModel(*configsDir)
+		resolvedModel, err = qualify.ResolveDefaultModel(resolvedConfigsDir)
 		if err != nil {
-			return die(2, fmt.Sprintf("missing --model (and could not resolve default_model from %s/defaults.json: %v)", *configsDir, err))
+			return die(2, fmt.Sprintf("missing --model (and could not resolve default_model from %s/defaults.json: %v)", resolvedConfigsDir, err))
 		}
 	}
 	opts := qualify.DefaultE2EOptions()
@@ -71,7 +73,7 @@ func runQualifyProfile(args []string) int {
 	opts.Repeats = *repeats
 	opts.CapVRAMMiB = *capVRAM
 	opts.VMBinPath = *vmBin
-	opts.ConfigsDir = *configsDir
+	opts.ConfigsDir = resolvedConfigsDir
 	opts.T4X2Engine = *engine
 	opts.Backend = *backend
 	opts.DumpLayer = *dumpLayer

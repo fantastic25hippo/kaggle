@@ -163,12 +163,12 @@ func runModels(args []string) int {
 		return die(2, "usage: kgrun models <list|ls|export-pi|sync-pi> [...]")
 	}
 	fs := flag.NewFlagSet("models export-pi", flag.ContinueOnError)
-	configsDir := fs.String("configs-dir", "configs", "path to configs directory")
+	configsDir := fs.String("configs-dir", "", "path to configs directory (default $KGRUN_CONFIGS_DIR or discovered configs)")
 	includeArchived := fs.Bool("include-archived", false, "include archived models")
 	if err := fs.Parse(args[1:]); err != nil || fs.NArg() > 0 {
 		return die(2, "usage: kgrun models export-pi [--configs-dir configs] [--include-archived]")
 	}
-	bundle, err := config.Load(*configsDir, config.LoadOptions{IncludeArchived: *includeArchived})
+	bundle, err := config.Load(config.ResolveConfigsDir(*configsDir), config.LoadOptions{IncludeArchived: *includeArchived})
 	if err != nil {
 		return die(1, err)
 	}

@@ -100,7 +100,7 @@ func runBuildWith(args []string, runner build.DetachedRunner, stdout io.Writer) 
 func runBuildWithIO(args []string, runner build.DetachedRunner, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("build", flag.ContinueOnError)
 	engineID := fs.String("engine", "", "engine config id (default: configs default_engine)")
-	configsDir := fs.String("configs-dir", "configs", "path to configs directory")
+	configsDir := fs.String("configs-dir", "", "path to configs directory (default $KGRUN_CONFIGS_DIR or discovered configs)")
 	compileOnly := fs.Bool("compile-only", false, "compile (or restore) only; no deploy step")
 	requireCache := fs.Bool("require-cache", false, "fail closed unless the build-cache archive is present and its SHA-256 verifies")
 	remoteTimeout := fs.Duration("remote-timeout", build.DefaultRemoteTimeout, "timeout for the remote build script")
@@ -110,7 +110,7 @@ func runBuildWithIO(args []string, runner build.DetachedRunner, stdout, stderr i
 	if err := fs.Parse(args); err != nil || fs.NArg() > 0 {
 		return die(2, buildUsage)
 	}
-	bundle, err := config.Load(*configsDir, config.LoadOptions{})
+	bundle, err := config.Load(config.ResolveConfigsDir(*configsDir), config.LoadOptions{})
 	if err != nil {
 		return die(1, err)
 	}
