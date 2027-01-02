@@ -48,11 +48,7 @@ func readIdleState(pidPath string) (idleState, bool) {
 	if p == "" {
 		return idleState{}, false
 	}
-	fi, err := os.Lstat(p)
-	if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
-		return idleState{}, false
-	}
-	raw, err := os.ReadFile(p)
+	raw, err := readFileNoFollowOwned(p, maxRuntimeReadBytes)
 	if err != nil {
 		return idleState{}, false
 	}

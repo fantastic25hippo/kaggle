@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"net/http"
@@ -56,12 +57,14 @@ func probeLocalProxy(ctx context.Context, pidPath, listen string, timeout time.D
 		st.IdleTimeout = idleSt.IdleTimeout
 		st.LastActivity = idleSt.LastActivity
 	}
-	if b, err := os.ReadFile(pidPath); err == nil {
+	if b, err := readFileNoFollowOwned(pidPath, maxRuntimeReadBytes); err == nil {
 		if pid, pe := strconv.Atoi(strings.TrimSpace(string(b))); pe == nil && isKgrunPID(pid) {
 			st.PID = pid
 			p, _ := os.FindProcess(pid)
 			st.Alive = p.Signal(syscall.Signal(0)) == nil
 		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		st.Error = err.Error()
 	}
 	probeTO := min(timeout, statusHealthProbeTimeout)
 	if dl, ok := ctx.Deadline(); ok {
@@ -138,7 +141,7 @@ type statusFlags struct {
 func buildStatusFlagSet() (*flag.FlagSet, statusFlags) {
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
 	return fs, statusFlags{
-		pidPath: fs.String("pidfile", defaultRuntimeFile("kgrun.pid", "/tmp/kgrun.pid"), "local proxy pidfile"),
+		pidPath: fs.String("pidfile", defaultRuntimeFile("kgrun.pid"), "local proxy pidfile"),
 		listen:  fs.String("listen", "127.0.0.1:18080", "local proxy listen address"),
 		timeout: fs.Duration("timeout", 15*time.Second, "remote status timeout"),
 		asJSON:  fs.Bool("json", true, jsonOnlyFlagUsage),
